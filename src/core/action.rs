@@ -16,6 +16,7 @@ use crate::core::search::find;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Closing, Session, Window};
 use crate::core::text::{crlf_safe, first_non_ws, last_line, line_end};
+use crate::lua::LuaCall;
 
 /// Upper bound on how often a count repeats a paste or indent.
 const MAX_EDIT_REPEAT: usize = 10_000;
@@ -33,22 +34,48 @@ pub enum InsertPos {
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     SplitPane(Axis),
-    ClosePane { force: bool },
+    ClosePane {
+        force: bool,
+    },
     FocusPane(Direction),
     ScrollLines(isize),
-    ScrollHalfPage { down: bool },
-    OpenFile { path: PathBuf, force: bool },
-    CloseWindow { force: bool },
-    CloseSpace { force: bool },
-    QuitSession { force: bool },
+    ScrollHalfPage {
+        down: bool,
+    },
+    OpenFile {
+        path: PathBuf,
+        force: bool,
+    },
+    CloseWindow {
+        force: bool,
+    },
+    CloseSpace {
+        force: bool,
+    },
+    QuitSession {
+        force: bool,
+    },
     Detach,
     ReloadConfig,
-    SetOption { name: String, value: String },
-    Write { path: Option<PathBuf> },
-    WriteQuit { force: bool },
+    /// Calls the Lua function registered at this index, passing the count.
+    CallLua(usize),
+    /// Runs a Lua chunk (`:lua <code>`).
+    EvalLua(String),
+    SetOption {
+        name: String,
+        value: String,
+    },
+    Write {
+        path: Option<PathBuf>,
+    },
+    WriteQuit {
+        force: bool,
+    },
     Move(Motion),
     EnterInsert(InsertPos),
-    OpenLine { below: bool },
+    OpenLine {
+        below: bool,
+    },
     ExitInsert,
     ToggleExtend,
     InsertChar(char),
@@ -59,7 +86,9 @@ pub enum Action {
     Delete,
     Change,
     Yank,
-    Paste { before: bool },
+    Paste {
+        before: bool,
+    },
     Replace(char),
     Indent,
     Unindent,
@@ -74,7 +103,10 @@ pub enum Action {
     KeepPrimary,
     RemovePrimary,
     CopySelectionBelow,
-    Search { pattern: String, forward: bool },
+    Search {
+        pattern: String,
+        forward: bool,
+    },
     SearchNext,
     SearchPrev,
     SearchSelection,
@@ -243,6 +275,8 @@ impl Session {
             }
             Action::Detach => self.detach(w),
             Action::ReloadConfig => self.reload_config(w),
+            Action::CallLua(f) => self.run_lua(w, LuaCall::Function(f, count))?,
+            Action::EvalLua(code) => self.run_lua(w, LuaCall::Chunk(code))?,
             Action::SetOption { name, value } => self.set_option(w, &name, &value)?,
             Action::Write { path } => self.write_buffer(w, path)?,
             Action::WriteQuit { force } => {
@@ -1384,10 +1418,17 @@ pub(crate) mod tests {
         assert_eq!(f.sel().primary().cursor(), 2);
     }
 
+    /// Writes `name` into the fixture's config directory.
     fn cfg_file(f: &Fx, name: &str, body: &str) -> std::path::PathBuf {
-        let p = f._tmp.path().join(name);
+        let dir = cfg_dir(f);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(name);
         std::fs::write(&p, body).unwrap();
         p
+    }
+
+    fn cfg_dir(f: &Fx) -> std::path::PathBuf {
+        f._tmp.path().join("cfg")
     }
 
     fn msg(f: &Fx) -> Option<(String, bool)> {
@@ -1398,12 +1439,12 @@ pub(crate) mod tests {
     fn config_binds_keys_and_options() {
         let mut f = fx(80, 24);
         f.open_text("abc\n");
-        let p = cfg_file(
+        cfg_file(
             &f,
-            "c.toml",
+            "config.toml",
             "[options]\ntab_width = 2\n[keys.normal]\n\"ctrl-s\" = \":w\"\n[keys.insert]\n\"ctrl-c\" = \"exit_insert\"\n",
         );
-        f.s.load_config(p);
+        f.s.load_config(cfg_dir(&f));
         assert_eq!(f.win().options.tab_width, 2);
         f.do_(EnterInsert(InsertPos::Before));
         f.s.handle_key(f.w, Key::ctrl('c'));
@@ -1420,8 +1461,8 @@ pub(crate) mod tests {
     fn reload_failure_keeps_old_config() {
         let mut f = fx(80, 24);
         f.open_text("abc\n");
-        let p = cfg_file(&f, "c.toml", "[keys.normal]\n\"ctrl-s\" = \":w\"\n");
-        f.s.load_config(p.clone());
+        let p = cfg_file(&f, "config.toml", "[keys.normal]\n\"ctrl-s\" = \":w\"\n");
+        f.s.load_config(cfg_dir(&f));
         std::fs::write(&p, "[keys.normal]\n\"x\" = \"nope\"\n").unwrap();
         f.do_(ReloadConfig);
         let (text, error) = msg(&f).unwrap();
@@ -1437,8 +1478,8 @@ pub(crate) mod tests {
     #[test]
     fn failed_reload_replaces_startup_config_error() {
         let mut f = fx(80, 24);
-        let p = cfg_file(&f, "c.toml", "[bogus]\n");
-        f.s.load_config(p.clone());
+        let p = cfg_file(&f, "config.toml", "[bogus]\n");
+        f.s.load_config(cfg_dir(&f));
         std::fs::write(&p, "[options]\nscrolloff = 99\n").unwrap();
         f.do_(ReloadConfig);
         let root = f._tmp.path().join("proj");
@@ -1462,8 +1503,8 @@ pub(crate) mod tests {
     fn reload_success_changes_behavior() {
         let mut f = fx(80, 24);
         f.open_text("abc\n");
-        let p = cfg_file(&f, "c.toml", "");
-        f.s.load_config(p.clone());
+        let p = cfg_file(&f, "config.toml", "");
+        f.s.load_config(cfg_dir(&f));
         std::fs::write(
             &p,
             "[options]\nscrolloff = 1\n[keys.normal]\n\"q\" = \"delete\"\n",
@@ -1494,8 +1535,8 @@ pub(crate) mod tests {
     #[test]
     fn layers_resolve_in_precedence_order() {
         let mut f = fx(80, 24);
-        let p = cfg_file(&f, "c.toml", "[options]\ntab_width = 8\n");
-        f.s.load_config(p);
+        cfg_file(&f, "config.toml", "[options]\ntab_width = 8\n");
+        f.s.load_config(cfg_dir(&f));
         assert_eq!(f.win().options.tab_width, 8);
         f.s.set_overrides(f.w, &pair("tab_width", "2"), &[]);
         assert_eq!(f.win().options.tab_width, 2);
@@ -1582,8 +1623,8 @@ pub(crate) mod tests {
     #[test]
     fn override_errors_append_to_config_error() {
         let mut f = fx(80, 24);
-        let p = cfg_file(&f, "c.toml", "[bogus]\n");
-        f.s.load_config(p);
+        cfg_file(&f, "config.toml", "[bogus]\n");
+        f.s.load_config(cfg_dir(&f));
         let root = f._tmp.path().join("proj");
         let w2 = f.s.attach(&root, &SpaceRequest::New, 80, 24);
         f.s.set_overrides(w2, &pair("tab_width", "x"), &[]);
@@ -1604,15 +1645,15 @@ pub(crate) mod tests {
         f.do_(ReloadConfig);
         assert_eq!(
             msg(&f),
-            Some(("config: no config file path".to_string(), true))
+            Some(("config: no config directory".to_string(), true))
         );
     }
 
     #[test]
     fn broken_startup_config_shows_on_attach() {
         let mut f = fx(80, 24);
-        let p = cfg_file(&f, "c.toml", "[bogus]\n");
-        f.s.load_config(p);
+        cfg_file(&f, "config.toml", "[bogus]\n");
+        f.s.load_config(cfg_dir(&f));
         let root = f._tmp.path().join("proj");
         let w2 = f.s.attach(&root, &SpaceRequest::New, 80, 24);
         let m = f.s.window(w2).unwrap().message.clone().unwrap();
@@ -1630,8 +1671,8 @@ pub(crate) mod tests {
         f.do_(Move(Motion::LineDown));
         let root = f._tmp.path().join("proj");
         let b = f.s.attach(&root, &SpaceRequest::New, 80, 24);
-        let p = cfg_file(&f, "c.toml", "");
-        f.s.load_config(p);
+        cfg_file(&f, "config.toml", "");
+        f.s.load_config(cfg_dir(&f));
         f.s.handle_key(f.w, Key::char('g'));
         f.s.apply(b, ReloadConfig).unwrap();
         assert!(f.win().keys.pending.is_empty());

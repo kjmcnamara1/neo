@@ -44,8 +44,9 @@ client (crossterm keys) ──ClientMsg──▶ server thread ──▶ Session
 - `Key` invariant: a `Char` key never has `shift` set. Shift is encoded as the uppercase char (`ctrl-S` = `Key::ctrl('S')`).
 - Mode, pending keys, count, register, prompt and message are **per window**. Registers and undo history are per session and per buffer.
 - Closing anything that would drop a modified buffer is refused unless forced (`!`). Detaching never loses data.
-- **Options layers**: `Window.options` is resolved from the built-in default, `Session.config` (`config.toml`, server-wide), then per-window `Window.layers` env, cli (`--set`) and set (`:set`), in that order. One helper (`Session::recompute_options`) recomputes it, so every change (`:set`, attach, `:reload-config`) goes through it. Add an option in `core/options.rs` (`OPTION_NAMES`, `Options`, `OptionsLayer`, range checks).
-- **Config**: `$XDG_CONFIG_HOME/neo/config.toml` (else `~/.config/neo/config.toml`), parsed by `config.rs`. A bad file is rejected whole: the previous config stays (defaults at startup) and the error shows as `config: <error>`. `Session::new` never reads it: `main.rs` calls `load_config` when starting the server, so tests stay hermetic.
+- **Options layers**: `Window.options` is resolved from the built-in default, `Session.config` (`config.toml`, server-wide), `Session.lua_layer` (`init.lua`/Lua, server-wide), then per-window `Window.layers` env, cli (`--set`) and set (`:set`), in that order. One helper (`Session::recompute_options`) recomputes it, so every change (`:set`, attach, `:reload-config`) goes through it. `Session::rebuild_config` rebuilds keymaps (defaults, TOML keys, Lua keys) and recomputes every window. Add an option in `core/options.rs` (`OPTION_NAMES`, `Options`, `OptionsLayer`, range checks).
+- **Config**: the directory `$XDG_CONFIG_HOME/neo` (else `~/.config/neo`) holds `config.toml` (parsed by `config.rs`), `init.lua` and `lua/` (on `package.path`). A bad file is rejected whole: its previous layer stays (defaults at startup) and the error shows as `config: <error>` / `init.lua: <error>`. `Session::new` never reads them: `main.rs` calls `load_config(dir)` when starting the server, so tests stay hermetic.
+- **Lua** (`src/lua.rs`): one mlua/LuaJIT state per session (`Session.lua`), on the server thread. Every entry into Lua goes through `with_host`, which installs the `neo.*` callbacks as `mlua::Scope` functions borrowing a `Host` (`Init` staging layer, or `Run` session + window) for that call only. Key-bound Lua functions live in a registry table; the keymap holds `Action::CallLua(index)`. `:lua` is `Action::EvalLua`. Lua can't re-enter Lua (`Session.in_lua`).
 
 ### Tests
 
@@ -59,7 +60,7 @@ Work proceeds in numbered plans under `docs/superpowers/plans/`. The roadmap is 
 1. multiplexer (done)
 2. editing core (done)
 3. options (`:set` > `--set` > env > lua > toml), `config.toml` and zed-style keymaps (done)
-4. mlua/LuaJIT and `init.lua`
+4. mlua/LuaJIT and `init.lua` (done)
 5. tree-sitter and themes
 6. LSP
 7. item buffers (pickers, incsearch)

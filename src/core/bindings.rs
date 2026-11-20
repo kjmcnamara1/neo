@@ -1,5 +1,5 @@
 use crate::core::action::{Action, InsertPos};
-use crate::core::key::Key;
+use crate::core::key::{Key, KeyCode};
 use crate::core::keymap::{Binding, CharAction, Keymap};
 use crate::core::keyparse::parse_keys;
 use crate::core::layout::{Axis, Direction};
@@ -14,6 +14,47 @@ pub enum Scope {
     Normal,
     Extend,
     Insert,
+}
+
+/// One key override: `None` removes the binding.
+pub type KeyEntry = (Scope, Vec<Key>, Option<Binding>);
+
+/// Config table names in application order (`extend` after `normal`).
+pub const SCOPES: [(&str, Scope); 3] = [
+    ("normal", Scope::Normal),
+    ("extend", Scope::Extend),
+    ("insert", Scope::Insert),
+];
+
+impl Scope {
+    pub fn from_name(name: &str) -> Option<Scope> {
+        SCOPES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
+    }
+}
+
+/// Checks a user binding against its scope's key rules. `name` names the
+/// bound action in the error.
+pub fn check_entry(
+    scope: Scope,
+    seq: &[Key],
+    binding: Option<&Binding>,
+    name: &str,
+) -> Result<(), String> {
+    if scope == Scope::Insert {
+        if seq.len() > 1 {
+            return Err("insert mode bindings must be a single key".to_string());
+        }
+        if let Some(Binding::Char(_)) = binding {
+            return Err(format!("{name} can't be bound in insert mode"));
+        }
+    } else if let Some(k) = seq.first()
+        && matches!(k.code, KeyCode::Char('1'..='9'))
+        && !k.mods.ctrl
+        && !k.mods.alt
+    {
+        return Err("digits 1-9 are counts in normal mode".to_string());
+    }
+    Ok(())
 }
 
 /// Resolves an action name (or a `:` command that yields one action) to a binding.

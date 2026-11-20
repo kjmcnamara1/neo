@@ -7,6 +7,7 @@ edition = "2024"
 anyhow = "1.0.104"
 clap = { version = "4.6.8", features = ["derive"] }
 crossterm = "0.29.0"
+mlua = { version = "0.12.2", features = ["luajit", "vendored", "send"] }
 postcard = { version = "1.1.3", features = ["use-std"] }
 regex = "1.13.2"
 ropey = "1.6.1"

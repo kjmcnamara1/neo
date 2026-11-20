@@ -422,9 +422,12 @@ fn hello_open_error_keeps_config_error() {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("s.sock");
     let mut server = Server::bind(&sock, "t").unwrap();
-    let cfg = tmp.path().join("config.toml");
-    std::fs::write(&cfg, "[options]\nscrolloff = 99\n").unwrap();
-    server.session_mut().load_config(cfg);
+    std::fs::write(
+        tmp.path().join("config.toml"),
+        "[options]\nscrolloff = 99\n",
+    )
+    .unwrap();
+    server.session_mut().load_config(tmp.path().to_path_buf());
     let _h = std::thread::spawn(move || server.run());
     let a = proj(tmp.path(), "a");
     std::fs::create_dir(a.join("d")).unwrap();

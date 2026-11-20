@@ -71,6 +71,14 @@ impl OptionsLayer {
         Ok(())
     }
 
+    /// Removes one option by name, so lower layers show through.
+    pub fn clear(&mut self, name: &str) -> Result<(), String> {
+        *self
+            .slot(name)
+            .ok_or_else(|| format!("unknown option: {name}"))? = None;
+        Ok(())
+    }
+
     /// Checks every set field against its range.
     pub fn validate(&self) -> Result<(), String> {
         let mut layer = self.clone();
@@ -84,6 +92,16 @@ impl OptionsLayer {
 }
 
 impl Options {
+    /// One option's value by name.
+    pub fn get(&self, name: &str) -> Option<usize> {
+        match name {
+            "tab_width" => Some(self.tab_width),
+            "indent_width" => Some(self.indent_width),
+            "scrolloff" => Some(self.scrolloff),
+            _ => None,
+        }
+    }
+
     /// Folds layers over the defaults; later layers win.
     pub fn resolve(layers: &[&OptionsLayer]) -> Options {
         let mut o = Options::default();

@@ -1,0 +1,560 @@
+//! The Lua runtime: `init.lua`, the `neo` API and Lua key bindings.
+//!
+//! One Lua state per session, run on the server's main thread. Lua reaches
+//! the session only through `with_host`, which installs the `neo.*`
+//! callbacks as scoped functions borrowing a `Host` for one call into Lua.
+//! A callback that Lua keeps and calls later fails with a Lua error.
+
+use std::cell::RefCell;
+use std::io;
+use std::path::Path;
+
+use mlua::{Function, Lua, Table, Value, Variadic};
+
+use crate::config::one_line;
+use crate::core::action::{Action, ActionError, Ctx};
+use crate::core::bindings::{KeyEntry, SCOPES, Scope, binding_by_name, check_entry};
+use crate::core::ids::WindowId;
+use crate::core::keymap::Binding;
+use crate::core::keyparse::parse_keys;
+use crate::core::options::{Options, OptionsLayer};
+use crate::core::session::Session;
+use crate::core::typed;
+
+/// Options and keys set from Lua. Sits between `config.toml` and env.
+#[derive(Clone, Debug, Default)]
+pub struct LuaLayer {
+    pub options: OptionsLayer,
+    pub keys: Vec<KeyEntry>,
+}
+
+pub enum LuaCall {
+    /// A bound function (registry index) and the count.
+    Function(usize, usize),
+    /// A chunk of source (`:lua <code>`).
+    Chunk(String),
+}
+
+/// Registry table holding the functions bound to keys.
+const FNS: &str = "neo.fns";
+const INIT: &str = "init.lua";
+const CHUNK: &str = ":lua";
+
+enum Host<'a> {
+    /// `init.lua` is running: changes go to a staging layer.
+    Init {
+        layer: &'a mut LuaLayer,
+        base: &'a OptionsLayer,
+    },
+    /// A key binding or `:lua` is running in window `w`.
+    Run {
+        session: &'a mut Session,
+        w: WindowId,
+    },
+}
+
+impl Host<'_> {
+    fn layer(&mut self) -> &mut LuaLayer {
+        match self {
+            Host::Init { layer, .. } => layer,
+            Host::Run { session, .. } => &mut session.lua_layer,
+        }
+    }
+
+    /// Applies a layer change made at runtime.
+    fn changed(&mut self) {
+        if let Host::Run { session, .. } = self {
+            session.rebuild_config();
+        }
+    }
+
+    fn option(&self, name: &str) -> Option<usize> {
+        match self {
+            Host::Init { layer, base } => Options::resolve(&[base, &layer.options]).get(name),
+            Host::Run { session, w } => session.window(*w)?.options.get(name),
+        }
+    }
+
+    fn run(&mut self) -> mlua::Result<(&mut Session, WindowId)> {
+        match self {
+            Host::Run { session, w } => Ok((session, *w)),
+            Host::Init { .. } => Err(rt("no window while init.lua runs")),
+        }
+    }
+}
+
+fn rt(msg: impl Into<String>) -> mlua::Error {
+    mlua::Error::runtime(msg.into())
+}
+
+/// A one-line message for `e`. Positions in `chunk` become `line N: `.
+fn flatten(e: &mlua::Error, chunk: &str) -> String {
+    let mut e = e;
+    while let mlua::Error::CallbackError { cause, .. } = e {
+        e = cause;
+    }
+    let msg = match e {
+        mlua::Error::RuntimeError(m) | mlua::Error::SyntaxError { message: m, .. } => {
+            m.lines().next().unwrap_or_default().to_string()
+        }
+        other => one_line(&other.to_string()),
+    };
+    if let Some(rest) = msg.strip_prefix(chunk).and_then(|r| r.strip_prefix(':'))
+        && let Some((n, m)) = rest.split_once(": ")
+        && n.parse::<u32>().is_ok()
+    {
+        return format!("line {n}: {m}");
+    }
+    msg
+}
+
+/// An empty table whose metatable `with_host` fills in.
+fn proxy(lua: &Lua) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set_metatable(Some(lua.create_table()?))?;
+    Ok(t)
+}
+
+fn metatable(t: &Table) -> mlua::Result<Table> {
+    t.metatable()
+        .ok_or_else(|| rt("neo proxy lost its metatable"))
+}
+
+/// A fresh state with the `neo` table. `dir` (the config directory) adds
+/// `dir/lua` to `package.path`.
+fn new_state(dir: Option<&Path>) -> mlua::Result<Lua> {
+    let lua = Lua::new();
+    let neo = lua.create_table()?;
+    neo.set("o", proxy(&lua)?)?;
+    let keys = lua.create_table()?;
+    for (name, _) in SCOPES {
+        keys.set(name, proxy(&lua)?)?;
+    }
+    neo.set("keys", keys)?;
+    let g = lua.globals();
+    g.set("neo", neo)?;
+    lua.set_named_registry_value(FNS, lua.create_table()?)?;
+    // The server's stdout is /dev/null; stderr is the session log.
+    let print = lua.create_function(|_, args: Variadic<Value>| {
+        let parts: mlua::Result<Vec<String>> = args.iter().map(|v| v.to_string()).collect();
+        eprintln!("lua: {}", parts?.join("\t"));
+        Ok(())
+    })?;
+    g.set("print", print)?;
+    if let Some(dir) = dir {
+        let package: Table = g.get("package")?;
+        let path: String = package.get("path")?;
+        let lua_dir = dir.join("lua");
+        let d = lua_dir.display();
+        package.set("path", format!("{d}/?.lua;{d}/?/init.lua;{path}"))?;
+    }
+    Ok(lua)
+}
+
+/// Runs `body` with the `neo` callbacks bound to `host`.
+fn with_host<R>(
+    lua: &Lua,
+    host: Host<'_>,
+    body: impl FnOnce() -> mlua::Result<R>,
+) -> mlua::Result<R> {
+    let host = RefCell::new(host);
+    let host = &host;
+    lua.scope(|scope| {
+        let borrow = || {
+            host.try_borrow_mut()
+                .map_err(|_| rt("neo API called while another neo call runs"))
+        };
+        let neo: Table = lua.globals().get("neo")?;
+
+        let o = metatable(&neo.get("o")?)?;
+        o.set(
+            "__index",
+            scope.create_function(move |_, (_, name): (Table, String)| {
+                borrow()?
+                    .option(&name)
+                    .ok_or_else(|| rt(format!("unknown option: {name}")))
+            })?,
+        )?;
+        o.set(
+            "__newindex",
+            scope.create_function(move |lua, (_, name, v): (Table, String, Value)| {
+                let value = match v {
+                    Value::Nil => None,
+                    v => Some(
+                        lua.coerce_string(v)?
+                            .ok_or_else(|| rt(format!("invalid value for {name}")))?
+                            .to_str()?
+                            .to_string(),
+                    ),
+                };
+                let mut h = borrow()?;
+                let layer = &mut h.layer().options;
+                match value {
+                    None => layer.clear(&name),
+                    Some(v) => layer.set(&name, &v),
+                }
+                .map_err(rt)?;
+                h.changed();
+                Ok(())
+            })?,
+        )?;
+
+        let keys: Table = neo.get("keys")?;
+        for (table, scope_kind) in SCOPES {
+            let mt = metatable(&keys.get(table)?)?;
+            let bind = move |lua: &Lua, (_, keystr, v): (Table, String, Value)| {
+                let at = |e: &str| rt(format!("keys.{table}[\"{keystr}\"]: {e}"));
+                bind_key(lua, scope_kind, &keystr, v, &mut *borrow()?).map_err(|e| at(&e))
+            };
+            mt.set("__newindex", scope.create_function(bind)?)?;
+        }
+
+        neo.set(
+            "cmd",
+            scope.create_function(move |_, line: String| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let line = line.strip_prefix(':').unwrap_or(&line);
+                for a in typed::parse(line).map_err(rt)? {
+                    s.apply_with(w, a, Ctx::default())
+                        .map_err(|e| rt(e.to_string()))?;
+                }
+                Ok(())
+            })?,
+        )?;
+        neo.set(
+            "action",
+            scope.create_function(move |_, name: String| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                match binding_by_name(&name).map_err(rt)? {
+                    Binding::Action(a) => s
+                        .apply_with(w, a, Ctx::default())
+                        .map_err(|e| rt(e.to_string())),
+                    _ => Err(rt(format!("{name} needs a key to act on"))),
+                }
+            })?,
+        )?;
+        neo.set(
+            "notify",
+            scope.create_function(move |_, (msg, error): (String, Option<bool>)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                s.set_message(w, msg, error.unwrap_or(false));
+                Ok(())
+            })?,
+        )?;
+        neo.set(
+            "text",
+            scope.create_function(move |_, ()| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                Ok(focused_buffer(s, w)?.text.to_string())
+            })?,
+        )?;
+        neo.set(
+            "path",
+            scope.create_function(move |_, ()| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let path = focused_buffer(s, w)?.path.as_ref();
+                Ok(path.map(|p| p.display().to_string()))
+            })?,
+        )?;
+        neo.set(
+            "mode",
+            scope.create_function(move |_, ()| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+                Ok(format!("{:?}", win.mode).to_lowercase())
+            })?,
+        )?;
+
+        body()
+    })
+}
+
+fn focused_buffer(s: &Session, w: WindowId) -> mlua::Result<&crate::core::buffer::Buffer> {
+    let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+    let pane = s.pane(win.focus).ok_or_else(|| rt("no focused pane"))?;
+    s.buffer(pane.buffer).ok_or_else(|| rt("no buffer"))
+}
+
+/// `neo.keys.<scope>[keystr] = v`: an action name or `:command`, a
+/// function, or nil/false to unbind.
+fn bind_key(lua: &Lua, scope: Scope, keystr: &str, v: Value, h: &mut Host) -> Result<(), String> {
+    let seq = parse_keys(keystr)?;
+    let lua_err = |e: mlua::Error| e.to_string();
+    let (binding, name) = match &v {
+        Value::Nil | Value::Boolean(false) => (None, String::new()),
+        Value::String(name) => {
+            let name = name.to_str().map_err(lua_err)?.to_string();
+            (Some(binding_by_name(&name)?), name)
+        }
+        // Checked as a plain action; registered only once the rules pass.
+        Value::Function(_) => (Some(Binding::Action(Action::CallLua(0))), String::new()),
+        _ => return Err("expected an action name, a function or nil".to_string()),
+    };
+    check_entry(scope, &seq, binding.as_ref(), &name)?;
+    let binding = match v {
+        Value::Function(f) => {
+            let fns: Table = lua.named_registry_value(FNS).map_err(lua_err)?;
+            let i = fns.raw_len() + 1;
+            fns.raw_set(i, f).map_err(lua_err)?;
+            Some(Binding::Action(Action::CallLua(i)))
+        }
+        _ => binding,
+    };
+    h.layer().keys.push((scope, seq, binding));
+    h.changed();
+    Ok(())
+}
+
+/// Runs `dir/init.lua` in a fresh state. On success the state and its layer
+/// replace the session's; on error both stay as they were. A missing file
+/// gives an empty layer.
+pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String> {
+    let path = dir.join(INIT);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let lua = new_state(Some(dir)).map_err(|e| flatten(&e, INIT))?;
+    let mut layer = LuaLayer::default();
+    if let Some(text) = text {
+        let base = session.config.options.clone();
+        let host = Host::Init {
+            layer: &mut layer,
+            base: &base,
+        };
+        with_host(&lua, host, || {
+            lua.load(text.as_str()).set_name(format!("@{INIT}")).exec()
+        })
+        .map_err(|e| flatten(&e, INIT))?;
+    }
+    session.lua = Some(lua);
+    session.lua_layer = layer;
+    Ok(())
+}
+
+impl Session {
+    pub(crate) fn run_lua(&mut self, w: WindowId, call: LuaCall) -> Result<(), ActionError> {
+        let fail = |e: String| ActionError::Failed(format!("lua: {e}"));
+        if self.in_lua {
+            return Err(fail("can't run lua from lua".to_string()));
+        }
+        let lua = match &self.lua {
+            Some(l) => l.clone(),
+            None => {
+                let l = new_state(self.config_dir()).map_err(|e| fail(flatten(&e, CHUNK)))?;
+                self.lua = Some(l.clone());
+                l
+            }
+        };
+        let chunk = match call {
+            LuaCall::Function(..) => INIT,
+            LuaCall::Chunk(_) => CHUNK,
+        };
+        self.in_lua = true;
+        let result = with_host(&lua, Host::Run { session: self, w }, || match call {
+            LuaCall::Function(i, count) => {
+                let fns: Table = lua.named_registry_value(FNS)?;
+                let f: Function = fns.raw_get(i)?;
+                f.call::<()>(count)
+            }
+            LuaCall::Chunk(code) => lua.load(code).set_name(format!("={CHUNK}")).exec(),
+        });
+        self.in_lua = false;
+        result.map_err(|e| fail(flatten(&e, chunk)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::action::Action::*;
+    use crate::core::action::tests::{Fx, fx};
+    use crate::core::key::Key;
+    use crate::core::mode::Mode;
+
+    fn init(f: &mut Fx, lua: &str) -> std::path::PathBuf {
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("init.lua"), lua).unwrap();
+        f.s.load_config(dir.clone());
+        dir
+    }
+
+    fn msg(f: &Fx) -> Option<(String, bool)> {
+        f.win().message.as_ref().map(|m| (m.text.clone(), m.error))
+    }
+
+    fn lua(f: &mut Fx, code: &str) -> Result<(), String> {
+        f.s.apply(f.w, EvalLua(code.to_string()))
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn init_sets_options_between_toml_and_set() {
+        let mut f = fx(80, 24);
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[options]\ntab_width = 2\nscrolloff = 1\n",
+        )
+        .unwrap();
+        init(
+            &mut f,
+            "assert(neo.o.tab_width == 2)\nneo.o.tab_width = 3\nneo.o.indent_width = '6'",
+        );
+        let o = f.win().options;
+        assert_eq!((o.tab_width, o.indent_width, o.scrolloff), (3, 6, 1));
+        f.do_(SetOption {
+            name: "tab_width".into(),
+            value: "8".into(),
+        });
+        assert_eq!(f.win().options.tab_width, 8);
+        lua(&mut f, "neo.o.tab_width = nil").unwrap();
+        assert_eq!(f.win().options.tab_width, 8);
+        f.s.window_mut(f.w).unwrap().layers.set = Default::default();
+        lua(&mut f, "neo.o.tab_width = 5; neo.o.tab_width = nil").unwrap();
+        assert_eq!(f.win().options.tab_width, 2, "nil clears back to toml");
+    }
+
+    #[test]
+    fn function_binding_runs_with_count() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\n");
+        init(
+            &mut f,
+            r#"neo.keys.normal["ctrl-t"] = function(n)
+                 neo.notify(neo.mode() .. " " .. n .. " " .. neo.text():sub(1, 3))
+               end"#,
+        );
+        f.s.handle_key(f.w, Key::char('3'));
+        f.s.handle_key(f.w, Key::ctrl('t'));
+        assert_eq!(msg(&f), Some(("normal 3 abc".to_string(), false)));
+    }
+
+    #[test]
+    fn names_commands_and_unbind() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\n");
+        init(
+            &mut f,
+            r#"neo.keys.normal["ctrl-s"] = ":w"
+               neo.keys.insert["ctrl-c"] = "exit_insert"
+               neo.keys.normal["i"] = nil
+               neo.keys.normal["a"] = false"#,
+        );
+        f.s.handle_key(f.w, Key::char('i'));
+        f.s.handle_key(f.w, Key::char('a'));
+        assert_eq!(f.win().mode, Mode::Normal, "i and a unbound");
+        f.do_(EnterInsert(crate::core::action::InsertPos::Before));
+        f.do_(InsertChar('X'));
+        f.s.handle_key(f.w, Key::ctrl('c'));
+        assert_eq!(f.win().mode, Mode::Normal);
+        f.s.handle_key(f.w, Key::ctrl('s'));
+        let file = f._tmp.path().join("f.txt");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "Xabc\n");
+    }
+
+    #[test]
+    fn bad_init_keeps_previous_layer() {
+        let mut f = fx(80, 24);
+        let dir = init(&mut f, "neo.o.tab_width = 3");
+        std::fs::write(dir.join("init.lua"), "neo.o.tab_width = 7\nerror('boom')").unwrap();
+        f.do_(ReloadConfig);
+        assert_eq!(msg(&f), Some(("init.lua: line 2: boom".to_string(), true)));
+        assert_eq!(f.win().options.tab_width, 3);
+        std::fs::write(dir.join("init.lua"), "neo.o.tab_width = 4").unwrap();
+        f.do_(ReloadConfig);
+        assert_eq!(msg(&f), Some(("config reloaded".to_string(), false)));
+        assert_eq!(f.win().options.tab_width, 4);
+    }
+
+    #[test]
+    fn init_errors_show_on_attach() {
+        let mut f = fx(80, 24);
+        init(&mut f, "neo.cmd('w')");
+        let root = f._tmp.path().join("proj");
+        let w2 =
+            f.s.attach(&root, &crate::core::session::SpaceRequest::New, 80, 24);
+        let m = f.s.window(w2).unwrap().message.clone().unwrap();
+        assert_eq!(m.text, "init.lua: no window while init.lua runs");
+    }
+
+    #[test]
+    fn key_rules_apply() {
+        let mut f = fx(80, 24);
+        let e = |f: &mut Fx, code: &str| lua(f, code).unwrap_err();
+        assert_eq!(
+            e(&mut f, "neo.keys.insert['j k'] = 'exit_insert'"),
+            "lua: keys.insert[\"j k\"]: insert mode bindings must be a single key"
+        );
+        assert_eq!(
+            e(&mut f, "neo.keys.normal['1'] = function() end"),
+            "lua: keys.normal[\"1\"]: digits 1-9 are counts in normal mode"
+        );
+        assert_eq!(
+            e(&mut f, "neo.keys.insert['ctrl-f'] = 'find_to_forward'"),
+            "lua: keys.insert[\"ctrl-f\"]: find_to_forward can't be bound in insert mode"
+        );
+        assert_eq!(
+            e(&mut f, "neo.keys.normal.x = 1"),
+            "lua: keys.normal[\"x\"]: expected an action name, a function or nil"
+        );
+        assert_eq!(e(&mut f, "neo.o.bogus = 1"), "lua: unknown option: bogus");
+        assert_eq!(
+            e(&mut f, "neo.o.tab_width = 0"),
+            "lua: tab_width must be 1-16"
+        );
+    }
+
+    #[test]
+    fn eval_errors_and_reentry() {
+        let mut f = fx(80, 24);
+        assert_eq!(lua(&mut f, "error('x')").unwrap_err(), "lua: line 1: x");
+        assert!(lua(&mut f, "(").unwrap_err().starts_with("lua: line 1: "));
+        assert_eq!(
+            lua(&mut f, "neo.cmd('lua print(1)')").unwrap_err(),
+            "lua: lua: can't run lua from lua"
+        );
+        assert_eq!(
+            lua(&mut f, "neo.action('find_to_forward')").unwrap_err(),
+            "lua: find_to_forward needs a key to act on"
+        );
+        // A callback kept past its call fails instead of touching the session.
+        lua(&mut f, "kept = neo.notify").unwrap();
+        assert!(lua(&mut f, "local f = kept; neo = nil; f('x')").is_err());
+    }
+
+    #[test]
+    fn eval_runs_actions_and_require() {
+        let mut f = fx(80, 24);
+        f.open_text("a\nb\n");
+        let dir = init(&mut f, "");
+        std::fs::create_dir_all(dir.join("lua")).unwrap();
+        std::fs::write(dir.join("lua/m.lua"), "return { n = 42 }").unwrap();
+        lua(&mut f, "neo.action('move_line_down'); neo.cmd(':vsplit')").unwrap();
+        assert_eq!(f.sel().primary().from(), 2);
+        assert_eq!(f.win().layout.panes().len(), 2);
+        lua(&mut f, "neo.notify(tostring(require('m').n), true)").unwrap();
+        assert_eq!(msg(&f), Some(("42".to_string(), true)));
+        assert!(lua(&mut f, "assert(neo.path():match('f.txt$'))").is_ok());
+    }
+
+    #[test]
+    fn eval_without_init_creates_state() {
+        let mut f = fx(80, 24);
+        lua(&mut f, "neo.notify('hi')").unwrap();
+        assert_eq!(msg(&f), Some(("hi".to_string(), false)));
+        assert_eq!(
+            crate::core::typed::parse("lua x = 1").unwrap(),
+            vec![EvalLua("x = 1".to_string())]
+        );
+        assert!(crate::core::typed::parse("lua").is_err());
+    }
+}

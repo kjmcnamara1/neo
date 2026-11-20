@@ -2,7 +2,7 @@
 
 A modal terminal text editor modeled on [Helix](https://helix-editor.com), built like tmux: a background **session server** owns every buffer, layout and undo history, and each `neo` you run in a terminal is a thin client attached to it over a Unix socket. Close a terminal, or detach, and nothing is lost. Run `neo` again to pick up where you left off, or open a second terminal that edits the same buffers live.
 
-> Status: early. It has core Helix-style editing, splits, multiple terminals and sessions. It has a `config.toml` for options and keymaps, but no syntax highlighting, clipboard or buffer picker yet (see [Limitations](#limitations)).
+> Status: early. It has core Helix-style editing, splits, multiple terminals and sessions. It has a `config.toml` and an `init.lua` for options and keymaps, but no syntax highlighting, clipboard or buffer picker yet (see [Limitations](#limitations)).
 
 ## Build and run
 
@@ -140,13 +140,14 @@ Type to insert. `Enter` inserts a newline, `Tab` a tab, and `Backspace` / `Delet
 | `:detach` | detach this terminal, keeping everything |
 | `:earlier [n]` / `:later [n]` | step through history by time |
 | `:set <option> <value>` (or `:set <option>=<value>`) | set an [option](#options) for this terminal only; an invalid value changes nothing |
-| `:reload-config` | re-read `config.toml` (see [Configuration](#configuration)) |
+| `:reload-config` | re-read `config.toml` and `init.lua` (see [Configuration](#configuration)) |
+| `:lua <code>` | run Lua in this window (see [Lua](#lua-initlua)) |
 
 Inside the prompt, these keys edit the line: `←`, `→`, `Home`, `End`, `Backspace`, `Delete` and `ctrl-u` (clear). `Enter` runs the command. `Esc` cancels, as does `Backspace` on an empty line.
 
 ## Configuration
 
-neo reads `$XDG_CONFIG_HOME/neo/config.toml` (only if that path is absolute), else `$HOME/.config/neo/config.toml`. A missing file means the defaults. The **server** reads the file once at startup. Edits take effect when you run `:reload-config` in any terminal, or when the server restarts (`neo --kill-server`). The config is per session: it applies to every terminal attached to that server.
+neo's config directory is `$XDG_CONFIG_HOME/neo` (only if that path is absolute), else `$HOME/.config/neo`. It holds `config.toml`, `init.lua` (see [Lua](#lua-initlua)) and a `lua/` directory for your Lua modules. Missing files mean the defaults. The **server** reads both files once at startup. Edits take effect when you run `:reload-config` in any terminal, or when the server restarts (`neo --kill-server`). The config is per session: it applies to every terminal attached to that server.
 
 If the file is broken (bad TOML, an unknown key or option, an unknown action name, an unparsable key string, an out-of-range value), the **whole file** is rejected. On reload the previous config stays active and the window shows `config: <error>`. At server start the defaults apply instead, and every window attaching shows `config: <error>` until a good reload.
 
@@ -179,15 +180,16 @@ All values are integers. Each source can set any subset. From lowest to highest 
 
 1. the built-in default
 2. `config.toml` (the whole session)
-3. the environment: `NEO_` plus the option name in uppercase, e.g. `NEO_TAB_WIDTH=2 neo`. Other `NEO_*` variables are ignored. A bad value for a known one is shown as an error message.
-4. `--set name=value` flags
-5. `:set name value`
+3. `init.lua` (the whole session)
+4. the environment: `NEO_` plus the option name in uppercase, e.g. `NEO_TAB_WIDTH=2 neo`. Other `NEO_*` variables are ignored. A bad value for a known one is shown as an error message.
+5. `--set name=value` flags
+6. `:set name value`
 
 The environment, `--set` and `:set` apply to that terminal's window only. Env and `--set` are read every time a terminal attaches (including re-attaching to a detached window) and are not changed by `:reload-config`. A `:set` lasts as long as the window, and survives `:reload-config`.
 
 ### Key bindings
 
-Each entry maps a key string to an action name, a `:command`, or `false` (unbind).
+Each entry maps a key string to an action name, a `:command` (including `:lua <code>`), or `false` (unbind).
 
 A key string is a whitespace-separated sequence, e.g. `"g g"` or `"ctrl-w v"`. Each token is optional `ctrl-`, `alt-` and `shift-` prefixes (case-insensitive, any order) followed by a single character or a key name. Names (case-insensitive): `enter` `esc` `backspace` `tab` `backtab` `delete` `up` `down` `left` `right` `home` `end` `pageup` `pagedown` `space` and `f1` to `f24`. `shift-<letter>` is the uppercase letter (`"shift-g"` is `"G"`), and `shift-` on a non-letter character is an error. `shift-tab` and `backtab` are the same key.
 
@@ -212,6 +214,27 @@ Action names:
 **Config:** `reload_config`
 
 A `:command` binding such as `"space w" = ":w"` or `"space s" = ":set scrolloff 8"` works for any command that yields exactly one action. Commands that yield several (e.g. `:vs file`) are rejected.
+
+### Lua (`init.lua`)
+
+`init.lua` runs in an embedded LuaJIT on the server, after `config.toml`. Its options sit above `config.toml` and below the environment, and its key bindings are applied after `config.toml`'s.
+
+```lua
+neo.o.tab_width = 2                       -- set an option; nil clears it; reading gives the effective value
+neo.keys.normal["ctrl-s"] = ":w"          -- an action name or a :command, as in config.toml
+neo.keys.normal["g d"] = nil              -- unbind (false works too)
+neo.keys.extend["x"] = "select_line"      -- normal / extend / insert, same rules as config.toml
+neo.keys.normal["space t"] = function(count)
+  neo.cmd("vsplit")                       -- run a : command line (the ':' is optional)
+  neo.action("move_line_down")            -- run an action by name
+  neo.notify(neo.mode() .. " " .. count)  -- message line; neo.notify(msg, true) shows an error
+end
+local m = require("mine")                 -- loads lua/mine.lua from the config directory
+```
+
+`neo.text()` returns the focused buffer's text, `neo.path()` its path (or nil) and `neo.mode()` the mode (`"normal"`, `"insert"`, `"extend"`). `neo.cmd`, `neo.action`, `neo.notify` and these readers need a window, so they only work in a bound function or `:lua`, not while `init.lua` itself runs. `neo.o` and `neo.keys` work everywhere; at runtime they change the whole session. `print` writes to the server log.
+
+If `init.lua` raises an error, the whole file is rejected, like a broken `config.toml`: on reload the previous Lua state and settings stay, and the window shows `init.lua: <error>`. `:reload-config` reruns `init.lua` in a fresh Lua state. Errors in a bound function or `:lua` show as `lua: <error>`. Lua can't run more Lua (`neo.cmd("lua …")` inside Lua is an error). There is no time limit: a Lua infinite loop hangs the server.
 
 ## Unsaved changes and detaching
 

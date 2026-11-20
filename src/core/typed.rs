@@ -56,6 +56,8 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
             }])
         }
         "reload-config" => Ok(vec![Action::ReloadConfig]),
+        "lua" if args.is_empty() => Err("usage: :lua <code>".to_string()),
+        "lua" => Ok(vec![Action::EvalLua(args.to_string())]),
         "earlier" => Ok(vec![Action::Earlier(count()?)]),
         "later" => Ok(vec![Action::Later(count()?)]),
         _ => Err(format!("unknown command: {name}")),

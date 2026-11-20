@@ -19,6 +19,7 @@ use crate::core::selection::{Range, Selection};
 use crate::core::text::crlf_safe;
 use crate::core::text::last_line;
 use crate::core::visual::char_col;
+use crate::lua::LuaLayer;
 use crate::paths::project_root;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,10 +99,17 @@ pub struct Session {
     buffers: BTreeMap<BufferId, Buffer>,
     registers: Registers,
     pub(crate) keymaps: Keymaps,
-    /// Base options layer from `config.toml`.
+    /// Base options layer and keys from `config.toml`.
     pub config: Config,
-    config_path: Option<PathBuf>,
+    /// Options and keys set by Lua (`init.lua` or later calls).
+    pub(crate) lua_layer: LuaLayer,
+    /// The Lua state, created by `init.lua` or the first Lua call.
+    pub(crate) lua: Option<mlua::Lua>,
+    /// True while Lua code runs, so Lua can't re-enter Lua.
+    pub(crate) in_lua: bool,
+    config_dir: Option<PathBuf>,
     config_error: Option<String>,
+    init_error: Option<String>,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -118,8 +126,12 @@ impl Session {
             registers: Registers::default(),
             keymaps: Keymaps::defaults(),
             config: Config::default(),
-            config_path: None,
+            lua_layer: LuaLayer::default(),
+            lua: None,
+            in_lua: false,
+            config_dir: None,
             config_error: None,
+            init_error: None,
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -231,10 +243,11 @@ impl Session {
                 message: None,
                 keys: KeyState::default(),
                 prompt: None,
-                options: Options::resolve(&[&self.config.options]),
+                options: Options::default(),
                 layers: WindowLayers::default(),
             },
         );
+        self.recompute_options(id);
         self.show_config_error(id);
         let sp = self.spaces.get_mut(&space).expect("space exists");
         sp.windows.push(id);
@@ -243,20 +256,26 @@ impl Session {
     }
 
     fn show_config_error(&mut self, w: WindowId) {
-        if let Some(e) = self.config_error.clone() {
-            self.set_message(w, format!("config: {e}"), true);
+        let errors = self.config_errors();
+        if !errors.is_empty() {
+            self.set_message(w, errors.join("; "), true);
         }
     }
 
-    /// Installs `config`: rebuilds the keymaps, recomputes every window's
-    /// options and drops pending key state.
-    fn apply_config(&mut self, config: Config) {
+    fn config_errors(&self) -> Vec<String> {
+        let toml = self.config_error.iter().map(|e| format!("config: {e}"));
+        let lua = self.init_error.iter().map(|e| format!("init.lua: {e}"));
+        toml.chain(lua).collect()
+    }
+
+    /// Rebuilds the keymaps from the defaults, `config.toml` keys and Lua
+    /// keys, recomputes every window's options and drops pending key state.
+    pub(crate) fn rebuild_config(&mut self) {
         let mut keymaps = Keymaps::defaults();
-        for (scope, keys, binding) in &config.keys {
+        for (scope, keys, binding) in self.config.keys.iter().chain(&self.lua_layer.keys) {
             keymaps.bind(*scope, keys, binding.clone());
         }
         self.keymaps = keymaps;
-        self.config = config;
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
         for id in ids {
             self.recompute_options(id);
@@ -266,11 +285,12 @@ impl Session {
         }
     }
 
-    /// Recomputes a window's options from `[config, env, cli, set]`.
+    /// Recomputes a window's options from `[config, lua, env, cli, set]`.
     fn recompute_options(&mut self, w: WindowId) {
         if let Some(win) = self.windows.get_mut(&w) {
             win.options = Options::resolve(&[
                 &self.config.options,
+                &self.lua_layer.options,
                 &win.layers.env,
                 &win.layers.cli,
                 &win.layers.set,
@@ -328,38 +348,52 @@ impl Session {
         Ok(())
     }
 
-    /// Remembers the config path and applies the file. On error the defaults
-    /// stay and the error is shown on every attach.
-    pub fn load_config(&mut self, path: PathBuf) {
-        let result = Config::load(&path);
-        self.config_path = Some(path);
-        match result {
-            Ok(c) => {
-                self.config_error = None;
-                self.apply_config(c);
-            }
-            Err(e) => self.config_error = Some(e),
-        }
+    /// Remembers the config directory and loads `config.toml` and
+    /// `init.lua` from it. A file that fails keeps the defaults for its
+    /// layer, and its error is shown on every attach.
+    pub fn load_config(&mut self, dir: PathBuf) {
+        self.config_dir = Some(dir);
+        self.read_config(true);
+    }
+
+    pub(crate) fn config_dir(&self) -> Option<&Path> {
+        self.config_dir.as_deref()
     }
 
     pub(crate) fn reload_config(&mut self, w: WindowId) {
-        let result = match &self.config_path {
-            Some(p) => Config::load(p),
-            None => Err("no config file path".to_string()),
-        };
-        match result {
-            Ok(c) => {
-                self.config_error = None;
-                self.apply_config(c);
-                self.set_message(w, "config reloaded", false);
-            }
-            Err(e) => {
-                if self.config_error.is_some() {
-                    self.config_error = Some(e.clone());
-                }
-                self.set_message(w, format!("config: {e}"), true);
-            }
+        let errors = self.read_config(false);
+        if errors.is_empty() {
+            self.set_message(w, "config reloaded", false);
+        } else {
+            self.set_message(w, errors.join("; "), true);
         }
+    }
+
+    /// Reads both config files; a file that fails keeps its previous layer.
+    /// At startup its error is remembered for attach. Later, a failure only
+    /// replaces an error that is already remembered: the layer in use is
+    /// still the last good one. Returns this read's errors.
+    fn read_config(&mut self, startup: bool) -> Vec<String> {
+        let Some(dir) = self.config_dir.clone() else {
+            return vec!["config: no config directory".to_string()];
+        };
+        let mut errors = Vec::new();
+        let mut remember =
+            |slot: &mut Option<String>, label: &str, result: Result<(), String>| match result {
+                Ok(()) => *slot = None,
+                Err(e) => {
+                    errors.push(format!("{label}: {e}"));
+                    if startup || slot.is_some() {
+                        *slot = Some(e);
+                    }
+                }
+            };
+        let toml = Config::load(&dir.join("config.toml")).map(|c| self.config = c);
+        remember(&mut self.config_error, "config", toml);
+        let lua = crate::lua::load_init(self, &dir);
+        remember(&mut self.init_error, "init.lua", lua);
+        self.rebuild_config();
+        errors
     }
 
     pub fn detach(&mut self, w: WindowId) {

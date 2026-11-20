@@ -6,14 +6,9 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::core::bindings::{Scope, binding_by_name};
-use crate::core::key::{Key, KeyCode};
-use crate::core::keymap::Binding;
+use crate::core::bindings::{KeyEntry, SCOPES, binding_by_name, check_entry};
 use crate::core::keyparse::parse_keys;
 use crate::core::options::OptionsLayer;
-
-/// One key override: `None` removes the binding.
-pub type KeyEntry = (Scope, Vec<Key>, Option<Binding>);
 
 #[derive(Clone, Debug, Default)]
 pub struct Config {
@@ -30,14 +25,7 @@ struct Raw {
     keys: BTreeMap<String, BTreeMap<String, toml::Value>>,
 }
 
-/// Tables in application order (`[keys.extend]` after `[keys.normal]`).
-const TABLES: [(&str, Scope); 3] = [
-    ("normal", Scope::Normal),
-    ("extend", Scope::Extend),
-    ("insert", Scope::Insert),
-];
-
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -59,14 +47,14 @@ impl Config {
         if let Some(bad) = raw
             .keys
             .keys()
-            .find(|t| !TABLES.iter().any(|(n, _)| n == t))
+            .find(|t| !SCOPES.iter().any(|(n, _)| n == t))
         {
             return Err(format!(
                 "keys.{bad}: unknown table (expected normal, extend or insert)"
             ));
         }
         let mut keys = Vec::new();
-        for (table, scope) in TABLES {
+        for (table, scope) in SCOPES {
             let Some(entries) = raw.keys.get(table) else {
                 continue;
             };
@@ -78,20 +66,12 @@ impl Config {
                     toml::Value::String(name) => Some(binding_by_name(name).map_err(|e| at(&e))?),
                     _ => return Err(at("expected an action name or false")),
                 };
-                if scope == Scope::Insert {
-                    if seq.len() > 1 {
-                        return Err(at("insert mode bindings must be a single key"));
-                    }
-                    if let (Some(Binding::Char(_)), toml::Value::String(name)) = (&binding, value) {
-                        return Err(at(&format!("{name} can't be bound in insert mode")));
-                    }
-                } else if let Some(k) = seq.first()
-                    && matches!(k.code, KeyCode::Char('1'..='9'))
-                    && !k.mods.ctrl
-                    && !k.mods.alt
-                {
-                    return Err(at("digits 1-9 are counts in normal mode"));
-                }
+                let name = if let toml::Value::String(n) = value {
+                    n
+                } else {
+                    ""
+                };
+                check_entry(scope, &seq, binding.as_ref(), name).map_err(|e| at(&e))?;
                 keys.push((scope, seq, binding));
             }
         }
@@ -114,6 +94,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::bindings::Scope;
 
     const EXAMPLE: &str = r#"
 [options]
