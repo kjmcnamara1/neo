@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use mlua::{Function, Lua, Table, Value, Variadic};
 
@@ -20,6 +20,7 @@ use crate::core::keyparse::parse_keys;
 use crate::core::options::{Options, OptionsLayer};
 use crate::core::session::Session;
 use crate::core::typed;
+use crate::highlight::{HlAttrs, find_theme};
 
 /// Options and keys set from Lua. Sits between `config.toml` and env.
 #[derive(Clone, Debug, Default)]
@@ -49,6 +50,9 @@ enum Host<'a> {
     Init {
         layer: &'a mut LuaLayer,
         base: &'a OptionsLayer,
+        /// Runtime dirs, for `set_theme`.
+        dirs: &'a [PathBuf],
+        namespaces: &'a mut Vec<String>,
     },
     /// A key binding or `:lua` is running in window `w`.
     Run {
@@ -66,15 +70,37 @@ impl Host<'_> {
     }
 
     /// Applies a layer change made at runtime.
-    fn changed(&mut self) {
+    fn changed(&mut self) -> mlua::Result<()> {
         if let Host::Run { session, .. } = self {
-            let _ = session.rebuild_config();
+            session.rebuild_config_raw().map_err(rt)?;
+        }
+        Ok(())
+    }
+
+    fn namespaces(&mut self) -> &mut Vec<String> {
+        match self {
+            Host::Init { namespaces, .. } => namespaces,
+            Host::Run { session, .. } => &mut session.hl_namespaces,
+        }
+    }
+
+    fn check_ns(&mut self, ns: u32) -> mlua::Result<()> {
+        if ns as usize > self.namespaces().len() {
+            return Err(rt(format!("unknown namespace {ns}")));
+        }
+        Ok(())
+    }
+
+    fn dirs(&self) -> Vec<PathBuf> {
+        match self {
+            Host::Init { dirs, .. } => dirs.to_vec(),
+            Host::Run { session, .. } => session.runtime_dirs(),
         }
     }
 
     fn option(&self, name: &str) -> Option<usize> {
         match self {
-            Host::Init { layer, base } => Options::resolve(&[base, &layer.options]).get(name),
+            Host::Init { layer, base, .. } => Options::resolve(&[base, &layer.options]).get(name),
             Host::Run { session, w } => session.window(*w)?.options.get(name),
         }
     }
@@ -135,6 +161,7 @@ fn new_state(dir: Option<&Path>) -> mlua::Result<Lua> {
         keys.set(name, proxy(&lua)?)?;
     }
     neo.set("keys", keys)?;
+    neo.set("api", lua.create_table()?)?;
     let g = lua.globals();
     g.set("neo", neo)?;
     lua.set_named_registry_value(FNS, lua.create_table()?)?;
@@ -198,8 +225,7 @@ fn with_host<R>(
                     Some(v) => layer.set(&name, &v),
                 }
                 .map_err(rt)?;
-                h.changed();
-                Ok(())
+                h.changed()
             })?,
         )?;
 
@@ -275,8 +301,86 @@ fn with_host<R>(
             })?,
         )?;
 
+        let api: Table = neo.get("api")?;
+        api.set(
+            "create_namespace",
+            scope.create_function(move |_, name: String| {
+                let mut h = borrow()?;
+                let list = h.namespaces();
+                let i = match list.iter().position(|n| *n == name) {
+                    Some(i) => i,
+                    None => {
+                        list.push(name);
+                        list.len() - 1
+                    }
+                };
+                Ok(i + 1)
+            })?,
+        )?;
+        api.set(
+            "set_hl",
+            scope.create_function(move |_, (ns, name, attrs): (u32, String, Table)| {
+                let mut h = borrow()?;
+                h.check_ns(ns)?;
+                let attrs = hl_attrs(&attrs)?;
+                let prev = h.layer().highlights.clone();
+                let groups = h.layer().highlights.entry(ns).or_default();
+                match attrs {
+                    Some(a) => groups.insert(name, a),
+                    None => groups.remove(&name),
+                };
+                // A rejected change (a link cycle) must not stay in the layer.
+                h.changed().inspect_err(|_| h.layer().highlights = prev)
+            })?,
+        )?;
+        api.set(
+            "pane_set_hl_ns",
+            scope.create_function(move |_, ns: u32| {
+                let mut h = borrow()?;
+                h.check_ns(ns)?;
+                let (s, w) = h.run()?;
+                let focus = s.window(w).ok_or_else(|| rt("window closed"))?.focus;
+                s.pane_mut(focus)
+                    .ok_or_else(|| rt("no focused pane"))?
+                    .hl_ns = ns;
+                Ok(())
+            })?,
+        )?;
+        api.set(
+            "set_theme",
+            scope.create_function(move |_, name: String| {
+                let mut h = borrow()?;
+                find_theme(&h.dirs(), &name).map_err(rt)?;
+                let prev = h.layer().theme.replace(name);
+                h.changed().inspect_err(|_| h.layer().theme = prev)
+            })?,
+        )?;
+
         body()
     })
+}
+
+/// `set_hl` attrs: `None` for an empty table (clears the group).
+fn hl_attrs(t: &Table) -> mlua::Result<Option<HlAttrs>> {
+    let mut out = toml::Table::new();
+    for pair in t.pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        let Value::String(k) = k else {
+            return Err(rt("set_hl: attribute keys must be strings"));
+        };
+        let k = k.to_str()?.to_string();
+        let v = match v {
+            Value::String(s) => toml::Value::String(s.to_str()?.to_string()),
+            Value::Integer(i) => toml::Value::Integer(i),
+            Value::Boolean(b) => toml::Value::Boolean(b),
+            _ => return Err(rt(format!("{k}: expected a string, integer or boolean"))),
+        };
+        out.insert(k, v);
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    HlAttrs::from_toml(&out).map(Some).map_err(rt)
 }
 
 fn focused_buffer(s: &Session, w: WindowId) -> mlua::Result<&crate::core::buffer::Buffer> {
@@ -311,8 +415,7 @@ fn bind_key(lua: &Lua, scope: Scope, keystr: &str, v: Value, h: &mut Host) -> Re
         _ => binding,
     };
     h.layer().keys.push((scope, seq, binding));
-    h.changed();
-    Ok(())
+    h.changed().map_err(|e| flatten(&e, CHUNK))
 }
 
 /// Runs `dir/init.lua` in a fresh state. On success the state and its layer
@@ -329,14 +432,20 @@ pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String>
     let mut layer = LuaLayer::default();
     if let Some(text) = text {
         let base = session.config.options.clone();
+        let dirs = session.runtime_dirs();
+        // Namespaces outlive reloads, so they are lent to init and put back.
+        let mut namespaces = std::mem::take(&mut session.hl_namespaces);
         let host = Host::Init {
             layer: &mut layer,
             base: &base,
+            dirs: &dirs,
+            namespaces: &mut namespaces,
         };
-        with_host(&lua, host, || {
+        let result = with_host(&lua, host, || {
             lua.load(text.as_str()).set_name(format!("@{INIT}")).exec()
-        })
-        .map_err(|e| flatten(&e, INIT))?;
+        });
+        session.hl_namespaces = namespaces;
+        result.map_err(|e| flatten(&e, INIT))?;
     }
     session.lua = Some(lua);
     session.lua_layer = layer;
@@ -560,5 +669,78 @@ mod tests {
             vec![EvalLua("x = 1".to_string())]
         );
         assert!(crate::core::typed::parse("lua").is_err());
+    }
+
+    #[test]
+    fn set_hl_from_init_overrides_config() {
+        use crate::render::style::Color;
+        let mut f = fx(80, 24);
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[highlight.Selection]\nbg = \"red\"\n",
+        )
+        .unwrap();
+        init(&mut f, "neo.api.set_hl(0, 'Selection', {bg='#000001'})");
+        assert_eq!(f.s.highlights.ui("Selection").bg, Color::Rgb(0, 0, 1));
+        std::fs::write(dir.join("init.lua"), "").unwrap();
+        f.do_(ReloadConfig);
+        assert_eq!(f.s.highlights.ui("Selection").bg, Color::Indexed(1));
+    }
+
+    #[test]
+    fn namespaces_are_stable_and_per_pane() {
+        let mut f = fx(80, 24);
+        f.open_text("a\n");
+        lua(&mut f, "neo.cmd(':vsplit')").unwrap();
+        init(&mut f, "neo.api.create_namespace('early')");
+        lua(
+            &mut f,
+            "assert(neo.api.create_namespace('dim') == neo.api.create_namespace('dim'))",
+        )
+        .unwrap();
+        lua(
+            &mut f,
+            "neo.api.pane_set_hl_ns(neo.api.create_namespace('dim'))",
+        )
+        .unwrap();
+        let ns = |f: &Fx| -> Vec<u32> {
+            let panes = f.win().layout.panes();
+            panes.iter().map(|p| f.s.pane(*p).unwrap().hl_ns).collect()
+        };
+        let before = ns(&f);
+        assert_eq!(before.iter().filter(|n| **n == 2).count(), 1, "{before:?}");
+        f.do_(ReloadConfig);
+        lua(&mut f, "assert(neo.api.create_namespace('dim') == 2)").unwrap();
+        assert_eq!(ns(&f), before);
+        assert_eq!(
+            lua(&mut f, "neo.api.pane_set_hl_ns(9)").unwrap_err(),
+            "lua: unknown namespace 9"
+        );
+    }
+
+    #[test]
+    fn set_theme_unknown_errors() {
+        let mut f = fx(80, 24);
+        assert_eq!(
+            lua(&mut f, "neo.api.set_theme('Nope')").unwrap_err(),
+            "lua: theme \"Nope\" not found"
+        );
+    }
+
+    #[test]
+    fn set_hl_bad_attr_errors() {
+        let mut f = fx(80, 24);
+        let e = lua(&mut f, "neo.api.set_hl(0, 'X', {fg='pink'})").unwrap_err();
+        assert!(e.contains("pink"), "{e}");
+        let e = lua(&mut f, "neo.api.set_hl(0, 'X', {wat=1})").unwrap_err();
+        assert!(e.contains("unknown key wat"), "{e}");
+        let e = lua(&mut f, "neo.api.set_hl(0, 'X', {bold={}})").unwrap_err();
+        assert!(e.contains("bold"), "{e}");
+        let e = lua(&mut f, "neo.api.set_hl(0, 'X', {link='X'})").unwrap_err();
+        assert!(e.contains("cycle"), "{e}");
+        // The rejected group is rolled back, so later calls still work.
+        lua(&mut f, "neo.api.set_hl(0, 'Y', {bold=true})").unwrap();
     }
 }

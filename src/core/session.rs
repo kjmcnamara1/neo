@@ -112,6 +112,8 @@ pub struct Session {
     pub(crate) in_lua: bool,
     /// Resolved highlight stack: default theme, theme, config, Lua.
     pub(crate) highlights: Highlights,
+    /// Highlight namespace names; id = index + 1. Never cleared.
+    pub(crate) hl_namespaces: Vec<String>,
     config_dir: Option<PathBuf>,
     site_dir: Option<PathBuf>,
     config_error: Option<String>,
@@ -137,6 +139,7 @@ impl Session {
             in_lua: false,
             highlights: Highlights::new(None, Groups::new(), &BTreeMap::new())
                 .expect("default highlights are valid"),
+            hl_namespaces: Vec::new(),
             config_dir: None,
             site_dir: None,
             config_error: None,
@@ -283,6 +286,18 @@ impl Session {
     /// Returns errors from rebuilding the highlight stack (the previous
     /// stack stays in use then).
     pub(crate) fn rebuild_config(&mut self) -> Vec<String> {
+        match self.rebuild_config_raw() {
+            Ok(()) => Vec::new(),
+            Err(e) => {
+                let lua = self.lua_layer.theme.is_some() || !self.lua_layer.highlights.is_empty();
+                let label = if lua { "init.lua" } else { "config" };
+                vec![format!("{label}: {e}")]
+            }
+        }
+    }
+
+    /// `rebuild_config` with the highlight error unlabeled.
+    pub(crate) fn rebuild_config_raw(&mut self) -> Result<(), String> {
         let mut keymaps = Keymaps::defaults();
         for (scope, keys, binding) in self.config.keys.iter().chain(&self.lua_layer.keys) {
             keymaps.bind(*scope, keys, binding.clone());
@@ -295,10 +310,7 @@ impl Session {
                 win.keys = KeyState::default();
             }
         }
-        match self.rebuild_highlights() {
-            Ok(()) => Vec::new(),
-            Err(e) => vec![format!("config: {e}")],
-        }
+        self.rebuild_highlights()
     }
 
     pub fn set_site_dir(&mut self, dir: PathBuf) {
