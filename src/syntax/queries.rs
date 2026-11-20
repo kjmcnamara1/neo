@@ -70,8 +70,12 @@ fn resolve(
     let mut extending: Vec<(PathBuf, String)> = Vec::new();
     for dir in dirs {
         let path = dir.join(&rel);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!("query: {lang}/{kind}: {}: {e}", path.display()));
+            }
         };
         if modelines(&text).extends {
             extending.push((path, text));
@@ -249,5 +253,30 @@ mod tests {
         assert_eq!(resolve_query(&d, "nope", "highlights"), Ok(None));
         let e = resolve_query(&d, "x", "highlights").unwrap_err();
         assert!(e.contains("../evil"), "{e}");
+    }
+
+    #[test]
+    fn unreadable_file_errors_with_path() {
+        let (_t, d) = dirs(&[(0, "x", "highlights", "(x) @X")]);
+        let f = d[0].join("queries/x/highlights.scm");
+        std::fs::write(&f, [0xff, 0xfe]).unwrap();
+        let e = resolve_query(&d, "x", "highlights").unwrap_err();
+        assert!(e.contains(&f.display().to_string()), "{e}");
+        std::fs::remove_file(&f).unwrap();
+        std::fs::create_dir(&f).unwrap();
+        let e = resolve_query(&d, "x", "highlights").unwrap_err();
+        assert!(e.contains(&f.display().to_string()), "{e}");
+    }
+
+    #[test]
+    fn diamond_inheritance_is_not_a_cycle() {
+        let (_t, d) = dirs(&[
+            (0, "x", "highlights", "; inherits: y,z\n(x) @X"),
+            (0, "y", "highlights", "; inherits: w\n(y) @Y"),
+            (0, "z", "highlights", "; inherits: w\n(z) @Z"),
+            (0, "w", "highlights", "(w) @W"),
+        ]);
+        let t = text(&d, "x");
+        assert_eq!(t.matches("(w) @W").count(), 2, "{t}");
     }
 }

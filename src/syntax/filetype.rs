@@ -116,13 +116,16 @@ impl Filetypes {
 }
 
 /// The language for an injection's name (`` ```sh ``): a user extension,
-/// then the built-in aliases, else the name itself.
-pub fn lang_for_injection(name: &str, user: &Filetypes) -> String {
-    user.extension
+/// then the built-in aliases, else the name itself. `None` when the result
+/// isn't a valid language name (the name comes from document content).
+pub fn lang_for_injection(name: &str, user: &Filetypes) -> Option<String> {
+    let lang = user
+        .extension
         .get(name)
         .cloned()
         .or_else(|| lookup(ALIASES, name))
-        .unwrap_or_else(|| name.to_string())
+        .unwrap_or_else(|| name.to_string());
+    valid_lang_name(&lang).then_some(lang)
 }
 
 #[cfg(test)]
@@ -174,10 +177,17 @@ mod tests {
     #[test]
     fn injection_names() {
         let u = user(&[("xsh", "xonsh"), ("sh", "mysh")], &[]);
-        assert_eq!(lang_for_injection("xsh", &u), "xonsh");
-        assert_eq!(lang_for_injection("sh", &u), "mysh");
-        assert_eq!(lang_for_injection("sh", &Filetypes::default()), "bash");
-        assert_eq!(lang_for_injection("lua", &Filetypes::default()), "lua");
+        assert_eq!(lang_for_injection("xsh", &u).as_deref(), Some("xonsh"));
+        assert_eq!(lang_for_injection("sh", &u).as_deref(), Some("mysh"));
+        assert_eq!(
+            lang_for_injection("sh", &Filetypes::default()).as_deref(),
+            Some("bash")
+        );
+        assert_eq!(
+            lang_for_injection("lua", &Filetypes::default()).as_deref(),
+            Some("lua")
+        );
+        assert_eq!(lang_for_injection("../x", &Filetypes::default()), None);
     }
 
     #[test]
