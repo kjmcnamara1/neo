@@ -48,16 +48,21 @@ pub fn runtime_dir_in(xdg_runtime: Option<&Path>, uid: u32) -> io::Result<PathBu
     Ok(dir)
 }
 
+/// Keeps an XDG-style env value only if it is a non-empty absolute path.
+fn absolute_env_dir(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    v.map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
 pub fn socket_path(session: &str) -> io::Result<PathBuf> {
-    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let xdg = absolute_env_dir(std::env::var_os("XDG_RUNTIME_DIR"));
     let uid = rustix::process::getuid().as_raw();
     Ok(runtime_dir_in(xdg.as_deref(), uid)?.join(format!("{session}.sock")))
 }
 
 pub fn log_path(session: &str) -> io::Result<PathBuf> {
-    let base = match std::env::var_os("XDG_STATE_HOME") {
-        Some(s) if !s.is_empty() => PathBuf::from(s),
-        _ => {
+    let base = match absolute_env_dir(std::env::var_os("XDG_STATE_HOME")) {
+        Some(b) => b,
+        None => {
             let home = std::env::var_os("HOME")
                 .ok_or_else(|| io::Error::other("HOME is not set"))?;
             PathBuf::from(home).join(".local/state")
@@ -118,6 +123,18 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode()
+    }
+
+    #[test]
+    fn env_dir_filter_rejects_empty_and_relative() {
+        use std::ffi::OsString;
+        assert_eq!(absolute_env_dir(None), None);
+        assert_eq!(absolute_env_dir(Some(OsString::new())), None);
+        assert_eq!(absolute_env_dir(Some("rel/dir".into())), None);
+        assert_eq!(
+            absolute_env_dir(Some("/run/user/1000".into())),
+            Some(PathBuf::from("/run/user/1000"))
+        );
     }
 
     #[test]
