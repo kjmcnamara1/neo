@@ -1,0 +1,57 @@
+name = "default"
+
+[Selection]
+bg = "bright_black"
+
+[ErrorMsg]
+fg = "red"
+
+[Cursor]
+reverse = true
+
+["@keyword"]
+fg = "magenta"
+
+["@string"]
+fg = "green"
+
+["@comment"]
+fg = "bright_black"
+italic = true
+
+["@function"]
+fg = "blue"
+
+["@type"]
+fg = "yellow"
+
+["@constant"]
+fg = "cyan"
+
+["@number"]
+fg = "cyan"
+
+["@operator"]
+fg = "bright_black"
+
+["@punctuation"]
+fg = "bright_black"
+
+["@variable.builtin"]
+fg = "red"
+
+["@attribute"]
+fg = "yellow"
+
+["@tag"]
+fg = "red"
+
+["@markup.heading"]
+fg = "blue"
+bold = true
+
+["@markup.strong"]
+bold = true
+
+["@markup.italic"]
+italic = true
