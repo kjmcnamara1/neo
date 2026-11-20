@@ -1,4 +1,5 @@
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -7,10 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
-use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
 use crossterm::event::{Event, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::queue;
-use crossterm::style::Print;
+use crossterm::style::{
+    Attribute, Color as CtColor, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
+};
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -19,6 +22,8 @@ use crate::core::key::{Key, KeyCode, Modifiers};
 use crate::core::session::SpaceRequest;
 use crate::paths::{log_path, normalize_path, socket_path};
 use crate::protocol::{ClientMsg, ServerMsg, handshake, read_msg, write_msg};
+use crate::render::style::{Color, Style};
+use crate::render::{CellUpdate, CursorShape};
 
 pub struct ClientArgs {
     pub session: String,
@@ -107,7 +112,12 @@ static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 fn restore_terminal() {
     if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
         let mut out = io::stdout();
-        let _ = queue!(out, LeaveAlternateScreen, Show);
+        let _ = queue!(
+            out,
+            LeaveAlternateScreen,
+            SetCursorStyle::DefaultUserShape,
+            Show
+        );
         let _ = out.flush();
         let _ = disable_raw_mode();
     }
@@ -134,26 +144,73 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn paint(
+fn to_ct_color(c: Color) -> CtColor {
+    match c {
+        Color::Reset => CtColor::Reset,
+        Color::Indexed(n) => CtColor::AnsiValue(n),
+    }
+}
+
+fn queue_style(out: &mut impl Write, style: Style) -> io::Result<()> {
+    queue!(
+        out,
+        SetAttribute(Attribute::Reset),
+        SetForegroundColor(to_ct_color(style.fg)),
+        SetBackgroundColor(to_ct_color(style.bg))
+    )?;
+    if style.reverse {
+        queue!(out, SetAttribute(Attribute::Reverse))?;
+    }
+    if style.bold {
+        queue!(out, SetAttribute(Attribute::Bold))?;
+    }
+    Ok(())
+}
+
+/// Paints a draw message. Does not flush; the caller flushes once per frame.
+pub(crate) fn paint(
+    out: &mut impl Write,
+    cells: &[CellUpdate],
     clear: bool,
-    cells: &[crate::render::CellUpdate],
     cursor: Option<(u16, u16)>,
+    shape: CursorShape,
 ) -> io::Result<()> {
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
     if clear {
         queue!(out, Clear(ClearType::All))?;
     }
-    for c in cells {
-        if !c.cell.symbol.is_empty() {
-            queue!(out, MoveTo(c.x, c.y), Print(&c.cell.symbol))?;
+    let mut current: Option<Style> = None;
+    // Column just after the last printed cell, with its row.
+    let mut next: Option<(u16, u16)> = None;
+    for (i, c) in cells.iter().enumerate() {
+        if c.cell.symbol.is_empty() {
+            continue;
         }
+        if next != Some((c.x, c.y)) {
+            queue!(out, MoveTo(c.x, c.y))?;
+        }
+        if current != Some(c.cell.style) {
+            queue_style(out, c.cell.style)?;
+            current = Some(c.cell.style);
+        }
+        queue!(out, Print(&c.cell.symbol))?;
+        let wide = cells
+            .get(i + 1)
+            .is_some_and(|n| n.cell.symbol.is_empty() && n.y == c.y && n.x == c.x + 1);
+        next = Some((c.x + if wide { 2 } else { 1 }, c.y));
     }
+    queue!(out, SetAttribute(Attribute::Reset))?;
+    queue!(
+        out,
+        match shape {
+            CursorShape::Block => SetCursorStyle::SteadyBlock,
+            CursorShape::Bar => SetCursorStyle::SteadyBar,
+            CursorShape::Underline => SetCursorStyle::SteadyUnderScore,
+        }
+    )?;
     match cursor {
-        Some((x, y)) => queue!(out, MoveTo(x, y), Show)?,
-        None => queue!(out, Hide)?,
+        Some((x, y)) => queue!(out, MoveTo(x, y), Show),
+        None => queue!(out, Hide),
     }
-    out.flush()
 }
 
 fn mismatch_hint(session: &str) -> String {
@@ -195,6 +252,7 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
     }));
 
     let mut writer = stream.try_clone()?;
+    let shutdown_handle = stream.try_clone()?;
     // Exits with the process; no join needed.
     std::thread::spawn(move || {
         while let Ok(ev) = crossterm::event::read() {
@@ -210,7 +268,10 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 break;
             }
         }
+        // Wake the main loop's blocking read so it sees EOF and exits.
+        let _ = shutdown_handle.shutdown(Shutdown::Both);
     });
+    let mut out = BufWriter::new(io::stdout().lock());
 
     loop {
         match read_msg::<ServerMsg>(&mut stream) {
@@ -218,9 +279,10 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 clear,
                 cells,
                 cursor,
-                ..
+                cursor_shape,
             })) => {
-                paint(clear, &cells, cursor)?;
+                paint(&mut out, &cells, clear, cursor, cursor_shape)?;
+                out.flush()?;
             }
             Ok(Some(ServerMsg::Exit { error })) => {
                 restore_terminal();
@@ -240,7 +302,77 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::Cell;
+    use crate::render::style::SELECTION_BG;
     use crossterm::event::KeyCode as C;
+
+    fn cell(x: u16, y: u16, symbol: &str, style: Style) -> CellUpdate {
+        CellUpdate {
+            x,
+            y,
+            cell: Cell {
+                symbol: symbol.into(),
+                style,
+            },
+        }
+    }
+
+    fn painted(shape: CursorShape) -> String {
+        let mut out = Vec::new();
+        paint(&mut out, &[], false, None, shape).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn paint_emits_selection_bg_and_bar_cursor() {
+        let mut out = Vec::new();
+        let st = Style {
+            bg: SELECTION_BG,
+            ..Default::default()
+        };
+        paint(
+            &mut out,
+            &[cell(0, 0, "a", st)],
+            false,
+            Some((1, 0)),
+            CursorShape::Bar,
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("\x1b[48;5;238m"));
+        assert!(s.contains("\x1b[6 q"));
+    }
+
+    #[test]
+    fn paint_skips_moveto_for_consecutive_cells() {
+        let mut out = Vec::new();
+        let cells = [
+            cell(0, 0, "a", Style::default()),
+            cell(1, 0, "b", Style::default()),
+        ];
+        paint(&mut out, &cells, false, None, CursorShape::Block).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap().matches("\x1b[1;").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn paint_wide_glyph_then_next_cell_skips_moveto() {
+        let mut out = Vec::new();
+        let d = Style::default();
+        let cells = [cell(0, 0, "世", d), cell(1, 0, "", d), cell(2, 0, "b", d)];
+        paint(&mut out, &cells, false, None, CursorShape::Block).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(s.matches("\x1b[1;").count(), 1);
+        assert!(s.contains("世b"));
+    }
+
+    #[test]
+    fn paint_block_and_underline_shapes() {
+        assert!(painted(CursorShape::Block).contains("\x1b[2 q"));
+        assert!(painted(CursorShape::Underline).contains("\x1b[4 q"));
+    }
 
     #[test]
     fn mismatch_hint_names_session_and_pkill() {
