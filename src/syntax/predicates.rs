@@ -638,7 +638,7 @@ pub(crate) fn was_logged(key: &str) -> bool {
 }
 
 /// The bytes of `r` (clamped) as text, lossily.
-fn text_of(rope: &ropey::Rope, r: Range<usize>) -> String {
+pub(crate) fn text_of(rope: &ropey::Rope, r: Range<usize>) -> String {
     let end = r.end.min(rope.len_bytes());
     let start = r.start.min(end);
     let bytes: Vec<u8> = rope.bytes_at(start).take(end - start).collect();

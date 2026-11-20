@@ -22,6 +22,8 @@ use crate::core::visual::char_col;
 use crate::highlight::{Groups, Highlights, find_theme};
 use crate::lua::LuaLayer;
 use crate::paths::project_root;
+use crate::syntax::filetype::Filetypes;
+use crate::syntax::{Syntax, SyntaxLoader};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Closing {
@@ -94,6 +96,12 @@ pub struct Pane {
     pub hl_ns: u32,
 }
 
+/// The server moves the session into its thread.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<Session>()
+};
+
 pub struct Session {
     pub name: String,
     spaces: BTreeMap<SpaceId, Space>,
@@ -114,6 +122,8 @@ pub struct Session {
     pub(crate) highlights: Highlights,
     /// Highlight namespace names; id = index + 1. Never cleared.
     pub(crate) hl_namespaces: Vec<String>,
+    /// Languages, queries and the parser shared by every buffer's syntax.
+    pub(crate) syntax: SyntaxLoader,
     config_dir: Option<PathBuf>,
     site_dir: Option<PathBuf>,
     config_error: Option<String>,
@@ -140,6 +150,7 @@ impl Session {
             highlights: Highlights::new(None, Groups::new(), &BTreeMap::new())
                 .expect("default highlights are valid"),
             hl_namespaces: Vec::new(),
+            syntax: SyntaxLoader::new(),
             config_dir: None,
             site_dir: None,
             config_error: None,
@@ -418,6 +429,7 @@ impl Session {
     pub fn load_config(&mut self, dir: PathBuf) {
         self.config_dir = Some(dir);
         self.read_config(true);
+        self.update_syntax();
     }
 
     pub(crate) fn config_dir(&self) -> Option<&Path> {
@@ -431,6 +443,8 @@ impl Session {
         } else {
             self.set_message(w, errors.join("; "), true);
         }
+        // After the message, so syntax errors are appended to it.
+        self.update_syntax();
     }
 
     /// Reads both config files; a file that fails keeps its previous layer.
@@ -464,7 +478,69 @@ impl Session {
         remember(&mut self.init_error, "init.lua", lua);
         let rebuild = self.rebuild_config();
         errors.extend(rebuild);
+        // Parsers, queries, filetypes or predicates may have changed:
+        // forget them all and re-detect and reparse every buffer.
+        self.syntax.clear();
+        if let Some(lua) = &self.lua {
+            self.syntax
+                .queries
+                .set_custom_predicates(crate::lua::predicate_names(lua));
+        }
+        for b in self.buffers.values_mut() {
+            b.syntax = None;
+        }
         errors
+    }
+
+    /// Brings every buffer's syntax up to date: (re)detects its language
+    /// from its path (so `:w <newpath>` and filetype changes apply), then
+    /// reparses the dirty ones. New syntax errors are logged and shown once
+    /// on every attached window. Called before rendering.
+    pub fn update_syntax(&mut self) {
+        self.syntax.set_dirs(self.runtime_dirs());
+        if let Some(lua) = &self.lua {
+            self.syntax
+                .queries
+                .set_custom_predicates(crate::lua::predicate_names(lua));
+        }
+        let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
+        for b in self.buffers.values_mut() {
+            let lang = b.path.as_deref().and_then(|p| filetypes.detect(p));
+            match (&b.syntax, lang) {
+                (Some(s), Some(lang)) if s.lang == lang => {}
+                (_, Some(lang)) => b.syntax = Some(Syntax::new(lang)),
+                (_, None) => b.syntax = None,
+            }
+            if let Some(syntax) = b.syntax.as_mut()
+                && let Err(e) = syntax.update(
+                    &b.text,
+                    b.path.as_deref(),
+                    &mut self.syntax,
+                    self.lua.as_ref(),
+                    &filetypes,
+                )
+            {
+                self.syntax.report(e);
+            }
+        }
+        let errors = self.syntax.take_errors();
+        if errors.is_empty() {
+            return;
+        }
+        for e in &errors {
+            eprintln!("{e}");
+        }
+        let attached: Vec<WindowId> = self
+            .windows
+            .values()
+            .filter(|w| w.is_attached())
+            .map(|w| w.id)
+            .collect();
+        for w in attached {
+            for e in &errors {
+                self.push_error(w, e.clone());
+            }
+        }
     }
 
     pub fn detach(&mut self, w: WindowId) {
@@ -1259,5 +1335,160 @@ mod tests {
         s.set_site_dir(site.clone());
         s.config_dir = Some(cfg.clone());
         assert_eq!(s.runtime_dirs(), [cfg, site, extra]);
+    }
+
+    /// An `Fx` whose config maps `*.nt` to the fixture grammar, with the
+    /// fixture parser and queries on the runtime path. `None` without `cc`.
+    fn syntax_fx() -> Option<crate::core::action::tests::Fx> {
+        let rt = crate::test_support::fixture_runtime()?;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/neotest");
+        let mut f = crate::core::action::tests::fx(80, 24);
+        let cfg = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("config.toml"),
+            format!(
+                "runtimepath = [{:?}, {:?}]\n[filetype.extension]\nnt = \"neotest\"\n",
+                rt.display().to_string(),
+                fixture.display().to_string()
+            ),
+        )
+        .unwrap();
+        f.s.load_config(cfg);
+        assert!(f.s.config_errors().is_empty(), "{:?}", f.s.config_errors());
+        Some(f)
+    }
+
+    fn sexps(b: &Buffer) -> Vec<String> {
+        b.syntax
+            .as_ref()
+            .expect("buffer has syntax")
+            .layers
+            .iter()
+            .map(|l| l.tree.root_node().to_sexp())
+            .collect()
+    }
+
+    fn fresh_sexps(s: &mut Session, b: &Buffer) -> Vec<String> {
+        let mut fresh = crate::syntax::Syntax::new("neotest".into());
+        fresh
+            .update(
+                &b.text,
+                b.path.as_deref(),
+                &mut s.syntax,
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+        fresh
+            .layers
+            .iter()
+            .map(|l| l.tree.root_node().to_sexp())
+            .collect()
+    }
+
+    fn assert_in_sync(f: &mut crate::core::action::tests::Fx) {
+        f.s.update_syntax();
+        let b = focused_buffer(&f.s, f.w);
+        let buf = f.s.buffers.remove(&b).unwrap();
+        let (got, want) = (sexps(&buf), fresh_sexps(&mut f.s, &buf));
+        let text = buf.text.to_string();
+        f.s.buffers.insert(b, buf);
+        assert!(!got.is_empty());
+        assert_eq!(got, want, "{text:?}");
+    }
+
+    #[test]
+    fn undo_redo_keep_tree_in_sync() {
+        use crate::core::action::Action::*;
+        use crate::core::action::InsertPos;
+        let Some(mut f) = syntax_fx() else { return };
+        let p = f._tmp.path().join("proj/f.nt");
+        std::fs::write(&p, "(let x 1)\n(neo \"(if y 2)\")\n").unwrap();
+        f.do_(OpenFile {
+            path: p,
+            force: false,
+        });
+        assert_in_sync(&mut f);
+        f.do_(EnterInsert(InsertPos::Before));
+        for c in "(neo \"(é".chars() {
+            f.do_(InsertChar(c));
+            assert_in_sync(&mut f);
+        }
+        f.do_(InsertNewline);
+        f.do_(ExitInsert);
+        assert_in_sync(&mut f);
+        f.do_(Undo);
+        assert_in_sync(&mut f);
+        f.do_(Redo);
+        assert_in_sync(&mut f);
+        f.do_(Earlier(1));
+        assert_in_sync(&mut f);
+        assert_eq!(f.text(), "(let x 1)\n(neo \"(if y 2)\")\n");
+    }
+
+    #[test]
+    fn write_as_redetects_language() {
+        use crate::core::action::Action::*;
+        let Some(mut f) = syntax_fx() else { return };
+        f.s.update_syntax();
+        let b = focused_buffer(&f.s, f.w);
+        assert!(f.s.buffer(b).unwrap().syntax.is_none());
+        f.do_(Write {
+            path: Some("g.nt".into()),
+        });
+        f.s.update_syntax();
+        let syn = f.s.buffer(b).unwrap().syntax.as_ref().expect("re-detected");
+        assert_eq!(syn.lang, "neotest");
+        assert!(!syn.dirty && !syn.layers.is_empty());
+    }
+
+    #[test]
+    fn query_errors_pushed_once_to_attached_windows() {
+        use crate::core::action::Action::*;
+        let Some(mut f) = syntax_fx() else { return };
+        let user = f._tmp.path().join("cfg/queries/neotest");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("highlights.scm"), "(nosuchnode) @x\n").unwrap();
+        let p = f._tmp.path().join("proj/f.nt");
+        std::fs::write(&p, "(a)").unwrap();
+        f.do_(OpenFile {
+            path: p,
+            force: false,
+        });
+        f.s.update_syntax();
+        let m = f.message().expect("error shown");
+        assert!(
+            m.error && m.text.starts_with("query: neotest/highlights: "),
+            "{m:?}"
+        );
+        f.s.set_message(f.w, "", false);
+        f.do_(InsertChar('x'));
+        f.s.update_syntax();
+        assert_eq!(f.message().map(|m| m.error), Some(false));
+        // A reload forgets what was reported, so it shows again.
+        f.s.reload_config(f.w);
+        let m = f.message().unwrap();
+        assert!(
+            m.error && m.text.contains("query: neotest/highlights: "),
+            "{m:?}"
+        );
+    }
+
+    #[test]
+    fn reload_config_reparses() {
+        let Some(mut f) = syntax_fx() else { return };
+        let p = f._tmp.path().join("proj/f.nt");
+        std::fs::write(&p, "(a)").unwrap();
+        f.do_(crate::core::action::Action::OpenFile {
+            path: p,
+            force: false,
+        });
+        f.s.update_syntax();
+        let b = focused_buffer(&f.s, f.w);
+        assert!(!f.s.buffer(b).unwrap().syntax.as_ref().unwrap().dirty);
+        f.s.reload_config(f.w);
+        let syn = f.s.buffer(b).unwrap().syntax.as_ref().unwrap();
+        assert!(!syn.dirty && !syn.layers.is_empty());
     }
 }

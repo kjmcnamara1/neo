@@ -5,6 +5,7 @@ use super::changeset::ChangeSet;
 use super::history::History;
 use super::ids::{BufferId, WindowId};
 use super::selection::Selection;
+use crate::syntax::Syntax;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineEnding {
@@ -58,6 +59,8 @@ pub struct Buffer {
     /// History revision at the last load or write.
     saved: usize,
     pending: Option<Pending>,
+    /// Syntax trees, when the buffer's language is known.
+    pub syntax: Option<Syntax>,
 }
 
 impl Buffer {
@@ -70,6 +73,7 @@ impl Buffer {
             history: History::new(),
             saved: 0,
             pending: None,
+            syntax: None,
         }
     }
 
@@ -96,6 +100,7 @@ impl Buffer {
             history: History::new(),
             saved: 0,
             pending: None,
+            syntax: None,
         })
     }
 
@@ -141,6 +146,7 @@ impl Buffer {
         group: Option<WindowId>,
     ) {
         let inversion = changes.invert(&self.text);
+        self.edit_syntax(&changes);
         changes.apply(&mut self.text);
         if let (Some(w), Some(p)) = (group, self.pending.as_mut())
             && p.owner == w
@@ -169,6 +175,13 @@ impl Buffer {
         }
     }
 
+    /// Tells the syntax trees about `cs`, which is about to be applied.
+    fn edit_syntax(&mut self, cs: &ChangeSet) {
+        if let Some(syntax) = self.syntax.as_mut() {
+            syntax.edit(&self.text, cs);
+        }
+    }
+
     /// The window whose insert session is pending, if any.
     pub fn pending_owner(&self) -> Option<WindowId> {
         self.pending.as_ref().map(|p| p.owner)
@@ -184,6 +197,7 @@ impl Buffer {
     pub fn undo(&mut self) -> Option<(ChangeSet, Selection)> {
         self.commit_pending();
         let step = self.history.undo()?;
+        self.edit_syntax(&step.0);
         step.0.apply(&mut self.text);
         Some(step)
     }
@@ -191,6 +205,7 @@ impl Buffer {
     pub fn redo(&mut self) -> Option<(ChangeSet, Selection)> {
         self.commit_pending();
         let step = self.history.redo()?;
+        self.edit_syntax(&step.0);
         step.0.apply(&mut self.text);
         Some(step)
     }
@@ -198,6 +213,7 @@ impl Buffer {
     pub fn earlier(&mut self, n: usize) -> Option<(ChangeSet, Selection)> {
         self.commit_pending();
         let step = self.history.earlier(n)?;
+        self.edit_syntax(&step.0);
         step.0.apply(&mut self.text);
         Some(step)
     }
@@ -205,6 +221,7 @@ impl Buffer {
     pub fn later(&mut self, n: usize) -> Option<(ChangeSet, Selection)> {
         self.commit_pending();
         let step = self.history.later(n)?;
+        self.edit_syntax(&step.0);
         step.0.apply(&mut self.text);
         Some(step)
     }

@@ -242,6 +242,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         }
         _ => true,
     });
+    session.update_syntax();
     for client in clients.values_mut() {
         let Some(w) = client.window else { continue };
         let frame = render_window(session, w);

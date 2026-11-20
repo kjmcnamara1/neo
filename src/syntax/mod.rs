@@ -1,7 +1,904 @@
 //! Tree-sitter syntax support.
 
+pub mod edit;
 pub mod filetype;
 pub mod language;
 pub mod predicates;
 pub mod queries;
 pub mod runtime;
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ropey::Rope;
+use streaming_iterator::StreamingIterator;
+use tree_sitter::{
+    Language, Node, ParseOptions, ParseState, Parser, Point, QueryCursor, QueryCursorOptions,
+    QueryCursorState, Range as TsRange, Tree,
+};
+
+use crate::core::changeset::ChangeSet;
+use filetype::{Filetypes, lang_for_injection};
+use language::{LangResult, Languages};
+use predicates::{CompiledQuery, MatchEnv, MatchMeta, eval, text_of};
+use queries::Queries;
+
+/// Wall-clock time one [`Syntax::update`] may spend parsing and running
+/// injection queries.
+pub const PARSE_BUDGET: Duration = Duration::from_millis(200);
+/// Injection layers nest at most this deep (the root is depth 0).
+pub const MAX_INJECTION_DEPTH: u32 = 8;
+/// In-progress matches one injections query cursor may hold (as nvim).
+const MATCH_LIMIT: u32 = 256;
+
+/// Session-wide syntax state: the runtime path, loaded languages, compiled
+/// queries and a parser.
+pub struct SyntaxLoader {
+    pub languages: Languages,
+    pub queries: Queries,
+    /// A string-library-only state for `lua-match?` and `gsub!`.
+    pub patterns_lua: mlua::Lua,
+    dirs: Vec<PathBuf>,
+    parser: Parser,
+    budget: Duration,
+    /// Language failures and update errors not yet taken.
+    errors: Vec<String>,
+    /// What was already queued in `errors`, so each is reported once.
+    reported: HashSet<String>,
+    /// Log-only notices (timeouts) already logged.
+    logged: HashSet<String>,
+}
+
+impl Default for SyntaxLoader {
+    fn default() -> Self {
+        SyntaxLoader::new()
+    }
+}
+
+impl SyntaxLoader {
+    pub fn new() -> SyntaxLoader {
+        SyntaxLoader {
+            languages: Languages::default(),
+            queries: Queries::default(),
+            patterns_lua: mlua::Lua::new_with(mlua::StdLib::STRING, mlua::LuaOptions::default())
+                .expect("a string-only Lua state"),
+            dirs: Vec::new(),
+            parser: Parser::new(),
+            budget: PARSE_BUDGET,
+            errors: Vec::new(),
+            reported: HashSet::new(),
+            logged: HashSet::new(),
+        }
+    }
+
+    /// The runtime path. Caches are keyed by language name only, so a
+    /// different path clears them.
+    pub fn set_dirs(&mut self, dirs: Vec<PathBuf>) {
+        if dirs != self.dirs {
+            self.dirs = dirs;
+            self.clear();
+        }
+    }
+
+    pub fn dirs(&self) -> &[PathBuf] {
+        &self.dirs
+    }
+
+    /// Forgets loaded languages, compiled queries and what was reported
+    /// (`:reload-config`).
+    pub fn clear(&mut self) {
+        self.languages.clear();
+        self.queries.clear();
+        self.reported.clear();
+        self.logged.clear();
+    }
+
+    /// The one place a language is resolved. `Missing` is silent (the hook
+    /// for installing grammars on first use); `Failed` is queued once for
+    /// [`SyntaxLoader::take_errors`].
+    pub fn language(&mut self, lang: &str) -> Option<Language> {
+        match self.languages.get(&self.dirs, lang) {
+            LangResult::Ready(l) => Some(l),
+            LangResult::Missing => None,
+            LangResult::Failed(msg) => {
+                self.report(msg);
+                None
+            }
+        }
+    }
+
+    /// The compiled `kind` query of `lang`, if it has one.
+    pub fn query(&mut self, lang: &str, kind: &str) -> Option<Arc<CompiledQuery>> {
+        self.queries
+            .get(&self.dirs, &mut self.languages, lang, kind)
+    }
+
+    /// Queues `msg` for [`SyntaxLoader::take_errors`] unless it was already
+    /// reported since the last [`SyntaxLoader::clear`].
+    pub fn report(&mut self, msg: String) {
+        if self.reported.insert(msg.clone()) {
+            self.errors.push(msg);
+        }
+    }
+
+    /// Language failures, update errors and query errors not yet taken.
+    pub fn take_errors(&mut self) -> Vec<String> {
+        let mut out = std::mem::take(&mut self.errors);
+        out.extend(self.queries.take_errors());
+        out
+    }
+
+    #[cfg(test)]
+    pub fn set_budget(&mut self, budget: Duration) {
+        self.budget = budget;
+    }
+}
+
+/// One parsed tree: the root document, or an injection.
+pub struct Layer {
+    pub lang: String,
+    pub tree: Tree,
+    /// The byte ranges this layer parses. Empty for the root (the whole
+    /// text).
+    pub ranges: Vec<tree_sitter::Range>,
+    pub depth: u32,
+}
+
+/// A buffer's syntax: its root tree plus injection layers, ordered by depth.
+pub struct Syntax {
+    pub lang: String,
+    pub layers: Vec<Layer>,
+    /// The text changed since the last [`Syntax::update`].
+    pub dirty: bool,
+    /// The last update ran out of time; layers are empty until the next
+    /// edit.
+    pub failed: bool,
+}
+
+impl Syntax {
+    /// Dirty, so the first [`Syntax::update`] parses.
+    pub fn new(lang: String) -> Syntax {
+        Syntax {
+            lang,
+            layers: Vec::new(),
+            dirty: true,
+            failed: false,
+        }
+    }
+
+    /// Tells every tree about `cs` before it is applied to `old`, and marks
+    /// the syntax dirty (which also retries after a timeout).
+    pub fn edit(&mut self, old: &Rope, cs: &ChangeSet) {
+        if cs.is_identity() {
+            return;
+        }
+        if !self.layers.is_empty() {
+            let edits = edit::input_edits(old, cs);
+            for layer in &mut self.layers {
+                for e in &edits {
+                    layer.tree.edit(e);
+                    for r in &mut layer.ranges {
+                        e.edit_range(r);
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+        self.failed = false;
+    }
+
+    /// Reparses a dirty syntax: the root incrementally, then the injection
+    /// layers its `injections` query finds, recursively up to
+    /// [`MAX_INJECTION_DEPTH`]. Warms the `highlights` and `injections`
+    /// queries of every layer language. A language that isn't available
+    /// leaves no layers. Running past the loader's budget drops every layer
+    /// and sets `failed` until the next edit. `Err` only for a root
+    /// language the parser rejects.
+    pub fn update(
+        &mut self,
+        text: &Rope,
+        path: Option<&Path>,
+        loader: &mut SyntaxLoader,
+        user_lua: Option<&mlua::Lua>,
+        filetypes: &Filetypes,
+    ) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        self.dirty = false;
+        let old = std::mem::take(&mut self.layers);
+        let Some(language) = loader.language(&self.lang) else {
+            return Ok(());
+        };
+        let mut run = Run {
+            text,
+            path,
+            user_lua,
+            filetypes,
+            deadline: Instant::now().checked_add(loader.budget),
+            old: old.into_iter().map(Some).collect(),
+        };
+        match run.layers(loader, &self.lang, &language) {
+            Ok(layers) => {
+                self.layers = layers;
+                self.failed = false;
+                Ok(())
+            }
+            Err(Stop::Timeout) => {
+                self.failed = true;
+                let what =
+                    path.map_or_else(|| "[scratch]".to_string(), |p| p.display().to_string());
+                if loader.logged.insert(format!("timeout {what}")) {
+                    eprintln!(
+                        "treesitter: {}: parsing {what} took over {}ms; shown unhighlighted",
+                        self.lang,
+                        loader.budget.as_millis()
+                    );
+                }
+                Ok(())
+            }
+            Err(Stop::Error(e)) => Err(e),
+        }
+    }
+}
+
+/// Why an update stopped early.
+enum Stop {
+    Timeout,
+    Error(String),
+}
+
+/// One [`Syntax::update`] in progress.
+struct Run<'a> {
+    text: &'a Rope,
+    path: Option<&'a Path>,
+    user_lua: Option<&'a mlua::Lua>,
+    filetypes: &'a Filetypes,
+    /// `None` when the budget is too large to represent: no limit.
+    deadline: Option<Instant>,
+    /// The previous layers (already edited), taken as they are reused.
+    old: Vec<Option<Layer>>,
+}
+
+/// An injection one match asks for.
+struct Found {
+    lang: String,
+    ranges: Vec<TsRange>,
+    combined: bool,
+}
+
+impl Run<'_> {
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// Every layer, breadth first, so layers are ordered by depth.
+    fn layers(
+        &mut self,
+        loader: &mut SyntaxLoader,
+        lang: &str,
+        language: &Language,
+    ) -> Result<Vec<Layer>, Stop> {
+        warm(loader, lang);
+        let old_root = match self.old.first_mut() {
+            Some(slot)
+                if slot
+                    .as_ref()
+                    .is_some_and(|l| l.depth == 0 && l.lang == lang) =>
+            {
+                slot.take()
+            }
+            _ => None,
+        };
+        let tree = self
+            .parse(loader, language, &[], old_root.as_ref().map(|l| &l.tree))?
+            .ok_or_else(|| {
+                Stop::Error(format!("treesitter: {lang}: parser rejected the language"))
+            })?;
+        let mut layers = vec![Layer {
+            lang: lang.to_string(),
+            tree,
+            ranges: Vec::new(),
+            depth: 0,
+        }];
+        // Index of each layer's parent (the root is its own).
+        let mut parents = vec![0];
+        let mut i = 0;
+        while i < layers.len() {
+            if self.expired() {
+                return Err(Stop::Timeout);
+            }
+            let depth = layers[i].depth + 1;
+            if depth <= MAX_INJECTION_DEPTH {
+                let parent_lang = layers[parents[i]].lang.clone();
+                let found = self.injections(loader, &layers[i], &parent_lang)?;
+                for (lang, ranges) in group(found) {
+                    let Some(language) = loader.language(&lang) else {
+                        continue;
+                    };
+                    warm(loader, &lang);
+                    let ranges = clip(normalize(ranges), &layers[i].ranges);
+                    let Some(first) = ranges.first().map(|r| r.start_byte) else {
+                        continue;
+                    };
+                    let old = self.take_old(&lang, depth, first);
+                    let Some(tree) =
+                        self.parse(loader, &language, &ranges, old.as_ref().map(|l| &l.tree))?
+                    else {
+                        continue;
+                    };
+                    layers.push(Layer {
+                        lang,
+                        tree,
+                        ranges,
+                        depth,
+                    });
+                    parents.push(i);
+                }
+            }
+            i += 1;
+        }
+        Ok(layers)
+    }
+
+    /// An unused old layer to reparse incrementally from: same language and
+    /// depth, starting at the same (edited) byte.
+    fn take_old(&mut self, lang: &str, depth: u32, start: usize) -> Option<Layer> {
+        self.old
+            .iter_mut()
+            .find(|slot| {
+                slot.as_ref().is_some_and(|l| {
+                    l.lang == lang
+                        && l.depth == depth
+                        && l.ranges.first().is_some_and(|r| r.start_byte == start)
+                })
+            })
+            .and_then(Option::take)
+    }
+
+    /// Parses `ranges` (empty: the whole text). `Ok(None)` when the parser
+    /// rejects the language or ranges.
+    fn parse(
+        &self,
+        loader: &mut SyntaxLoader,
+        language: &Language,
+        ranges: &[TsRange],
+        old: Option<&Tree>,
+    ) -> Result<Option<Tree>, Stop> {
+        let parser = &mut loader.parser;
+        if parser.set_language(language).is_err() || parser.set_included_ranges(ranges).is_err() {
+            return Ok(None);
+        }
+        let timed_out = Cell::new(false);
+        let mut progress = |_: &ParseState| {
+            if self.expired() {
+                timed_out.set(true);
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let text = self.text;
+        let mut read = |byte: usize, _: Point| read_at(text, byte);
+        let tree = parser.parse_with_options(
+            &mut read,
+            old,
+            Some(ParseOptions::new().progress_callback(&mut progress)),
+        );
+        match tree {
+            Some(t) => Ok(Some(t)),
+            None => {
+                // A cancelled parse would otherwise resume on the next call.
+                parser.reset();
+                if timed_out.get() {
+                    Err(Stop::Timeout)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    /// What `layer`'s `injections` query asks for.
+    fn injections(
+        &self,
+        loader: &mut SyntaxLoader,
+        layer: &Layer,
+        parent_lang: &str,
+    ) -> Result<Vec<Found>, Stop> {
+        let Some(q) = loader.query(&layer.lang, "injections") else {
+            return Ok(Vec::new());
+        };
+        let Some(content) = q.query.capture_index_for_name("injection.content") else {
+            return Ok(Vec::new());
+        };
+        let lang_capture = q.query.capture_index_for_name("injection.language");
+        let text = self.text;
+        let env = MatchEnv {
+            text,
+            path: self.path,
+            patterns_lua: &loader.patterns_lua,
+            user_lua: self.user_lua,
+        };
+        let timed_out = Cell::new(false);
+        let mut progress = |_: &QueryCursorState| {
+            if self.expired() {
+                timed_out.set(true);
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let mut cursor = QueryCursor::new();
+        cursor.set_match_limit(MATCH_LIMIT);
+        let provider = |node: Node| bytes_of(text, node.byte_range());
+        let mut matches = cursor.matches_with_options(
+            &q.query,
+            layer.tree.root_node(),
+            provider,
+            QueryCursorOptions::new().progress_callback(&mut progress),
+        );
+        let mut found = Vec::new();
+        while let Some(m) = matches.next() {
+            let Some(meta) = eval(&q.patterns[m.pattern_index], m, &q.query, &env) else {
+                continue;
+            };
+            let name = if let Some(Some(v)) = prop(&meta, "injection.language") {
+                Some(v.to_string())
+            } else if prop(&meta, "injection.self").is_some() {
+                Some(layer.lang.clone())
+            } else if prop(&meta, "injection.parent").is_some() {
+                Some(parent_lang.to_string())
+            } else {
+                lang_capture.and_then(|c| capture_text(&meta, c, text))
+            };
+            let Some(lang) = name.and_then(|n| lang_for_injection(&n, self.filetypes)) else {
+                continue;
+            };
+            let include_children = prop(&meta, "injection.include-children").is_some();
+            let mut ranges = Vec::new();
+            // `meta.ranges` follows `m.captures`, adjusted by directives.
+            for (cap, (idx, r)) in m.captures().iter().zip(&meta.ranges) {
+                if *idx == content {
+                    ranges.extend(node_ranges(text, cap.node, r.clone(), include_children));
+                }
+            }
+            if !ranges.is_empty() {
+                found.push(Found {
+                    lang,
+                    ranges,
+                    combined: prop(&meta, "injection.combined").is_some(),
+                });
+            }
+        }
+        drop(matches);
+        if timed_out.get() {
+            return Err(Stop::Timeout);
+        }
+        Ok(found)
+    }
+}
+
+/// Compiles both queries `spans` will need, so rendering never compiles.
+fn warm(loader: &mut SyntaxLoader, lang: &str) {
+    loader.query(lang, "highlights");
+    loader.query(lang, "injections");
+}
+
+/// `Some(value)` when the match `set!` `key`.
+fn prop<'m>(meta: &'m MatchMeta, key: &str) -> Option<Option<&'m str>> {
+    meta.props
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_deref())
+}
+
+/// The capture's text: its `gsub!` result, else the (directive-adjusted)
+/// captured text.
+fn capture_text(meta: &MatchMeta, capture: u32, text: &Rope) -> Option<String> {
+    if let Some((_, t)) = meta.texts.iter().find(|(c, _)| *c == capture) {
+        return Some(t.clone());
+    }
+    let (_, r) = meta.ranges.iter().find(|(c, _)| *c == capture)?;
+    Some(text_of(text, r.clone()))
+}
+
+/// One layer per non-combined match; one per language for every combined
+/// match, in first-seen order.
+fn group(found: Vec<Found>) -> Vec<(String, Vec<TsRange>)> {
+    let mut out: Vec<(String, Vec<TsRange>)> = Vec::new();
+    let mut combined: Vec<(String, Vec<TsRange>)> = Vec::new();
+    for f in found {
+        if !f.combined {
+            out.push((f.lang, f.ranges));
+        } else if let Some((_, rs)) = combined.iter_mut().find(|(l, _)| *l == f.lang) {
+            rs.extend(f.ranges);
+        } else {
+            combined.push((f.lang, f.ranges));
+        }
+    }
+    out.extend(combined);
+    out
+}
+
+/// The captured `node` (as adjusted to `r`) as ranges. Without
+/// `include_children`, the named children's spans are cut out, as in nvim.
+fn node_ranges(
+    text: &Rope,
+    node: Node,
+    r: std::ops::Range<usize>,
+    include_children: bool,
+) -> Vec<TsRange> {
+    let mut spans = Vec::new();
+    if include_children || node.named_child_count() == 0 {
+        spans.push((r.start, r.end));
+    } else {
+        let mut start = r.start;
+        let mut walk = node.walk();
+        for child in node.named_children(&mut walk) {
+            let (cs, ce) = (child.start_byte(), child.end_byte());
+            if cs > start {
+                spans.push((start, cs.min(r.end)));
+            }
+            start = start.max(ce);
+        }
+        if r.end > start {
+            spans.push((start, r.end));
+        }
+    }
+    // Points are found by walking from the node's own (exact) position.
+    let mut known = (node.start_byte(), node.start_position());
+    spans
+        .into_iter()
+        .filter(|(s, e)| s < e)
+        .map(|(s, e)| {
+            let start_point = edit::point_near(text, known, s);
+            let end_point = edit::point_near(text, (s, start_point), e);
+            known = (e, end_point);
+            TsRange {
+                start_byte: s,
+                end_byte: e,
+                start_point,
+                end_point,
+            }
+        })
+        .collect()
+}
+
+/// Sorted by start, empties dropped, overlaps trimmed: what
+/// `set_included_ranges` accepts.
+fn normalize(mut ranges: Vec<TsRange>) -> Vec<TsRange> {
+    ranges.sort_by_key(|r| (r.start_byte, r.end_byte));
+    let mut out: Vec<TsRange> = Vec::with_capacity(ranges.len());
+    for mut r in ranges {
+        if let Some(prev) = out.last()
+            && r.start_byte < prev.end_byte
+        {
+            r.start_byte = prev.end_byte;
+            r.start_point = prev.end_point;
+        }
+        if r.start_byte < r.end_byte {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// `child` limited to `parent`'s ranges (none: the whole text). Both are
+/// sorted and disjoint.
+fn clip(child: Vec<TsRange>, parent: &[TsRange]) -> Vec<TsRange> {
+    if parent.is_empty() {
+        return child;
+    }
+    let mut out = Vec::new();
+    for c in child {
+        for p in parent {
+            if p.end_byte <= c.start_byte {
+                continue;
+            }
+            if p.start_byte >= c.end_byte {
+                break;
+            }
+            let (start_byte, start_point) = if c.start_byte >= p.start_byte {
+                (c.start_byte, c.start_point)
+            } else {
+                (p.start_byte, p.start_point)
+            };
+            let (end_byte, end_point) = if c.end_byte <= p.end_byte {
+                (c.end_byte, c.end_point)
+            } else {
+                (p.end_byte, p.end_point)
+            };
+            if start_byte < end_byte {
+                out.push(TsRange {
+                    start_byte,
+                    end_byte,
+                    start_point,
+                    end_point,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The text from `byte` to the end of its chunk; empty at the end.
+fn read_at(text: &Rope, byte: usize) -> &[u8] {
+    if byte >= text.len_bytes() {
+        return &[];
+    }
+    let (chunk, start, _, _) = text.chunk_at_byte(byte);
+    &chunk.as_bytes()[byte - start..]
+}
+
+/// The bytes of `r` (clamped) as chunk slices, for query text predicates.
+fn bytes_of(text: &Rope, r: std::ops::Range<usize>) -> impl Iterator<Item = &[u8]> {
+    let end = r.end.min(text.len_bytes());
+    let mut at = r.start.min(end);
+    std::iter::from_fn(move || {
+        if at >= end {
+            return None;
+        }
+        let piece = read_at(text, at);
+        let piece = &piece[..piece.len().min(end - at)];
+        at += piece.len();
+        Some(piece)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::fixture_runtime;
+
+    fn fixture_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/neotest")
+    }
+
+    fn loader(dirs: Vec<PathBuf>) -> SyntaxLoader {
+        let mut l = SyntaxLoader::new();
+        l.set_dirs(dirs);
+        l
+    }
+
+    fn parsed(text: &Rope, l: &mut SyntaxLoader) -> Syntax {
+        let mut s = Syntax::new("neotest".into());
+        s.update(text, None, l, None, &Filetypes::default())
+            .unwrap();
+        s
+    }
+
+    /// Every layer as `(depth, ranges, sexp)`.
+    fn shape(s: &Syntax) -> Vec<(u32, Vec<std::ops::Range<usize>>, String)> {
+        s.layers
+            .iter()
+            .map(|l| {
+                (
+                    l.depth,
+                    l.ranges.iter().map(|r| r.start_byte..r.end_byte).collect(),
+                    l.tree.root_node().to_sexp(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn incremental_matches_fresh_parse() {
+        let Some(rt) = fixture_runtime() else { return };
+        let mut l = loader(vec![rt, fixture_dir()]);
+        let mut text =
+            Rope::from_str("(let x 1)\r\n(neo \"(if y 2)\")\n; comment é\n(a (b c) \"str\")\n");
+        let mut s = parsed(&text, &mut l);
+        assert!(!s.layers.is_empty());
+        // (from, to, insert) in chars, clamped to the text.
+        let script: [(usize, usize, Option<&str>); 20] = [
+            (0, 0, Some("(é ")),
+            (3, 3, Some(")")),
+            (10, 14, None),
+            (5, 5, Some("\r\n")),
+            (0, 20, None),
+            (2, 2, Some("日本 \"x\"")),
+            (8, 8, Some("\n(neo \"(z 3)\")\r\n")),
+            (12, 13, Some("Ω")),
+            (1, 30, None),
+            (0, 0, Some("; ü\r\n(neo \"(if \")")),
+            (14, 14, Some("1)")),
+            (3, 9, Some("\n\n")),
+            (0, 1, None),
+            (6, 6, Some("\"")),
+            (6, 7, None),
+            (2, 2, Some("(neo \"(a (b \"")),
+            (0, 0, Some("ä\r\n")),
+            (4, 12, Some("x")),
+            (9, 9, Some("é\r\né")),
+            (0, 100, Some("(neo \"(é 1)\")")),
+        ];
+        for (i, (from, to, ins)) in script.into_iter().enumerate() {
+            let len = text.len_chars();
+            let (from, to) = (from.min(len), to.min(len));
+            let cs = ChangeSet::from_changes(len, [(from, to, ins.map(str::to_string))]);
+            s.edit(&text, &cs);
+            cs.apply(&mut text);
+            assert!(s.dirty);
+            s.update(&text, None, &mut l, None, &Filetypes::default())
+                .unwrap();
+            let fresh = parsed(&text, &mut l);
+            assert_eq!(shape(&s), shape(&fresh), "edit {i}: {text:?}");
+        }
+        // The last text has an injection.
+        assert_eq!(s.layers.len(), 2);
+    }
+
+    #[test]
+    fn injection_layer_created() {
+        let Some(rt) = fixture_runtime() else { return };
+        let mut l = loader(vec![rt, fixture_dir()]);
+        let s = parsed(&Rope::from_str("(neo \"(x 1)\")"), &mut l);
+        assert_eq!(s.layers.len(), 2);
+        let inj = &s.layers[1];
+        assert_eq!((inj.lang.as_str(), inj.depth), ("neotest", 1));
+        assert_eq!(inj.ranges.len(), 1);
+        let r = inj.ranges[0];
+        assert_eq!((r.start_byte, r.end_byte), (6, 11));
+        assert_eq!(r.start_point, tree_sitter::Point { row: 0, column: 6 });
+        assert_eq!(
+            inj.tree.root_node().to_sexp(),
+            "(document (list (word) (number)))"
+        );
+        // Both queries are warmed for every layer language.
+        assert!(l.queries.take_errors().is_empty());
+    }
+
+    #[test]
+    fn injection_depth_limited() {
+        let Some(rt) = fixture_runtime() else { return };
+        // A user injections file (no `; extends`) replacing the fixture's:
+        // each top-level list injects its inside, minus the parens. The
+        // inside is the child list, so children must be included.
+        let user = tempfile::tempdir().unwrap();
+        let q = user.path().join("queries/neotest");
+        std::fs::create_dir_all(&q).unwrap();
+        std::fs::write(
+            q.join("injections.scm"),
+            "((document (list) @injection.content)\n\
+             (#offset! @injection.content 0 1 0 -1)\n\
+             (#set! injection.include-children)\n\
+             (#set! injection.language \"neotest\"))\n",
+        )
+        .unwrap();
+        let mut l = loader(vec![user.path().to_path_buf(), rt, fixture_dir()]);
+        let text = format!("{}x{}", "(".repeat(12), ")".repeat(12));
+        let s = parsed(&Rope::from_str(&text), &mut l);
+        let depths: Vec<u32> = s.layers.iter().map(|l| l.depth).collect();
+        assert!(l.take_errors().is_empty(), "{:?}", l.take_errors());
+        assert_eq!(depths, (0..=MAX_INJECTION_DEPTH).collect::<Vec<_>>());
+        let deepest = s.layers.last().unwrap().ranges[0];
+        assert_eq!((deepest.start_byte, deepest.end_byte), (8, 17));
+    }
+
+    #[test]
+    fn injection_language_from_capture_and_combined() {
+        let Some(rt) = fixture_runtime() else { return };
+        let user = tempfile::tempdir().unwrap();
+        let q = user.path().join("queries/neotest");
+        std::fs::create_dir_all(&q).unwrap();
+        // `(lang "...")`: the word names the language (after gsub!), and
+        // every such string joins one combined layer. `bad/` names and
+        // missing languages are skipped.
+        std::fs::write(
+            q.join("injections.scm"),
+            "((list (word) @injection.language (string (string_content) @injection.content))\n\
+             (#gsub! @injection.language \"^x\" \"\")\n\
+             (#set! injection.combined))\n",
+        )
+        .unwrap();
+        let mut l = loader(vec![user.path().to_path_buf(), rt, fixture_dir()]);
+        let s = parsed(
+            &Rope::from_str("(xneotest \"(a\") (nope \"b\") (neotest \" c)\")"),
+            &mut l,
+        );
+        assert_eq!(s.layers.len(), 2, "{:?}", shape(&s));
+        let ranges: Vec<_> = s.layers[1]
+            .ranges
+            .iter()
+            .map(|r| (r.start_byte, r.end_byte))
+            .collect();
+        assert_eq!(ranges, [(11, 13), (37, 40)]);
+        // Combined ranges parse as one text: "(a" + " c)".
+        assert_eq!(
+            s.layers[1].tree.root_node().to_sexp(),
+            "(document (list (word) (word)))"
+        );
+    }
+
+    #[test]
+    fn named_children_excluded_without_include_children() {
+        let Some(rt) = fixture_runtime() else { return };
+        let user = tempfile::tempdir().unwrap();
+        let q = user.path().join("queries/neotest");
+        std::fs::create_dir_all(&q).unwrap();
+        std::fs::write(
+            q.join("injections.scm"),
+            "((document (list) @injection.content)\n\
+             (#set! injection.language \"neotest\"))\n",
+        )
+        .unwrap();
+        let mut l = loader(vec![user.path().to_path_buf(), rt, fixture_dir()]);
+        let s = parsed(&Rope::from_str("(a (b)\nc)"), &mut l);
+        // "( )" injects itself again, down to the depth limit.
+        assert_eq!(s.layers[1].depth, 1);
+        let ranges: Vec<_> = s.layers[1]
+            .ranges
+            .iter()
+            .map(|r| {
+                (
+                    r.start_byte,
+                    r.end_byte,
+                    r.start_point.row,
+                    r.start_point.column,
+                )
+            })
+            .collect();
+        assert_eq!(
+            ranges,
+            [(0, 1, 0, 0), (2, 3, 0, 2), (6, 7, 0, 6), (8, 9, 1, 1)]
+        );
+        assert_eq!(s.layers[1].tree.root_node().to_sexp(), "(document (list))");
+    }
+
+    #[test]
+    fn parse_budget_exceeded_leaves_unhighlighted() {
+        let Some(rt) = fixture_runtime() else { return };
+        let mut l = loader(vec![rt, fixture_dir()]);
+        l.set_budget(Duration::ZERO);
+        let text = Rope::from_str(&"(a 1 \"s\") ".repeat(100_000));
+        assert!(text.len_bytes() >= 1_000_000);
+        let mut s = Syntax::new("neotest".into());
+        let started = std::time::Instant::now();
+        s.update(&text, None, &mut l, None, &Filetypes::default())
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(s.failed && !s.dirty && s.layers.is_empty());
+        // Not retried until the next edit.
+        s.update(&text, None, &mut l, None, &Filetypes::default())
+            .unwrap();
+        assert!(s.failed);
+        // An edit retries; with time to spare it parses.
+        l.set_budget(Duration::from_secs(60));
+        let cs = ChangeSet::from_changes(text.len_chars(), [(0, 0, Some("x".into()))]);
+        s.edit(&text, &cs);
+        let mut text = text;
+        cs.apply(&mut text);
+        s.update(&text, None, &mut l, None, &Filetypes::default())
+            .unwrap();
+        assert!(!s.failed && !s.layers.is_empty());
+    }
+
+    #[test]
+    fn missing_language_has_no_layers_and_no_error() {
+        let Some(rt) = fixture_runtime() else { return };
+        let mut l = loader(vec![rt]);
+        let mut s = Syntax::new("nosuch".into());
+        s.update(
+            &Rope::from_str("x"),
+            None,
+            &mut l,
+            None,
+            &Filetypes::default(),
+        )
+        .unwrap();
+        assert!(s.layers.is_empty() && !s.failed && !s.dirty);
+        assert!(l.take_errors().is_empty());
+    }
+
+    #[test]
+    fn loader_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<SyntaxLoader>();
+        assert_send::<Syntax>();
+    }
+}
