@@ -338,7 +338,8 @@ impl Run<'_> {
                 targets.extend(required_inherits(&text));
             }
         }
-        for t in targets {
+        // A file that inherits its own language extends it (nvim).
+        for t in targets.into_iter().filter(|t| t != lang) {
             self.install_dep(&t, lang)?;
         }
         Ok(())

@@ -260,9 +260,12 @@ For a language and kind (`highlights`, `injections`):
    installed one.
 3. Every `; extends` file is appended after the base, in runtime-path order.
 4. `; inherits: a,b` (on the base or an extending file) prepends the resolved
-   `<kind>` query of `a` and `b`. Parenthesized names (`; inherits: (jsx)`)
-   are included only when they are a direct injection, as in nvim. Cycles are
-   an error.
+   `<kind>` query of `a` and `b`. As in nvim, a parenthesized name
+   (`; inherits: (jsx)`) is included only at the top level (the language
+   being resolved directly), and skipped when the file is itself being
+   inherited. A file with `; inherits:` and no `; extends` is a base file. A
+   file whose inherits list names its own language is an extending file, and
+   that name is skipped (not a cycle). Cycles are an error.
 5. Compile once per (lang, kind) and cache until `:reload-config`. A compile
    error is reported as `query: <lang>/<kind>: <file>:<line>: <msg>`. That
    language is then unhighlighted, and other languages still work.
@@ -486,10 +489,10 @@ also go to the server log.
 - An unknown injected name spawns one installer child per config load (exit
   3, silent).
 - Overlays can't unset an attribute a lower capture set.
-- Optional `; inherits: (x)` names are included only when the file is itself
-  inherited; nvim includes them only at the top level. A file with
-  `; inherits:` and no `; extends` is a base file; nvim treats it as
-  extending. (Found in acceptance; nvim-treesitter at the pin uses neither.)
+- `; inherits:` names are read only from the files used (the base and the
+  `; extends` files); nvim also reads them from a second base file it
+  otherwise ignores. An `inherits` modeline without the colon isn't
+  recognized.
 
 ### Shipped differently from the design above
 

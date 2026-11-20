@@ -146,6 +146,16 @@ fn modelines(text: &str) -> Modelines {
     m
 }
 
+/// Whether a file with these modelines extends `lang`'s base file rather
+/// than being one: `; extends`, or (as in nvim) an `; inherits:` list that
+/// names `lang` itself. An optional `(lang)` counts only at the top level.
+fn is_extending(m: &Modelines, lang: &str, inherited: bool) -> bool {
+    m.extends
+        || m.inherits
+            .iter()
+            .any(|(name, optional)| name == lang && !(*optional && inherited))
+}
+
 /// The `; inherits:` targets that aren't parenthesized (optional). The
 /// installer installs them as dependencies.
 pub fn required_inherits(text: &str) -> Vec<String> {
@@ -189,7 +199,8 @@ fn resolve(
                 return Err(format!("query: {lang}/{kind}: {}: {e}", path.display()));
             }
         };
-        if modelines(&text).extends {
+        // nvim: a file that inherits its own language extends it.
+        if is_extending(&modelines(&text), lang, inherited) {
             extending.push((path, text));
         } else if base.is_none() {
             base = Some((path, text));
@@ -215,9 +226,11 @@ fn resolve(
     };
     // Inherited queries first, in file order, then the files themselves.
     let mut inherit_names: Vec<String> = Vec::new();
+    // nvim: an optional `(name)` counts only at the top level, not when
+    // this language is itself being inherited; the own name is skipped.
     for (_, text) in &files {
         for (name, optional) in modelines(text).inherits {
-            if (optional && !inherited) || inherit_names.contains(&name) {
+            if (optional && inherited) || name == lang || inherit_names.contains(&name) {
                 continue;
             }
             inherit_names.push(name);
@@ -309,14 +322,37 @@ mod tests {
     }
 
     #[test]
-    fn optional_inherit_only_when_inherited() {
+    fn optional_inherit_only_at_top_level() {
+        // nvim: `(y)` is included when x is opened directly, and skipped
+        // when x is itself inherited (by z).
         let (_t, d) = dirs(&[
             (0, "x", "highlights", "; inherits: (y)\n(x) @X"),
             (0, "y", "highlights", "(y) @Y"),
             (0, "z", "highlights", "; inherits: x\n(z) @Z"),
         ]);
-        assert!(!text(&d, "x").contains("(y) @Y"));
-        assert!(text(&d, "z").contains("(y) @Y"));
+        let x = text(&d, "x");
+        assert!(x.find("(y) @Y").unwrap() < x.find("(x) @X").unwrap(), "{x}");
+        let z = text(&d, "z");
+        assert!(!z.contains("(y) @Y"), "{z}");
+        assert!(z.contains("(x) @X"), "{z}");
+    }
+
+    #[test]
+    fn inherits_own_language_extends() {
+        // nvim: `; inherits: x` in x's own file makes it an extending file,
+        // not a cycle; other names in the list are still inherited.
+        let (_t, d) = dirs(&[
+            (0, "x", "highlights", "; inherits: x,y\n(user) @U"),
+            (1, "x", "highlights", "(base) @B"),
+            (0, "y", "highlights", "(y) @Y"),
+        ]);
+        let t = text(&d, "x");
+        let (y, b, u) = (
+            t.find("(y) @Y").unwrap(),
+            t.find("(base) @B").unwrap(),
+            t.find("(user) @U").unwrap(),
+        );
+        assert!(y < b && b < u, "{t}");
     }
 
     #[test]

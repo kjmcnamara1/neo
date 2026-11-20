@@ -304,9 +304,9 @@ Auto-install builds grammar code: `tree-sitter generate` may run a grammar's `gr
 
 neo uses `highlights.scm` and `injections.scm`. For a language and kind it collects `queries/<lang>/<kind>.scm` from every runtime-path directory, as Neovim does:
 
-- The **base** is the first file without a `; extends` modeline in its leading comment lines, so your own file without `; extends` **replaces** the installed one.
-- Every `; extends` file is appended after the base, in runtime-path order. To add to the installed queries, start your file with `; extends`.
-- `; inherits: a,b` (on the base or an extending file) prepends the resolved queries of `a` and `b`. A parenthesized name (`; inherits: (jsx)`) is optional (see [Limitations](#limitations)). Cycles are an error.
+- The **base** is the first file without a `; extends` modeline in its leading comment lines, so your own file without `; extends` **replaces** the installed one. A file with `; inherits:` but no `; extends` is a base file too.
+- Every `; extends` file is appended after the base, in runtime-path order. To add to the installed queries, start your file with `; extends`. A file whose `; inherits:` list names its own language (`; inherits: python` in `python/highlights.scm`) also counts as extending; that name is skipped.
+- `; inherits: a,b` (on the base or an extending file) prepends the resolved queries of `a` and `b`. A parenthesized name (`; inherits: (jsx)`) is optional: it is included when the language is opened directly, and skipped when that language's query is itself being inherited by another's. Cycles are an error.
 
 Queries are compiled once and cached until `:reload-config`. A compile error shows as `query: <lang>/<kind>: <file>:<line>: <msg>`, and only that language goes unhighlighted.
 
@@ -413,7 +413,7 @@ These are known gaps; they are planned for later:
 - A custom Lua predicate has no time limit, like `:lua`: an infinite loop in one hangs the server.
 - A file over the parse time limit is reparsed in full on every edit (and stays unhighlighted). Injections are re-queried over the whole tree on each update.
 - A capture can't unset an attribute (such as `bold`) that a lower-priority capture set.
-- An optional `; inherits: (x)` name is included only when the file is itself inherited by another language's query. Neovim does the reverse and includes it only at the top level. A file with `; inherits:` but no `; extends` is a base file in neo (it replaces the installed one); Neovim treats it as extending.
+- `; inherits:` names are read only from the files that are used (the base and the `; extends` files). Neovim also reads them from a second base file that it otherwise ignores. An `inherits` modeline without the colon isn't recognized.
 - No buffer list or picker. A file you open replaces the pane's buffer. Closed-over buffers stay in the session, but you can't switch back to them except by `:e` on the path again.
 - No system clipboard, and no reload when a file changes on disk.
 - Motions are char-based rather than grapheme-aware. `j`/`k` don't remember the column.
