@@ -1,0 +1,186 @@
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Component, Path, PathBuf};
+
+pub fn validate_session_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid session name {name:?}: must match [A-Za-z0-9_-]{{1,64}}"
+        ))
+    }
+}
+
+/// Returns the private runtime directory, creating it with mode 0700.
+/// Refuses a directory owned by someone else or accessible to group/other.
+pub fn runtime_dir_in(xdg_runtime: Option<&Path>, uid: u32) -> io::Result<PathBuf> {
+    let dir = match xdg_runtime {
+        Some(base) => base.join("neo"),
+        None => PathBuf::from(format!("/tmp/neo-{uid}")),
+    };
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() {
+        return Err(io::Error::other(format!("{} is not a directory", dir.display())));
+    }
+    if meta.uid() != uid {
+        return Err(io::Error::other(format!(
+            "{} is owned by another user",
+            dir.display()
+        )));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(io::Error::other(format!(
+            "{} has group/other permissions",
+            dir.display()
+        )));
+    }
+    Ok(dir)
+}
+
+pub fn socket_path(session: &str) -> io::Result<PathBuf> {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let uid = rustix::process::getuid().as_raw();
+    Ok(runtime_dir_in(xdg.as_deref(), uid)?.join(format!("{session}.sock")))
+}
+
+pub fn log_path(session: &str) -> io::Result<PathBuf> {
+    let base = match std::env::var_os("XDG_STATE_HOME") {
+        Some(s) if !s.is_empty() => PathBuf::from(s),
+        _ => {
+            let home = std::env::var_os("HOME")
+                .ok_or_else(|| io::Error::other("HOME is not set"))?;
+            PathBuf::from(home).join(".local/state")
+        }
+    };
+    let dir = base.join("neo");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join(format!("{session}.log")))
+}
+
+/// Nearest ancestor of `cwd` (inclusive) containing `.git`, else `cwd`.
+pub fn project_root(cwd: &Path) -> PathBuf {
+    cwd.ancestors()
+        .find(|d| d.join(".git").exists())
+        .unwrap_or(cwd)
+        .to_path_buf()
+}
+
+pub fn normalize_path(cwd: &Path, p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
+    if let Ok(c) = abs.canonicalize() {
+        return c;
+    }
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+        && let Ok(c) = parent.canonicalize()
+    {
+        return c.join(name);
+    }
+    lexical(&abs)
+}
+
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn uid() -> u32 {
+        rustix::process::getuid().as_raw()
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode()
+    }
+
+    #[test]
+    fn session_names() {
+        assert!(validate_session_name("work_2-a").is_ok());
+        for bad in ["", "a/b", "..", "a b", &"x".repeat(65)] {
+            assert!(validate_session_name(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn runtime_dir_created_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = runtime_dir_in(Some(tmp.path()), uid()).unwrap();
+        assert_eq!(d, tmp.path().join("neo"));
+        assert_eq!(mode(&d) & 0o777, 0o700);
+    }
+
+    #[test]
+    fn runtime_dir_rejects_group_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("neo");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(runtime_dir_in(Some(tmp.path()), uid()).is_err());
+    }
+
+    #[test]
+    fn project_root_finds_git_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        assert_eq!(project_root(&tmp.path().join("a/b")), tmp.path());
+    }
+
+    #[test]
+    fn project_root_falls_back_to_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("plain");
+        std::fs::create_dir(&cwd).unwrap();
+        assert_eq!(project_root(&cwd), cwd);
+    }
+
+    #[test]
+    fn normalize_resolves_relative_and_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("f.txt");
+        std::fs::write(&f, "x").unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        assert_eq!(
+            normalize_path(tmp.path(), Path::new("./f.txt")),
+            normalize_path(tmp.path(), &link)
+        );
+    }
+
+    #[test]
+    fn normalize_nonexistent_is_absolute() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canon = tmp.path().canonicalize().unwrap();
+        assert_eq!(
+            normalize_path(&canon, Path::new("new.rs")),
+            canon.join("new.rs")
+        );
+    }
+}
