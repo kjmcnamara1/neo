@@ -1,5 +1,6 @@
 pub mod action;
 pub mod buffer;
+pub mod changeset;
 pub mod ids;
 pub mod key;
 pub mod layout;
