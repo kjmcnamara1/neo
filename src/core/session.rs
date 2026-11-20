@@ -19,6 +19,7 @@ use crate::core::selection::{Range, Selection};
 use crate::core::text::crlf_safe;
 use crate::core::text::last_line;
 use crate::core::visual::char_col;
+use crate::highlight::{Groups, Highlights, find_theme};
 use crate::lua::LuaLayer;
 use crate::paths::project_root;
 
@@ -89,6 +90,8 @@ pub struct Pane {
     pub scroll: usize,
     pub hscroll: usize,
     pub selection: Selection,
+    /// Highlight namespace for this pane's styles (0 is global).
+    pub hl_ns: u32,
 }
 
 pub struct Session {
@@ -107,7 +110,10 @@ pub struct Session {
     pub(crate) lua: Option<mlua::Lua>,
     /// True while Lua code runs, so Lua can't re-enter Lua.
     pub(crate) in_lua: bool,
+    /// Resolved highlight stack: default theme, theme, config, Lua.
+    pub(crate) highlights: Highlights,
     config_dir: Option<PathBuf>,
+    site_dir: Option<PathBuf>,
     config_error: Option<String>,
     init_error: Option<String>,
     next_id: u64,
@@ -129,7 +135,10 @@ impl Session {
             lua_layer: LuaLayer::default(),
             lua: None,
             in_lua: false,
+            highlights: Highlights::new(None, Groups::new(), &BTreeMap::new())
+                .expect("default highlights are valid"),
             config_dir: None,
+            site_dir: None,
             config_error: None,
             init_error: None,
             next_id: 1,
@@ -155,6 +164,7 @@ impl Session {
                 scroll: 0,
                 hscroll: 0,
                 selection: Selection::single(Range::point(0, len)),
+                hl_ns: 0,
             },
         );
         id
@@ -270,7 +280,9 @@ impl Session {
 
     /// Rebuilds the keymaps from the defaults, `config.toml` keys and Lua
     /// keys, recomputes every window's options and drops pending key state.
-    pub(crate) fn rebuild_config(&mut self) {
+    /// Returns errors from rebuilding the highlight stack (the previous
+    /// stack stays in use then).
+    pub(crate) fn rebuild_config(&mut self) -> Vec<String> {
         let mut keymaps = Keymaps::defaults();
         for (scope, keys, binding) in self.config.keys.iter().chain(&self.lua_layer.keys) {
             keymaps.bind(*scope, keys, binding.clone());
@@ -283,6 +295,39 @@ impl Session {
                 win.keys = KeyState::default();
             }
         }
+        match self.rebuild_highlights() {
+            Ok(()) => Vec::new(),
+            Err(e) => vec![format!("config: {e}")],
+        }
+    }
+
+    pub fn set_site_dir(&mut self, dir: PathBuf) {
+        self.site_dir = Some(dir);
+    }
+
+    /// Config dir, site dir, then `config.runtimepath`; missing ones skipped.
+    pub fn runtime_dirs(&self) -> Vec<PathBuf> {
+        crate::syntax::runtime::runtime_dirs(
+            self.config_dir.as_deref(),
+            self.site_dir.as_deref(),
+            &self.config.runtimepath,
+        )
+    }
+
+    /// Rebuilds `highlights` from the Lua theme, else the config theme, plus
+    /// `config.highlight` and the Lua groups. On error nothing changes.
+    pub(crate) fn rebuild_highlights(&mut self) -> Result<(), String> {
+        let name = self.lua_layer.theme.as_ref().or(self.config.theme.as_ref());
+        let theme = match name {
+            Some(n) => Some(find_theme(&self.runtime_dirs(), n)?),
+            None => None,
+        };
+        self.highlights = Highlights::new(
+            theme,
+            self.config.highlight.clone(),
+            &self.lua_layer.highlights,
+        )?;
+        Ok(())
     }
 
     /// Recomputes a window's options from `[config, lua, env, cli, set]`.
@@ -388,11 +433,22 @@ impl Session {
                     }
                 }
             };
-        let toml = Config::load(&dir.join("config.toml")).map(|c| self.config = c);
+        let toml = Config::load(&dir.join("config.toml")).and_then(|c| {
+            // A theme that can't be found rejects the whole file.
+            let prev = std::mem::replace(&mut self.config, c);
+            match self.rebuild_highlights() {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    self.config = prev;
+                    Err(e)
+                }
+            }
+        });
         remember(&mut self.config_error, "config", toml);
         let lua = crate::lua::load_init(self, &dir);
         remember(&mut self.init_error, "init.lua", lua);
-        self.rebuild_config();
+        let rebuild = self.rebuild_config();
+        errors.extend(rebuild);
         errors
     }
 
@@ -1110,5 +1166,83 @@ mod tests {
         let mut s = Session::new("t");
         s.quit();
         assert!(s.is_finished());
+    }
+
+    fn theme_cfg(tmp: &tempfile::TempDir, config: &str) -> PathBuf {
+        let dir = tmp.path().join("cfg");
+        std::fs::create_dir_all(dir.join("themes")).unwrap();
+        std::fs::write(
+            dir.join("themes/s.toml"),
+            "name = \"S\"\n[Selection]\nbg = \"#010203\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("config.toml"), config).unwrap();
+        dir
+    }
+
+    #[test]
+    fn theme_selected_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = theme_cfg(&tmp, "theme = \"S\"\n");
+        let mut s = Session::new("t");
+        s.load_config(dir);
+        assert_eq!(
+            s.highlights.ui("Selection").bg,
+            crate::render::Color::Rgb(1, 2, 3)
+        );
+    }
+
+    #[test]
+    fn missing_theme_keeps_previous_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = theme_cfg(&tmp, "theme = \"S\"\n");
+        let mut s = Session::new("t");
+        let root = project(&tmp, "p");
+        let w = s.attach(&root, &Auto, 80, 24);
+        s.load_config(dir.clone());
+        std::fs::write(dir.join("config.toml"), "theme = \"Nope\"\n").unwrap();
+        s.apply(w, crate::core::action::Action::ReloadConfig)
+            .unwrap();
+        let msg = s.window(w).unwrap().message.as_ref().unwrap().text.clone();
+        assert!(msg.contains("config: theme \"Nope\" not found"), "{msg}");
+        assert_eq!(s.config.theme.as_deref(), Some("S"));
+        assert_eq!(
+            s.highlights.ui("Selection").bg,
+            crate::render::Color::Rgb(1, 2, 3)
+        );
+    }
+
+    #[test]
+    fn config_highlight_overrides_theme() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = theme_cfg(
+            &tmp,
+            "theme = \"S\"\n[highlight.Selection]\nbg = \"#040506\"\n",
+        );
+        let mut s = Session::new("t");
+        s.load_config(dir);
+        assert_eq!(
+            s.highlights.ui("Selection").bg,
+            crate::render::Color::Rgb(4, 5, 6)
+        );
+    }
+
+    #[test]
+    fn runtime_dirs_order_and_skip_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, site, extra) = (
+            tmp.path().join("c"),
+            tmp.path().join("s"),
+            tmp.path().join("x"),
+        );
+        for d in [&cfg, &site] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut s = Session::new("t");
+        s.config.runtimepath = vec![extra.clone(), tmp.path().join("gone")];
+        std::fs::create_dir_all(&extra).unwrap();
+        s.set_site_dir(site.clone());
+        s.config_dir = Some(cfg.clone());
+        assert_eq!(s.runtime_dirs(), [cfg, site, extra]);
     }
 }

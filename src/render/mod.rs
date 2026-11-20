@@ -11,7 +11,7 @@ use crate::core::mode::Mode;
 use crate::core::session::{Pane, Session};
 use crate::core::text::inside_crlf;
 use crate::core::visual::{char_col, layout_line};
-use crate::render::style::{CURSOR_STYLE, ERROR_FG, SELECTION_BG};
+use crate::highlight::Highlights;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,11 +57,21 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             continue;
         };
         let focused = pane_id == win.focus;
-        if let Some(pos) = render_pane(&mut grid, rect, pane, buffer, mode, focused, tab_width) {
+        if let Some(pos) = render_pane(
+            &mut grid,
+            rect,
+            pane,
+            buffer,
+            mode,
+            focused,
+            tab_width,
+            &session.highlights,
+        ) {
             cursor = Some(pos);
         }
     }
 
+    let sep_style = session.highlights.ui("WinSeparator");
     for (rect, axis) in win.layout.separators(area) {
         let sym = match axis {
             Axis::Row => "│",
@@ -69,7 +79,12 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         };
         for dy in 0..rect.height {
             for dx in 0..rect.width {
-                grid.set(rect.x.saturating_add(dx), rect.y.saturating_add(dy), sym);
+                grid.put(
+                    rect.x.saturating_add(dx),
+                    rect.y.saturating_add(dy),
+                    sym,
+                    sep_style,
+                );
             }
         }
     }
@@ -90,9 +105,10 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             cursor = (win.width > 0).then_some((col, y));
             cursor_shape = CursorShape::Bar;
         } else if let Some(msg) = &win.message {
-            let style = Style {
-                fg: if msg.error { ERROR_FG } else { Color::Reset },
-                ..Style::default()
+            let style = if msg.error {
+                session.highlights.ui("ErrorMsg")
+            } else {
+                Style::default()
             };
             grid.put_line(0, y, win.width, &msg.text, style, tab_width);
         }
@@ -107,6 +123,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
 
 /// Draws one pane; returns the terminal cursor position when `focused` and
 /// the primary cursor is visible.
+#[allow(clippy::too_many_arguments)]
 fn render_pane(
     grid: &mut Grid,
     rect: Rect,
@@ -115,7 +132,11 @@ fn render_pane(
     mode: Mode,
     focused: bool,
     tab_width: usize,
+    hl: &Highlights,
 ) -> Option<(u16, u16)> {
+    let normal = hl.resolve(pane.hl_ns, "Normal");
+    let selection = hl.resolve(pane.hl_ns, "Selection");
+    let cursor_style = hl.resolve(pane.hl_ns, "Cursor");
     let ranges = pane.selection.ranges();
     let primary = pane.selection.primary_index();
     let mut terminal_cursor = None;
@@ -124,15 +145,16 @@ fn render_pane(
 
     for row in 0..rect.height {
         let idx = pane.scroll.saturating_add(row as usize);
-        if idx >= buffer.line_count() {
-            break;
-        }
         let y = rect.y + row;
+        if idx >= buffer.line_count() {
+            grid.put_line(rect.x, y, rect.width, "", normal, tab_width);
+            continue;
+        }
         let line = buffer.line(idx);
         let line_start = buffer.text.line_to_char(idx);
         let line_end = line_start + line.chars().count();
         let glyphs = layout_line(&line, tab_width);
-        grid.put_line(rect.x, y, rect.width, "", Style::default(), tab_width);
+        grid.put_line(rect.x, y, rect.width, "", normal, tab_width);
 
         for g in &glyphs {
             if g.col + g.width <= hscroll {
@@ -142,9 +164,10 @@ fn render_pane(
             let selected = ranges
                 .iter()
                 .any(|r| !r.is_empty() && r.from() < abs_end && abs_start < r.to());
-            let style = Style {
-                bg: if selected { SELECTION_BG } else { Color::Reset },
-                ..Style::default()
+            let style = if selected {
+                normal.overlaid(selection)
+            } else {
+                normal
             };
             if g.col < hscroll {
                 // Cut by the left edge: the visible part is blank.
@@ -203,8 +226,7 @@ fn render_pane(
                 if cx >= rect.x + rect.width {
                     break;
                 }
-                let mut style = grid.get(cx, y).style;
-                style.reverse = CURSOR_STYLE.reverse;
+                let style = grid.get(cx, y).style.overlaid(cursor_style);
                 grid.set_style(cx, y, style);
             }
         }
@@ -247,7 +269,7 @@ mod tests {
     use crate::core::action::InsertPos;
     use crate::core::prompt::{Prompt, PromptKind};
     use crate::core::selection::{Range, Selection};
-    use crate::render::style::{Color, ERROR_FG, SELECTION_BG};
+    use crate::render::style::Color;
 
     fn set_sel(f: &mut Fx, ranges: Vec<Range>, primary: usize) {
         let focus = f.s.window(f.w).unwrap().focus;
@@ -264,10 +286,69 @@ mod tests {
         set_sel(&mut f, vec![Range::new(2, 3)], 0);
         let fr = frame(&f);
         for x in 5..7 {
-            assert_eq!(fr.grid.get(x, 0).style.bg, SELECTION_BG);
+            assert_eq!(fr.grid.get(x, 0).style.bg, Color::Indexed(8));
         }
         assert_eq!(fr.grid.get(4, 0).style.bg, Color::Reset);
         assert_eq!(fr.grid.get(7, 0).style.bg, Color::Reset);
+    }
+
+    #[test]
+    fn pane_namespace_styles_selection() {
+        use crate::highlight::{Groups, HlAttrs};
+        let mut f = fx(21, 3, "abc");
+        f.s.apply(f.w, Action::SplitPane(Axis::Row)).unwrap();
+        let focus = f.s.window(f.w).unwrap().focus;
+        // Select "ab" in both panes.
+        let ids: Vec<_> =
+            f.s.window(f.w)
+                .unwrap()
+                .layout
+                .rects(f.s.window(f.w).unwrap().area())
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+        for id in &ids {
+            f.s.pane_mut(*id).unwrap().selection = Selection::single(Range::new(0, 2));
+        }
+        f.s.pane_mut(focus).unwrap().hl_ns = 7;
+        let mut g = Groups::new();
+        g.insert(
+            "Selection".into(),
+            HlAttrs {
+                bg: Some(Color::Indexed(2)),
+                ..HlAttrs::default()
+            },
+        );
+        f.s.lua_layer.highlights.insert(7, g);
+        f.s.rebuild_highlights().unwrap();
+        let fr = frame(&f);
+        let rects =
+            f.s.window(f.w)
+                .unwrap()
+                .layout
+                .rects(f.s.window(f.w).unwrap().area());
+        for (id, rect) in rects {
+            let want = if id == focus { 2 } else { 8 };
+            assert_eq!(fr.grid.get(rect.x, 0).style.bg, Color::Indexed(want));
+        }
+    }
+
+    #[test]
+    fn selection_fg_and_attrs_overlay() {
+        let mut f = fx(20, 3, "abc");
+        set_sel(&mut f, vec![Range::new(0, 2)], 0);
+        f.s.config.highlight.insert(
+            "Selection".into(),
+            crate::highlight::HlAttrs {
+                fg: Some(Color::Indexed(1)),
+                bold: Some(true),
+                ..Default::default()
+            },
+        );
+        f.s.rebuild_highlights().unwrap();
+        let st = frame(&f).grid.get(0, 0).style;
+        assert_eq!(st.fg, Color::Indexed(1));
+        assert!(st.bold);
     }
 
     #[test]
@@ -298,7 +379,7 @@ mod tests {
         f.s.apply(f.w, Action::SplitPane(Axis::Row)).unwrap();
         let fr = frame(&f);
         assert!(fr.grid.get(0, 0).style.reverse);
-        assert_eq!(fr.grid.get(0, 0).style.bg, SELECTION_BG);
+        assert_eq!(fr.grid.get(0, 0).style.bg, Color::Indexed(8));
         assert_eq!(fr.cursor, Some((6, 0)));
     }
 
@@ -364,7 +445,7 @@ mod tests {
         f.s.set_message(f.w, "boom", true);
         let fr = frame(&f);
         assert!(fr.grid.lines()[3].starts_with("boom"));
-        assert_eq!(fr.grid.get(0, 3).style.fg, ERROR_FG);
+        assert_eq!(fr.grid.get(0, 3).style.fg, Color::Indexed(1));
     }
 
     #[test]

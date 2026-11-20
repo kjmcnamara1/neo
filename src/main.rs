@@ -39,6 +39,9 @@ fn run_server(session: &str) -> ExitCode {
         // Don't pin the first client's cwd; clients send absolute paths.
         let _ = std::env::set_current_dir("/");
         let mut server = Server::bind(&sock, session)?;
+        if let Some(dir) = neo::paths::site_dir() {
+            server.session_mut().set_site_dir(dir);
+        }
         if let Some(dir) = config_dir() {
             server.session_mut().load_config(dir);
         }

@@ -19,14 +19,22 @@ pub struct Style {
     pub strikethrough: bool,
 }
 
-pub const SELECTION_BG: Color = Color::Indexed(238);
-pub const ERROR_FG: Color = Color::Indexed(1);
-pub const CURSOR_STYLE: Style = Style {
-    fg: Color::Reset,
-    bg: Color::Reset,
-    reverse: true,
-    bold: false,
-    italic: false,
-    underline: false,
-    strikethrough: false,
-};
+impl Style {
+    /// Overlays the set fields of `top` onto `self`: colors other than
+    /// `Reset` replace, attributes apply when true. Used for selection and
+    /// cursor styles, which keep the glyph's own look otherwise.
+    pub fn overlaid(mut self, top: Style) -> Style {
+        if top.fg != Color::Reset {
+            self.fg = top.fg;
+        }
+        if top.bg != Color::Reset {
+            self.bg = top.bg;
+        }
+        self.reverse |= top.reverse;
+        self.bold |= top.bold;
+        self.italic |= top.italic;
+        self.underline |= top.underline;
+        self.strikethrough |= top.strikethrough;
+        self
+    }
+}

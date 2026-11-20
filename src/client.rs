@@ -377,7 +377,6 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::render::Cell;
-    use crate::render::style::SELECTION_BG;
     use crossterm::event::KeyCode as C;
 
     fn cell(x: u16, y: u16, symbol: &str, style: Style) -> CellUpdate {
@@ -401,7 +400,7 @@ mod tests {
     fn paint_emits_selection_bg_and_bar_cursor() {
         let mut out = Vec::new();
         let st = Style {
-            bg: SELECTION_BG,
+            bg: Color::Indexed(238),
             ..Default::default()
         };
         paint(

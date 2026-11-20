@@ -76,6 +76,33 @@ fn config_dir_in(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf>
     Some(base.join("neo"))
 }
 
+/// `$XDG_DATA_HOME/neo/site` (if absolute), else `$HOME/.local/share/neo/site`.
+/// Where the grammar installer writes parsers and queries.
+pub fn site_dir() -> Option<PathBuf> {
+    site_dir_in(
+        absolute_env_dir(std::env::var_os("XDG_DATA_HOME")),
+        absolute_env_dir(std::env::var_os("HOME")),
+    )
+}
+
+fn site_dir_in(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let base = xdg.or_else(|| home.map(|h| h.join(".local/share")))?;
+    Some(base.join("neo/site"))
+}
+
+/// `$XDG_CACHE_HOME/neo` (if absolute), else `$HOME/.cache/neo`.
+pub fn cache_dir() -> Option<PathBuf> {
+    cache_dir_in(
+        absolute_env_dir(std::env::var_os("XDG_CACHE_HOME")),
+        absolute_env_dir(std::env::var_os("HOME")),
+    )
+}
+
+fn cache_dir_in(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let base = xdg.or_else(|| home.map(|h| h.join(".cache")))?;
+    Some(base.join("neo"))
+}
+
 pub fn log_path(session: &str) -> io::Result<PathBuf> {
     let base = match absolute_env_dir(std::env::var_os("XDG_STATE_HOME")) {
         Some(b) => b,
@@ -160,6 +187,17 @@ mod tests {
         assert_eq!(config_dir_in(p("/x"), p("/h")), p("/x/neo"));
         assert_eq!(config_dir_in(None, p("/h")), p("/h/.config/neo"));
         assert_eq!(config_dir_in(None, None), None);
+    }
+
+    #[test]
+    fn site_and_cache_dir_precedence() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(site_dir_in(p("/x"), p("/h")), p("/x/neo/site"));
+        assert_eq!(site_dir_in(None, p("/h")), p("/h/.local/share/neo/site"));
+        assert_eq!(site_dir_in(None, None), None);
+        assert_eq!(cache_dir_in(p("/x"), p("/h")), p("/x/neo"));
+        assert_eq!(cache_dir_in(None, p("/h")), p("/h/.cache/neo"));
+        assert_eq!(cache_dir_in(None, None), None);
     }
 
     #[test]

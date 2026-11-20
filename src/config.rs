@@ -2,18 +2,22 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use crate::core::bindings::{KeyEntry, SCOPES, binding_by_name, check_entry};
 use crate::core::keyparse::parse_keys;
 use crate::core::options::OptionsLayer;
+use crate::highlight::{Groups, HlAttrs};
 
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     pub options: OptionsLayer,
     pub keys: Vec<KeyEntry>,
+    pub theme: Option<String>,
+    pub highlight: Groups,
+    pub runtimepath: Vec<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -23,6 +27,12 @@ struct Raw {
     options: OptionsLayer,
     #[serde(default)]
     keys: BTreeMap<String, BTreeMap<String, toml::Value>>,
+    #[serde(default)]
+    theme: Option<String>,
+    #[serde(default)]
+    highlight: BTreeMap<String, toml::Table>,
+    #[serde(default)]
+    runtimepath: Vec<String>,
 }
 
 pub(crate) fn one_line(s: &str) -> String {
@@ -40,8 +50,28 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
     format!("line {line}, column {col}: {msg}")
 }
 
+fn expand_path(p: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    let bad = || format!("runtimepath: {p}: must be absolute or start with ~");
+    if p == "~" {
+        return home.map(Path::to_path_buf).ok_or_else(bad);
+    }
+    if let Some(rest) = p.strip_prefix("~/") {
+        return home.map(|h| h.join(rest)).ok_or_else(bad);
+    }
+    if p.starts_with('/') {
+        return Ok(PathBuf::from(p));
+    }
+    Err(bad())
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Config::parse_with_home(text, home.as_deref())
+    }
+
+    /// `parse` with an explicit `~` expansion, so tests needn't touch `HOME`.
+    pub(crate) fn parse_with_home(text: &str, home: Option<&Path>) -> Result<Config, String> {
         let raw: Raw = toml::from_str(text).map_err(|e| toml_error(text, &e))?;
         raw.options.validate()?;
         if let Some(bad) = raw
@@ -75,9 +105,21 @@ impl Config {
                 keys.push((scope, seq, binding));
             }
         }
+        let mut highlight = Groups::new();
+        for (name, table) in &raw.highlight {
+            let attrs = HlAttrs::from_toml(table).map_err(|e| format!("highlight.{name}: {e}"))?;
+            highlight.insert(name.clone(), attrs);
+        }
+        let mut runtimepath = Vec::new();
+        for p in &raw.runtimepath {
+            runtimepath.push(expand_path(p, home)?);
+        }
         Ok(Config {
             options: raw.options,
             keys,
+            theme: raw.theme,
+            highlight,
+            runtimepath,
         })
     }
 
@@ -141,9 +183,44 @@ tab_width = 2
         );
         assert!(err("[keys.normal]\n\"\" = \"undo\"").starts_with("keys.normal.\"\": "));
         assert!(err("[keys.bogus]\n\"x\" = \"undo\"").starts_with("keys.bogus"));
-        assert!(err("[theme]\nname = 1").contains("theme"));
+        assert!(err("[theme]\nname = 1").contains("expected a string"));
         let syntax = err("[options\ntab_width = ");
         assert!(!syntax.is_empty() && !syntax.contains('\n'));
+    }
+
+    #[test]
+    fn theme_and_highlight_parse() {
+        let c = Config::parse(
+            "theme = \"Sample Dark\"\n[highlight.Selection]\nfg = \"red\"\n[highlight.\"@comment\"]\nitalic = true\n",
+        )
+        .unwrap();
+        assert_eq!(c.theme.as_deref(), Some("Sample Dark"));
+        assert_eq!(
+            c.highlight["Selection"].fg,
+            Some(crate::render::Color::Indexed(1))
+        );
+        assert_eq!(c.highlight["@comment"].italic, Some(true));
+    }
+
+    #[test]
+    fn runtimepath_expands_home_and_rejects_relative() {
+        let c = Config::parse_with_home(
+            "runtimepath = [\"~/x\", \"/abs\", \"~\"]",
+            Some(Path::new("/home/u")),
+        )
+        .unwrap();
+        assert_eq!(
+            c.runtimepath,
+            [
+                PathBuf::from("/home/u/x"),
+                PathBuf::from("/abs"),
+                PathBuf::from("/home/u")
+            ]
+        );
+        assert_eq!(
+            err("runtimepath = [\"rel\"]"),
+            "runtimepath: rel: must be absolute or start with ~"
+        );
     }
 
     #[test]

@@ -26,6 +26,10 @@ use crate::core::typed;
 pub struct LuaLayer {
     pub options: OptionsLayer,
     pub keys: Vec<KeyEntry>,
+    /// Theme chosen from Lua; wins over `config.toml`'s `theme`.
+    pub theme: Option<String>,
+    /// Highlight groups set from Lua, by namespace (0 is global).
+    pub highlights: std::collections::BTreeMap<u32, crate::highlight::Groups>,
 }
 
 pub enum LuaCall {
@@ -64,7 +68,7 @@ impl Host<'_> {
     /// Applies a layer change made at runtime.
     fn changed(&mut self) {
         if let Host::Run { session, .. } = self {
-            session.rebuild_config();
+            let _ = session.rebuild_config();
         }
     }
 
