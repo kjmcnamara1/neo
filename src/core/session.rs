@@ -112,6 +112,9 @@ pub enum InstallOutcome {
     Unknown,
     /// The last line of the installer's stderr, or why it didn't start.
     Failed(String),
+    /// `git` or `tree-sitter` is missing (exit 4): `"git not found"`.
+    /// Reported once; no auto-install runs until the config is read again.
+    ToolMissing(String),
 }
 
 /// The server moves the session into its thread.
@@ -154,6 +157,8 @@ pub struct Session {
     /// Grammars installed since `read_config`: not installed again even if
     /// they still look missing or outdated, so a bad install can't loop.
     installed: BTreeSet<String>,
+    /// An install found a tool missing: no auto-install until `read_config`.
+    install_tool_missing: bool,
     /// Requests not yet taken by the server.
     install_requests: Vec<InstallRequest>,
     config_error: Option<String>,
@@ -187,6 +192,7 @@ impl Session {
             install_buffers: BTreeMap::new(),
             install_failed: BTreeSet::new(),
             installed: BTreeSet::new(),
+            install_tool_missing: false,
             install_requests: Vec::new(),
             config_error: None,
             init_error: None,
@@ -478,6 +484,7 @@ impl Session {
         let windows = self.windows_showing(lang);
         self.installing.remove(lang);
         let waiting = self.install_buffers.remove(lang).unwrap_or_default();
+        let tool = matches!(outcome, InstallOutcome::ToolMissing(_));
         match outcome {
             InstallOutcome::Installed => {
                 eprintln!("grammar {lang} installed");
@@ -497,8 +504,16 @@ impl Session {
             }
             InstallOutcome::Unknown => {
                 self.install_failed.insert(lang.to_string());
+                self.clear_installing_message(&windows, lang);
             }
-            InstallOutcome::Failed(m) => {
+            // Only the first missing tool since the config was read is
+            // reported, so installs already in flight don't flood.
+            InstallOutcome::ToolMissing(_) if self.install_tool_missing => {
+                self.install_failed.insert(lang.to_string());
+                self.clear_installing_message(&windows, lang);
+            }
+            InstallOutcome::Failed(m) | InstallOutcome::ToolMissing(m) => {
+                self.install_tool_missing |= tool;
                 self.install_failed.insert(lang.to_string());
                 let e = format!("treesitter: install {lang} failed: {m}");
                 eprintln!("{e}");
@@ -509,15 +524,29 @@ impl Session {
         }
     }
 
+    /// Clears `installing grammar <lang>…` where it is still shown.
+    fn clear_installing_message(&mut self, windows: &[WindowId], lang: &str) {
+        let text = format!("installing grammar {lang}…");
+        for w in windows {
+            if let Some(win) = self.windows.get_mut(w)
+                && win.message.as_ref().is_some_and(|m| m.text == text)
+            {
+                win.message = None;
+            }
+        }
+    }
+
     /// Whether `lang` (freshly resolved) should be installed: auto-install
-    /// is on, there is a site dir, no install of it ran or runs since the
-    /// config was read, and its parser is missing from the runtime path or
-    /// is neo's own copy built from a different source.
+    /// is on, there is a site dir, no install found a tool missing and no
+    /// install of it ran or runs since the config was read, and its parser
+    /// is missing from the runtime path or is neo's own copy built from a
+    /// different source.
     fn needs_install(&self, lang: &str) -> bool {
         let Some(site) = &self.site_dir else {
             return false;
         };
         if !self.auto_install()
+            || self.install_tool_missing
             || self.installing.contains(lang)
             || self.install_failed.contains(lang)
             || self.installed.contains(lang)
@@ -672,6 +701,7 @@ impl Session {
         self.syntax.clear();
         self.install_failed.clear();
         self.installed.clear();
+        self.install_tool_missing = false;
         if let Some(lua) = &self.lua {
             self.syntax
                 .queries
@@ -1772,7 +1802,7 @@ mod tests {
         std::fs::write(
             cfg.join("config.toml"),
             format!(
-                "runtimepath = [{:?}]\n{extra}\n[filetype.extension]\nnt = \"neotest\"\n",
+                "runtimepath = [{:?}]\n{extra}\n[filetype.extension]\nnt = \"neotest\"\nnu = \"neounknown\"\n",
                 fixture.display().to_string(),
             ),
         )
@@ -1907,12 +1937,62 @@ mod tests {
         open_nt(&mut f, "a.nt");
         f.s.update_syntax();
         assert_eq!(requested(&mut f.s), ["neotest"]);
-        f.s.set_message(f.w, "", false);
+        assert_eq!(f.message().unwrap().text, "installing grammar neotest…");
         f.s.install_finished("neotest", InstallOutcome::Unknown);
-        assert_eq!(f.message().unwrap().text, "");
+        assert!(f.message().is_none(), "{:?}", f.message());
         open_nt(&mut f, "b.nt");
         f.s.update_syntax();
         assert!(requested(&mut f.s).is_empty());
+    }
+
+    #[test]
+    fn unknown_keeps_an_unrelated_message() {
+        let Some((mut f, _site)) = install_fx("") else {
+            return;
+        };
+        open_nt(&mut f, "a.nt");
+        f.s.update_syntax();
+        assert_eq!(requested(&mut f.s), ["neotest"]);
+        f.s.set_message(f.w, "written", false);
+        f.s.install_finished("neotest", InstallOutcome::Unknown);
+        assert_eq!(f.message().unwrap().text, "written");
+    }
+
+    #[test]
+    fn missing_tool_reported_once_and_stops_auto_install() {
+        use crate::core::action::Action::*;
+        let Some((mut f, _site)) = install_fx("") else {
+            return;
+        };
+        open_nt(&mut f, "a.nt");
+        f.do_(SplitPane(crate::core::layout::Axis::Row));
+        open_nt(&mut f, "b.nu");
+        f.s.update_syntax();
+        let mut langs = requested(&mut f.s);
+        langs.sort();
+        assert_eq!(langs, ["neotest", "neounknown"]);
+        f.s.install_finished(
+            "neotest",
+            InstallOutcome::ToolMissing("git not found".into()),
+        );
+        let m = f.message().unwrap();
+        assert_eq!(m.text, "treesitter: install neotest failed: git not found");
+        assert!(m.error);
+        // The second, still in flight, fails the same way: silent.
+        f.s.install_finished(
+            "neounknown",
+            InstallOutcome::ToolMissing("git not found".into()),
+        );
+        assert_eq!(f.message().unwrap().text, m.text);
+        // No language is auto-installed again until the config is read.
+        open_nt(&mut f, "c.nt");
+        f.s.update_syntax();
+        assert!(requested(&mut f.s).is_empty());
+        f.do_(ReloadConfig);
+        f.s.update_syntax();
+        let mut langs = requested(&mut f.s);
+        langs.sort();
+        assert_eq!(langs, ["neotest", "neounknown"]);
     }
 
     #[test]

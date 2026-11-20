@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -310,23 +310,32 @@ fn spawn_install(req: &InstallRequest, events: Sender<Event>) {
 
 fn spawn_install_with(program: PathBuf, args: Vec<OsString>, lang: String, events: Sender<Event>) {
     thread::spawn(move || {
-        let outcome = run_install(program.as_os_str(), &args);
-        let _ = events.send(Event::InstallDone(lang, outcome));
+        let mut guard = InstallGuard::new(lang, events);
+        let outcome = run_install_in(program.as_os_str(), &args, &mut guard.child);
+        guard.finish(outcome);
     });
 }
 
 /// Runs the installer to completion. Its stdout goes to the server log
 /// (stderr); its stderr is copied there line by line, keeping the last
-/// non-blank line for a failure. Exit 0 is `Installed`, 3 `Unknown`.
+/// non-blank line for a failure. Exit 0 is `Installed`, 3 `Unknown`, 4
+/// `ToolMissing`.
+#[cfg(test)]
 fn run_install(program: &OsStr, args: &[OsString]) -> InstallOutcome {
+    run_install_in(program, args, &mut None)
+}
+
+/// [`run_install`], holding the running child in `slot` until it has been
+/// waited for, so an [`InstallGuard`] can wait for it after a panic.
+fn run_install_in(program: &OsStr, args: &[OsString], slot: &mut Option<Child>) -> InstallOutcome {
     let spawned = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(io::stderr()))
         .stderr(Stdio::piped())
         .spawn();
-    let mut child = match spawned {
-        Ok(child) => child,
+    let child = match spawned {
+        Ok(child) => slot.insert(child),
         Err(e) => return InstallOutcome::Failed(e.to_string()),
     };
     let mut last = String::new();
@@ -343,14 +352,60 @@ fn run_install(program: &OsStr, args: &[OsString]) -> InstallOutcome {
             line.clear();
         }
     }
-    match child.wait() {
+    let waited = child.wait();
+    *slot = None;
+    match waited {
         Ok(status) => match status.code() {
             Some(0) => InstallOutcome::Installed,
             Some(3) => InstallOutcome::Unknown,
+            Some(4) => InstallOutcome::ToolMissing(last),
             _ if !last.is_empty() => InstallOutcome::Failed(last),
             _ => InstallOutcome::Failed(status.to_string()),
         },
         Err(e) => InstallOutcome::Failed(e.to_string()),
+    }
+}
+
+/// Sends a waiting thread's [`Event::InstallDone`]. If the thread panics
+/// before sending, the drop sends `Failed` once the child (if started) has
+/// exited, so the language never stays installing forever.
+struct InstallGuard {
+    lang: String,
+    events: Sender<Event>,
+    child: Option<Child>,
+    sent: bool,
+}
+
+impl InstallGuard {
+    fn new(lang: String, events: Sender<Event>) -> InstallGuard {
+        InstallGuard {
+            lang,
+            events,
+            child: None,
+            sent: false,
+        }
+    }
+
+    fn finish(mut self, outcome: InstallOutcome) {
+        self.sent = true;
+        let _ = self
+            .events
+            .send(Event::InstallDone(std::mem::take(&mut self.lang), outcome));
+    }
+}
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        if self.sent {
+            return;
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
+        }
+        let _ = self.events.send(Event::InstallDone(
+            std::mem::take(&mut self.lang),
+            InstallOutcome::Failed("installer thread panicked".into()),
+        ));
     }
 }
 
@@ -383,6 +438,10 @@ mod tests {
         assert_eq!(sh("echo progress; exit 0"), InstallOutcome::Installed);
         assert_eq!(sh("echo 'no source' >&2; exit 3"), InstallOutcome::Unknown);
         assert_eq!(
+            sh("echo 'git not found' >&2; exit 4"),
+            InstallOutcome::ToolMissing("git not found".into())
+        );
+        assert_eq!(
             sh("echo first >&2; echo 'git not found' >&2; exit 1"),
             InstallOutcome::Failed("git not found".into())
         );
@@ -405,6 +464,27 @@ mod tests {
             panic!("expected Failed");
         };
         assert!(m.contains("No such file"), "{m}");
+    }
+
+    #[test]
+    fn panicking_installer_thread_still_reports() {
+        let (tx, rx) = mpsc::channel();
+        let guard = InstallGuard::new("neotest".into(), tx);
+        let _ = thread::spawn(move || {
+            let _guard = guard;
+            panic!("boom");
+        })
+        .join();
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::InstallDone(lang, outcome) => {
+                assert_eq!(lang, "neotest");
+                assert_eq!(
+                    outcome,
+                    InstallOutcome::Failed("installer thread panicked".into())
+                );
+            }
+            _ => panic!("expected InstallDone"),
+        }
     }
 
     #[test]

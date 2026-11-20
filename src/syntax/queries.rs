@@ -93,13 +93,13 @@ impl Queries {
         std::mem::take(&mut self.errors)
     }
 
-    /// Forget every compiled query (`:reload-config`, runtime path change),
-    /// and which predicate errors were logged, so they are logged again.
     /// Forget `lang`'s compiled queries (after it is installed).
     pub fn forget(&mut self, lang: &str) {
         self.cache.retain(|(l, _), _| l != lang);
     }
 
+    /// Forget every compiled query (`:reload-config`, runtime path change),
+    /// and which predicate errors were logged, so they are logged again.
     pub fn clear(&mut self) {
         self.cache.clear();
         clear_logged();

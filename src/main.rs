@@ -78,7 +78,8 @@ fn run_server(session: &str) -> ExitCode {
 }
 
 /// `neo --install-grammar`: runs in this process, never contacts a server.
-/// Exits 0 on success, 3 when every failure is an unknown language, else 1.
+/// Exits 0 on success, 3 when every failure is an unknown language, 4 when
+/// `git` or `tree-sitter` is missing, else 1.
 fn install_grammar(langs: Vec<String>, specs: &[String]) -> ExitCode {
     use neo::install::{InstallError, Installer, NVIM_TREESITTER_REV, NVIM_TREESITTER_URL, Tools};
     let (Some(site), Some(cache)) = (neo::paths::site_dir(), neo::paths::cache_dir()) else {
@@ -129,6 +130,7 @@ fn install_grammar(langs: Vec<String>, specs: &[String]) -> ExitCode {
             eprintln!("{e}");
             match e {
                 InstallError::Unknown(_) => ExitCode::from(3),
+                InstallError::Tool(_) => ExitCode::from(4),
                 _ => ExitCode::from(1),
             }
         }
