@@ -184,10 +184,7 @@ fn next_word_end(text: &Rope, range: Range, class: fn(char) -> CharClass, extend
 fn prev_word_start(text: &Rope, range: Range, class: fn(char) -> CharClass, extend: bool) -> Range {
     let len = text.len_chars();
     let cl = |i: usize| class(text.char(i));
-    let c = range.cursor();
-    if c >= len {
-        return range;
-    }
+    let c = range.cursor().min(len - 1);
     let mut pos = c;
     if pos > 0 && cl(pos - 1) != cl(pos) {
         pos -= 1;
@@ -203,7 +200,7 @@ fn prev_word_start(text: &Rope, range: Range, class: fn(char) -> CharClass, exte
             head -= 1;
         }
     }
-    word_result(range, c, head, extend)
+    word_result(range, pos + 1, head, extend)
 }
 
 fn find_char(
@@ -283,6 +280,18 @@ mod tests {
         assert_eq!(m(&t, &s(0, 3), NextWordEnd).primary(), Range::new(3, 7));
         assert_eq!(m(&t, &s(8, 9), PrevWordStart).primary(), Range::new(8, 4));
         assert_eq!(m(&t, &s(8, 4), PrevWordStart).primary(), Range::new(4, 0));
+    }
+
+    #[test]
+    fn prev_word_start_mid_word_and_eof() {
+        assert_eq!(
+            m(&Rope::from("foo bar"), &s(2, 3), PrevWordStart).primary(),
+            Range::new(3, 0)
+        );
+        assert_eq!(
+            m(&Rope::from("ab"), &s(2, 2), PrevWordStart).primary(),
+            Range::new(2, 0)
+        );
     }
 
     #[test]
