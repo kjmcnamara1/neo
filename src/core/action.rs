@@ -14,7 +14,10 @@ use crate::core::prompt::{Prompt, PromptKind};
 use crate::core::search::find;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Closing, SCROLLOFF, Session, Window};
-use crate::core::text::{first_non_ws, last_line, line_end};
+use crate::core::text::{crlf_safe, first_non_ws, last_line, line_end};
+
+/// Upper bound on how often a count repeats a paste or indent.
+const MAX_EDIT_REPEAT: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,7 +36,7 @@ pub enum Action {
     FocusPane(Direction),
     ScrollLines(isize),
     ScrollHalfPage { down: bool },
-    OpenFile(PathBuf),
+    OpenFile { path: PathBuf, force: bool },
     CloseWindow { force: bool },
     CloseSpace { force: bool },
     QuitSession { force: bool },
@@ -210,7 +213,10 @@ impl Session {
                 };
                 self.do_move(w, motion, n);
             }
-            Action::OpenFile(path) => {
+            Action::OpenFile { path, force } => {
+                if !force {
+                    self.check_unsaved(Closing::Replace(focus))?;
+                }
                 let full = self.resolve_path(w, &path);
                 self.open_file(w, &full)?;
             }
@@ -322,7 +328,8 @@ impl Session {
                     _ => return Err(failed("register is empty")),
                 };
                 let v = self.view(w);
-                let (cs, after) = edit::paste(&v.text, &v.sel, &values, before, count);
+                let count = count.min(MAX_EDIT_REPEAT);
+                let (cs, after) = edit::paste(&v.text, &v.sel, &values, before, count, v.le);
                 self.edit(w, cs, after, None);
             }
             Action::Replace(c) => {
@@ -330,8 +337,8 @@ impl Session {
                 let (cs, after) = edit::replace(&v.text, &v.sel, c);
                 self.edit(w, cs, after, None);
             }
-            Action::Indent => self.repeat_edit(w, count, edit::indent),
-            Action::Unindent => self.repeat_edit(w, count, edit::unindent),
+            Action::Indent => self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), edit::indent),
+            Action::Unindent => self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), edit::unindent),
             Action::Undo => self.step_history(w, Hist::Undo, count),
             Action::Redo => self.step_history(w, Hist::Redo, count),
             Action::Earlier(n) => self.step_history(w, Hist::Earlier, n.saturating_mul(count)),
@@ -473,8 +480,9 @@ impl Session {
 
     fn set_selection(&mut self, w: WindowId, sel: Selection) {
         let focus = self.focused_pane_id(w);
-        let len = self.view(w).text.len_chars();
-        self.pane_mut(focus).expect("focused pane exists").selection = sel.clamp(len);
+        let text = self.view(w).text;
+        let sel = crlf_safe(&text, sel.clamp(text.len_chars()));
+        self.pane_mut(focus).expect("focused pane exists").selection = sel;
     }
 
     fn focused_height(&self, w: WindowId) -> usize {
@@ -666,7 +674,15 @@ pub(crate) mod tests {
         pub(crate) fn open_text(&mut self, body: &str) {
             let p = self._tmp.path().join("f.txt");
             std::fs::write(&p, body).unwrap();
-            self.s.apply(self.w, OpenFile(p)).unwrap();
+            self.s
+                .apply(
+                    self.w,
+                    OpenFile {
+                        path: p,
+                        force: false,
+                    },
+                )
+                .unwrap();
         }
         pub(crate) fn do_(&mut self, a: Action) {
             self.s.apply(self.w, a).unwrap();
@@ -709,7 +725,15 @@ pub(crate) mod tests {
             let body = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
             let p = self._tmp.path().join("f.txt");
             std::fs::write(&p, body).unwrap();
-            self.s.apply(self.w, OpenFile(p)).unwrap();
+            self.s
+                .apply(
+                    self.w,
+                    OpenFile {
+                        path: p,
+                        force: false,
+                    },
+                )
+                .unwrap();
         }
     }
 
@@ -802,7 +826,13 @@ pub(crate) mod tests {
         let b = f.buffer_of(f.focus());
         assert!(f.s.buffer(b).unwrap().path.is_some());
         let dir = f._tmp.path().to_path_buf();
-        let r = f.s.apply(f.w, OpenFile(dir));
+        let r = f.s.apply(
+            f.w,
+            OpenFile {
+                path: dir,
+                force: false,
+            },
+        );
         assert!(matches!(r, Err(ActionError::Open(OpenError::IsDirectory))));
     }
 
@@ -836,7 +866,13 @@ pub(crate) mod tests {
         let mut f = fx(80, 24);
         let r = f.s.apply(WindowId(999), ClosePane { force: false });
         assert!(matches!(r, Err(ActionError::NoSuchWindow)));
-        let r = f.s.apply(WindowId(999), OpenFile(PathBuf::from("/x")));
+        let r = f.s.apply(
+            WindowId(999),
+            OpenFile {
+                path: PathBuf::from("/x"),
+                force: false,
+            },
+        );
         assert!(matches!(r, Err(ActionError::NoSuchWindow)));
     }
 
@@ -927,7 +963,14 @@ pub(crate) mod tests {
         let w1 = f.w;
         let w2 = f.s.attach(&root, &SpaceRequest::Auto, 80, 24);
         let p = f._tmp.path().join("f.txt");
-        f.s.apply(w2, OpenFile(p)).unwrap();
+        f.s.apply(
+            w2,
+            OpenFile {
+                path: p,
+                force: false,
+            },
+        )
+        .unwrap();
         let text = |f: &Fx| f.text();
         f.do_(EnterInsert(InsertPos::Before));
         f.do_(InsertChar('a'));
@@ -1065,7 +1108,15 @@ pub(crate) mod tests {
         fn dirty_file(&mut self, w: WindowId, name: &str) {
             let p = self.root().join(name);
             std::fs::write(&p, "a\n").unwrap();
-            self.s.apply(w, OpenFile(p)).unwrap();
+            self.s
+                .apply(
+                    w,
+                    OpenFile {
+                        path: p,
+                        force: false,
+                    },
+                )
+                .unwrap();
             self.s.apply(w, EnterInsert(InsertPos::Before)).unwrap();
             self.s.apply(w, InsertChar('x')).unwrap();
             self.s.apply(w, ExitInsert).unwrap();
@@ -1173,7 +1224,14 @@ pub(crate) mod tests {
         let w1 = f.w;
         let p = f.root().join("a.txt");
         std::fs::write(&p, "a\n").unwrap();
-        f.s.apply(w1, OpenFile(p)).unwrap();
+        f.s.apply(
+            w1,
+            OpenFile {
+                path: p,
+                force: false,
+            },
+        )
+        .unwrap();
         let w2 = f.second_window();
         let r = f.s.apply(
             w2,
@@ -1197,5 +1255,104 @@ pub(crate) mod tests {
             std::fs::read_to_string(f.root().join("f.txt")).unwrap(),
             "xa\n"
         );
+    }
+
+    fn type_into_scratch(f: &mut Fx) {
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('x'));
+        f.do_(ExitInsert);
+    }
+
+    fn other_file(f: &Fx) -> PathBuf {
+        let p = f._tmp.path().join("g.txt");
+        std::fs::write(&p, "g\n").unwrap();
+        p
+    }
+
+    #[test]
+    fn open_file_refuses_modified_scratch_unless_forced() {
+        let mut f = fx(80, 24);
+        type_into_scratch(&mut f);
+        let scratch = f.buffer_of(f.focus());
+        let p = other_file(&f);
+        let e = f.do_err(OpenFile {
+            path: p.clone(),
+            force: false,
+        });
+        assert_eq!(
+            e.to_string(),
+            "unsaved changes: [scratch]; add ! to override"
+        );
+        assert!(f.s.buffer(scratch).is_some());
+        assert_eq!(f.buffer_of(f.focus()), scratch);
+        f.do_(OpenFile {
+            path: p,
+            force: true,
+        });
+        assert!(f.s.buffer(scratch).is_none());
+    }
+
+    #[test]
+    fn split_open_from_modified_scratch_is_allowed() {
+        let mut f = fx(80, 24);
+        type_into_scratch(&mut f);
+        let scratch = f.buffer_of(f.focus());
+        let p = other_file(&f);
+        f.do_(SplitPane(Axis::Row));
+        f.do_(OpenFile {
+            path: p,
+            force: false,
+        });
+        assert!(f.s.buffer(scratch).is_some());
+    }
+
+    #[test]
+    fn paste_count_is_clamped() {
+        let mut f = fx(80, 24);
+        f.open_text("a");
+        f.set_sel(Range::new(0, 1));
+        f.with(Yank, 1, '"').unwrap();
+        f.with(Paste { before: false }, 1_000_000, '"').unwrap();
+        assert_eq!(f.text(), format!("a{}", "a".repeat(10_000)));
+    }
+
+    #[test]
+    fn crlf_line_end_cursor_then_append() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\r\ndef\r\n");
+        f.with(Move(Motion::CharRight), 5, '"').unwrap();
+        f.do_(EnterInsert(InsertPos::After));
+        f.do_(InsertChar('X'));
+        f.do_(ExitInsert);
+        assert_eq!(f.text(), "abc\r\nXdef\r\n");
+    }
+
+    #[test]
+    fn crlf_delete_on_line_end_joins_lines() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\r\ndef\r\n");
+        f.with(Move(Motion::CharRight), 5, '"').unwrap();
+        f.do_(Delete);
+        assert_eq!(f.text(), "abcdef\r\n");
+    }
+
+    #[test]
+    fn crlf_change_on_line_end() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\r\ndef\r\n");
+        f.with(Move(Motion::CharRight), 5, '"').unwrap();
+        f.do_(Change);
+        f.do_(InsertChar('X'));
+        f.do_(ExitInsert);
+        assert_eq!(f.text(), "abcXdef\r\n");
+    }
+
+    #[test]
+    fn crlf_cursor_can_move_back_off_line_end() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\r\ndef\r\n");
+        f.with(Move(Motion::CharRight), 5, '"').unwrap();
+        f.do_(Move(Motion::CharLeft));
+        assert_eq!(f.sel().primary().cursor(), 2);
     }
 }

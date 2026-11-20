@@ -17,7 +17,7 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
     let path = || (!args.is_empty()).then(|| PathBuf::from(args));
     let split = |axis: Axis| {
         let mut v = vec![Action::SplitPane(axis)];
-        v.extend(path().map(Action::OpenFile));
+        v.extend(path().map(|path| Action::OpenFile { path, force: false }));
         Ok(v)
     };
     let count = || {
@@ -34,7 +34,7 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "q" | "quit" => Ok(vec![Action::ClosePane { force }]),
         "qa" | "quit-all" | "quit-session" => Ok(vec![Action::QuitSession { force }]),
         "e" | "edit" | "o" | "open" => path()
-            .map(|p| vec![Action::OpenFile(p)])
+            .map(|path| vec![Action::OpenFile { path, force }])
             .ok_or_else(|| "missing path".to_string()),
         "sp" | "split" | "hsplit" => split(Axis::Column),
         "vs" | "vsplit" => split(Axis::Row),
@@ -58,7 +58,13 @@ mod tests {
         assert_eq!(parse("q!").unwrap(), vec![ClosePane { force: true }]);
         assert_eq!(
             parse("vs src/a.rs").unwrap(),
-            vec![SplitPane(Axis::Row), OpenFile("src/a.rs".into())]
+            vec![
+                SplitPane(Axis::Row),
+                OpenFile {
+                    path: "src/a.rs".into(),
+                    force: false
+                }
+            ]
         );
         assert_eq!(parse("earlier 3").unwrap(), vec![Earlier(3)]);
         assert_eq!(parse("e").unwrap_err(), "missing path");
@@ -83,7 +89,13 @@ mod tests {
         assert_eq!(parse("sp").unwrap(), vec![SplitPane(Axis::Column)]);
         assert_eq!(
             parse("hsplit f").unwrap(),
-            vec![SplitPane(Axis::Column), OpenFile("f".into())]
+            vec![
+                SplitPane(Axis::Column),
+                OpenFile {
+                    path: "f".into(),
+                    force: false
+                }
+            ]
         );
         assert_eq!(
             parse("close-space!").unwrap(),
@@ -91,7 +103,20 @@ mod tests {
         );
         assert_eq!(parse("detach").unwrap(), vec![Detach]);
         assert_eq!(parse("later").unwrap(), vec![Later(1)]);
-        assert_eq!(parse("open x").unwrap(), vec![OpenFile("x".into())]);
+        assert_eq!(
+            parse("open x").unwrap(),
+            vec![OpenFile {
+                path: "x".into(),
+                force: false
+            }]
+        );
+        assert_eq!(
+            parse("e! x").unwrap(),
+            vec![OpenFile {
+                path: "x".into(),
+                force: true
+            }]
+        );
         assert_eq!(parse("later x").unwrap_err(), "invalid count: x");
     }
 }

@@ -12,6 +12,7 @@ use crate::core::mode::Mode;
 use crate::core::prompt::Prompt;
 use crate::core::registers::Registers;
 use crate::core::selection::{Range, Selection};
+use crate::core::text::crlf_safe;
 use crate::core::text::last_line;
 use crate::core::visual::char_col;
 use crate::paths::project_root;
@@ -22,6 +23,8 @@ pub(crate) enum Closing {
     Window(WindowId),
     Space(SpaceId),
     Session,
+    /// The pane's buffer is swapped for another file.
+    Replace(PaneId),
 }
 
 pub const SCROLLOFF: usize = 5;
@@ -368,6 +371,18 @@ impl Session {
                 }
                 out
             }
+            Closing::Replace(p) => {
+                let Some(pane) = self.panes.get(&p) else {
+                    return Vec::new();
+                };
+                let b = pane.buffer;
+                let shared = self.panes.values().any(|o| o.id != p && o.buffer == b);
+                if modified(&b) && pathless(&b) && !shared {
+                    vec![b]
+                } else {
+                    Vec::new()
+                }
+            }
             Closing::Pane(w, p) => {
                 let Some(win) = self.windows.get(&w) else {
                     return Vec::new();
@@ -500,9 +515,10 @@ impl Session {
         let (len, last) = (b.text.len_chars(), last_line(&b.text));
         for pane in self.panes.values_mut().filter(|p| p.buffer == buf) {
             if pane.id == focus {
-                pane.selection = after.clone().clamp(len);
+                pane.selection = crlf_safe(&b.text, after.clone().clamp(len));
             } else {
-                pane.selection = changes.map_selection(&pane.selection).clamp(len);
+                pane.selection =
+                    crlf_safe(&b.text, changes.map_selection(&pane.selection).clamp(len));
                 pane.scroll = pane.scroll.min(last);
             }
         }

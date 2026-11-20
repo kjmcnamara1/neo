@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::selection::{Range, Selection};
 use crate::core::text::{
-    CharClass, char_class, first_non_ws, last_line, line_end, line_start, long_class,
+    CharClass, char_class, first_non_ws, inside_crlf, last_line, line_end, line_start, long_class,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,7 +83,11 @@ fn goto(text: &Rope, range: Range, target: usize, extend: bool) -> Range {
 
 fn step(text: &Rope, range: Range, motion: Motion, extend: bool) -> Range {
     let len = text.len_chars();
-    let c = range.cursor();
+    let mut c = range.cursor();
+    if inside_crlf(text, c) {
+        // A cursor on the `\n` of a CRLF pair acts as the `\r`.
+        c -= 1;
+    }
     let line = text.char_to_line(c.min(len));
     match motion {
         Motion::CharLeft => goto(

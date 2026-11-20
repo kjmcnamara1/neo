@@ -153,6 +153,7 @@ pub fn paste(
     values: &[String],
     before: bool,
     count: usize,
+    le: LineEnding,
 ) -> (ChangeSet, Selection) {
     if values.is_empty() {
         return (ChangeSet::new(text.len_chars()), sel.clone());
@@ -162,13 +163,26 @@ pub fn paste(
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            let value = values[i.min(values.len() - 1)].repeat(count);
+            let raw = values[i.min(values.len() - 1)]
+                .replace("\r\n", "\n")
+                .replace('\n', le.as_str());
+            let mut value = raw.repeat(count);
             let pos = if value.ends_with('\n') {
                 if before {
                     line_start(text, text.char_to_line(r.from()))
                 } else {
                     let last = if r.is_empty() { r.to() } else { r.to() - 1 };
-                    line_start(text, text.char_to_line(last) + 1)
+                    let pos = line_start(text, text.char_to_line(last) + 1);
+                    if pos == text.len_chars()
+                        && pos > 0
+                        && !matches!(text.char(pos - 1), '\n' | '\r')
+                    {
+                        // No line ending to land after: start a new line
+                        // instead, without leaving a trailing blank line.
+                        value.truncate(value.len() - le.as_str().len());
+                        value.insert_str(0, le.as_str());
+                    }
+                    pos
                 }
             } else if before {
                 r.from()
@@ -408,17 +422,60 @@ mod tests {
     fn paste_linewise_and_charwise() {
         let t = Rope::from("ab\ncd\n");
         assert_eq!(
-            apply(&t, &paste(&t, &sel(&[(0, 1)]), &["X\n".into()], false, 1).0),
+            apply(
+                &t,
+                &paste(
+                    &t,
+                    &sel(&[(0, 1)]),
+                    &["X\n".into()],
+                    false,
+                    1,
+                    LineEnding::Lf
+                )
+                .0
+            ),
             "ab\nX\ncd\n"
         );
         assert_eq!(
-            apply(&t, &paste(&t, &sel(&[(0, 1)]), &["X".into()], false, 2).0),
+            apply(
+                &t,
+                &paste(&t, &sel(&[(0, 1)]), &["X".into()], false, 2, LineEnding::Lf).0
+            ),
             "aXXb\ncd\n"
         );
         assert_eq!(
-            apply(&t, &paste(&t, &sel(&[(3, 4)]), &["Y".into()], true, 1).0),
+            apply(
+                &t,
+                &paste(&t, &sel(&[(3, 4)]), &["Y".into()], true, 1, LineEnding::Lf).0
+            ),
             "ab\nYcd\n"
         );
+    }
+    #[test]
+    fn paste_linewise_at_eof_without_trailing_newline() {
+        let t = Rope::from("ab");
+        let (cs, _) = paste(
+            &t,
+            &sel(&[(1, 2)]),
+            &["X\n".into()],
+            false,
+            1,
+            LineEnding::Lf,
+        );
+        assert_eq!(apply(&t, &cs), "ab\nX");
+    }
+    #[test]
+    fn paste_normalizes_line_endings() {
+        let t = Rope::from("a\r\nb");
+        let (cs, _) = paste(
+            &t,
+            &sel(&[(0, 1)]),
+            &["x\ny".into()],
+            false,
+            1,
+            LineEnding::Crlf,
+        );
+        assert_eq!(apply(&t, &cs), "ax\r\ny\r\nb");
     }
     #[test]
     fn paste_pairs_values_with_ranges() {
@@ -429,6 +486,7 @@ mod tests {
             &["1".into(), "2".into()],
             false,
             1,
+            LineEnding::Lf,
         );
         assert_eq!(apply(&t, &cs), "a1 b2");
     }

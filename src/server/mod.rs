@@ -194,7 +194,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     client.last = None;
                     for f in files {
                         let path = normalize_path(&cwd, &f);
-                        if let Err(e) = session.apply(w, Action::OpenFile(path)) {
+                        if let Err(e) = session.apply(w, Action::OpenFile { path, force: false }) {
                             session.set_message(w, format!("open {}: {e}", f.display()), true);
                         }
                     }

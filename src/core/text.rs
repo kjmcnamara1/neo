@@ -1,5 +1,7 @@
 use ropey::Rope;
 
+use crate::core::selection::{Range, Selection};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CharClass {
     Eol,
@@ -81,6 +83,30 @@ pub fn last_line(text: &Rope) -> usize {
     }
 }
 
+/// True when `pos` lies strictly between the `\r` and `\n` of a CRLF pair.
+pub fn inside_crlf(text: &Rope, pos: usize) -> bool {
+    pos > 0 && pos < text.len_chars() && text.char(pos - 1) == '\r' && text.char(pos) == '\n'
+}
+
+/// Treats every CRLF pair as one unit: no range edge or gap may fall between
+/// `\r` and `\n`. Range starts and gaps snap before the `\r`, range ends
+/// snap past the `\n`.
+pub fn crlf_safe(text: &Rope, sel: Selection) -> Selection {
+    sel.transform(|r| {
+        if r.is_empty() {
+            let p = r.head - usize::from(inside_crlf(text, r.head));
+            return Range::new(p, p);
+        }
+        let from = r.from() - usize::from(inside_crlf(text, r.from()));
+        let to = r.to() + usize::from(inside_crlf(text, r.to()));
+        if r.head > r.anchor {
+            Range::new(from, to)
+        } else {
+            Range::new(to, from)
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +119,16 @@ mod tests {
         assert_eq!(char_class(' '), CharClass::Whitespace);
         assert_eq!(char_class('\n'), CharClass::Eol);
         assert_eq!(long_class('.'), CharClass::Word);
+    }
+    #[test]
+    fn crlf_safe_snaps_edges() {
+        let t = Rope::from("ab\r\ncd");
+        let one = |a, h| crlf_safe(&t, Selection::single(Range::new(a, h))).primary();
+        assert_eq!(one(2, 3), Range::new(2, 4));
+        assert_eq!(one(3, 4), Range::new(2, 4));
+        assert_eq!(one(4, 2), Range::new(4, 2));
+        assert_eq!(one(3, 3), Range::new(2, 2));
+        assert_eq!(one(0, 1), Range::new(0, 1));
     }
     #[test]
     fn line_helpers() {

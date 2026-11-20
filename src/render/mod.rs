@@ -9,6 +9,7 @@ use crate::core::ids::WindowId;
 use crate::core::layout::{Axis, Rect};
 use crate::core::mode::Mode;
 use crate::core::session::{Pane, Session};
+use crate::core::text::inside_crlf;
 use crate::core::visual::{char_col, layout_line};
 use crate::render::style::{CURSOR_STYLE, ERROR_FG, SELECTION_BG};
 use serde::{Deserialize, Serialize};
@@ -168,11 +169,14 @@ fn render_pane(
         }
 
         for (i, r) in ranges.iter().enumerate() {
-            let pos = if mode == Mode::Insert {
+            let mut pos = if mode == Mode::Insert {
                 r.head
             } else {
                 r.cursor()
             };
+            if inside_crlf(&buffer.text, pos) {
+                pos -= 1;
+            }
             if pos < line_start || pos > line_end {
                 continue;
             }
@@ -224,7 +228,14 @@ mod tests {
         let w = s.attach(&root, &SpaceRequest::Auto, width, height);
         let p = tmp.path().join("f.txt");
         std::fs::write(&p, content).unwrap();
-        s.apply(w, Action::OpenFile(p)).unwrap();
+        s.apply(
+            w,
+            Action::OpenFile {
+                path: p,
+                force: false,
+            },
+        )
+        .unwrap();
         Fx { _tmp: tmp, s, w }
     }
 
@@ -284,6 +295,21 @@ mod tests {
         assert!(fr.grid.get(0, 0).style.reverse);
         assert_eq!(fr.grid.get(0, 0).style.bg, SELECTION_BG);
         assert_eq!(fr.cursor, Some((6, 0)));
+    }
+
+    #[test]
+    fn crlf_line_end_cursor_is_drawn() {
+        let mut f = fx(20, 3, "abc\r\ndef\r\n");
+        f.s.apply_with(
+            f.w,
+            Action::Move(crate::core::motion::Motion::CharRight),
+            crate::core::action::Ctx {
+                count: 5,
+                register: '"',
+            },
+        )
+        .unwrap();
+        assert_eq!(frame(&f).cursor, Some((3, 0)));
     }
 
     #[test]
