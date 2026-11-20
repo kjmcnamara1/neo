@@ -12,7 +12,7 @@ use crate::core::mode::Mode;
 use crate::core::motion::{Motion, apply_motion};
 use crate::core::search::find;
 use crate::core::selection::{Range, Selection};
-use crate::core::session::{SCROLLOFF, Session, Window};
+use crate::core::session::{Closing, SCROLLOFF, Session, Window};
 use crate::core::text::{first_non_ws, last_line, line_end};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,14 +28,17 @@ pub enum InsertPos {
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     SplitPane(Axis),
-    ClosePane,
+    ClosePane { force: bool },
     FocusPane(Direction),
     ScrollLines(isize),
     ScrollHalfPage { down: bool },
     OpenFile(PathBuf),
-    CloseWindow,
-    CloseSpace,
-    QuitSession,
+    CloseWindow { force: bool },
+    CloseSpace { force: bool },
+    QuitSession { force: bool },
+    Detach,
+    Write { path: Option<PathBuf> },
+    WriteQuit { force: bool },
     Move(Motion),
     EnterInsert(InsertPos),
     OpenLine { below: bool },
@@ -166,7 +169,16 @@ impl Session {
                 win.layout.split(focus, new, axis);
                 win.focus = new;
             }
-            Action::ClosePane => {
+            Action::ClosePane { force } => {
+                if !force {
+                    let panes = win.layout.panes();
+                    let closing = if panes.len() <= 1 {
+                        Closing::Window(w)
+                    } else {
+                        Closing::Pane(w, focus)
+                    };
+                    self.check_unsaved(closing)?;
+                }
                 let panes = win.layout.panes();
                 if panes.len() <= 1 {
                     self.close_window(w);
@@ -199,9 +211,30 @@ impl Session {
             Action::OpenFile(path) => {
                 self.open_file(w, &path)?;
             }
-            Action::CloseWindow => self.close_window(w),
-            Action::CloseSpace => self.close_space(space),
-            Action::QuitSession => self.quit(),
+            Action::CloseWindow { force } => {
+                if !force {
+                    self.check_unsaved(Closing::Window(w))?;
+                }
+                self.close_window(w);
+            }
+            Action::CloseSpace { force } => {
+                if !force {
+                    self.check_unsaved(Closing::Space(space))?;
+                }
+                self.close_space(space);
+            }
+            Action::QuitSession { force } => {
+                if !force {
+                    self.check_unsaved(Closing::Session)?;
+                }
+                self.quit();
+            }
+            Action::Detach => self.detach(w),
+            Action::Write { path } => self.write_buffer(w, path)?,
+            Action::WriteQuit { force } => {
+                self.write_buffer(w, None)?;
+                return self.dispatch(w, Action::ClosePane { force }, ctx);
+            }
 
             Action::Move(m) => self.do_move(w, m, count),
             Action::EnterInsert(pos) => {
@@ -356,6 +389,48 @@ impl Session {
                     .map_err(|c| failed(format!("invalid register: {c}")))?;
             }
         }
+        Ok(())
+    }
+
+    fn check_unsaved(&self, closing: Closing) -> Result<(), ActionError> {
+        let lost = self.unsaved_lost_by(closing);
+        if lost.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<String> = lost
+            .iter()
+            .filter_map(|b| self.buffer(*b))
+            .map(|b| b.display_name())
+            .collect();
+        Err(failed(format!(
+            "unsaved changes: {}; add ! to override",
+            names.join(", ")
+        )))
+    }
+
+    fn write_buffer(&mut self, w: WindowId, path: Option<PathBuf>) -> Result<(), ActionError> {
+        let buf = self.focused_buffer(w);
+        let path = match path {
+            Some(p) => {
+                let space = self.window(w).expect("window exists").space;
+                let root = self.space(space).expect("space exists").root.clone();
+                let full = crate::paths::normalize_path(&root, &p);
+                if self
+                    .buffers_iter()
+                    .any(|b| b.id != buf && b.path.as_deref() == Some(&full))
+                {
+                    return Err(failed(format!("buffer already open: {}", full.display())));
+                }
+                Some(full)
+            }
+            None => None,
+        };
+        let b = self.buffer_mut(buf).expect("pane buffer exists");
+        let (lines, bytes) = b
+            .write(path.as_deref())
+            .map_err(|e| failed(e.to_string()))?;
+        let name = b.display_name();
+        self.set_message(w, format!("written \"{name}\" {lines}L {bytes}B"), false);
         Ok(())
     }
 
@@ -648,7 +723,7 @@ mod tests {
         f.s.apply(f.w, SplitPane(Axis::Row)).unwrap();
         let panes = f.win().layout.panes();
         assert_eq!(f.focus(), panes[2]);
-        f.s.apply(f.w, ClosePane).unwrap();
+        f.s.apply(f.w, ClosePane { force: false }).unwrap();
         assert_eq!(f.focus(), panes[1]);
         assert_eq!(f.win().layout.panes(), vec![panes[0], panes[1]]);
         assert!(f.s.pane(panes[2]).is_none());
@@ -660,14 +735,14 @@ mod tests {
         f.s.apply(f.w, SplitPane(Axis::Row)).unwrap();
         f.s.apply(f.w, FocusPane(Direction::Left)).unwrap();
         let panes = f.win().layout.panes();
-        f.s.apply(f.w, ClosePane).unwrap();
+        f.s.apply(f.w, ClosePane { force: false }).unwrap();
         assert_eq!(f.focus(), panes[1]);
     }
 
     #[test]
     fn close_last_pane_closes_window() {
         let mut f = fx(80, 24);
-        f.s.apply(f.w, ClosePane).unwrap();
+        f.s.apply(f.w, ClosePane { force: false }).unwrap();
         assert!(f.s.window(f.w).is_none());
     }
 
@@ -718,7 +793,7 @@ mod tests {
     #[test]
     fn close_window_action() {
         let mut f = fx(80, 24);
-        f.s.apply(f.w, CloseWindow).unwrap();
+        f.s.apply(f.w, CloseWindow { force: false }).unwrap();
         assert!(f.s.window(f.w).is_none());
     }
 
@@ -728,7 +803,7 @@ mod tests {
         let root = f._tmp.path().join("proj");
         let w2 = f.s.attach(&root, &SpaceRequest::Auto, 80, 24);
         assert_ne!(f.w, w2);
-        f.s.apply(f.w, CloseSpace).unwrap();
+        f.s.apply(f.w, CloseSpace { force: false }).unwrap();
         assert!(f.s.window(w2).is_none());
         assert!(f.s.window(f.w).is_none());
     }
@@ -736,14 +811,14 @@ mod tests {
     #[test]
     fn quit_session_action() {
         let mut f = fx(80, 24);
-        f.s.apply(f.w, QuitSession).unwrap();
+        f.s.apply(f.w, QuitSession { force: false }).unwrap();
         assert!(f.s.is_finished());
     }
 
     #[test]
     fn apply_unknown_window_errors() {
         let mut f = fx(80, 24);
-        let r = f.s.apply(WindowId(999), ClosePane);
+        let r = f.s.apply(WindowId(999), ClosePane { force: false });
         assert!(matches!(r, Err(ActionError::NoSuchWindow)));
         let r = f.s.apply(WindowId(999), OpenFile(PathBuf::from("/x")));
         assert!(matches!(r, Err(ActionError::NoSuchWindow)));
@@ -960,5 +1035,151 @@ mod tests {
         f.set_sel(Range::new(2, 4));
         f.do_(SplitPane(Axis::Row));
         assert_eq!(f.sel().primary(), Range::new(2, 4));
+    }
+
+    impl Fx {
+        fn root(&self) -> PathBuf {
+            self._tmp.path().join("proj")
+        }
+        fn focused_buffer(&self, w: WindowId) -> crate::core::ids::BufferId {
+            let focus = self.s.window(w).unwrap().focus;
+            self.s.pane(focus).unwrap().buffer
+        }
+        /// Opens a file in window `w` and types `x` into it, leaving it modified.
+        fn dirty_file(&mut self, w: WindowId, name: &str) {
+            let p = self.root().join(name);
+            std::fs::write(&p, "a\n").unwrap();
+            self.s.apply(w, OpenFile(p)).unwrap();
+            self.s.apply(w, EnterInsert(InsertPos::Before)).unwrap();
+            self.s.apply(w, InsertChar('x')).unwrap();
+            self.s.apply(w, ExitInsert).unwrap();
+        }
+        fn type_in(&mut self, w: WindowId, c: char) {
+            self.s.apply(w, EnterInsert(InsertPos::Before)).unwrap();
+            self.s.apply(w, InsertChar(c)).unwrap();
+            self.s.apply(w, ExitInsert).unwrap();
+        }
+        fn second_window(&mut self) -> WindowId {
+            let root = self.root();
+            self.s.attach(&root, &SpaceRequest::Auto, 80, 24)
+        }
+    }
+
+    #[test]
+    fn dirty_close_refused_unless_forced() {
+        let mut f = fx(80, 24);
+        f.dirty_file(f.w, "f.txt");
+        assert!(matches!(
+            f.do_err(QuitSession { force: false }),
+            ActionError::Failed(m) if m == "unsaved changes: f.txt; add ! to override"
+        ));
+        assert!(!f.s.is_finished());
+        f.do_(QuitSession { force: true });
+        assert!(f.s.is_finished());
+    }
+
+    #[test]
+    fn close_space_from_second_window_refused() {
+        let mut f = fx(80, 24);
+        let w1 = f.w;
+        f.dirty_file(w1, "f.txt");
+        let w2 = f.second_window();
+        assert!(f.s.apply(w2, CloseSpace { force: false }).is_err());
+        assert!(f.s.window(w1).is_some());
+    }
+
+    #[test]
+    fn closing_one_of_two_panes_on_modified_file_allowed() {
+        let mut f = fx(80, 24);
+        f.dirty_file(f.w, "f.txt");
+        f.do_(SplitPane(Axis::Row));
+        assert!(f.s.apply(f.w, ClosePane { force: false }).is_ok());
+        assert!(f.s.window(f.w).is_some());
+    }
+
+    #[test]
+    fn closing_last_pane_with_modified_file_refused() {
+        let mut f = fx(80, 24);
+        f.dirty_file(f.w, "f.txt");
+        assert!(f.s.apply(f.w, ClosePane { force: false }).is_err());
+        assert!(f.s.window(f.w).is_some());
+    }
+
+    #[test]
+    fn modified_scratch_counts_as_unsaved() {
+        let mut f = fx(80, 24);
+        let w2 = f.second_window();
+        f.type_in(w2, 'x');
+        assert!(matches!(
+            f.s.apply(w2, CloseWindow { force: false }),
+            Err(ActionError::Failed(m)) if m.contains("[scratch]")
+        ));
+    }
+
+    #[test]
+    fn scratch_dropped_on_window_close() {
+        let mut f = fx(80, 24);
+        let w2 = f.second_window();
+        let scratch = f.focused_buffer(w2);
+        f.s.apply(w2, CloseWindow { force: false }).unwrap();
+        assert!(f.s.buffer(scratch).is_none());
+        assert!(f.s.spaces().all(|sp| !sp.buffers.contains(&scratch)));
+    }
+
+    #[test]
+    fn detach_keeps_window() {
+        let mut f = fx(80, 24);
+        f.do_(Detach);
+        assert!(!f.s.window(f.w).unwrap().is_attached());
+    }
+
+    #[test]
+    fn write_message_and_relative_path() {
+        let mut f = fx(80, 24);
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('h'));
+        f.do_(InsertChar('i'));
+        f.do_(InsertNewline);
+        f.do_(ExitInsert);
+        f.do_(Write {
+            path: Some("out.txt".into()),
+        });
+        assert_eq!(
+            std::fs::read_to_string(f.root().join("out.txt")).unwrap(),
+            "hi\n"
+        );
+        assert_eq!(f.message().unwrap().text, "written \"out.txt\" 1L 3B");
+    }
+
+    #[test]
+    fn write_to_path_of_other_buffer_refused() {
+        let mut f = fx(80, 24);
+        let w1 = f.w;
+        let p = f.root().join("a.txt");
+        std::fs::write(&p, "a\n").unwrap();
+        f.s.apply(w1, OpenFile(p)).unwrap();
+        let w2 = f.second_window();
+        let r = f.s.apply(
+            w2,
+            Write {
+                path: Some("a.txt".into()),
+            },
+        );
+        assert!(matches!(
+            r,
+            Err(ActionError::Failed(m)) if m.starts_with("buffer already open: ")
+        ));
+    }
+
+    #[test]
+    fn write_quit_closes_after_save() {
+        let mut f = fx(80, 24);
+        f.dirty_file(f.w, "f.txt");
+        f.do_(WriteQuit { force: false });
+        assert!(f.s.window(f.w).is_none());
+        assert_eq!(
+            std::fs::read_to_string(f.root().join("f.txt")).unwrap(),
+            "xa\n"
+        );
     }
 }

@@ -14,6 +14,14 @@ use crate::core::text::last_line;
 use crate::core::visual::char_col;
 use crate::paths::project_root;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Closing {
+    Pane(WindowId, PaneId),
+    Window(WindowId),
+    Space(SpaceId),
+    Session,
+}
+
 pub const SCROLLOFF: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,8 +268,14 @@ impl Session {
         let Some(win) = self.windows.remove(&w) else {
             return;
         };
+        let mut shown = Vec::new();
         for p in win.layout.panes() {
-            self.panes.remove(&p);
+            if let Some(pane) = self.panes.remove(&p) {
+                shown.push(pane.buffer);
+            }
+        }
+        for b in shown {
+            self.drop_if_orphan_scratch(b);
         }
         let empty = match self.spaces.get_mut(&win.space) {
             Some(sp) => {
@@ -272,6 +286,98 @@ impl Session {
         };
         if empty {
             self.close_space(win.space);
+        }
+    }
+
+    /// Removes a pathless buffer that no pane shows anymore.
+    fn drop_if_orphan_scratch(&mut self, b: BufferId) {
+        let scratch = self.buffers.get(&b).is_some_and(|x| x.path.is_none());
+        if scratch && !self.panes.values().any(|p| p.buffer == b) {
+            self.buffers.remove(&b);
+            for s in self.spaces.values_mut() {
+                s.buffers.retain(|x| *x != b);
+            }
+        }
+    }
+
+    pub(crate) fn buffers_iter(&self) -> impl Iterator<Item = &Buffer> {
+        self.buffers.values()
+    }
+
+    /// Modified buffers that closing `closing` would drop from the session.
+    pub(crate) fn unsaved_lost_by(&self, closing: Closing) -> Vec<BufferId> {
+        let modified = |id: &BufferId| self.buffers.get(id).is_some_and(|b| b.modified());
+        let pathless = |id: &BufferId| self.buffers.get(id).is_some_and(|b| b.path.is_none());
+        match closing {
+            Closing::Session => self
+                .buffers
+                .values()
+                .filter(|b| b.modified())
+                .map(|b| b.id)
+                .collect(),
+            Closing::Space(s) => {
+                let Some(space) = self.spaces.get(&s) else {
+                    return Vec::new();
+                };
+                space
+                    .buffers
+                    .iter()
+                    .filter(|b| {
+                        modified(b)
+                            && !self
+                                .spaces
+                                .values()
+                                .any(|o| o.id != s && o.buffers.contains(b))
+                    })
+                    .copied()
+                    .collect()
+            }
+            Closing::Window(w) => {
+                let Some(win) = self.windows.get(&w) else {
+                    return Vec::new();
+                };
+                let last = self
+                    .spaces
+                    .get(&win.space)
+                    .is_none_or(|sp| sp.windows.iter().all(|x| *x == w));
+                if last {
+                    return self.unsaved_lost_by(Closing::Space(win.space));
+                }
+                let mine = win.layout.panes();
+                let mut out: Vec<BufferId> = Vec::new();
+                for p in &mine {
+                    let Some(pane) = self.panes.get(p) else {
+                        continue;
+                    };
+                    let b = pane.buffer;
+                    let elsewhere = self
+                        .panes
+                        .values()
+                        .any(|o| o.buffer == b && !mine.contains(&o.id));
+                    if modified(&b) && pathless(&b) && !elsewhere && !out.contains(&b) {
+                        out.push(b);
+                    }
+                }
+                out
+            }
+            Closing::Pane(w, p) => {
+                let Some(win) = self.windows.get(&w) else {
+                    return Vec::new();
+                };
+                if win.layout.panes().len() <= 1 {
+                    return self.unsaved_lost_by(Closing::Window(w));
+                }
+                let Some(pane) = self.panes.get(&p) else {
+                    return Vec::new();
+                };
+                let b = pane.buffer;
+                let shared = self.panes.values().any(|o| o.id != p && o.buffer == b);
+                if modified(&b) && pathless(&b) && !shared {
+                    vec![b]
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 
