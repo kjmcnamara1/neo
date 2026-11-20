@@ -613,14 +613,19 @@ impl Session {
         }
         for lang in announce {
             for w in self.windows_showing(&lang) {
-                self.set_message(w, format!("installing grammar {lang}…"), false);
+                // An error showing (e.g. `config:` from attach) stays.
+                let error = self
+                    .windows
+                    .get(&w)
+                    .and_then(|win| win.message.as_ref())
+                    .is_some_and(|m| m.error);
+                if !error {
+                    self.set_message(w, format!("installing grammar {lang}…"), false);
+                }
             }
         }
     }
 
-    /// Remembers the config directory and loads `config.toml` and
-    /// `init.lua` from it. A file that fails keeps the defaults for its
-    /// layer, and its error is shown on every attach.
     /// Grammar entries: Lua over `config.toml`, by name.
     pub fn grammar_specs(&self) -> std::collections::BTreeMap<String, crate::config::GrammarSpec> {
         let mut out = self.config.grammar.clone();
@@ -636,6 +641,9 @@ impl Session {
             .unwrap_or(true)
     }
 
+    /// Remembers the config directory and loads `config.toml` and
+    /// `init.lua` from it. A file that fails keeps the defaults for its
+    /// layer, and its error is shown on every attach.
     pub fn load_config(&mut self, dir: PathBuf) {
         self.config_dir = Some(dir);
         self.read_config(true);
@@ -1830,6 +1838,19 @@ mod tests {
         let rt = crate::test_support::fixture_runtime().unwrap();
         std::fs::create_dir_all(site.join("parser")).unwrap();
         std::fs::copy(rt.join("parser/neotest.so"), site.join("parser/neotest.so")).unwrap();
+    }
+
+    #[test]
+    fn installing_message_keeps_an_error() {
+        let Some((mut f, _site)) = install_fx("") else {
+            return;
+        };
+        f.s.set_message(f.w, "config: boom", true);
+        open_nt(&mut f, "a.nt");
+        f.s.update_syntax();
+        assert_eq!(requested(&mut f.s), ["neotest"]);
+        let m = f.message().unwrap();
+        assert_eq!((m.text.as_str(), m.error), ("config: boom", true));
     }
 
     #[test]
