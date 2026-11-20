@@ -332,10 +332,13 @@ pub fn copy_selection_below(text: &Rope, sel: &Selection) -> Selection {
         (line_start(text, l + 1) + col).min(line_end(text, l + 1))
     };
     let (nf, nl) = (shift(first), shift(last));
+    // The exclusive end may land past EOF when the next line is the final,
+    // unterminated line; clamp like `Range::point` does for the EOF cell.
+    let end = (nl + 1).min(text.len_chars());
     let copy = match (p.is_empty(), p.head < p.anchor) {
         (true, _) => Range::new(nf, nf),
-        (false, false) => Range::new(nf, nl + 1),
-        (false, true) => Range::new(nl + 1, nf),
+        (false, false) => Range::new(nf, end),
+        (false, true) => Range::new(end, nf),
     };
     sel.clone().push(copy)
 }
@@ -469,6 +472,37 @@ mod tests {
         let s = copy_selection_below(&t, &sel(&[(2, 3)]));
         assert_eq!(s.ranges().len(), 2);
         assert_eq!(s.primary(), Range::new(6, 7));
+    }
+    #[test]
+    fn copy_below_stays_in_bounds_without_trailing_newline() {
+        let t = Rope::from("abcd\nx");
+        let s = copy_selection_below(&t, &sel(&[(2, 3)]));
+        assert_eq!(s.primary(), Range::new(6, 6));
+        assert!(s.ranges().iter().all(|r| r.to() <= t.len_chars()));
+    }
+    #[test]
+    fn copy_below_skips_empty_line_after_trailing_newline() {
+        let t = Rope::from("ab\n");
+        for r in [(0, 1), (1, 0)] {
+            let s = copy_selection_below(&t, &sel(&[r]));
+            assert_eq!(s.ranges(), &[Range::new(r.0, r.1)]);
+        }
+    }
+    #[test]
+    fn merged_duplicate_edit_keeps_primary_on_original_primary() {
+        // "a\nb b\nc": ranges 1 and 2 share a line, so open_line merges them.
+        let t = Rope::from("a\nb b\nc");
+        let ranges = vec![
+            Range::new(0, 0),
+            Range::new(2, 2),
+            Range::new(4, 4),
+            Range::new(6, 6),
+        ];
+        let s = Selection::new(ranges, 2);
+        assert_eq!(s.primary_index(), 2);
+        let (_, out) = open_line(&t, &s, true, LineEnding::Lf);
+        assert_eq!(out.ranges().len(), 3);
+        assert_eq!(out.primary_index(), 1);
     }
     #[test]
     fn edits_at_boundaries() {
