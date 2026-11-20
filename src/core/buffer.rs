@@ -206,22 +206,22 @@ impl Buffer {
 
     /// Atomically write the buffer; returns `(lines, bytes)`.
     pub fn write(&mut self, path: Option<&Path>) -> Result<(usize, usize), WriteError> {
-        if let Some(p) = path {
-            self.path = Some(p.to_path_buf());
-        }
-        let target = self.path.clone().ok_or(WriteError::NoPath)?;
+        let candidate = match path {
+            Some(p) => p.to_path_buf(),
+            None => self.path.clone().ok_or(WriteError::NoPath)?,
+        };
         self.commit_pending();
 
+        // Write through symlinks: resolve to the real file when it exists.
+        let target = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
         let name = target
             .file_name()
             .ok_or(WriteError::NoPath)?
             .to_string_lossy()
             .into_owned();
         let tmp = target.with_file_name(format!(".{name}.neo-{}.tmp", std::process::id()));
-        if let Err(e) = self.write_atomic(&target, &tmp) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
+        self.write_atomic(&target, &tmp)?;
+        self.path = Some(candidate);
         self.saved = self.history.current();
 
         let ends_nl =
@@ -231,16 +231,30 @@ impl Buffer {
     }
 
     fn write_atomic(&self, target: &Path, tmp: &Path) -> std::io::Result<()> {
-        let mut f = std::fs::File::create(tmp)?;
-        for chunk in self.text.chunks() {
-            f.write_all(chunk.as_bytes())?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let meta = std::fs::metadata(target).ok();
+        let mode = meta.as_ref().map_or(0o666, |m| m.permissions().mode());
+        // create_new: never truncate a stale file; only a file we created is
+        // cleaned up on failure.
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(tmp)?;
+        let res = (|| {
+            for chunk in self.text.chunks() {
+                f.write_all(chunk.as_bytes())?;
+            }
+            f.sync_all()?;
+            if let Some(m) = &meta {
+                std::fs::set_permissions(tmp, m.permissions())?;
+            }
+            std::fs::rename(tmp, target)
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(tmp);
         }
-        f.sync_all()?;
-        drop(f);
-        if let Ok(meta) = std::fs::metadata(target) {
-            std::fs::set_permissions(tmp, meta.permissions())?;
-        }
-        std::fs::rename(tmp, target)
+        res
     }
 }
 
@@ -445,5 +459,63 @@ mod tests {
         b.write(None).unwrap();
         let mode = std::fs::metadata(&p).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
+    }
+
+    #[test]
+    fn write_through_symlink_keeps_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&real, "old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut b = Buffer::open(BufferId(1), &link).unwrap();
+        let s = sel0();
+        b.edit(ins(3, 3, "!"), &s, &s, None);
+        b.write(None).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "old!");
+        assert_eq!(b.path.as_deref(), Some(link.as_path()));
+    }
+
+    #[test]
+    fn failed_write_keeps_path_and_modified() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut b = Buffer::scratch(BufferId(1));
+        let s = sel0();
+        b.edit(ins(0, 0, "a"), &s, &s, None);
+        let bad = dir.path().join("missing_dir").join("x");
+        assert!(b.write(Some(&bad)).is_err());
+        assert!(b.path.is_none());
+        assert!(b.modified());
+        assert!(!dir.path().join("missing_dir").exists());
+    }
+
+    #[test]
+    fn write_keeps_private_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, p, mut b) = open_with("a");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        b.write(None).unwrap();
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn write_does_not_clobber_stale_temp() {
+        let (d, p, mut b) = open_with("a");
+        let tmp = d
+            .path()
+            .join(format!(".f.txt.neo-{}.tmp", std::process::id()));
+        std::fs::write(&tmp, "stale").unwrap();
+        assert!(b.write(None).is_err());
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "stale");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a");
     }
 }
