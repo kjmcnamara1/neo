@@ -101,7 +101,9 @@ pub(crate) fn key_from_crossterm(ev: KeyEvent) -> Option<Key> {
         mods: Modifiers {
             ctrl: ev.modifiers.contains(KeyModifiers::CONTROL),
             alt: ev.modifiers.contains(KeyModifiers::ALT),
-            shift: !is_char && ev.modifiers.contains(KeyModifiers::SHIFT),
+            shift: !is_char
+                && code != KeyCode::BackTab
+                && ev.modifiers.contains(KeyModifiers::SHIFT),
         },
     })
 }
@@ -407,6 +409,14 @@ mod tests {
         let k = key_from_crossterm(ev).unwrap();
         assert!(k.mods.shift && k.mods.alt && !k.mods.ctrl);
         assert_eq!(k.code, KeyCode::Up);
+    }
+
+    #[test]
+    fn backtab_carries_no_shift() {
+        let ev = KeyEvent::new(C::BackTab, KeyModifiers::SHIFT);
+        let k = key_from_crossterm(ev).unwrap();
+        assert_eq!(k.code, KeyCode::BackTab);
+        assert!(!k.mods.shift);
     }
 
     #[test]

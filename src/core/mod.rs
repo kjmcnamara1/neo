@@ -7,6 +7,7 @@ pub mod ids;
 pub mod input;
 pub mod key;
 pub mod keymap;
+pub mod keyparse;
 pub mod layout;
 pub mod mode;
 pub mod motion;
