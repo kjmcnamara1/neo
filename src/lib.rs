@@ -8,3 +8,5 @@ pub mod protocol;
 pub mod render;
 pub mod server;
 pub mod syntax;
+#[cfg(test)]
+mod test_support;
