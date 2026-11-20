@@ -16,7 +16,7 @@ cargo clippy --all-targets -- -D warnings   # must pass at every commit
 cargo fmt --check
 ```
 
-Run it with `cargo run -- file.txt`. The first client spawns `neo --server --session <name>` in the background (a hidden flag). Server logs go to `~/.local/state/neo/<session>.log`. If a stale server is running old code, kill that process. Otherwise you get a protocol mismatch or old behavior.
+Run it with `cargo run -- file.txt`. The first client spawns `neo --server --session <name>` in the background (a hidden flag). Server logs go to `~/.local/state/neo/<session>.log`. If a stale server is running old code, run `neo --kill-server` (or kill that process). Otherwise you get a protocol mismatch or old behavior.
 
 ## Architecture
 
@@ -31,7 +31,7 @@ client (crossterm keys) ──ClientMsg──▶ server thread ──▶ Session
 
 - **`src/core/`**: the editor model. It has no I/O except file open and write. `Session` (`session.rs`) owns spaces, windows, panes and buffers. **Every state change is an `Action`** (`action.rs`) applied with `Session::apply` / `apply_with(w, action, Ctx{count, register})`. Keymaps, `:` commands (`typed.rs`, which parses a command line into `Vec<Action>`) and tests all produce Actions.
 - **Pure editing modules**: `selection`, `changeset`, `history`, `motion`, `edit` and `search` each take a `ropey::Rope` plus a `Selection` and return a new selection and/or a `ChangeSet`. Unit-test them without a session.
-- **Input** (`input.rs`): a per-window state machine. Its precedence is prompt → awaiting-char (`f`/`t`/`r`/`"`) → Insert → Normal/Extend (counts, then the prefix-tree lookup in `keymap.rs`). The keymaps live in `Session::keymaps: Keymaps` (`bindings.rs`: action name table, `DEFAULT_KEYS` data), read via `keymaps.mode(mode)`.
+- **Input** (`input.rs`): a per-window state machine. Its precedence is prompt → awaiting-char (`f`/`t`/`r`/`"`) → Insert → Normal/Extend (counts, then the prefix-tree lookup in `keymap.rs`). The keymaps live in `Session::keymaps: Keymaps` (`bindings.rs`), read via `keymaps.mode(mode)`. `bindings.rs` is the single source of truth: the action name table (`binding_by_name`, also the future Lua surface) and `DEFAULT_KEYS` data. Key strings are parsed by `keyparse.rs` (zed style, `"ctrl-w v"`). `[keys.normal]` binds Normal and Extend, `[keys.extend]` and `[keys.insert]` one each.
 - **Render** (`src/render/`): the server renders a window into a `Grid` of styled cells. The server diffs it against the client's last grid and sends `Draw`. Text is sanitized: C0, DEL, C1 and zero-width chars become `�`, so file bytes never reach the terminal raw.
 - **Protocol** (`protocol.rs`): postcard frames (max 16 MiB) after a version handshake. **Any wire-type change must bump `PROTOCOL_VERSION`**. The `wire_format_snapshot` test enforces this.
 - **Server** (`src/server/mod.rs`): std threads plus one `mpsc` event channel (no tokio). One reader and one writer thread per client. The main loop owns the `Session`.
@@ -44,7 +44,8 @@ client (crossterm keys) ──ClientMsg──▶ server thread ──▶ Session
 - `Key` invariant: a `Char` key never has `shift` set. Shift is encoded as the uppercase char (`ctrl-S` = `Key::ctrl('S')`).
 - Mode, pending keys, count, register, prompt and message are **per window**. Registers and undo history are per session and per buffer.
 - Closing anything that would drop a modified buffer is refused unless forced (`!`). Detaching never loses data.
-- Fixed values that should become options: `TAB_WIDTH` (`core/visual.rs`), `SCROLLOFF` (`core/session.rs`), indent unit of 4 spaces.
+- **Options layers**: `Window.options` is resolved from the built-in default, `Session.config` (`config.toml`, server-wide), then per-window `Window.layers` env, cli (`--set`) and set (`:set`), in that order. One helper (`Session::recompute_options`) recomputes it, so every change (`:set`, attach, `:reload-config`) goes through it. Add an option in `core/options.rs` (`OPTION_NAMES`, `Options`, `OptionsLayer`, range checks).
+- **Config**: `$XDG_CONFIG_HOME/neo/config.toml` (else `~/.config/neo/config.toml`), parsed by `config.rs`. A bad file is rejected whole: the previous config stays (defaults at startup) and the error shows as `config: <error>`. `Session::new` never reads it: `main.rs` calls `load_config` when starting the server, so tests stay hermetic.
 
 ### Tests
 
@@ -57,7 +58,7 @@ Work proceeds in numbered plans under `docs/superpowers/plans/`. The roadmap is 
 
 1. multiplexer (done)
 2. editing core (done)
-3. options (`:set` > cmdline > env > lua > toml), `config.toml` and zed-style keymaps
+3. options (`:set` > `--set` > env > lua > toml), `config.toml` and zed-style keymaps (done)
 4. mlua/LuaJIT and `init.lua`
 5. tree-sitter and themes
 6. LSP
