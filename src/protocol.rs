@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::key::Key;
 use crate::core::session::SpaceRequest;
-use crate::render::CellUpdate;
+use crate::render::{CellUpdate, CursorShape};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -34,6 +34,7 @@ pub enum ServerMsg {
         clear: bool,
         cells: Vec<CellUpdate>,
         cursor: Option<(u16, u16)>,
+        cursor_shape: CursorShape,
     },
     Exit {
         error: Option<String>,
@@ -114,7 +115,7 @@ pub fn read_msg<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<Option<T>>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::Cell;
+    use crate::render::{Cell, Color, CursorShape, Style};
     use std::io::{Cursor, ErrorKind};
     use std::os::unix::net::UnixStream;
 
@@ -141,6 +142,7 @@ mod tests {
                 },
             }],
             cursor: Some((3, 4)),
+            cursor_shape: CursorShape::Bar,
         };
         let mut buf = Vec::new();
         write_msg(&mut buf, &ClientMsg::Key(Key::ctrl('w'))).unwrap();
@@ -182,6 +184,58 @@ mod tests {
             })
         );
         assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), None);
+    }
+
+    /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
+    #[test]
+    fn wire_format_snapshot() {
+        let enc = |m: &dyn erased::Ser| m.bytes();
+        let hello = ClientMsg::Hello {
+            cwd: "/p".into(),
+            space: SpaceRequest::Auto,
+            files: vec![],
+            width: 80,
+            height: 24,
+        };
+        let draw = ServerMsg::Draw {
+            clear: true,
+            cells: vec![CellUpdate {
+                x: 1,
+                y: 2,
+                cell: Cell {
+                    symbol: "a".into(),
+                    style: Style {
+                        fg: Color::Indexed(1),
+                        ..Default::default()
+                    },
+                },
+            }],
+            cursor: Some((3, 4)),
+            cursor_shape: CursorShape::Bar,
+        };
+        assert_eq!(enc(&hello), &[0, 2, 47, 112, 0, 0, 80, 24][..], "Hello");
+        assert_eq!(
+            enc(&ClientMsg::Key(Key::ctrl('w'))),
+            &[1, 0, 1, 119, 1, 0, 0][..],
+            "Key"
+        );
+        assert_eq!(
+            enc(&draw),
+            &[0, 1, 1, 1, 2, 1, 97, 1, 1, 0, 0, 0, 1, 3, 4, 1][..],
+            "Draw"
+        );
+        assert_eq!(enc(&ServerMsg::Exit { error: None }), &[1, 0][..], "Exit");
+    }
+
+    mod erased {
+        pub trait Ser {
+            fn bytes(&self) -> Vec<u8>;
+        }
+        impl<T: serde::Serialize> Ser for T {
+            fn bytes(&self) -> Vec<u8> {
+                postcard::to_stdvec(self).unwrap()
+            }
+        }
     }
 
     #[test]

@@ -1,5 +1,3 @@
-pub mod keys;
-
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -16,9 +14,7 @@ use crate::core::ids::WindowId;
 use crate::core::session::Session;
 use crate::paths::normalize_path;
 use crate::protocol::{ClientMsg, ServerMsg, handshake, read_msg, write_msg};
-use crate::render::{Grid, render_window};
-
-use keys::{KeyState, translate};
+use crate::render::{CursorShape, Grid, render_window};
 
 /// Client-supplied sizes are untrusted; `Grid::new` allocates w*h cells.
 const MAX_DIM: u16 = 1024;
@@ -39,7 +35,7 @@ struct Client {
     writer: JoinHandle<()>,
     last: Option<Grid>,
     last_cursor: Option<(u16, u16)>,
-    keys: KeyState,
+    last_cursor_shape: CursorShape,
 }
 
 pub struct Server {
@@ -166,7 +162,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     writer,
                     last: None,
                     last_cursor: None,
-                    keys: KeyState::default(),
+                    last_cursor_shape: CursorShape::default(),
                 },
             );
         }
@@ -199,17 +195,13 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     for f in files {
                         let path = normalize_path(&cwd, &f);
                         if let Err(e) = session.apply(w, Action::OpenFile(path)) {
-                            eprintln!("neo: open {}: {e}", f.display());
+                            session.set_message(w, format!("open {}: {e}", f.display()), true);
                         }
                     }
                 }
                 ClientMsg::Key(key) => {
                     let Some(w) = client.window else { return };
-                    if let Some(action) = translate(&mut client.keys, key)
-                        && let Err(e) = session.apply(w, action)
-                    {
-                        eprintln!("neo: action failed: {e}");
-                    }
+                    session.handle_key(w, key);
                 }
                 ClientMsg::Resize { width, height } => {
                     let Some(w) = client.window else { return };
@@ -227,7 +219,9 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         return true;
     }
     clients.retain(|_, c| match c.window {
-        Some(w) if session.window(w).is_none() => {
+        // A window that exists but is no longer attached was detached by
+        // `:detach`; the window stays in the session.
+        Some(w) if session.window(w).is_none_or(|win| !win.is_attached()) => {
             let _ = c.tx.send(ServerMsg::Exit { error: None });
             false
         }
@@ -241,15 +235,21 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
             Some(prev) => frame.grid.diff(prev),
             None => frame.grid.diff(&Grid::new(0, 0)),
         };
-        if clear || !cells.is_empty() || frame.cursor != client.last_cursor {
+        if clear
+            || !cells.is_empty()
+            || frame.cursor != client.last_cursor
+            || frame.cursor_shape != client.last_cursor_shape
+        {
             let _ = client.tx.send(ServerMsg::Draw {
                 clear,
                 cells,
                 cursor: frame.cursor,
+                cursor_shape: frame.cursor_shape,
             });
         }
         client.last = Some(frame.grid);
         client.last_cursor = frame.cursor;
+        client.last_cursor_shape = frame.cursor_shape;
     }
     false
 }

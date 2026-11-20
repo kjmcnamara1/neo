@@ -2,9 +2,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use neo::core::key::Key;
+use neo::core::key::{Key, KeyCode, Modifiers};
 use neo::core::session::SpaceRequest;
 use neo::protocol::{ClientMsg, PROTOCOL_VERSION, ServerMsg, handshake, read_msg, write_msg};
 use neo::render::Grid;
@@ -67,10 +67,23 @@ impl TestClient {
         write_msg(&mut self.stream, &ClientMsg::Key(k)).unwrap();
     }
 
-    fn send_keys(&mut self, ks: &[Key]) {
-        for k in ks {
-            self.send_key(*k);
+    /// One `Key::char` per char; `'\r'` is Enter.
+    fn send_keys(&mut self, ks: &str) {
+        for c in ks.chars() {
+            self.send_key(if c == '\r' {
+                Key {
+                    code: KeyCode::Enter,
+                    mods: Modifiers::default(),
+                }
+            } else {
+                Key::char(c)
+            });
         }
+    }
+
+    fn send_ctrl_w(&mut self, c: char) {
+        self.send_key(Key::ctrl('w'));
+        self.send_key(Key::char(c));
     }
 
     fn recv(&mut self) -> ServerMsg {
@@ -79,9 +92,8 @@ impl TestClient {
             .expect("unexpected EOF")
     }
 
-    /// Receive one Draw, apply it to the local grid, return the grid.
-    fn expect_draw(&mut self) -> Grid {
-        match self.recv() {
+    fn apply_draw(&mut self, msg: ServerMsg) -> Grid {
+        match msg {
             ServerMsg::Draw { clear, cells, .. } => {
                 if clear {
                     let w = cells.iter().map(|c| c.x + 1).max().unwrap_or(0);
@@ -94,6 +106,29 @@ impl TestClient {
                 self.grid.clone()
             }
             other => panic!("expected Draw, got {other:?}"),
+        }
+    }
+
+    /// Receive one Draw, apply it to the local grid, return the grid.
+    fn expect_draw(&mut self) -> Grid {
+        let msg = self.recv();
+        self.apply_draw(msg)
+    }
+
+    /// Apply Draws until `pred` holds for the grid. The stream read timeout
+    /// (5 s) bounds each wait; the overall deadline is 5 s as well.
+    fn expect_draw_until(&mut self, pred: impl Fn(&Grid) -> bool) -> Grid {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let g = self.expect_draw();
+            if pred(&g) {
+                return g;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out; last grid:\n{}",
+                g.lines().join("\n")
+            );
         }
     }
 
@@ -149,11 +184,11 @@ fn close_space_exits_all_clients_in_space_only() {
     c1.expect_draw();
     c2.expect_draw();
     c3.expect_draw();
-    c1.send_keys(&[Key::ctrl('w'), Key::char('X')]);
+    c1.send_ctrl_w('X');
     for c in [&mut c1, &mut c2] {
         assert!(c.recv_until_exit().is_ok());
     }
-    c3.send_keys(&[Key::ctrl('w'), Key::char('v')]);
+    c3.send_ctrl_w('v');
     assert!(matches!(c3.recv(), ServerMsg::Draw { .. }));
 }
 
@@ -167,7 +202,7 @@ fn quit_session_exits_everyone_and_removes_socket() {
     let mut c2 = TestClient::connect(&sock, &b, SpaceRequest::Auto, &[]);
     c1.expect_draw();
     c2.expect_draw();
-    c1.send_keys(&[Key::ctrl('w'), Key::char('Z')]);
+    c1.send_ctrl_w('Z');
     assert!(c1.recv_until_exit().is_ok());
     assert!(c2.recv_until_exit().is_ok());
     h.join().unwrap().unwrap();
@@ -181,7 +216,7 @@ fn disconnect_detaches_and_reattach_restores_layout() {
     let a = proj(tmp.path(), "a");
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
     c1.expect_draw();
-    c1.send_keys(&[Key::ctrl('w'), Key::char('v')]);
+    c1.send_ctrl_w('v');
     c1.expect_draw();
     // The server's writer closes only after it has handled our Gone, so EOF
     // here means the detach has been processed.
@@ -215,12 +250,12 @@ fn focus_pane_moves_cursor_and_sends_draw() {
     let a = proj(tmp.path(), "a");
     let mut c = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
     c.expect_draw();
-    c.send_keys(&[Key::ctrl('w'), Key::char('v')]);
+    c.send_ctrl_w('v');
     let cursor1 = match c.recv() {
         ServerMsg::Draw { cursor, .. } => cursor,
         o => panic!("{o:?}"),
     };
-    c.send_keys(&[Key::ctrl('w'), Key::char('h')]);
+    c.send_ctrl_w('h');
     match c.recv() {
         ServerMsg::Draw { cursor, .. } => assert_ne!(cursor, cursor1),
         o => panic!("{o:?}"),
@@ -275,4 +310,93 @@ fn bind_refuses_when_lock_held_and_keeps_socket() {
         ErrorKind::AddrInUse
     );
     assert!(sock.exists());
+}
+
+fn esc() -> Key {
+    Key {
+        code: KeyCode::Esc,
+        mods: Modifiers::default(),
+    }
+}
+
+fn wait_until(f: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !f() {
+        assert!(Instant::now() < deadline, "condition not met within 5 s");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn two_windows_edit_same_buffer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, _h) = start(tmp.path());
+    let a = proj(tmp.path(), "a");
+    std::fs::write(a.join("f.txt"), "abc").unwrap();
+    let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["f.txt"]);
+    let mut c2 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
+    c1.expect_draw();
+    c2.expect_draw();
+    c2.send_keys(":e f.txt\r");
+    c2.expect_draw_until(|g| g.lines()[0].starts_with("abc"));
+    c1.send_keys("iX");
+    c1.send_key(esc());
+    let g = c2.expect_draw_until(|g| g.lines()[0].starts_with("Xabc"));
+    assert!(g.lines()[0].starts_with("Xabc"));
+}
+
+#[test]
+fn detach_command_exits_client_keeps_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, _h) = start(tmp.path());
+    let a = proj(tmp.path(), "a");
+    let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
+    c1.expect_draw();
+    c1.send_keys(":vs\r");
+    c1.expect_draw_until(|g| g.lines()[0].contains('│'));
+    c1.send_keys(":detach\r");
+    assert!(c1.recv_until_exit().is_ok());
+    let mut c2 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
+    assert!(c2.expect_draw().lines()[0].contains('│'));
+}
+
+#[test]
+fn write_command_saves_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, _h) = start(tmp.path());
+    let a = proj(tmp.path(), "a");
+    let f = a.join("f.txt");
+    std::fs::write(&f, "abc").unwrap();
+    let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["f.txt"]);
+    c1.expect_draw();
+    c1.send_keys("iZ");
+    c1.send_key(esc());
+    c1.send_keys(":w\r");
+    wait_until(|| std::fs::read_to_string(&f).unwrap() == "Zabc");
+}
+
+#[test]
+fn quit_refused_with_unsaved_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, _h) = start(tmp.path());
+    let a = proj(tmp.path(), "a");
+    std::fs::write(a.join("f.txt"), "abc").unwrap();
+    let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["f.txt"]);
+    c1.expect_draw();
+    c1.send_keys("iZ");
+    c1.send_key(esc());
+    c1.send_ctrl_w('Z');
+    c1.expect_draw_until(|g| g.lines()[23].starts_with("unsaved changes"));
+    assert!(sock.exists());
+}
+
+#[test]
+fn hello_open_error_shown_as_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, _h) = start(tmp.path());
+    let a = proj(tmp.path(), "a");
+    // A directory cannot be opened as a buffer.
+    std::fs::create_dir(a.join("d")).unwrap();
+    let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["d"]);
+    c1.expect_draw_until(|g| g.lines()[23].starts_with("open d:"));
 }

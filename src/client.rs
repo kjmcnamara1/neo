@@ -218,6 +218,7 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 clear,
                 cells,
                 cursor,
+                ..
             })) => {
                 paint(clear, &cells, cursor)?;
             }
