@@ -271,7 +271,6 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
         // Wake the main loop's blocking read so it sees EOF and exits.
         let _ = shutdown_handle.shutdown(Shutdown::Both);
     });
-    let mut out = BufWriter::new(io::stdout().lock());
 
     loop {
         match read_msg::<ServerMsg>(&mut stream) {
@@ -281,6 +280,8 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 cursor,
                 cursor_shape,
             })) => {
+                // Lock only for this frame; never hold it across a blocking read.
+                let mut out = BufWriter::new(io::stdout().lock());
                 paint(&mut out, &cells, clear, cursor, cursor_shape)?;
                 out.flush()?;
             }
