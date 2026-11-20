@@ -42,6 +42,7 @@ pub enum Action {
     CloseSpace { force: bool },
     QuitSession { force: bool },
     Detach,
+    ReloadConfig,
     Write { path: Option<PathBuf> },
     WriteQuit { force: bool },
     Move(Motion),
@@ -240,6 +241,7 @@ impl Session {
                 self.quit();
             }
             Action::Detach => self.detach(w),
+            Action::ReloadConfig => self.reload_config(w),
             Action::Write { path } => self.write_buffer(w, path)?,
             Action::WriteQuit { force } => {
                 self.write_buffer(w, None)?;
@@ -656,6 +658,7 @@ impl Session {
 pub(crate) mod tests {
     use super::*;
     use crate::core::ids::PaneId;
+    use crate::core::key::Key;
     use crate::core::session::{Pane, SpaceRequest};
     use Action::*;
 
@@ -1384,5 +1387,116 @@ pub(crate) mod tests {
         f.with(Move(Motion::CharRight), 5, '"').unwrap();
         f.do_(Move(Motion::CharLeft));
         assert_eq!(f.sel().primary().cursor(), 2);
+    }
+
+    fn cfg_file(f: &Fx, name: &str, body: &str) -> std::path::PathBuf {
+        let p = f._tmp.path().join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    fn msg(f: &Fx) -> Option<(String, bool)> {
+        f.win().message.as_ref().map(|m| (m.text.clone(), m.error))
+    }
+
+    #[test]
+    fn config_binds_keys_and_options() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\n");
+        let p = cfg_file(
+            &f,
+            "c.toml",
+            "[options]\ntab_width = 2\n[keys.normal]\n\"ctrl-s\" = \":w\"\n[keys.insert]\n\"ctrl-c\" = \"exit_insert\"\n",
+        );
+        f.s.load_config(p);
+        assert_eq!(f.win().options.tab_width, 2);
+        f.do_(EnterInsert(InsertPos::Before));
+        f.s.handle_key(f.w, Key::ctrl('c'));
+        assert_eq!(f.win().mode, Mode::Normal);
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('X'));
+        f.do_(ExitInsert);
+        f.s.handle_key(f.w, Key::ctrl('s'));
+        let file = f._tmp.path().join("f.txt");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "Xabc\n");
+    }
+
+    #[test]
+    fn reload_failure_keeps_old_config() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\n");
+        let p = cfg_file(&f, "c.toml", "[keys.normal]\n\"ctrl-s\" = \":w\"\n");
+        f.s.load_config(p.clone());
+        std::fs::write(&p, "[keys.normal]\n\"x\" = \"nope\"\n").unwrap();
+        f.do_(ReloadConfig);
+        let (text, error) = msg(&f).unwrap();
+        assert!(error && text.starts_with("config: "), "{text}");
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('X'));
+        f.do_(ExitInsert);
+        f.s.handle_key(f.w, Key::ctrl('s'));
+        let file = f._tmp.path().join("f.txt");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "Xabc\n");
+    }
+
+    #[test]
+    fn reload_success_changes_behavior() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\n");
+        let p = cfg_file(&f, "c.toml", "");
+        f.s.load_config(p.clone());
+        std::fs::write(
+            &p,
+            "[options]\nscrolloff = 1\n[keys.normal]\n\"q\" = \"delete\"\n",
+        )
+        .unwrap();
+        f.do_(ReloadConfig);
+        assert_eq!(msg(&f), Some(("config reloaded".to_string(), false)));
+        assert_eq!(f.win().options.scrolloff, 1);
+        f.s.handle_key(f.w, Key::char('q'));
+        assert_eq!(f.text(), "bc\n");
+    }
+
+    #[test]
+    fn reload_without_path_fails() {
+        let mut f = fx(80, 24);
+        f.do_(ReloadConfig);
+        assert_eq!(
+            msg(&f),
+            Some(("config: no config file path".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn broken_startup_config_shows_on_attach() {
+        let mut f = fx(80, 24);
+        let p = cfg_file(&f, "c.toml", "[bogus]\n");
+        f.s.load_config(p);
+        let root = f._tmp.path().join("proj");
+        let w2 = f.s.attach(&root, &SpaceRequest::New, 80, 24);
+        let m = f.s.window(w2).unwrap().message.clone().unwrap();
+        assert!(m.error && m.text.starts_with("config: "), "{}", m.text);
+        // Defaults still apply.
+        f.open_text("abc\n");
+        f.s.handle_key(f.w, Key::char('x'));
+        assert_eq!(f.sel().primary().len(), 4);
+    }
+
+    #[test]
+    fn reload_clears_pending_keys_on_all_windows() {
+        let mut f = fx(80, 24);
+        f.open_text("a\nb\nc\n");
+        f.do_(Move(Motion::LineDown));
+        let root = f._tmp.path().join("proj");
+        let b = f.s.attach(&root, &SpaceRequest::New, 80, 24);
+        let p = cfg_file(&f, "c.toml", "");
+        f.s.load_config(p);
+        f.s.handle_key(f.w, Key::char('g'));
+        f.s.apply(b, ReloadConfig).unwrap();
+        assert!(f.win().keys.pending.is_empty());
+        f.s.handle_key(f.w, Key::char('g'));
+        assert_eq!(f.win().keys.pending.len(), 1);
+        f.s.handle_key(f.w, Key::char('g'));
+        assert_eq!(f.sel().primary().cursor(), 0);
     }
 }

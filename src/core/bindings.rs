@@ -102,6 +102,7 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "write" => act(Action::Write { path: None }),
         "write_quit" => act(Action::WriteQuit { force: false }),
         "detach" => act(Action::Detach),
+        "reload_config" => act(Action::ReloadConfig),
         _ => return Err(format!("unknown action: {name}")),
     })
 }

@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use neo::client::{self, ClientArgs};
 use neo::core::session::SpaceRequest;
-use neo::paths::{socket_path, validate_session_name};
+use neo::paths::{config_path, socket_path, validate_session_name};
 use neo::server::Server;
 
 #[derive(Parser)]
@@ -26,7 +26,11 @@ fn run_server(session: &str) -> ExitCode {
     let result = socket_path(session).and_then(|sock| {
         // Don't pin the first client's cwd; clients send absolute paths.
         let _ = std::env::set_current_dir("/");
-        Server::bind(&sock, session)?.run()
+        let mut server = Server::bind(&sock, session)?;
+        if let Some(path) = config_path() {
+            server.session_mut().load_config(path);
+        }
+        server.run()
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,

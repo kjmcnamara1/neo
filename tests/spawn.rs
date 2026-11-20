@@ -32,6 +32,7 @@ impl Env {
                 .args(["--server", "--session", "t"])
                 .env("XDG_RUNTIME_DIR", self.runtime.path())
                 .env("XDG_STATE_HOME", self.state.path())
+                .env("XDG_CONFIG_HOME", self.state.path())
                 .stdin(Stdio::null())
                 .spawn()
                 .unwrap(),
@@ -139,6 +140,7 @@ fn bad_session_name_exits_2() {
         .args(["--session", "a/b"])
         .env("XDG_RUNTIME_DIR", env.runtime.path())
         .env("XDG_STATE_HOME", env.state.path())
+        .env("XDG_CONFIG_HOME", env.state.path())
         .status()
         .unwrap();
     assert_eq!(st.code(), Some(2));

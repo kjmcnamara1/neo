@@ -62,6 +62,19 @@ pub fn socket_path(session: &str) -> io::Result<PathBuf> {
     Ok(runtime_dir_in(xdg.as_deref(), uid)?.join(format!("{session}.sock")))
 }
 
+/// `$XDG_CONFIG_HOME/neo/config.toml` (if absolute), else `$HOME/.config/neo/config.toml`.
+pub fn config_path() -> Option<PathBuf> {
+    config_path_in(
+        absolute_env_dir(std::env::var_os("XDG_CONFIG_HOME")),
+        absolute_env_dir(std::env::var_os("HOME")),
+    )
+}
+
+fn config_path_in(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let base = xdg.or_else(|| home.map(|h| h.join(".config")))?;
+    Some(base.join("neo/config.toml"))
+}
+
 pub fn log_path(session: &str) -> io::Result<PathBuf> {
     let base = match absolute_env_dir(std::env::var_os("XDG_STATE_HOME")) {
         Some(b) => b,
@@ -138,6 +151,17 @@ mod tests {
             absolute_env_dir(Some("/run/user/1000".into())),
             Some(PathBuf::from("/run/user/1000"))
         );
+    }
+
+    #[test]
+    fn config_path_precedence() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(config_path_in(p("/x"), p("/h")), p("/x/neo/config.toml"));
+        assert_eq!(
+            config_path_in(None, p("/h")),
+            p("/h/.config/neo/config.toml")
+        );
+        assert_eq!(config_path_in(None, None), None);
     }
 
     #[test]

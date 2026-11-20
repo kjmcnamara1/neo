@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::Config;
 use crate::core::bindings::Keymaps;
 use crate::core::buffer::{Buffer, OpenError};
 use crate::core::changeset::ChangeSet;
@@ -87,6 +88,10 @@ pub struct Session {
     buffers: BTreeMap<BufferId, Buffer>,
     registers: Registers,
     pub(crate) keymaps: Keymaps,
+    /// Base options layer from `config.toml`.
+    pub config: Config,
+    config_path: Option<PathBuf>,
+    config_error: Option<String>,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -102,6 +107,9 @@ impl Session {
             buffers: BTreeMap::new(),
             registers: Registers::default(),
             keymaps: Keymaps::defaults(),
+            config: Config::default(),
+            config_path: None,
+            config_error: None,
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -191,6 +199,7 @@ impl Session {
             win.detached_at = None;
             win.width = width;
             win.height = height;
+            self.show_config_error(id);
             return id;
         }
 
@@ -212,13 +221,65 @@ impl Session {
                 message: None,
                 keys: KeyState::default(),
                 prompt: None,
-                options: Options::default(),
+                options: Options::resolve(&[&self.config.options]),
             },
         );
+        self.show_config_error(id);
         let sp = self.spaces.get_mut(&space).expect("space exists");
         sp.windows.push(id);
         sp.buffers.push(buffer);
         id
+    }
+
+    fn show_config_error(&mut self, w: WindowId) {
+        if let Some(e) = self.config_error.clone() {
+            self.set_message(w, format!("config: {e}"), true);
+        }
+    }
+
+    /// Installs `config`: rebuilds the keymaps, recomputes every window's
+    /// options and drops pending key state.
+    fn apply_config(&mut self, config: Config) {
+        let mut keymaps = Keymaps::defaults();
+        for (scope, keys, binding) in &config.keys {
+            keymaps.bind(*scope, keys, binding.clone());
+        }
+        self.keymaps = keymaps;
+        self.config = config;
+        let options = Options::resolve(&[&self.config.options]);
+        for win in self.windows.values_mut() {
+            win.options = options;
+            win.keys = KeyState::default();
+        }
+    }
+
+    /// Remembers the config path and applies the file. On error the defaults
+    /// stay and the error is shown on every attach.
+    pub fn load_config(&mut self, path: PathBuf) {
+        let result = Config::load(&path);
+        self.config_path = Some(path);
+        match result {
+            Ok(c) => {
+                self.config_error = None;
+                self.apply_config(c);
+            }
+            Err(e) => self.config_error = Some(e),
+        }
+    }
+
+    pub(crate) fn reload_config(&mut self, w: WindowId) {
+        let result = match &self.config_path {
+            Some(p) => Config::load(p),
+            None => Err("no config file path".to_string()),
+        };
+        match result {
+            Ok(c) => {
+                self.config_error = None;
+                self.apply_config(c);
+                self.set_message(w, "config reloaded", false);
+            }
+            Err(e) => self.set_message(w, format!("config: {e}"), true),
+        }
     }
 
     pub fn detach(&mut self, w: WindowId) {

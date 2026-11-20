@@ -40,6 +40,7 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "vs" | "vsplit" => split(Axis::Row),
         "close-space" => Ok(vec![Action::CloseSpace { force }]),
         "detach" => Ok(vec![Action::Detach]),
+        "reload-config" => Ok(vec![Action::ReloadConfig]),
         "earlier" => Ok(vec![Action::Earlier(count()?)]),
         "later" => Ok(vec![Action::Later(count()?)]),
         _ => Err(format!("unknown command: {name}")),

@@ -47,6 +47,10 @@ pub struct Server {
 }
 
 impl Server {
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
     pub fn bind(socket: &Path, session_name: &str) -> io::Result<Server> {
         // Serialize binders so two servers racing on a stale socket cannot
         // remove each other's live socket. The lock file is left in place.
