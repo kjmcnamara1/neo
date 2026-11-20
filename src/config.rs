@@ -10,6 +10,7 @@ use crate::core::bindings::{KeyEntry, SCOPES, binding_by_name, check_entry};
 use crate::core::keyparse::parse_keys;
 use crate::core::options::OptionsLayer;
 use crate::highlight::{Groups, HlAttrs};
+use crate::syntax::filetype::Filetypes;
 
 #[derive(Clone, Debug, Default)]
 pub struct Config {
@@ -18,6 +19,7 @@ pub struct Config {
     pub theme: Option<String>,
     pub highlight: Groups,
     pub runtimepath: Vec<PathBuf>,
+    pub filetype: Filetypes,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +35,17 @@ struct Raw {
     highlight: BTreeMap<String, toml::Table>,
     #[serde(default)]
     runtimepath: Vec<String>,
+    #[serde(default)]
+    filetype: RawFiletype,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawFiletype {
+    #[serde(default)]
+    extension: BTreeMap<String, String>,
+    #[serde(default)]
+    filename: BTreeMap<String, String>,
 }
 
 pub(crate) fn one_line(s: &str) -> String {
@@ -114,12 +127,18 @@ impl Config {
         for p in &raw.runtimepath {
             runtimepath.push(expand_path(p, home)?);
         }
+        let filetype = Filetypes {
+            extension: raw.filetype.extension,
+            filename: raw.filetype.filename,
+        };
+        filetype.validate()?;
         Ok(Config {
             options: raw.options,
             keys,
             theme: raw.theme,
             highlight,
             runtimepath,
+            filetype,
         })
     }
 
@@ -200,6 +219,21 @@ tab_width = 2
             Some(crate::render::Color::Indexed(1))
         );
         assert_eq!(c.highlight["@comment"].italic, Some(true));
+    }
+
+    #[test]
+    fn filetype_tables_parse_and_validate() {
+        let c = Config::parse(
+            "[filetype.extension]\nxsh = \"xonsh\"\n[filetype.filename]\n\".bashrc\" = \"bash\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.filetype.extension["xsh"], "xonsh");
+        assert_eq!(c.filetype.filename[".bashrc"], "bash");
+        assert_eq!(
+            err("[filetype.extension]\nxsh = \"../x\""),
+            "filetype.extension.\"xsh\": invalid language name \"../x\""
+        );
+        assert!(err("[filetype.bogus]\na = \"b\"").contains("bogus"));
     }
 
     #[test]

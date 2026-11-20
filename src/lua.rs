@@ -31,6 +31,8 @@ pub struct LuaLayer {
     pub theme: Option<String>,
     /// Highlight groups set from Lua, by namespace (0 is global).
     pub highlights: std::collections::BTreeMap<u32, crate::highlight::Groups>,
+    /// Filetypes added from Lua; win over `config.toml`'s.
+    pub filetype: crate::syntax::filetype::Filetypes,
 }
 
 pub enum LuaCall {
@@ -348,6 +350,17 @@ fn with_host<R>(
             })?,
         )?;
         api.set(
+            "filetype_add",
+            scope.create_function(move |_, spec: Table| {
+                let mut h = borrow()?;
+                let add = filetypes_from_lua(&spec)?;
+                add.validate()
+                    .map_err(|e| rt(format!("filetype_add: {e}")))?;
+                h.layer().filetype.extend(&add);
+                Ok(())
+            })?,
+        )?;
+        api.set(
             "set_theme",
             scope.create_function(move |_, name: String| {
                 let mut h = borrow()?;
@@ -359,6 +372,27 @@ fn with_host<R>(
 
         body()
     })
+}
+
+/// `filetype_add` spec: `{ extension = {k = lang}, filename = {k = lang} }`.
+fn filetypes_from_lua(spec: &Table) -> mlua::Result<crate::syntax::filetype::Filetypes> {
+    let mut out = crate::syntax::filetype::Filetypes::default();
+    for pair in spec.pairs::<String, Value>() {
+        let (table, v) = pair?;
+        let target = match table.as_str() {
+            "extension" => &mut out.extension,
+            "filename" => &mut out.filename,
+            other => return Err(rt(format!("filetype_add: unknown key \"{other}\""))),
+        };
+        let Value::Table(t) = v else {
+            return Err(rt(format!("filetype_add: {table} must be a table")));
+        };
+        for kv in t.pairs::<String, String>() {
+            let (k, lang) = kv?;
+            target.insert(k, lang);
+        }
+    }
+    Ok(out)
 }
 
 /// `set_hl` attrs: `None` for an empty table (clears the group).
@@ -724,6 +758,24 @@ mod tests {
             lua(&mut f, "neo.api.pane_set_hl_ns(9)").unwrap_err(),
             "lua: unknown namespace 9"
         );
+    }
+
+    #[test]
+    fn filetype_add_merges_and_validates() {
+        let mut f = fx(80, 24);
+        init(
+            &mut f,
+            "neo.api.filetype_add({extension={xsh='a'}, filename={Foo='b'}})\n\
+             neo.api.filetype_add({extension={xsh='c'}})",
+        );
+        assert_eq!(f.s.lua_layer.filetype.extension["xsh"], "c");
+        assert_eq!(f.s.lua_layer.filetype.filename["Foo"], "b");
+        lua(&mut f, "neo.api.filetype_add({extension={zz='zed'}})").unwrap();
+        assert_eq!(f.s.lua_layer.filetype.extension["zz"], "zed");
+        assert_eq!(f.s.lua_layer.filetype.extension["xsh"], "c");
+        let e = lua(&mut f, "neo.api.filetype_add({extension={bad='a/b'}})").unwrap_err();
+        assert!(e.contains("invalid language name \"a/b\""), "{e}");
+        assert!(!f.s.lua_layer.filetype.extension.contains_key("bad"));
     }
 
     #[test]
