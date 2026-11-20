@@ -1,13 +1,31 @@
 use std::path::PathBuf;
 
+use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
-use crate::core::buffer::OpenError;
-use crate::core::ids::WindowId;
+use crate::core::buffer::{LineEnding, OpenError};
+use crate::core::changeset::ChangeSet;
+use crate::core::edit;
+use crate::core::ids::{BufferId, PaneId, WindowId};
 use crate::core::layout::{Axis, Direction, Rect};
-use crate::core::session::{Session, Window};
+use crate::core::mode::Mode;
+use crate::core::motion::{Motion, apply_motion};
+use crate::core::search::find;
+use crate::core::selection::{Range, Selection};
+use crate::core::session::{SCROLLOFF, Session, Window};
+use crate::core::text::{first_non_ws, last_line, line_end};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsertPos {
+    Before,
+    After,
+    LineStart,
+    LineEnd,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Action {
     SplitPane(Axis),
     ClosePane,
@@ -18,6 +36,38 @@ pub enum Action {
     CloseWindow,
     CloseSpace,
     QuitSession,
+    Move(Motion),
+    EnterInsert(InsertPos),
+    OpenLine { below: bool },
+    ExitInsert,
+    ToggleExtend,
+    InsertChar(char),
+    InsertNewline,
+    InsertTab,
+    DeleteBackward,
+    DeleteForward,
+    Delete,
+    Change,
+    Yank,
+    Paste { before: bool },
+    Replace(char),
+    Indent,
+    Unindent,
+    Undo,
+    Redo,
+    Earlier(usize),
+    Later(usize),
+    SelectAll,
+    SelectLine,
+    CollapseSelection,
+    FlipSelection,
+    KeepPrimary,
+    RemovePrimary,
+    CopySelectionBelow,
+    Search { pattern: String, forward: bool },
+    SearchNext,
+    SearchPrev,
+    SearchSelection,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -26,6 +76,27 @@ pub enum ActionError {
     NoSuchWindow,
     #[error("open failed: {0}")]
     Open(#[from] OpenError),
+    #[error("{0}")]
+    Failed(String),
+}
+
+fn failed(msg: impl Into<String>) -> ActionError {
+    ActionError::Failed(msg.into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ctx {
+    pub count: usize,
+    pub register: char,
+}
+
+impl Default for Ctx {
+    fn default() -> Ctx {
+        Ctx {
+            count: 1,
+            register: '"',
+        }
+    }
 }
 
 impl Window {
@@ -39,16 +110,58 @@ impl Window {
     }
 }
 
+/// Snapshot of what editing actions read from the focused pane.
+struct View {
+    text: Rope,
+    sel: Selection,
+    mode: Mode,
+    le: LineEnding,
+}
+
+enum Hist {
+    Undo,
+    Redo,
+    Earlier,
+    Later,
+}
+
 impl Session {
     pub fn apply(&mut self, w: WindowId, action: Action) -> Result<(), ActionError> {
+        self.apply_with(w, action, Ctx::default())
+    }
+
+    pub fn apply_with(&mut self, w: WindowId, action: Action, ctx: Ctx) -> Result<(), ActionError> {
+        // Scroll actions position the viewport first and pull the cursor
+        // into it, so they must not be undone by cursor-follows-scroll.
+        let follow = !matches!(
+            action,
+            Action::ScrollLines(_) | Action::ScrollHalfPage { .. }
+        );
+        let result = self.dispatch(w, action, ctx);
+        if follow && self.window(w).is_some() {
+            self.ensure_cursor_visible(w);
+        }
+        result
+    }
+
+    fn dispatch(&mut self, w: WindowId, action: Action, ctx: Ctx) -> Result<(), ActionError> {
         let win = self.window(w).ok_or(ActionError::NoSuchWindow)?;
         let (focus, area, space) = (win.focus, win.area(), win.space);
+        let count = ctx.count.max(1);
         match action {
             Action::SplitPane(axis) => {
                 let pane = self.pane(focus).expect("focused pane exists");
-                let (buffer, scroll) = (pane.buffer, pane.scroll);
+                let (buffer, scroll, hscroll, selection) = (
+                    pane.buffer,
+                    pane.scroll,
+                    pane.hscroll,
+                    pane.selection.clone(),
+                );
                 let new = self.new_pane(buffer);
-                self.pane_mut(new).expect("new pane exists").scroll = scroll;
+                let p = self.pane_mut(new).expect("new pane exists");
+                p.scroll = scroll;
+                p.hscroll = hscroll;
+                p.selection = selection;
                 let win = self.window_mut(w).expect("window exists");
                 win.layout.split(focus, new, axis);
                 win.focus = new;
@@ -72,16 +185,16 @@ impl Session {
                     self.window_mut(w).expect("window exists").focus = next;
                 }
             }
-            Action::ScrollLines(n) => self.scroll_focused(w, n),
+            Action::ScrollLines(n) => self.scroll_lines(w, n),
             Action::ScrollHalfPage { down } => {
-                let height = win
-                    .layout
-                    .rects(area)
-                    .into_iter()
-                    .find(|(p, _)| *p == focus)
-                    .map_or(0, |(_, r)| r.height);
-                let n = (height / 2).max(1) as isize;
-                self.scroll_focused(w, if down { n } else { -n });
+                let n = (self.focused_height(w) / 2).max(1);
+                self.scroll_by(w, if down { n as isize } else { -(n as isize) });
+                let motion = if down {
+                    Motion::LineDown
+                } else {
+                    Motion::LineUp
+                };
+                self.do_move(w, motion, n);
             }
             Action::OpenFile(path) => {
                 self.open_file(w, &path)?;
@@ -89,18 +202,343 @@ impl Session {
             Action::CloseWindow => self.close_window(w),
             Action::CloseSpace => self.close_space(space),
             Action::QuitSession => self.quit(),
+
+            Action::Move(m) => self.do_move(w, m, count),
+            Action::EnterInsert(pos) => {
+                let v = self.view(w);
+                let sel = edit::gaps_at(&v.sel, |r| match pos {
+                    InsertPos::Before => r.from(),
+                    InsertPos::After => r.to(),
+                    InsertPos::LineStart => first_non_ws(&v.text, v.text.char_to_line(r.cursor())),
+                    InsertPos::LineEnd => line_end(&v.text, v.text.char_to_line(r.cursor())),
+                });
+                self.set_selection(w, sel);
+                self.set_mode(w, Mode::Insert);
+            }
+            Action::OpenLine { below } => {
+                let v = self.view(w);
+                let (cs, after) = edit::open_line(&v.text, &v.sel, below, v.le);
+                self.edit(w, cs, after, Some(w));
+                self.set_mode(w, Mode::Insert);
+            }
+            Action::ExitInsert => {
+                let v = self.view(w);
+                if v.mode == Mode::Insert {
+                    let buf = self.focused_buffer(w);
+                    if let Some(b) = self.buffer_mut(buf)
+                        && b.pending_owner() == Some(w)
+                    {
+                        b.commit_pending();
+                    }
+                    self.set_selection(w, edit::gaps_to_points(&v.text, &v.sel));
+                }
+                self.set_mode(w, Mode::Normal);
+            }
+            Action::ToggleExtend => {
+                let mode = match self.view(w).mode {
+                    Mode::Extend => Mode::Normal,
+                    _ => Mode::Extend,
+                };
+                self.set_mode(w, mode);
+            }
+            Action::InsertChar(c) => {
+                let v = self.view(w);
+                let (cs, after) = edit::insert_text(&v.text, &v.sel, &c.to_string());
+                self.edit(w, cs, after, Some(w));
+            }
+            Action::InsertTab => {
+                let v = self.view(w);
+                let (cs, after) = edit::insert_text(&v.text, &v.sel, "\t");
+                self.edit(w, cs, after, Some(w));
+            }
+            Action::InsertNewline => {
+                let v = self.view(w);
+                let (cs, after) = edit::insert_newline(&v.text, &v.sel, v.le);
+                self.edit(w, cs, after, Some(w));
+            }
+            Action::DeleteBackward => {
+                let v = self.view(w);
+                let (cs, after) = edit::delete_backward(&v.text, &v.sel);
+                self.edit(w, cs, after, Some(w));
+            }
+            Action::DeleteForward => {
+                let v = self.view(w);
+                let (cs, after) = edit::delete_forward(&v.text, &v.sel);
+                self.edit(w, cs, after, Some(w));
+            }
+            Action::Delete => {
+                self.yank(w, ctx.register)?;
+                let v = self.view(w);
+                let (cs, after) = edit::delete_selection(&v.text, &v.sel);
+                self.edit(w, cs, after, None);
+            }
+            Action::Change => {
+                self.yank(w, ctx.register)?;
+                let v = self.view(w);
+                let (cs, after) = edit::delete_selection_to_gaps(&v.text, &v.sel);
+                self.edit(w, cs, after, Some(w));
+                self.set_mode(w, Mode::Insert);
+            }
+            Action::Yank => self.yank(w, ctx.register)?,
+            Action::Paste { before } => {
+                let values = match self.registers().get(ctx.register) {
+                    Some(v) if !v.is_empty() => v.to_vec(),
+                    _ => return Err(failed("register is empty")),
+                };
+                let v = self.view(w);
+                let (cs, after) = edit::paste(&v.text, &v.sel, &values, before, count);
+                self.edit(w, cs, after, None);
+            }
+            Action::Replace(c) => {
+                let v = self.view(w);
+                let (cs, after) = edit::replace(&v.text, &v.sel, c);
+                self.edit(w, cs, after, None);
+            }
+            Action::Indent => self.repeat_edit(w, count, edit::indent),
+            Action::Unindent => self.repeat_edit(w, count, edit::unindent),
+            Action::Undo => self.step_history(w, Hist::Undo, count),
+            Action::Redo => self.step_history(w, Hist::Redo, count),
+            Action::Earlier(n) => self.step_history(w, Hist::Earlier, n.saturating_mul(count)),
+            Action::Later(n) => self.step_history(w, Hist::Later, n.saturating_mul(count)),
+
+            Action::SelectAll => {
+                let len = self.view(w).text.len_chars();
+                self.set_selection(w, Selection::single(Range::new(0, len)));
+            }
+            Action::SelectLine => {
+                let v = self.view(w);
+                self.set_selection(w, edit::select_line(&v.text, &v.sel, count));
+            }
+            Action::CollapseSelection => {
+                let v = self.view(w);
+                let len = v.text.len_chars();
+                let sel = v.sel.transform(|r| Range::point(r.cursor(), len));
+                self.set_selection(w, sel);
+            }
+            Action::FlipSelection => {
+                let sel = self.view(w).sel.transform(Range::flip);
+                self.set_selection(w, sel);
+            }
+            Action::KeepPrimary => {
+                let sel = self.view(w).sel.keep_primary();
+                self.set_selection(w, sel);
+            }
+            Action::RemovePrimary => {
+                let sel = self.view(w).sel;
+                let idx = sel.primary_index();
+                self.set_selection(w, sel.remove(idx));
+            }
+            Action::CopySelectionBelow => {
+                let v = self.view(w);
+                self.set_selection(w, edit::copy_selection_below(&v.text, &v.sel));
+            }
+
+            Action::Search { pattern, forward } => {
+                self.registers_mut()
+                    .set('/', vec![pattern.clone()])
+                    .map_err(|c| failed(format!("invalid register: {c}")))?;
+                self.search(w, &pattern, forward)?;
+            }
+            Action::SearchNext => {
+                let pattern = self.search_pattern()?;
+                self.search(w, &pattern, true)?;
+            }
+            Action::SearchPrev => {
+                let pattern = self.search_pattern()?;
+                self.search(w, &pattern, false)?;
+            }
+            Action::SearchSelection => {
+                let v = self.view(w);
+                let r = v.sel.primary();
+                let text = v.text.slice(r.from()..r.to()).to_string();
+                self.registers_mut()
+                    .set('/', vec![regex::escape(&text)])
+                    .map_err(|c| failed(format!("invalid register: {c}")))?;
+            }
         }
         Ok(())
     }
 
-    fn scroll_focused(&mut self, w: WindowId, delta: isize) {
-        let focus = self.window(w).expect("window exists").focus;
-        let pane = self.pane(focus).expect("focused pane exists");
-        let last = self
-            .buffer(pane.buffer)
-            .map_or(0, |b| b.line_count().saturating_sub(1));
-        let next = pane.scroll.saturating_add_signed(delta).min(last);
-        self.pane_mut(focus).expect("focused pane exists").scroll = next;
+    fn focused_pane_id(&self, w: WindowId) -> PaneId {
+        self.window(w).expect("window exists").focus
+    }
+
+    fn focused_buffer(&self, w: WindowId) -> BufferId {
+        self.pane(self.focused_pane_id(w))
+            .expect("focused pane exists")
+            .buffer
+    }
+
+    fn view(&self, w: WindowId) -> View {
+        let win = self.window(w).expect("window exists");
+        let pane = self.pane(win.focus).expect("focused pane exists");
+        let buf = self.buffer(pane.buffer).expect("pane buffer exists");
+        View {
+            text: buf.text.clone(),
+            sel: pane.selection.clone(),
+            mode: win.mode,
+            le: buf.line_ending,
+        }
+    }
+
+    fn set_mode(&mut self, w: WindowId, mode: Mode) {
+        self.window_mut(w).expect("window exists").mode = mode;
+    }
+
+    fn set_selection(&mut self, w: WindowId, sel: Selection) {
+        let focus = self.focused_pane_id(w);
+        let len = self.view(w).text.len_chars();
+        self.pane_mut(focus).expect("focused pane exists").selection = sel.clamp(len);
+    }
+
+    fn focused_height(&self, w: WindowId) -> usize {
+        let win = self.window(w).expect("window exists");
+        win.layout
+            .rects(win.area())
+            .into_iter()
+            .find(|(p, _)| *p == win.focus)
+            .map_or(0, |(_, r)| r.height as usize)
+    }
+
+    fn do_move(&mut self, w: WindowId, m: Motion, count: usize) {
+        let v = self.view(w);
+        let len = v.text.len_chars();
+        let sel = match v.mode {
+            Mode::Insert => {
+                let points = v.sel.transform(|r| Range::point(r.head, len));
+                apply_motion(&v.text, &points, m, count, false).transform(|r| {
+                    let c = r.cursor();
+                    Range::new(c, c)
+                })
+            }
+            mode => apply_motion(&v.text, &v.sel, m, count, mode == Mode::Extend),
+        };
+        self.set_selection(w, sel);
+    }
+
+    fn scroll_by(&mut self, w: WindowId, delta: isize) {
+        let focus = self.focused_pane_id(w);
+        let last = last_line(&self.view(w).text);
+        let pane = self.pane_mut(focus).expect("focused pane exists");
+        pane.scroll = pane.scroll.saturating_add_signed(delta).min(last);
+    }
+
+    /// Scrolls the focused pane by `delta` lines, then moves the primary
+    /// cursor into the scrolloff band if it fell outside.
+    fn scroll_lines(&mut self, w: WindowId, delta: isize) {
+        self.scroll_by(w, delta);
+        let h = self.focused_height(w);
+        if h == 0 {
+            return;
+        }
+        let scroll = self.pane(self.focused_pane_id(w)).expect("pane").scroll;
+        let v = self.view(w);
+        let so = SCROLLOFF.min((h - 1) / 2);
+        let cursor = v.sel.primary().cursor().min(v.text.len_chars());
+        let cursor_line = v.text.char_to_line(cursor);
+        let target = cursor_line
+            .clamp(scroll + so, scroll + h - 1 - so)
+            .min(last_line(&v.text));
+        match target.cmp(&cursor_line) {
+            std::cmp::Ordering::Greater => self.do_move(w, Motion::LineDown, target - cursor_line),
+            std::cmp::Ordering::Less => self.do_move(w, Motion::LineUp, cursor_line - target),
+            std::cmp::Ordering::Equal => {}
+        }
+    }
+
+    fn yank(&mut self, w: WindowId, register: char) -> Result<(), ActionError> {
+        let v = self.view(w);
+        let values = v
+            .sel
+            .ranges()
+            .iter()
+            .map(|r| v.text.slice(r.from()..r.to()).to_string())
+            .collect();
+        self.registers_mut()
+            .set(register, values)
+            .map_err(|c| failed(format!("invalid register: {c}")))
+    }
+
+    /// Runs an edit builder `count` times as a single revision.
+    fn repeat_edit(
+        &mut self,
+        w: WindowId,
+        count: usize,
+        build: fn(&Rope, &Selection) -> (ChangeSet, Selection),
+    ) {
+        let v = self.view(w);
+        let (mut text, mut sel) = (v.text.clone(), v.sel);
+        let mut all = ChangeSet::new(text.len_chars());
+        for _ in 0..count {
+            let (cs, next) = build(&text, &sel);
+            cs.apply(&mut text);
+            all = all.compose(cs);
+            sel = next;
+        }
+        self.edit(w, all, sel, None);
+    }
+
+    fn step_history(&mut self, w: WindowId, kind: Hist, n: usize) {
+        let focus = self.focused_pane_id(w);
+        let buf = self.focused_buffer(w);
+        let steps = match kind {
+            Hist::Undo | Hist::Redo => n.max(1),
+            Hist::Earlier | Hist::Later => 1,
+        };
+        let mut moved = false;
+        for _ in 0..steps {
+            let Some(b) = self.buffer_mut(buf) else {
+                return;
+            };
+            let step = match kind {
+                Hist::Undo => b.undo(),
+                Hist::Redo => b.redo(),
+                Hist::Earlier => b.earlier(n),
+                Hist::Later => b.later(n),
+            };
+            let Some((cs, sel)) = step else { break };
+            self.sync_panes(focus, buf, &cs, sel);
+            moved = true;
+        }
+        if !moved {
+            let msg = match kind {
+                Hist::Undo | Hist::Earlier => "already at oldest change",
+                Hist::Redo | Hist::Later => "already at newest change",
+            };
+            self.set_message(w, msg, false);
+        }
+    }
+
+    fn search_pattern(&self) -> Result<String, ActionError> {
+        self.registers()
+            .get('/')
+            .and_then(|v| v.first().cloned())
+            .ok_or_else(|| failed("pattern not found"))
+    }
+
+    fn search(&mut self, w: WindowId, pattern: &str, forward: bool) -> Result<(), ActionError> {
+        let v = self.view(w);
+        let primary = v.sel.primary();
+        let from = if forward {
+            primary.cursor()
+        } else {
+            primary.from()
+        };
+        let found = find(&v.text, pattern, from, forward)
+            .map_err(|e| failed(format!("invalid pattern: {e}")))?;
+        let Some((range, wrapped)) = found else {
+            return Err(failed("pattern not found"));
+        };
+        let sel = if v.mode == Mode::Extend {
+            v.sel.push(range)
+        } else {
+            Selection::single(range)
+        };
+        self.set_selection(w, sel);
+        if wrapped {
+            self.set_message(w, "search wrapped", false);
+        }
+        Ok(())
     }
 }
 
@@ -108,7 +546,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::core::ids::PaneId;
-    use crate::core::session::SpaceRequest;
+    use crate::core::session::{Pane, SpaceRequest};
     use Action::*;
 
     struct Fx {
@@ -138,6 +576,43 @@ mod tests {
         }
         fn scroll(&self) -> usize {
             self.s.pane(self.focus()).unwrap().scroll
+        }
+        fn open_text(&mut self, body: &str) {
+            let p = self._tmp.path().join("f.txt");
+            std::fs::write(&p, body).unwrap();
+            self.s.apply(self.w, OpenFile(p)).unwrap();
+        }
+        fn do_(&mut self, a: Action) {
+            self.s.apply(self.w, a).unwrap();
+        }
+        fn do_err(&mut self, a: Action) -> ActionError {
+            self.s.apply(self.w, a).unwrap_err()
+        }
+        fn with(&mut self, a: Action, count: usize, register: char) -> Result<(), ActionError> {
+            self.s.apply_with(self.w, a, Ctx { count, register })
+        }
+        fn text(&self) -> String {
+            let b = self.buffer_of(self.focus());
+            self.s.buffer(b).unwrap().text.to_string()
+        }
+        fn sel(&self) -> Selection {
+            self.selection_of(self.focus())
+        }
+        fn set_sel(&mut self, r: Range) {
+            let p = self.focus();
+            self.s.pane_mut(p).unwrap().selection = Selection::single(r);
+        }
+        fn mode(&self) -> Mode {
+            self.win().mode
+        }
+        fn message(&self) -> Option<crate::core::session::Message> {
+            self.win().message.clone()
+        }
+        fn focused_pane(&self) -> &Pane {
+            self.s.pane(self.focus()).unwrap()
+        }
+        fn selection_of(&self, p: PaneId) -> Selection {
+            self.s.pane(p).unwrap().selection.clone()
         }
         fn open_lines(&mut self, n: usize) {
             let body = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
@@ -272,5 +747,218 @@ mod tests {
         assert!(matches!(r, Err(ActionError::NoSuchWindow)));
         let r = f.s.apply(WindowId(999), OpenFile(PathBuf::from("/x")));
         assert!(matches!(r, Err(ActionError::NoSuchWindow)));
+    }
+
+    #[test]
+    fn insert_session_is_one_undo_step() {
+        let mut f = fx(80, 24);
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('a'));
+        f.do_(InsertChar('b'));
+        f.do_(ExitInsert);
+        assert_eq!(f.text(), "ab");
+        assert_eq!(f.mode(), Mode::Normal);
+        f.do_(Undo);
+        assert_eq!(f.text(), "");
+    }
+
+    #[test]
+    fn change_plus_typing_one_step() {
+        let mut f = fx(80, 24);
+        f.open_text("foo bar");
+        f.do_(Move(Motion::NextWordStart));
+        f.do_(Change);
+        f.do_(InsertChar('X'));
+        f.do_(ExitInsert);
+        assert_eq!(f.text(), "Xbar");
+        f.do_(Undo);
+        assert_eq!(f.text(), "foo bar");
+    }
+
+    #[test]
+    fn yank_named_register_and_paste() {
+        let mut f = fx(80, 24);
+        f.open_text("ab");
+        f.set_sel(Range::new(0, 1));
+        f.with(Yank, 1, 'a').unwrap();
+        f.with(Paste { before: false }, 1, 'a').unwrap();
+        assert_eq!(f.text(), "aab");
+        assert_eq!(f.s.registers().get('a').unwrap(), ["a"]);
+    }
+
+    #[test]
+    fn paste_empty_register_fails() {
+        let mut f = fx(80, 24);
+        let r = f.with(Paste { before: false }, 1, 'q');
+        assert!(matches!(r, Err(ActionError::Failed(m)) if m == "register is empty"));
+    }
+
+    #[test]
+    fn invalid_register_fails() {
+        let mut f = fx(80, 24);
+        f.open_text("ab");
+        let r = f.with(Yank, 1, '!');
+        assert!(matches!(r, Err(ActionError::Failed(m)) if m == "invalid register: !"));
+    }
+
+    #[test]
+    fn extend_mode_motion_extends() {
+        let mut f = fx(80, 24);
+        f.open_text("foo bar baz");
+        f.do_(ToggleExtend);
+        f.do_(Move(Motion::NextWordStart));
+        f.do_(Move(Motion::NextWordStart));
+        assert_eq!(f.sel().primary(), Range::new(0, 8));
+    }
+
+    #[test]
+    fn concurrent_edit_maps_other_pane() {
+        let mut f = fx(80, 24);
+        f.open_text("hello world");
+        let a = f.focus();
+        f.do_(SplitPane(Axis::Row));
+        let b = f.focus();
+        f.set_sel(Range::new(6, 11));
+        f.do_(FocusPane(Direction::Left));
+        assert_eq!(f.focus(), a);
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('X'));
+        f.do_(InsertChar('Y'));
+        assert_eq!(f.text(), "XYhello world");
+        assert_eq!(f.selection_of(b).primary(), Range::new(8, 13));
+    }
+
+    #[test]
+    fn concurrent_insert_groups_stay_separate() {
+        let mut f = fx(80, 24);
+        f.open_text("xyz");
+        let root = f._tmp.path().join("proj");
+        let w1 = f.w;
+        let w2 = f.s.attach(&root, &SpaceRequest::Auto, 80, 24);
+        let p = f._tmp.path().join("f.txt");
+        f.s.apply(w2, OpenFile(p)).unwrap();
+        let text = |f: &Fx| f.text();
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('a'));
+        f.do_(InsertChar('b'));
+        assert_eq!(text(&f), "abxyz");
+        // w2 selects the trailing "z" and deletes it, committing w1's group.
+        let w2_pane = f.s.window(w2).unwrap().focus;
+        f.s.pane_mut(w2_pane).unwrap().selection = Selection::single(Range::new(4, 5));
+        f.s.apply(w2, Delete).unwrap();
+        assert_eq!(text(&f), "abxy");
+        f.s.apply(w1, ExitInsert).unwrap();
+        f.s.apply(w1, Undo).unwrap();
+        assert_eq!(text(&f), "abxyz");
+        f.s.apply(w1, Undo).unwrap();
+        assert_eq!(text(&f), "xyz");
+    }
+
+    #[test]
+    fn search_next_wraps_with_message() {
+        let mut f = fx(80, 24);
+        f.open_text("ab x ab");
+        f.set_sel(Range::point(5, 7));
+        f.do_(Search {
+            pattern: "ab".into(),
+            forward: true,
+        });
+        assert_eq!(f.sel().primary(), Range::new(0, 2));
+        assert_eq!(f.message().unwrap().text, "search wrapped");
+        assert_eq!(f.s.registers().get('/').unwrap(), ["ab"]);
+    }
+
+    #[test]
+    fn invalid_search_pattern() {
+        let mut f = fx(80, 24);
+        let e = f.do_err(Search {
+            pattern: "(".into(),
+            forward: true,
+        });
+        assert!(matches!(e, ActionError::Failed(m) if m.starts_with("invalid pattern: ")));
+    }
+
+    #[test]
+    fn search_missing_register_and_no_match() {
+        let mut f = fx(80, 24);
+        f.open_text("abc");
+        let e = f.do_err(SearchNext);
+        assert!(matches!(e, ActionError::Failed(m) if m == "pattern not found"));
+        let e = f.do_err(Search {
+            pattern: "zz".into(),
+            forward: true,
+        });
+        assert!(matches!(e, ActionError::Failed(m) if m == "pattern not found"));
+    }
+
+    #[test]
+    fn search_selection_escapes() {
+        let mut f = fx(80, 24);
+        f.open_text("a.b");
+        f.set_sel(Range::new(0, 3));
+        f.do_(SearchSelection);
+        assert_eq!(f.s.registers().get('/').unwrap(), ["a\\.b"]);
+        assert_eq!(f.sel().primary(), Range::new(0, 3));
+    }
+
+    #[test]
+    fn undo_at_oldest_sets_message() {
+        let mut f = fx(80, 24);
+        f.do_(Undo);
+        assert_eq!(f.message().unwrap().text, "already at oldest change");
+        f.do_(Redo);
+        assert_eq!(f.message().unwrap().text, "already at newest change");
+    }
+
+    #[test]
+    fn indent_count_is_one_revision() {
+        let mut f = fx(80, 24);
+        f.open_text("a");
+        f.with(Indent, 2, '"').unwrap();
+        assert_eq!(f.text(), "        a");
+        f.do_(Undo);
+        assert_eq!(f.text(), "a");
+    }
+
+    #[test]
+    fn scroll_follows_cursor() {
+        let mut f = fx(80, 20);
+        f.open_lines(100);
+        f.with(Move(Motion::LineDown), 30, '"').unwrap();
+        let p = f.focused_pane();
+        assert!(p.scroll <= 30 && 30 <= p.scroll + 19 - 5);
+    }
+
+    #[test]
+    fn scroll_lines_pulls_cursor_into_band() {
+        let mut f = fx(80, 20);
+        f.open_lines(100);
+        f.do_(ScrollLines(40));
+        assert_eq!(f.scroll(), 40);
+        let line =
+            f.s.buffer(f.buffer_of(f.focus()))
+                .unwrap()
+                .text
+                .char_to_line(f.sel().primary().cursor());
+        assert_eq!(line, 45);
+    }
+
+    #[test]
+    fn hscroll_follows_cursor() {
+        let mut f = fx(10, 5);
+        f.open_text(&"a".repeat(40));
+        f.do_(Move(Motion::LineEnd));
+        assert_eq!(f.focused_pane().hscroll, 30);
+        f.do_(Move(Motion::LineStart));
+        assert_eq!(f.focused_pane().hscroll, 0);
+    }
+
+    #[test]
+    fn split_copies_selection() {
+        let mut f = fx(80, 24);
+        f.open_text("abcdef");
+        f.set_sel(Range::new(2, 4));
+        f.do_(SplitPane(Axis::Row));
+        assert_eq!(f.sel().primary(), Range::new(2, 4));
     }
 }

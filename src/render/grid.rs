@@ -1,8 +1,5 @@
+use crate::core::visual::layout_line;
 use serde::{Deserialize, Serialize};
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
-
-const TAB_WIDTH: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {
@@ -27,11 +24,6 @@ pub struct Grid {
     pub width: u16,
     pub height: u16,
     cells: Vec<Cell>,
-}
-
-fn is_control(g: &str) -> bool {
-    g.chars()
-        .any(|c| matches!(c, '\0'..='\x1f' | '\x7f' | '\u{80}'..='\u{9f}'))
 }
 
 impl Grid {
@@ -66,37 +58,24 @@ impl Grid {
         }
         let limit = (max_width as usize).min((self.width - x) as usize);
         let mut col = 0usize;
-        for g in text.graphemes(true) {
-            if col >= limit {
+        for g in layout_line(text) {
+            if col + g.width > limit {
+                // Out of room (or a truncated tab/wide glyph): the trailing
+                // clear below blanks the remainder.
                 break;
             }
-            if g == "\t" {
-                let n = TAB_WIDTH - col % TAB_WIDTH;
-                for _ in 0..n {
-                    if col >= limit {
-                        break;
-                    }
-                    self.set(x + col as u16, y, " ");
-                    col += 1;
+            if g.symbol.chars().all(|c| c == ' ') {
+                // A tab (or a plain space): one blank cell per column.
+                for c in 0..g.width {
+                    self.set(x + (col + c) as u16, y, " ");
                 }
-                continue;
-            }
-            let (sym, w) = if is_control(g) || UnicodeWidthStr::width(g) == 0 {
-                ("\u{FFFD}", 1)
             } else {
-                (g, UnicodeWidthStr::width(g))
-            };
-            if col + w > limit {
-                for c in col..limit {
-                    self.set(x + c as u16, y, " ");
+                self.set(x + col as u16, y, &g.symbol);
+                for c in 1..g.width {
+                    self.set(x + (col + c) as u16, y, "");
                 }
-                break;
             }
-            self.set(x + col as u16, y, sym);
-            for c in 1..w {
-                self.set(x + (col + c) as u16, y, "");
-            }
-            col += w;
+            col += g.width;
         }
         // Clear the rest of the span so stale content never lingers.
         for c in col..limit {

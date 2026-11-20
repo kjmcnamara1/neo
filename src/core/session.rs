@@ -4,9 +4,23 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::core::buffer::{Buffer, OpenError};
+use crate::core::changeset::ChangeSet;
 use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
 use crate::core::layout::Layout;
+use crate::core::mode::Mode;
+use crate::core::registers::Registers;
+use crate::core::selection::{Range, Selection};
+use crate::core::text::last_line;
+use crate::core::visual::char_col;
 use crate::paths::project_root;
+
+pub const SCROLLOFF: usize = 5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub text: String,
+    pub error: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpaceRequest {
@@ -31,6 +45,8 @@ pub struct Window {
     pub width: u16,
     pub height: u16,
     pub detached_at: Option<u64>,
+    pub mode: Mode,
+    pub message: Option<Message>,
 }
 
 impl Window {
@@ -43,6 +59,8 @@ pub struct Pane {
     pub id: PaneId,
     pub buffer: BufferId,
     pub scroll: usize,
+    pub hscroll: usize,
+    pub selection: Selection,
 }
 
 pub struct Session {
@@ -51,6 +69,7 @@ pub struct Session {
     windows: BTreeMap<WindowId, Window>,
     panes: BTreeMap<PaneId, Pane>,
     buffers: BTreeMap<BufferId, Buffer>,
+    registers: Registers,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -64,6 +83,7 @@ impl Session {
             windows: BTreeMap::new(),
             panes: BTreeMap::new(),
             buffers: BTreeMap::new(),
+            registers: Registers::default(),
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -78,12 +98,15 @@ impl Session {
 
     pub(crate) fn new_pane(&mut self, buffer: BufferId) -> PaneId {
         let id = PaneId(self.alloc());
+        let len = self.buffers.get(&buffer).map_or(0, |b| b.text.len_chars());
         self.panes.insert(
             id,
             Pane {
                 id,
                 buffer,
                 scroll: 0,
+                hscroll: 0,
+                selection: Selection::single(Range::point(0, len)),
             },
         );
         id
@@ -167,6 +190,8 @@ impl Session {
                 width,
                 height,
                 detached_at: None,
+                mode: Mode::default(),
+                message: None,
             },
         );
         let sp = self.spaces.get_mut(&space).expect("space exists");
@@ -208,10 +233,13 @@ impl Session {
                 id
             }
         };
+        let len = self.buffers[&buf].text.len_chars();
         let pane = self.panes.get_mut(&focus).expect("focused pane exists");
         let old = pane.buffer;
         pane.buffer = buf;
         pane.scroll = 0;
+        pane.hscroll = 0;
+        pane.selection = Selection::single(Range::point(0, len));
         let sp = self.spaces.get_mut(&space).expect("space exists");
         if !sp.buffers.contains(&buf) {
             sp.buffers.push(buf);
@@ -295,6 +323,129 @@ impl Session {
 
     pub fn spaces(&self) -> impl Iterator<Item = &Space> {
         self.spaces.values()
+    }
+
+    pub fn registers(&self) -> &Registers {
+        &self.registers
+    }
+
+    pub(crate) fn registers_mut(&mut self) -> &mut Registers {
+        &mut self.registers
+    }
+
+    pub(crate) fn buffer_mut(&mut self, id: BufferId) -> Option<&mut Buffer> {
+        self.buffers.get_mut(&id)
+    }
+
+    pub fn set_message(&mut self, w: WindowId, text: impl Into<String>, error: bool) {
+        if let Some(win) = self.windows.get_mut(&w) {
+            win.message = Some(Message {
+                text: text.into(),
+                error,
+            });
+        }
+    }
+
+    /// Applies `changes` to the focused pane's buffer and updates every pane
+    /// showing it: the focused pane takes `after`, the others have their
+    /// selections mapped through the change.
+    pub(crate) fn edit(
+        &mut self,
+        w: WindowId,
+        changes: ChangeSet,
+        after: Selection,
+        group: Option<WindowId>,
+    ) {
+        let Some(focus) = self.windows.get(&w).map(|x| x.focus) else {
+            return;
+        };
+        let Some(pane) = self.panes.get(&focus) else {
+            return;
+        };
+        let (buf, before) = (pane.buffer, pane.selection.clone());
+        if !changes.is_identity()
+            && let Some(b) = self.buffers.get_mut(&buf)
+        {
+            b.edit(changes.clone(), &before, &after, group);
+        }
+        self.sync_panes(focus, buf, &changes, after);
+    }
+
+    /// After `changes` landed in `buf`: the pane `focus` takes `after`; other
+    /// panes on the buffer map their selection and clamp their scroll.
+    pub(crate) fn sync_panes(
+        &mut self,
+        focus: PaneId,
+        buf: BufferId,
+        changes: &ChangeSet,
+        after: Selection,
+    ) {
+        let Some(b) = self.buffers.get(&buf) else {
+            return;
+        };
+        let (len, last) = (b.text.len_chars(), last_line(&b.text));
+        for pane in self.panes.values_mut().filter(|p| p.buffer == buf) {
+            if pane.id == focus {
+                pane.selection = after.clone().clamp(len);
+            } else {
+                pane.selection = changes.map_selection(&pane.selection).clamp(len);
+                pane.scroll = pane.scroll.min(last);
+            }
+        }
+    }
+
+    /// Keeps the focused pane's primary cursor inside the scrolloff band
+    /// vertically and inside the viewport horizontally.
+    pub(crate) fn ensure_cursor_visible(&mut self, w: WindowId) {
+        let Some(win) = self.windows.get(&w) else {
+            return;
+        };
+        let (focus, mode) = (win.focus, win.mode);
+        let Some((_, rect)) = win
+            .layout
+            .rects(win.area())
+            .into_iter()
+            .find(|(p, _)| *p == focus)
+        else {
+            return;
+        };
+        let (h, width) = (rect.height as usize, rect.width as usize);
+        let Some(pane) = self.panes.get(&focus) else {
+            return;
+        };
+        let Some(buf) = self.buffers.get(&pane.buffer) else {
+            return;
+        };
+        if h == 0 {
+            return;
+        }
+        let primary = pane.selection.primary();
+        let cursor = match mode {
+            Mode::Insert => primary.head,
+            _ => primary.cursor(),
+        }
+        .min(buf.text.len_chars());
+        let line = buf.text.char_to_line(cursor);
+        let so = SCROLLOFF.min((h - 1) / 2);
+        let mut scroll = pane.scroll;
+        if line < scroll + so {
+            scroll = line.saturating_sub(so);
+        } else if line > scroll + h - 1 - so {
+            scroll = line + 1 + so - h;
+        }
+        let scroll = scroll.min(last_line(&buf.text));
+        let mut hscroll = pane.hscroll;
+        if width > 0 {
+            let col = char_col(&buf.line(line), cursor - buf.text.line_to_char(line));
+            if col < hscroll {
+                hscroll = col;
+            } else if col >= hscroll + width {
+                hscroll = col + 1 - width;
+            }
+        }
+        let pane = self.panes.get_mut(&focus).expect("focused pane exists");
+        pane.scroll = scroll;
+        pane.hscroll = hscroll;
     }
 
     pub(crate) fn window_mut(&mut self, id: WindowId) -> Option<&mut Window> {

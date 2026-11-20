@@ -169,6 +169,11 @@ impl Buffer {
         }
     }
 
+    /// The window whose insert session is pending, if any.
+    pub fn pending_owner(&self) -> Option<WindowId> {
+        self.pending.as_ref().map(|p| p.owner)
+    }
+
     pub fn commit_pending(&mut self) {
         if let Some(p) = self.pending.take() {
             self.history
