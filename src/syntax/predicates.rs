@@ -8,10 +8,10 @@
 //! passes it through instead of compiling it as a Rust regex: a vim regex
 //! that fails to translate disables its pattern, not the whole query.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Mutex;
 
 use mlua::{Function, Lua, Table, Value};
 use regex::Regex;
@@ -277,7 +277,16 @@ fn parse_pred(p: &QueryPredicate) -> Result<Option<Pred>, String> {
     let strings = |min: usize, max: usize| -> Result<Vec<String>, String> {
         let rest = args.get(1..).unwrap_or_default();
         if rest.len() < min || rest.len() > max {
-            return Err(format!("wrong number of arguments ({})", args.len()));
+            let plural = |n: usize| if n == 1 { "argument" } else { "arguments" };
+            let want = match (min, max) {
+                (a, b) if a == b => format!("{a} {}", plural(a)),
+                (a, usize::MAX) => format!("at least {a} {}", plural(a)),
+                (a, b) => format!("{a} to {b} {}", plural(b)),
+            };
+            return Err(format!(
+                "expected {want} after the capture, got {}",
+                rest.len()
+            ));
         }
         rest.iter()
             .map(|a| match a {
@@ -602,22 +611,30 @@ fn vim_class(c: &[char], i: usize, out: &mut String) -> Result<usize, String> {
     }
 }
 
-static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+thread_local! {
+    /// Keys already logged by [`log_once`]. Per thread: the session (and
+    /// every Lua state predicates run in) lives on the server thread, and
+    /// tests running in parallel don't share it.
+    static LOGGED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+}
 
-/// Logs `msg` to stderr (the session log) the first time `key` is seen.
+/// Logs `msg` to stderr (the session log) the first time `key` is seen
+/// since the last [`clear_logged`].
 fn log_once(key: &str, msg: &str) {
-    let mut seen = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.insert(key.to_string()) {
+    if LOGGED.with_borrow_mut(|seen| seen.insert(key.to_string())) {
         eprintln!("{msg}");
     }
 }
 
+/// Forget what was logged, so errors show again (`Queries::clear`, run on
+/// `:reload-config`).
+pub fn clear_logged() {
+    LOGGED.with_borrow_mut(BTreeSet::clear);
+}
+
 #[cfg(test)]
 pub(crate) fn was_logged(key: &str) -> bool {
-    LOGGED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(key)
+    LOGGED.with_borrow(|seen| seen.contains(key))
 }
 
 /// The bytes of `r` (clamped) as text, lossily.
@@ -794,6 +811,8 @@ fn line_start(rope: &ropey::Rope, b: usize) -> usize {
 /// `offset!` moves a point. Clamped to the text.
 fn shift(rope: &ropey::Rope, b: usize, rows: i64, cols: i64) -> usize {
     let len = rope.len_bytes();
+    // The tree may lag the rope (an edit not yet reparsed).
+    let b = b.min(len);
     let start = line_start(rope, b);
     let col = (b - start) as i64 + cols;
     let mut line = start;
@@ -1098,6 +1117,61 @@ pub(crate) mod tests {
         let (q, _) = compiled(&lang, "((string_content) @c (#trim! @c 1 0 0 0))");
         let c = caps(&lang, &q, "\"\n  \n  a\"", None, None);
         assert_eq!(c, vec![("c".to_string(), "  a".to_string())]);
+    }
+
+    #[test]
+    fn directives_on_a_rope_shorter_than_the_tree() {
+        let Some(rt) = fixture_runtime() else { return };
+        let lang = neotest(&rt);
+        let (q, _) = compiled(
+            &lang,
+            "((string) @s (#offset! @s 1 1 1 -1) (#trim! @s 1 1 1 1) (#gsub! @s \"a\" \"b\"))",
+        );
+        let text = "x \"abc\"\n\"def\"";
+        let mut parser = Parser::new();
+        parser.set_language(&lang).unwrap();
+        let tree = parser.parse(text, None).unwrap();
+        // The buffer was edited after the parse: the tree lags the rope.
+        let rope = ropey::Rope::from_str("x");
+        let plua = patterns_lua();
+        let env = MatchEnv {
+            text: &rope,
+            path: None,
+            patterns_lua: &plua,
+            user_lua: None,
+        };
+        let mut cursor = QueryCursor::new();
+        let mut ms = cursor.matches(&q.query, tree.root_node(), text.as_bytes());
+        let mut n = 0;
+        while let Some(m) = ms.next() {
+            let meta = eval(&q.patterns[m.pattern_index], m, &q.query, &env).unwrap();
+            assert!(meta.ranges.iter().all(|(_, r)| r.end <= 1), "{meta:?}");
+            n += 1;
+        }
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn arity_message_counts_arguments_after_the_capture() {
+        let Some(rt) = fixture_runtime() else { return };
+        let lang = neotest(&rt);
+        let (q, w) = compiled(&lang, "((word) @w (#lua-match? @w))");
+        assert!(q.patterns[0].disabled);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].ends_with("#lua-match?: expected 1 argument after the capture, got 0"),
+            "{w:?}"
+        );
+        let (_, w) = compiled(&lang, "((word) @w (#offset! @w 1 2 3 4 5))");
+        assert!(
+            w[0].ends_with("#offset!: expected 0 to 4 arguments after the capture, got 5"),
+            "{w:?}"
+        );
+        let (_, w) = compiled(&lang, "((word) @w (#contains? @w))");
+        assert!(
+            w[0].ends_with("#contains?: expected at least 1 argument after the capture, got 0"),
+            "{w:?}"
+        );
     }
 
     #[test]

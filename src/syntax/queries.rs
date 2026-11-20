@@ -3,15 +3,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::language::{LangResult, Languages, valid_lang_name};
-use super::predicates::{CompiledQuery, compile_with};
+use super::predicates::{CompiledQuery, clear_logged, compile_with};
 
 /// Compiled queries, cached per `(lang, kind)` until [`Queries::clear`].
 #[derive(Default)]
 pub struct Queries {
-    cache: HashMap<(String, String), Option<Rc<CompiledQuery>>>,
+    cache: HashMap<(String, String), Option<Arc<CompiledQuery>>>,
     /// Compile errors and warnings not yet taken.
     errors: Vec<String>,
     /// Predicate names defined in Lua: not warned about as unknown.
@@ -30,7 +30,7 @@ impl Queries {
         languages: &mut Languages,
         lang: &str,
         kind: &str,
-    ) -> Option<Rc<CompiledQuery>> {
+    ) -> Option<Arc<CompiledQuery>> {
         let key = (lang.to_string(), kind.to_string());
         if let Some(cached) = self.cache.get(&key) {
             return cached.clone();
@@ -46,7 +46,7 @@ impl Queries {
         languages: &mut Languages,
         lang: &str,
         kind: &str,
-    ) -> Option<Rc<CompiledQuery>> {
+    ) -> Option<Arc<CompiledQuery>> {
         let src = match resolve_query(dirs, lang, kind) {
             Ok(Some(src)) => src,
             Ok(None) => return None,
@@ -64,7 +64,7 @@ impl Queries {
         }) {
             Ok((compiled, warnings)) => {
                 self.errors.extend(warnings);
-                Some(Rc::new(compiled))
+                Some(Arc::new(compiled))
             }
             Err(e) => {
                 self.errors.push(e);
@@ -84,9 +84,11 @@ impl Queries {
         std::mem::take(&mut self.errors)
     }
 
-    /// Forget every compiled query (`:reload-config`, runtime path change).
+    /// Forget every compiled query (`:reload-config`, runtime path change),
+    /// and which predicate errors were logged, so they are logged again.
     pub fn clear(&mut self) {
         self.cache.clear();
+        clear_logged();
     }
 }
 
@@ -368,6 +370,14 @@ mod tests {
     }
 
     #[test]
+    fn queries_is_send() {
+        // `Session` (and so the `Server`) moves into a thread in tests.
+        fn assert_send<T: Send>() {}
+        assert_send::<Queries>();
+        assert_send::<Arc<CompiledQuery>>();
+    }
+
+    #[test]
     fn queries_cache_and_report_errors_once() {
         let Some(rt) = fixture_runtime() else { return };
         let (_t, mut d) = dirs(&[
@@ -384,7 +394,7 @@ mod tests {
         let mut qs = Queries::default();
         let a = qs.get(&d, &mut langs, "neotest", "highlights").unwrap();
         let b = qs.get(&d, &mut langs, "neotest", "highlights").unwrap();
-        assert!(Rc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &b));
         assert!(qs.get(&d, &mut langs, "neotest", "injections").is_none());
         assert!(qs.get(&d, &mut langs, "neotest", "injections").is_none());
         assert!(qs.get(&d, &mut langs, "nolang", "highlights").is_none());
@@ -397,7 +407,7 @@ mod tests {
 
         qs.clear();
         let c = qs.get(&d, &mut langs, "neotest", "highlights").unwrap();
-        assert!(!Rc::ptr_eq(&a, &c));
+        assert!(!Arc::ptr_eq(&a, &c));
         assert_eq!(qs.take_errors().len(), 1);
 
         // A predicate defined in Lua is not unknown.

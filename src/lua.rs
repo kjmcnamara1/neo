@@ -953,6 +953,10 @@ mod tests {
         let q = query("((word) @w (#calls-neo?))");
         assert!(caps(&lang, &q, "a b", None, Some(&user)).is_empty());
         assert!(was_logged("calls-neo?"));
+        // `:reload-config` clears the queries, and with them the log record,
+        // so a redefined predicate that fails is logged again.
+        crate::syntax::queries::Queries::default().clear();
+        assert!(!was_logged("calls-neo?"));
 
         // Runtime additions, and validation.
         lua(
