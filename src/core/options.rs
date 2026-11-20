@@ -1,7 +1,14 @@
 use serde::Deserialize;
 
+/// The one table of options: (name, min, max).
+const OPTION_TABLE: [(&str, usize, usize); 3] = [
+    ("tab_width", 1, 16),
+    ("indent_width", 1, 16),
+    ("scrolloff", 0, 50),
+];
+
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: &[&str] = &["tab_width", "indent_width", "scrolloff"];
+pub const OPTION_NAMES: [&str; 3] = [OPTION_TABLE[0].0, OPTION_TABLE[1].0, OPTION_TABLE[2].0];
 
 /// Resolved editor options for one window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,34 +46,38 @@ fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String>
 }
 
 impl OptionsLayer {
+    fn slot(&mut self, name: &str) -> Option<&mut Option<usize>> {
+        match name {
+            "tab_width" => Some(&mut self.tab_width),
+            "indent_width" => Some(&mut self.indent_width),
+            "scrolloff" => Some(&mut self.scrolloff),
+            _ => None,
+        }
+    }
+
     /// Sets one option by name from text. A failed call leaves the layer
     /// unchanged.
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
-        let (slot, min, max) = match name {
-            "tab_width" => (&mut self.tab_width, 1, 16),
-            "indent_width" => (&mut self.indent_width, 1, 16),
-            "scrolloff" => (&mut self.scrolloff, 0, 50),
-            _ => return Err(format!("unknown option: {name}")),
-        };
+        let &(_, min, max) = OPTION_TABLE
+            .iter()
+            .find(|(n, ..)| *n == name)
+            .ok_or_else(|| format!("unknown option: {name}"))?;
         let n: usize = value
             .trim()
             .parse()
             .map_err(|_| format!("invalid value for {name}: {value}"))?;
         check(name, n, min, max)?;
-        *slot = Some(n);
+        *self.slot(name).expect("table names have slots") = Some(n);
         Ok(())
     }
 
     /// Checks every set field against its range.
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(n) = self.tab_width {
-            check("tab_width", n, 1, 16)?;
-        }
-        if let Some(n) = self.indent_width {
-            check("indent_width", n, 1, 16)?;
-        }
-        if let Some(n) = self.scrolloff {
-            check("scrolloff", n, 0, 50)?;
+        let mut layer = self.clone();
+        for (name, min, max) in OPTION_TABLE {
+            if let Some(n) = *layer.slot(name).expect("table names have slots") {
+                check(name, n, min, max)?;
+            }
         }
         Ok(())
     }

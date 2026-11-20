@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::core::bindings::{Scope, binding_by_name};
-use crate::core::key::Key;
+use crate::core::key::{Key, KeyCode};
 use crate::core::keymap::Binding;
 use crate::core::keyparse::parse_keys;
 use crate::core::options::OptionsLayer;
@@ -41,9 +41,20 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// One-line TOML error, prefixed `line N, column M: ` when it has a span.
+fn toml_error(text: &str, e: &toml::de::Error) -> String {
+    let msg = one_line(e.message());
+    let Some(span) = e.span() else { return msg };
+    let start = span.start.min(text.len());
+    let before = text.get(..start).unwrap_or("");
+    let line = before.matches('\n').count() + 1;
+    let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    format!("line {line}, column {col}: {msg}")
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
-        let raw: Raw = toml::from_str(text).map_err(|e| one_line(e.message()))?;
+        let raw: Raw = toml::from_str(text).map_err(|e| toml_error(text, &e))?;
         raw.options.validate()?;
         if let Some(bad) = raw
             .keys
@@ -67,6 +78,20 @@ impl Config {
                     toml::Value::String(name) => Some(binding_by_name(name).map_err(|e| at(&e))?),
                     _ => return Err(at("expected an action name or false")),
                 };
+                if scope == Scope::Insert {
+                    if seq.len() > 1 {
+                        return Err(at("insert mode bindings must be a single key"));
+                    }
+                    if let (Some(Binding::Char(_)), toml::Value::String(name)) = (&binding, value) {
+                        return Err(at(&format!("{name} can't be bound in insert mode")));
+                    }
+                } else if let Some(k) = seq.first()
+                    && matches!(k.code, KeyCode::Char('1'..='9'))
+                    && !k.mods.ctrl
+                    && !k.mods.alt
+                {
+                    return Err(at("digits 1-9 are counts in normal mode"));
+                }
                 keys.push((scope, seq, binding));
             }
         }
@@ -138,6 +163,46 @@ tab_width = 2
         assert!(err("[theme]\nname = 1").contains("theme"));
         let syntax = err("[options\ntab_width = ");
         assert!(!syntax.is_empty() && !syntax.contains('\n'));
+    }
+
+    #[test]
+    fn insert_bindings_must_be_single_plain_actions() {
+        assert_eq!(
+            err("[keys.insert]\n\"j k\" = \"exit_insert\""),
+            "keys.insert.\"j k\": insert mode bindings must be a single key"
+        );
+        assert_eq!(
+            err("[keys.insert]\n\"ctrl-f\" = \"find_to_forward\""),
+            "keys.insert.\"ctrl-f\": find_to_forward can't be bound in insert mode"
+        );
+        assert!(Config::parse("[keys.insert]\n\"ctrl-f\" = \"exit_insert\"").is_ok());
+    }
+
+    #[test]
+    fn digits_are_counts_in_normal_and_extend() {
+        assert_eq!(
+            err("[keys.normal]\n\"1\" = \"undo\""),
+            "keys.normal.\"1\": digits 1-9 are counts in normal mode"
+        );
+        assert_eq!(
+            err("[keys.extend]\n\"5 x\" = \"undo\""),
+            "keys.extend.\"5 x\": digits 1-9 are counts in normal mode"
+        );
+        assert!(
+            Config::parse(
+                "[keys.normal]\n\"0\" = \"undo\"\n\"ctrl-1\" = \"undo\"\n\"g 1\" = \"undo\""
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn toml_errors_have_locations() {
+        let e = err("[options]\ntab_width = -1");
+        assert!(e.starts_with("line 2, column "), "{e}");
+        let e = err("[options\ntab_width = ");
+        assert!(e.starts_with("line "), "{e}");
+        assert!(!e.contains('\n'));
     }
 
     #[test]

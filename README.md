@@ -163,6 +163,8 @@ tab_width = 2
 [keys.insert]
 ```
 
+Insert-mode bindings are single keys bound to plain actions.
+
 Only the tables `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]` exist. Key overrides are applied on top of the built-in keymap, so you only list what you change.
 
 ### Options

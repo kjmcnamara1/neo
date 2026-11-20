@@ -306,12 +306,7 @@ impl Session {
         win.layers.cli = cli_layer;
         self.recompute_options(w);
         if !errors.is_empty() {
-            let joined = errors.join("; ");
-            let text = match self.windows.get(&w).and_then(|win| win.message.as_ref()) {
-                Some(m) if m.error => format!("{}; {joined}", m.text),
-                _ => joined,
-            };
-            self.set_message(w, text, true);
+            self.push_error(w, errors.join("; "));
         }
         errors
     }
@@ -358,7 +353,12 @@ impl Session {
                 self.apply_config(c);
                 self.set_message(w, "config reloaded", false);
             }
-            Err(e) => self.set_message(w, format!("config: {e}"), true),
+            Err(e) => {
+                if self.config_error.is_some() {
+                    self.config_error = Some(e.clone());
+                }
+                self.set_message(w, format!("config: {e}"), true);
+            }
         }
     }
 
@@ -632,6 +632,16 @@ impl Session {
 
     pub(crate) fn buffer_mut(&mut self, id: BufferId) -> Option<&mut Buffer> {
         self.buffers.get_mut(&id)
+    }
+
+    /// Shows an error, appending (`; `) to an error message already shown.
+    pub fn push_error(&mut self, w: WindowId, text: impl Into<String>) {
+        let text = text.into();
+        let text = match self.windows.get(&w).and_then(|win| win.message.as_ref()) {
+            Some(m) if m.error => format!("{}; {text}", m.text),
+            _ => text,
+        };
+        self.set_message(w, text, true);
     }
 
     pub fn set_message(&mut self, w: WindowId, text: impl Into<String>, error: bool) {

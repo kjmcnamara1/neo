@@ -33,7 +33,7 @@ client (crossterm keys) ──ClientMsg──▶ server thread ──▶ Session
 - **Pure editing modules**: `selection`, `changeset`, `history`, `motion`, `edit` and `search` each take a `ropey::Rope` plus a `Selection` and return a new selection and/or a `ChangeSet`. Unit-test them without a session.
 - **Input** (`input.rs`): a per-window state machine. Its precedence is prompt → awaiting-char (`f`/`t`/`r`/`"`) → Insert → Normal/Extend (counts, then the prefix-tree lookup in `keymap.rs`). The keymaps live in `Session::keymaps: Keymaps` (`bindings.rs`), read via `keymaps.mode(mode)`. `bindings.rs` is the single source of truth: the action name table (`binding_by_name`, also the future Lua surface) and `DEFAULT_KEYS` data. Key strings are parsed by `keyparse.rs` (zed style, `"ctrl-w v"`). `[keys.normal]` binds Normal and Extend, `[keys.extend]` and `[keys.insert]` one each.
 - **Render** (`src/render/`): the server renders a window into a `Grid` of styled cells. The server diffs it against the client's last grid and sends `Draw`. Text is sanitized: C0, DEL, C1 and zero-width chars become `�`, so file bytes never reach the terminal raw.
-- **Protocol** (`protocol.rs`): postcard frames (max 16 MiB) after a version handshake. **Any wire-type change must bump `PROTOCOL_VERSION`**. The `wire_format_snapshot` test enforces this.
+- **Protocol** (`protocol.rs`): postcard frames (max 16 MiB) after a version handshake. **Any wire-type change must bump `PROTOCOL_VERSION`** (currently 4). The `wire_format_snapshot` test enforces this.
 - **Server** (`src/server/mod.rs`): std threads plus one `mpsc` event channel (no tokio). One reader and one writer thread per client. The main loop owns the `Session`.
 
 ### Vocabulary and invariants

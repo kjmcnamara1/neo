@@ -256,8 +256,12 @@ pub fn kill_server(session: &str, force: bool) -> anyhow::Result<()> {
 }
 
 pub fn kill_server_at(socket: &Path, session: &str, force: bool) -> anyhow::Result<()> {
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|_| anyhow!("no neo server running for session {session}"))?;
+    let mut stream = UnixStream::connect(socket).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+            anyhow!("no neo server running for session {session}")
+        }
+        _ => anyhow::Error::new(e).context(format!("cannot connect to {}", socket.display())),
+    })?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     handshake(&mut stream).map_err(|e| {
         if e.kind() == io::ErrorKind::InvalidData {

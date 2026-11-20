@@ -46,7 +46,7 @@ impl Keymap {
     }
 
     /// Removes the leaf at `keys`. Unbound keys, or paths through a non-prefix, are a no-op.
-    /// Emptied prefixes may remain.
+    /// Prefixes emptied by the removal are pruned.
     pub fn unbind(&mut self, keys: &[Key]) {
         let Some((first, rest)) = keys.split_first() else {
             return;
@@ -55,6 +55,9 @@ impl Keymap {
             self.map.remove(first);
         } else if let Some(Binding::Prefix(inner)) = self.map.get_mut(first) {
             inner.unbind(rest);
+            if inner.map.is_empty() {
+                self.map.remove(first);
+            }
         }
     }
 
@@ -147,6 +150,21 @@ mod tests {
             resolve(&m, "g g x"),
             Some(Binding::Action(Action::Redo))
         ));
+    }
+
+    #[test]
+    fn unbind_prunes_emptied_prefixes() {
+        let mut ks = Keymaps::defaults();
+        let g_keys: Vec<Vec<Key>> = crate::core::bindings::DEFAULT_KEYS
+            .iter()
+            .filter(|(s, k, _)| *s == Scope::Normal && k.starts_with("g "))
+            .map(|(_, k, _)| keys(k))
+            .collect();
+        assert!(!g_keys.is_empty());
+        for k in &g_keys {
+            ks.bind(Scope::Normal, k, None);
+        }
+        assert!(ks.mode(Mode::Normal).get(&Key::char('g')).is_none());
     }
 
     #[test]

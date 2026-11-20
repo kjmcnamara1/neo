@@ -1435,6 +1435,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failed_reload_replaces_startup_config_error() {
+        let mut f = fx(80, 24);
+        let p = cfg_file(&f, "c.toml", "[bogus]\n");
+        f.s.load_config(p.clone());
+        std::fs::write(&p, "[options]\nscrolloff = 99\n").unwrap();
+        f.do_(ReloadConfig);
+        let root = f._tmp.path().join("proj");
+        let w2 = f.s.attach(&root, &SpaceRequest::New, 80, 24);
+        let m = f.s.window(w2).unwrap().message.clone().unwrap();
+        assert_eq!(m.text, "config: scrolloff must be 0-50");
+    }
+
+    #[test]
+    fn push_error_appends_to_existing_error() {
+        let mut f = fx(80, 24);
+        f.s.push_error(f.w, "one");
+        f.s.push_error(f.w, "two");
+        assert_eq!(msg(&f), Some(("one; two".to_string(), true)));
+        f.s.set_message(f.w, "info", false);
+        f.s.push_error(f.w, "three");
+        assert_eq!(msg(&f), Some(("three".to_string(), true)));
+    }
+
+    #[test]
     fn reload_success_changes_behavior() {
         let mut f = fx(80, 24);
         f.open_text("abc\n");

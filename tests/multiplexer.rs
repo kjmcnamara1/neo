@@ -417,6 +417,24 @@ fn hello_open_error_shown_as_message() {
     c1.expect_draw_until(|g| g.lines()[23].starts_with("open d:"));
 }
 
+#[test]
+fn hello_open_error_keeps_config_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("s.sock");
+    let mut server = Server::bind(&sock, "t").unwrap();
+    let cfg = tmp.path().join("config.toml");
+    std::fs::write(&cfg, "[options]\nscrolloff = 99\n").unwrap();
+    server.session_mut().load_config(cfg);
+    let _h = std::thread::spawn(move || server.run());
+    let a = proj(tmp.path(), "a");
+    std::fs::create_dir(a.join("d")).unwrap();
+    let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["d"]);
+    c1.expect_draw_until(|g| {
+        let l = &g.lines()[23];
+        l.starts_with("config:") && l.contains("open d:")
+    });
+}
+
 fn kv(n: &str, v: &str) -> Vec<(String, String)> {
     vec![(n.to_string(), v.to_string())]
 }
