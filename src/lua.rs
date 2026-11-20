@@ -35,6 +35,9 @@ pub struct LuaLayer {
     pub highlights: std::collections::BTreeMap<u32, crate::highlight::Groups>,
     /// Filetypes added from Lua; win over `config.toml`'s.
     pub filetype: crate::syntax::filetype::Filetypes,
+    /// Grammars added from Lua; win over `config.toml`'s by name.
+    pub grammar: std::collections::BTreeMap<String, crate::config::GrammarSpec>,
+    pub auto_install: Option<bool>,
 }
 
 pub enum LuaCall {
@@ -398,6 +401,29 @@ fn with_host<R>(
             })?,
         )?;
         api.set(
+            "add_grammar",
+            scope.create_function(move |_, (name, spec): (String, Table)| {
+                let mut h = borrow()?;
+                let spec: crate::config::GrammarSpec =
+                    grammar_toml(&spec)?
+                        .try_into()
+                        .map_err(|e: toml::de::Error| {
+                            rt(format!("add_grammar: {}", one_line(e.message())))
+                        })?;
+                spec.validate(&name)
+                    .map_err(|e| rt(format!("add_grammar: {e}")))?;
+                h.layer().grammar.insert(name, spec);
+                Ok(())
+            })?,
+        )?;
+        api.set(
+            "set_auto_install",
+            scope.create_function(move |_, on: bool| {
+                borrow()?.layer().auto_install = Some(on);
+                Ok(())
+            })?,
+        )?;
+        api.set(
             "set_theme",
             scope.create_function(move |_, name: String| {
                 let mut h = borrow()?;
@@ -430,6 +456,38 @@ fn filetypes_from_lua(spec: &Table) -> mlua::Result<crate::syntax::filetype::Fil
         }
     }
     Ok(out)
+}
+
+/// An `add_grammar` table as TOML, so serde checks keys and types.
+fn grammar_toml(t: &Table) -> mlua::Result<toml::Value> {
+    let mut out = toml::Table::new();
+    for pair in t.pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        let Value::String(k) = k else {
+            return Err(rt("add_grammar: keys must be strings"));
+        };
+        let k = k.to_str()?.to_string();
+        let v = match v {
+            Value::String(s) => toml::Value::String(s.to_str()?.to_string()),
+            Value::Integer(i) => toml::Value::Integer(i),
+            Value::Boolean(b) => toml::Value::Boolean(b),
+            Value::Table(list) => {
+                let mut items = Vec::new();
+                for item in list.sequence_values::<Value>() {
+                    match item? {
+                        Value::String(s) => {
+                            items.push(toml::Value::String(s.to_str()?.to_string()))
+                        }
+                        _ => return Err(rt(format!("add_grammar: {k}: expected strings"))),
+                    }
+                }
+                toml::Value::Array(items)
+            }
+            _ => return Err(rt(format!("add_grammar: {k}: unsupported value"))),
+        };
+        out.insert(k, v);
+    }
+    Ok(toml::Value::Table(out))
 }
 
 /// `set_hl` attrs: `None` for an empty table (clears the group).
@@ -813,6 +871,49 @@ mod tests {
         let e = lua(&mut f, "neo.api.filetype_add({extension={bad='a/b'}})").unwrap_err();
         assert!(e.contains("invalid language name \"a/b\""), "{e}");
         assert!(!f.s.lua_layer.filetype.extension.contains_key("bad"));
+    }
+
+    #[test]
+    fn add_grammar_overrides_toml_and_validates() {
+        let mut f = fx(80, 24);
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[grammar.xonsh]\nurl = \"toml-url\"\n[grammar.other]\nurl = \"o\"\n",
+        )
+        .unwrap();
+        init(
+            &mut f,
+            "neo.api.add_grammar('xonsh', {url='lua-url', requires={'python'}, generate=true})",
+        );
+        let g = f.s.grammar_specs();
+        assert_eq!(g["xonsh"].url, "lua-url");
+        assert_eq!(g["xonsh"].requires, ["python"]);
+        assert!(g["xonsh"].generate);
+        assert_eq!(g["other"].url, "o");
+        assert!(f.s.auto_install());
+        let e = lua(&mut f, "neo.api.add_grammar('x', {url='u', bogus=1})").unwrap_err();
+        assert!(e.contains("bogus"), "{e}");
+        let e = lua(&mut f, "neo.api.add_grammar('a/b', {url='u'})").unwrap_err();
+        assert!(e.contains("invalid language name"), "{e}");
+        let e = lua(
+            &mut f,
+            "neo.api.add_grammar('x', {url='u', requires={'../y'}})",
+        )
+        .unwrap_err();
+        assert!(e.contains("invalid language name"), "{e}");
+        let e = lua(&mut f, "neo.api.add_grammar('x', {})").unwrap_err();
+        assert!(e.contains("url"), "{e}");
+        assert!(!f.s.grammar_specs().contains_key("x"));
+    }
+
+    #[test]
+    fn set_auto_install_false() {
+        let mut f = fx(80, 24);
+        assert!(f.s.auto_install());
+        lua(&mut f, "neo.api.set_auto_install(false)").unwrap();
+        assert!(!f.s.auto_install());
     }
 
     #[test]

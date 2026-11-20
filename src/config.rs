@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::core::bindings::{KeyEntry, SCOPES, binding_by_name, check_entry};
 use crate::core::keyparse::parse_keys;
@@ -20,6 +20,40 @@ pub struct Config {
     pub highlight: Groups,
     pub runtimepath: Vec<PathBuf>,
     pub filetype: Filetypes,
+    pub grammar: BTreeMap<String, GrammarSpec>,
+    pub auto_install: Option<bool>,
+}
+
+/// A user grammar source (`[grammar.<lang>]` or `neo.api.add_grammar`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrammarSpec {
+    pub url: String,
+    pub revision: Option<String>,
+    pub branch: Option<String>,
+    pub location: Option<String>,
+    #[serde(default)]
+    pub generate: bool,
+    pub generate_from_json: Option<bool>,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    pub queries: Option<String>,
+}
+
+impl GrammarSpec {
+    /// The grammar name and every `requires` entry become parser paths.
+    pub fn validate(&self, lang: &str) -> Result<(), String> {
+        use crate::syntax::language::valid_lang_name;
+        if !valid_lang_name(lang) {
+            return Err(format!("invalid language name {lang:?}"));
+        }
+        for r in &self.requires {
+            if !valid_lang_name(r) {
+                return Err(format!("{lang}: invalid language name {r:?} in requires"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -37,6 +71,10 @@ struct Raw {
     runtimepath: Vec<String>,
     #[serde(default)]
     filetype: RawFiletype,
+    #[serde(default)]
+    grammar: BTreeMap<String, GrammarSpec>,
+    #[serde(default)]
+    auto_install: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -132,6 +170,9 @@ impl Config {
             filename: raw.filetype.filename,
         };
         filetype.validate()?;
+        for (lang, spec) in &raw.grammar {
+            spec.validate(lang).map_err(|e| format!("grammar.{e}"))?;
+        }
         Ok(Config {
             options: raw.options,
             keys,
@@ -139,6 +180,8 @@ impl Config {
             highlight,
             runtimepath,
             filetype,
+            grammar: raw.grammar,
+            auto_install: raw.auto_install,
         })
     }
 
@@ -234,6 +277,28 @@ tab_width = 2
             "filetype.extension.\"xsh\": invalid language name \"../x\""
         );
         assert!(err("[filetype.bogus]\na = \"b\"").contains("bogus"));
+    }
+
+    #[test]
+    fn grammar_and_auto_install_parse() {
+        let c = Config::parse(
+            "auto_install = false\n[grammar.xonsh]\nurl = \"https://github.com/FoamScience/tree-sitter-xonsh\"\nrevision = \"abc\"\nrequires = [\"python\"]\ngenerate = true\nqueries = \"queries\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.auto_install, Some(false));
+        let g = &c.grammar["xonsh"];
+        assert_eq!(g.revision.as_deref(), Some("abc"));
+        assert!(g.generate);
+        assert_eq!(g.requires, ["python"]);
+        assert_eq!(g.queries.as_deref(), Some("queries"));
+        assert_eq!(Config::parse("").unwrap().auto_install, None);
+        assert!(err("[grammar.x]\nurl = \"u\"\nbogus = 1").contains("bogus"));
+        assert!(err("[grammar.x]\nrevision = \"a\"").contains("url"));
+        assert!(err("[grammar.\"a/b\"]\nurl = \"u\"").contains("invalid language name"));
+        assert!(
+            err("[grammar.x]\nurl = \"u\"\nrequires = [\"../y\"]")
+                .contains("invalid language name \"../y\"")
+        );
     }
 
     #[test]

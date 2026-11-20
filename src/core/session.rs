@@ -426,6 +426,21 @@ impl Session {
     /// Remembers the config directory and loads `config.toml` and
     /// `init.lua` from it. A file that fails keeps the defaults for its
     /// layer, and its error is shown on every attach.
+    /// Grammar entries: Lua over `config.toml`, by name.
+    pub fn grammar_specs(&self) -> std::collections::BTreeMap<String, crate::config::GrammarSpec> {
+        let mut out = self.config.grammar.clone();
+        out.extend(self.lua_layer.grammar.clone());
+        out
+    }
+
+    /// Whether missing grammars install automatically (Lua, then TOML, then on).
+    pub fn auto_install(&self) -> bool {
+        self.lua_layer
+            .auto_install
+            .or(self.config.auto_install)
+            .unwrap_or(true)
+    }
+
     pub fn load_config(&mut self, dir: PathBuf) {
         self.config_dir = Some(dir);
         self.read_config(true);
