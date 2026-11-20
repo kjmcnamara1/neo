@@ -469,5 +469,42 @@ also go to the server log.
   install on first use.
 - The predicate set is limited to what nvim-treesitter's highlights and
   injections use. Custom directives from Lua are not supported.
-- `#set! url` and other metadata are ignored.
+- `#set! url`, `conceal` and other metadata are ignored.
 - Parsers are never unloaded during a session.
+- `injection.self` and `injection.parent` resolve as the current language and
+  the parent layer's language.
+- Spans use only queries already compiled by `update_syntax`. A query first
+  needed by a pane that scrolls into new injected content is compiled on the
+  next event.
+- The vim-regex translation covers nvim-treesitter's usage, not all of vim
+  regex. At the pinned commit it rejects `\c` (cmake, eds) and `\@` (pug);
+  those patterns are disabled with a warning.
+- A custom Lua predicate has no time budget, so an infinite loop hangs the
+  server, as `:lua` can.
+- Over-budget files reparse fully on each edit.
+- Injections are re-queried over the whole tree each update.
+- An unknown injected name spawns one installer child per config load (exit
+  3, silent).
+- Overlays can't unset an attribute a lower capture set.
+- Optional `; inherits: (x)` names are included only when the file is itself
+  inherited; nvim includes them only at the top level. A file with
+  `; inherits:` and no `; extends` is a base file; nvim treats it as
+  extending. (Found in acceptance; nvim-treesitter at the pin uses neither.)
+
+### Shipped differently from the design above
+
+- `neo --install-grammar` exits 0 on success, 3 when every failure is an
+  unknown language, 4 when `git` or `tree-sitter` is missing, else 1.
+- Auto-install reinstalls neo's own copy when its recorded source
+  (`site/parser-info/<lang>.source`: the `[grammar.*]` url and ref, or the
+  nvim-treesitter pin) differs, rather than comparing revisions.
+- A missing tool is reported once per config load, and all auto-install
+  pauses until `:reload-config`. An unknown language fails silently.
+- Span styles stack nvim-style: higher-priority captures override only the
+  attributes they set, so an unstyled `@spell` doesn't erase `@comment`.
+- A parser reinstalled at a path already loaded is loaded from a uniquely
+  named copy under `$XDG_CACHE_HOME/neo/parsers`, so a reinstall takes
+  effect without a restart.
+- Language names (filetypes, injections, grammars) must match
+  `[A-Za-z0-9_-]+`.
+- `[grammar.*]` also takes `branch` (used when there is no `revision`).
