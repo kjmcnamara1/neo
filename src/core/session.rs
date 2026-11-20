@@ -9,6 +9,7 @@ use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
 use crate::core::keymap::{KeyState, Keymap, default_keymap};
 use crate::core::layout::Layout;
 use crate::core::mode::Mode;
+use crate::core::options::Options;
 use crate::core::prompt::Prompt;
 use crate::core::registers::Registers;
 use crate::core::selection::{Range, Selection};
@@ -26,8 +27,6 @@ pub(crate) enum Closing {
     /// The pane's buffer is swapped for another file.
     Replace(PaneId),
 }
-
-pub const SCROLLOFF: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
@@ -62,6 +61,7 @@ pub struct Window {
     pub message: Option<Message>,
     pub keys: KeyState,
     pub prompt: Option<Prompt>,
+    pub options: Options,
 }
 
 impl Window {
@@ -211,6 +211,7 @@ impl Session {
                 message: None,
                 keys: KeyState::default(),
                 prompt: None,
+                options: Options::default(),
             },
         );
         let sp = self.spaces.get_mut(&space).expect("space exists");
@@ -530,7 +531,7 @@ impl Session {
         let Some(win) = self.windows.get(&w) else {
             return;
         };
-        let (focus, mode) = (win.focus, win.mode);
+        let (focus, mode, options) = (win.focus, win.mode, win.options);
         let Some((_, rect)) = win
             .layout
             .rects(win.area())
@@ -556,7 +557,7 @@ impl Session {
         }
         .min(buf.text.len_chars());
         let line = buf.text.char_to_line(cursor);
-        let so = SCROLLOFF.min((h - 1) / 2);
+        let so = options.scrolloff.min((h - 1) / 2);
         let mut scroll = pane.scroll;
         if line < scroll + so {
             scroll = line.saturating_sub(so);
@@ -566,7 +567,11 @@ impl Session {
         let scroll = scroll.min(last_line(&buf.text));
         let mut hscroll = pane.hscroll;
         if width > 0 {
-            let col = char_col(&buf.line(line), cursor - buf.text.line_to_char(line));
+            let col = char_col(
+                &buf.line(line),
+                cursor - buf.text.line_to_char(line),
+                options.tab_width,
+            );
             if col < hscroll {
                 hscroll = col;
             } else if col >= hscroll + width {

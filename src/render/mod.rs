@@ -44,6 +44,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
     let mut cursor = None;
     let area = win.area();
     let mode = win.mode;
+    let tab_width = win.options.tab_width;
 
     for (pane_id, rect) in win.layout.rects(area) {
         if rect.width == 0 || rect.height == 0 {
@@ -56,7 +57,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             continue;
         };
         let focused = pane_id == win.focus;
-        if let Some(pos) = render_pane(&mut grid, rect, pane, buffer, mode, focused) {
+        if let Some(pos) = render_pane(&mut grid, rect, pane, buffer, mode, focused, tab_width) {
             cursor = Some(pos);
         }
     }
@@ -83,8 +84,8 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         let y = win.height - 1;
         if let Some(prompt) = &win.prompt {
             let text = format!("{}{}", prompt.prefix(), prompt.line);
-            grid.put_line(0, y, win.width, &text, Style::default());
-            let col = 1 + char_col(&prompt.line, prompt.cursor);
+            grid.put_line(0, y, win.width, &text, Style::default(), tab_width);
+            let col = 1 + char_col(&prompt.line, prompt.cursor, tab_width);
             let col = col.min(win.width.saturating_sub(1) as usize) as u16;
             cursor = (win.width > 0).then_some((col, y));
             cursor_shape = CursorShape::Bar;
@@ -93,7 +94,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
                 fg: if msg.error { ERROR_FG } else { Color::Reset },
                 ..Style::default()
             };
-            grid.put_line(0, y, win.width, &msg.text, style);
+            grid.put_line(0, y, win.width, &msg.text, style, tab_width);
         }
     }
 
@@ -113,6 +114,7 @@ fn render_pane(
     buffer: &Buffer,
     mode: Mode,
     focused: bool,
+    tab_width: usize,
 ) -> Option<(u16, u16)> {
     let ranges = pane.selection.ranges();
     let primary = pane.selection.primary_index();
@@ -129,8 +131,8 @@ fn render_pane(
         let line = buffer.line(idx);
         let line_start = buffer.text.line_to_char(idx);
         let line_end = line_start + line.chars().count();
-        let glyphs = layout_line(&line);
-        grid.put_line(rect.x, y, rect.width, "", Style::default());
+        let glyphs = layout_line(&line, tab_width);
+        grid.put_line(rect.x, y, rect.width, "", Style::default(), tab_width);
 
         for g in &glyphs {
             if g.col + g.width <= hscroll {
@@ -184,7 +186,10 @@ fn render_pane(
             let (col, cw) = glyphs
                 .iter()
                 .find(|g| g.char_start <= rel && rel < g.char_end)
-                .map_or_else(|| (char_col(&line, rel), 1), |g| (g.col, g.width));
+                .map_or_else(
+                    || (char_col(&line, rel, tab_width), 1),
+                    |g| (g.col, g.width),
+                );
             if col < hscroll || col - hscroll >= width {
                 continue;
             }

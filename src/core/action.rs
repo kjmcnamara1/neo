@@ -10,10 +10,11 @@ use crate::core::ids::{BufferId, PaneId, WindowId};
 use crate::core::layout::{Axis, Direction, Rect};
 use crate::core::mode::Mode;
 use crate::core::motion::{Motion, apply_motion};
+use crate::core::options::Options;
 use crate::core::prompt::{Prompt, PromptKind};
 use crate::core::search::find;
 use crate::core::selection::{Range, Selection};
-use crate::core::session::{Closing, SCROLLOFF, Session, Window};
+use crate::core::session::{Closing, Session, Window};
 use crate::core::text::{crlf_safe, first_non_ws, last_line, line_end};
 
 /// Upper bound on how often a count repeats a paste or indent.
@@ -337,8 +338,18 @@ impl Session {
                 let (cs, after) = edit::replace(&v.text, &v.sel, c);
                 self.edit(w, cs, after, None);
             }
-            Action::Indent => self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), edit::indent),
-            Action::Unindent => self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), edit::unindent),
+            Action::Indent => {
+                let width = self.window_options(w).indent_width;
+                self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
+                    edit::indent(t, s, width)
+                })
+            }
+            Action::Unindent => {
+                let width = self.window_options(w).indent_width;
+                self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
+                    edit::unindent(t, s, width)
+                })
+            }
             Action::Undo => self.step_history(w, Hist::Undo, count),
             Action::Redo => self.step_history(w, Hist::Redo, count),
             Action::Earlier(n) => self.step_history(w, Hist::Earlier, n.saturating_mul(count)),
@@ -510,6 +521,11 @@ impl Session {
         self.set_selection(w, sel);
     }
 
+    fn window_options(&self, w: WindowId) -> Options {
+        self.window(w)
+            .map_or_else(Options::default, |win| win.options)
+    }
+
     fn scroll_by(&mut self, w: WindowId, delta: isize) {
         let focus = self.focused_pane_id(w);
         let last = last_line(&self.view(w).text);
@@ -527,7 +543,7 @@ impl Session {
         }
         let scroll = self.pane(self.focused_pane_id(w)).expect("pane").scroll;
         let v = self.view(w);
-        let so = SCROLLOFF.min((h - 1) / 2);
+        let so = self.window_options(w).scrolloff.min((h - 1) / 2);
         let cursor = v.sel.primary().cursor().min(v.text.len_chars());
         let cursor_line = v.text.char_to_line(cursor);
         let target = cursor_line
@@ -558,7 +574,7 @@ impl Session {
         &mut self,
         w: WindowId,
         count: usize,
-        build: fn(&Rope, &Selection) -> (ChangeSet, Selection),
+        build: &dyn Fn(&Rope, &Selection) -> (ChangeSet, Selection),
     ) {
         let v = self.view(w);
         let (mut text, mut sel) = (v.text.clone(), v.sel);
@@ -1075,6 +1091,20 @@ pub(crate) mod tests {
                 .text
                 .char_to_line(f.sel().primary().cursor());
         assert_eq!(line, 45);
+    }
+
+    #[test]
+    fn scroll_lines_without_scrolloff_keeps_cursor_at_edge() {
+        let mut f = fx(80, 20);
+        f.open_lines(100);
+        f.s.window_mut(f.w).unwrap().options.scrolloff = 0;
+        f.do_(ScrollLines(40));
+        let line =
+            f.s.buffer(f.buffer_of(f.focus()))
+                .unwrap()
+                .text
+                .char_to_line(f.sel().primary().cursor());
+        assert_eq!(line, 40);
     }
 
     #[test]

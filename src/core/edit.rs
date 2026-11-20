@@ -247,12 +247,12 @@ fn map_inclusive(cs: &ChangeSet, sel: &Selection) -> Selection {
     selection_from(ranges, sel)
 }
 
-pub fn indent(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
+pub fn indent(text: &Rope, sel: &Selection, width: usize) -> (ChangeSet, Selection) {
     let edits: Vec<Edit> = touched_lines(text, sel)
         .into_iter()
         .map(|l| {
             let s = line_start(text, l);
-            (s, s, "    ".to_string())
+            (s, s, " ".repeat(width))
         })
         .collect();
     let (cs, _) = build(text.len_chars(), &edits);
@@ -260,13 +260,13 @@ pub fn indent(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
     (cs, new_sel)
 }
 
-pub fn unindent(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
+pub fn unindent(text: &Rope, sel: &Selection, width: usize) -> (ChangeSet, Selection) {
     let edits: Vec<Edit> = touched_lines(text, sel)
         .into_iter()
         .filter_map(|l| {
             let s = line_start(text, l);
             let end = line_end(text, l);
-            let spaces = (s..end.min(s + 4))
+            let spaces = (s..end.min(s + width))
                 .take_while(|&i| text.char(i) == ' ')
                 .count();
             let n = if spaces > 0 {
@@ -498,10 +498,17 @@ mod tests {
     #[test]
     fn indent_unindent() {
         let t = Rope::from("a\n\n\tb");
-        let (cs, _) = indent(&t, &sel(&[(0, 5)]));
+        let (cs, _) = indent(&t, &sel(&[(0, 5)]), 4);
         assert_eq!(apply(&t, &cs), "    a\n\n    \tb");
         let u = Rope::from("      a\n\tb");
-        assert_eq!(apply(&u, &unindent(&u, &sel(&[(0, 10)])).0), "  a\nb");
+        assert_eq!(apply(&u, &unindent(&u, &sel(&[(0, 10)]), 4).0), "  a\nb");
+    }
+    #[test]
+    fn indent_unindent_width() {
+        let t = Rope::from("a");
+        assert_eq!(apply(&t, &indent(&t, &sel(&[(0, 1)]), 2).0), "  a");
+        let u = Rope::from("    a");
+        assert_eq!(apply(&u, &unindent(&u, &sel(&[(0, 5)]), 2).0), "  a");
     }
     #[test]
     fn open_line_below_above() {
@@ -576,10 +583,10 @@ mod tests {
     #[test]
     fn indent_dedups_lines_and_keeps_selection() {
         let t = Rope::from("ab\ncd");
-        let (cs, s) = indent(&t, &gaps(&[0, 1]));
+        let (cs, s) = indent(&t, &gaps(&[0, 1]), 4);
         assert_eq!(apply(&t, &cs), "    ab\ncd");
         assert_eq!(s.ranges(), &[Range::new(0, 0), Range::new(5, 5)]);
-        let (cs, s) = indent(&t, &sel(&[(0, 5)]));
+        let (cs, s) = indent(&t, &sel(&[(0, 5)]), 4);
         assert_eq!(apply(&t, &cs), "    ab\n    cd");
         assert_eq!(s.primary(), Range::new(0, 13));
     }

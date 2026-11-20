@@ -70,13 +70,21 @@ impl Grid {
         self.set_style(x, y, style);
     }
 
-    pub fn put_line(&mut self, x: u16, y: u16, max_width: u16, text: &str, style: Style) {
+    pub fn put_line(
+        &mut self,
+        x: u16,
+        y: u16,
+        max_width: u16,
+        text: &str,
+        style: Style,
+        tab_width: usize,
+    ) {
         if y >= self.height || x >= self.width {
             return;
         }
         let limit = (max_width as usize).min((self.width - x) as usize);
         let mut col = 0usize;
-        for g in layout_line(text) {
+        for g in layout_line(text, tab_width) {
             if col + g.width > limit {
                 // Out of room (or a truncated tab/wide glyph): the trailing
                 // clear below blanks the remainder.
@@ -137,14 +145,14 @@ mod tests {
     #[test]
     fn tabs_expand_to_four() {
         let mut g = Grid::new(8, 1);
-        g.put_line(0, 0, 8, "\tx", Style::default());
+        g.put_line(0, 0, 8, "\tx", Style::default(), 4);
         assert_eq!(g.lines()[0], "    x   ");
     }
 
     #[test]
     fn control_chars_sanitized() {
         let mut g = Grid::new(6, 1);
-        g.put_line(0, 0, 6, "a\x1b[2Jb", Style::default());
+        g.put_line(0, 0, 6, "a\x1b[2Jb", Style::default(), 4);
         assert_eq!(g.lines()[0], "a�[2Jb");
         assert!(
             g.cells
@@ -156,31 +164,31 @@ mod tests {
     #[test]
     fn zero_width_graphemes_sanitized() {
         let mut g = Grid::new(3, 1);
-        g.put_line(0, 0, 3, "\u{feff}x", Style::default());
+        g.put_line(0, 0, 3, "\u{feff}x", Style::default(), 4);
         assert_eq!(g.lines()[0], "�x ");
         let mut g = Grid::new(3, 1);
-        g.put_line(0, 0, 3, "a\u{202e}b", Style::default());
+        g.put_line(0, 0, 3, "a\u{202e}b", Style::default(), 4);
         assert_eq!(g.lines()[0], "a�b");
     }
 
     #[test]
     fn c1_and_del_sanitized() {
         let mut g = Grid::new(3, 1);
-        g.put_line(0, 0, 3, "\x7f\u{9b}\0", Style::default());
+        g.put_line(0, 0, 3, "\x7f\u{9b}\0", Style::default(), 4);
         assert_eq!(g.lines()[0], "���");
     }
 
     #[test]
     fn wide_char_truncated_at_edge() {
         let mut g = Grid::new(3, 1);
-        g.put_line(0, 0, 3, "ab界", Style::default());
+        g.put_line(0, 0, 3, "ab界", Style::default(), 4);
         assert_eq!(g.lines()[0], "ab ");
     }
 
     #[test]
     fn wide_char_has_continuation() {
         let mut g = Grid::new(4, 1);
-        g.put_line(0, 0, 4, "界x", Style::default());
+        g.put_line(0, 0, 4, "界x", Style::default(), 4);
         assert_eq!(g.get(1, 0).symbol, "");
         assert_eq!(g.lines()[0], "界x ");
     }
@@ -212,8 +220,8 @@ mod tests {
     fn out_of_bounds_writes_are_clipped() {
         let mut g = Grid::new(2, 1);
         g.set(5, 5, "x");
-        g.put_line(1, 0, 10, "abc", Style::default());
-        g.put_line(9, 9, 3, "abc", Style::default());
+        g.put_line(1, 0, 10, "abc", Style::default(), 4);
+        g.put_line(9, 9, 3, "abc", Style::default(), 4);
         assert_eq!(g.lines()[0], " a");
     }
 }

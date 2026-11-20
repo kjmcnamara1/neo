@@ -1,0 +1,133 @@
+use serde::Deserialize;
+
+/// Resolved editor options for one window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub tab_width: usize,
+    pub indent_width: usize,
+    pub scrolloff: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            tab_width: 4,
+            indent_width: 4,
+            scrolloff: 5,
+        }
+    }
+}
+
+/// A partial set of options from one source (config, env, flags, `:set`).
+#[derive(Default, Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionsLayer {
+    pub tab_width: Option<usize>,
+    pub indent_width: Option<usize>,
+    pub scrolloff: Option<usize>,
+}
+
+fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
+    if (min..=max).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{name} must be {min}-{max}"))
+    }
+}
+
+impl OptionsLayer {
+    /// Sets one option by name from text. A failed call leaves the layer
+    /// unchanged.
+    pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+        let (slot, min, max) = match name {
+            "tab_width" => (&mut self.tab_width, 1, 16),
+            "indent_width" => (&mut self.indent_width, 1, 16),
+            "scrolloff" => (&mut self.scrolloff, 0, 50),
+            _ => return Err(format!("unknown option: {name}")),
+        };
+        let n: usize = value
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid value for {name}: {value}"))?;
+        check(name, n, min, max)?;
+        *slot = Some(n);
+        Ok(())
+    }
+
+    /// Checks every set field against its range.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(n) = self.tab_width {
+            check("tab_width", n, 1, 16)?;
+        }
+        if let Some(n) = self.indent_width {
+            check("indent_width", n, 1, 16)?;
+        }
+        if let Some(n) = self.scrolloff {
+            check("scrolloff", n, 0, 50)?;
+        }
+        Ok(())
+    }
+}
+
+impl Options {
+    /// Folds layers over the defaults; later layers win.
+    pub fn resolve(layers: &[&OptionsLayer]) -> Options {
+        let mut o = Options::default();
+        for l in layers {
+            o.tab_width = l.tab_width.unwrap_or(o.tab_width);
+            o.indent_width = l.indent_width.unwrap_or(o.indent_width);
+            o.scrolloff = l.scrolloff.unwrap_or(o.scrolloff);
+        }
+        o
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_and_resolve() {
+        let mut l = OptionsLayer::default();
+        l.set("tab_width", "2").unwrap();
+        let o = Options::resolve(&[&l]);
+        assert_eq!(o.tab_width, 2);
+        assert_eq!(o.indent_width, 4);
+        assert_eq!(o.scrolloff, 5);
+    }
+
+    #[test]
+    fn later_layer_wins() {
+        let (mut a, mut b) = (OptionsLayer::default(), OptionsLayer::default());
+        a.set("scrolloff", "1").unwrap();
+        b.set("scrolloff", "2").unwrap();
+        assert_eq!(Options::resolve(&[&a, &b]).scrolloff, 2);
+        assert_eq!(Options::resolve(&[&b, &a]).scrolloff, 1);
+    }
+
+    #[test]
+    fn set_errors_leave_layer_unchanged() {
+        let mut l = OptionsLayer::default();
+        let cases = [
+            ("tab_width", "0", "tab_width must be 1-16"),
+            ("tab_width", "17", "tab_width must be 1-16"),
+            ("scrolloff", "51", "scrolloff must be 0-50"),
+            ("tab_width", "x", "invalid value for tab_width: x"),
+            ("nope", "1", "unknown option: nope"),
+        ];
+        for (n, v, e) in cases {
+            assert_eq!(l.set(n, v), Err(e.to_string()));
+        }
+        assert_eq!(l, OptionsLayer::default());
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range() {
+        let l = OptionsLayer {
+            tab_width: Some(0),
+            ..OptionsLayer::default()
+        };
+        assert_eq!(l.validate(), Err("tab_width must be 1-16".to_string()));
+        assert_eq!(OptionsLayer::default().validate(), Ok(()));
+    }
+}

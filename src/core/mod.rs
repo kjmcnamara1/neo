@@ -10,6 +10,7 @@ pub mod keymap;
 pub mod layout;
 pub mod mode;
 pub mod motion;
+pub mod options;
 pub mod prompt;
 pub mod registers;
 pub mod search;
