@@ -96,6 +96,24 @@ pub struct Pane {
     pub hl_ns: u32,
 }
 
+/// A grammar the server should install in the background. It carries every
+/// user grammar entry, so the child resolves `requires` too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallRequest {
+    pub lang: String,
+    pub specs: Vec<(String, crate::config::GrammarSpec)>,
+}
+
+/// How a background grammar install ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    Installed,
+    /// No source knows the language (exit 3): not reported.
+    Unknown,
+    /// The last line of the installer's stderr, or why it didn't start.
+    Failed(String),
+}
+
 /// The server moves the session into its thread.
 const _: () = {
     const fn assert_send<T: Send>() {}
@@ -126,6 +144,18 @@ pub struct Session {
     pub(crate) syntax: SyntaxLoader,
     config_dir: Option<PathBuf>,
     site_dir: Option<PathBuf>,
+    /// Grammars being installed in the background.
+    installing: BTreeSet<String>,
+    /// Buffers waiting on each install (beyond those of that language),
+    /// such as ones that inject it.
+    install_buffers: BTreeMap<String, BTreeSet<BufferId>>,
+    /// Grammars whose install failed: not retried until `read_config`.
+    install_failed: BTreeSet<String>,
+    /// Grammars installed since `read_config`: not installed again even if
+    /// they still look missing or outdated, so a bad install can't loop.
+    installed: BTreeSet<String>,
+    /// Requests not yet taken by the server.
+    install_requests: Vec<InstallRequest>,
     config_error: Option<String>,
     init_error: Option<String>,
     next_id: u64,
@@ -153,6 +183,11 @@ impl Session {
             syntax: SyntaxLoader::new(),
             config_dir: None,
             site_dir: None,
+            installing: BTreeSet::new(),
+            install_buffers: BTreeMap::new(),
+            install_failed: BTreeSet::new(),
+            installed: BTreeSet::new(),
+            install_requests: Vec::new(),
             config_error: None,
             init_error: None,
             next_id: 1,
@@ -326,6 +361,12 @@ impl Session {
         self.site_dir = Some(dir);
     }
 
+    /// The cache dir: a parser reinstalled at a path already loaded is
+    /// loaded from a copy under `<dir>/parsers`.
+    pub fn set_cache_dir(&mut self, dir: PathBuf) {
+        self.syntax.languages.set_copy_dir(dir.join("parsers"));
+    }
+
     /// Config dir, site dir, then `config.runtimepath`; missing ones skipped.
     pub fn runtime_dirs(&self) -> Vec<PathBuf> {
         self.runtime_dirs_for(&self.config)
@@ -423,6 +464,135 @@ impl Session {
         Ok(())
     }
 
+    /// Grammar installs queued by [`Session::update_syntax`], for the
+    /// server to run.
+    pub fn take_install_requests(&mut self) -> Vec<InstallRequest> {
+        std::mem::take(&mut self.install_requests)
+    }
+
+    /// A background install of `lang` ended. On success its language and
+    /// queries are forgotten and every buffer using it is re-detected and
+    /// parsed afresh (old trees belong to the old parser). A failure is not
+    /// retried until the config is read again; `Unknown` fails silently.
+    pub fn install_finished(&mut self, lang: &str, outcome: InstallOutcome) {
+        let windows = self.windows_showing(lang);
+        self.installing.remove(lang);
+        let waiting = self.install_buffers.remove(lang).unwrap_or_default();
+        match outcome {
+            InstallOutcome::Installed => {
+                eprintln!("grammar {lang} installed");
+                self.installed.insert(lang.to_string());
+                self.syntax.forget(lang);
+                for b in self.buffers.values_mut() {
+                    let uses = b.syntax.as_ref().is_some_and(|syn| {
+                        syn.lang == lang || syn.layers.iter().any(|l| l.lang == lang)
+                    });
+                    if uses || waiting.contains(&b.id) {
+                        b.syntax = None;
+                    }
+                }
+                for w in windows {
+                    self.set_message(w, format!("grammar {lang} installed"), false);
+                }
+            }
+            InstallOutcome::Unknown => {
+                self.install_failed.insert(lang.to_string());
+            }
+            InstallOutcome::Failed(m) => {
+                self.install_failed.insert(lang.to_string());
+                let e = format!("treesitter: install {lang} failed: {m}");
+                eprintln!("{e}");
+                for w in windows {
+                    self.push_error(w, e.clone());
+                }
+            }
+        }
+    }
+
+    /// Whether `lang` (freshly resolved) should be installed: auto-install
+    /// is on, there is a site dir, no install of it ran or runs since the
+    /// config was read, and its parser is missing from the runtime path or
+    /// is neo's own copy built from a different source.
+    fn needs_install(&self, lang: &str) -> bool {
+        let Some(site) = &self.site_dir else {
+            return false;
+        };
+        if !self.auto_install()
+            || self.installing.contains(lang)
+            || self.install_failed.contains(lang)
+            || self.installed.contains(lang)
+        {
+            return false;
+        }
+        let Some(found) = crate::syntax::language::find_parser(self.syntax.dirs(), lang) else {
+            return true;
+        };
+        if found != site.join("parser").join(format!("{lang}.so")) {
+            return false;
+        }
+        let Ok(recorded) =
+            std::fs::read_to_string(site.join("parser-info").join(format!("{lang}.source")))
+        else {
+            return false;
+        };
+        let specs = self.grammar_specs();
+        recorded.trim_end()
+            != crate::install::source_key(specs.get(lang), crate::install::NVIM_TREESITTER_REV)
+    }
+
+    /// Attached windows with a pane showing a buffer of `lang`, or one
+    /// waiting on its install.
+    fn windows_showing(&self, lang: &str) -> Vec<WindowId> {
+        let waiting = self.install_buffers.get(lang);
+        let wants = |b: BufferId| {
+            waiting.is_some_and(|set| set.contains(&b))
+                || self
+                    .buffers
+                    .get(&b)
+                    .and_then(|b| b.syntax.as_ref())
+                    .is_some_and(|syn| syn.lang == lang)
+        };
+        self.windows
+            .values()
+            .filter(|w| w.is_attached())
+            .filter(|w| {
+                w.layout
+                    .panes()
+                    .iter()
+                    .any(|p| self.panes.get(p).is_some_and(|p| wants(p.buffer)))
+            })
+            .map(|w| w.id)
+            .collect()
+    }
+
+    /// Queues installs for the languages `wants` lists (buffer, language)
+    /// that need one, and tells the windows showing them.
+    fn queue_installs(&mut self, wants: Vec<(BufferId, String)>) {
+        let mut announce = BTreeSet::new();
+        for (b, lang) in wants {
+            if !self.installing.contains(&lang) {
+                if !self.needs_install(&lang) {
+                    continue;
+                }
+                self.installing.insert(lang.clone());
+                self.install_requests.push(InstallRequest {
+                    lang: lang.clone(),
+                    specs: self.grammar_specs().into_iter().collect(),
+                });
+            }
+            self.install_buffers
+                .entry(lang.clone())
+                .or_default()
+                .insert(b);
+            announce.insert(lang);
+        }
+        for lang in announce {
+            for w in self.windows_showing(&lang) {
+                self.set_message(w, format!("installing grammar {lang}…"), false);
+            }
+        }
+    }
+
     /// Remembers the config directory and loads `config.toml` and
     /// `init.lua` from it. A file that fails keeps the defaults for its
     /// layer, and its error is shown on every attach.
@@ -500,6 +670,8 @@ impl Session {
         // Parsers, queries, filetypes or predicates may have changed:
         // forget them all and re-detect and reparse every buffer.
         self.syntax.clear();
+        self.install_failed.clear();
+        self.installed.clear();
         if let Some(lua) = &self.lua {
             self.syntax
                 .queries
@@ -529,11 +701,19 @@ impl Session {
                 .set_custom_predicates(crate::lua::predicate_names(lua));
         }
         let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
+        // (buffer, language) pairs that may need an install.
+        let mut wants = Vec::new();
         for b in self.buffers.values_mut() {
             let lang = b.path.as_deref().and_then(|p| filetypes.detect(p));
             match (&b.syntax, lang) {
                 (Some(s), Some(lang)) if s.lang == lang => {}
-                (_, Some(lang)) => b.syntax = Some(Syntax::new(lang)),
+                (_, Some(lang)) => {
+                    // A new buffer of a language being installed waits too.
+                    if self.installing.contains(&lang) {
+                        wants.push((b.id, lang.clone()));
+                    }
+                    b.syntax = Some(Syntax::new(lang));
+                }
                 (_, None) => b.syntax = None,
             }
             if let Some(syntax) = b.syntax.as_mut()
@@ -547,6 +727,10 @@ impl Session {
             {
                 self.syntax.report(e);
             }
+            wants.extend(self.syntax.take_resolved().into_iter().map(|l| (b.id, l)));
+        }
+        if !wants.is_empty() {
+            self.queue_installs(wants);
         }
         let errors = self.syntax.take_errors();
         if errors.is_empty() {
@@ -1572,5 +1756,259 @@ mod tests {
         f.s.reload_config(f.w);
         let syn = f.s.buffer(b).unwrap().syntax.as_ref().unwrap();
         assert!(!syn.dirty && !syn.layers.is_empty());
+    }
+
+    /// An `Fx` with an (empty) site dir, `*.nt` mapped to `neotest` and the
+    /// fixture queries on the runtime path, but no parser anywhere. `extra`
+    /// is appended to `config.toml`. `None` without `cc`.
+    fn install_fx(extra: &str) -> Option<(crate::core::action::tests::Fx, PathBuf)> {
+        crate::test_support::fixture_runtime()?;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/neotest");
+        let mut f = crate::core::action::tests::fx(80, 24);
+        let cfg = f._tmp.path().join("cfg");
+        let site = f._tmp.path().join("site");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(
+            cfg.join("config.toml"),
+            format!(
+                "runtimepath = [{:?}]\n{extra}\n[filetype.extension]\nnt = \"neotest\"\n",
+                fixture.display().to_string(),
+            ),
+        )
+        .unwrap();
+        f.s.set_site_dir(site.clone());
+        f.s.load_config(cfg);
+        assert!(f.s.config_errors().is_empty(), "{:?}", f.s.config_errors());
+        Some((f, site))
+    }
+
+    fn open_nt(f: &mut crate::core::action::tests::Fx, name: &str) -> BufferId {
+        let p = f._tmp.path().join("proj").join(name);
+        std::fs::write(&p, "(if 1)").unwrap();
+        f.do_(crate::core::action::Action::OpenFile {
+            path: p,
+            force: false,
+        });
+        focused_buffer(&f.s, f.w)
+    }
+
+    fn requested(s: &mut Session) -> Vec<String> {
+        s.take_install_requests()
+            .into_iter()
+            .map(|r| r.lang)
+            .collect()
+    }
+
+    fn install_fixture_parser(site: &Path) {
+        let rt = crate::test_support::fixture_runtime().unwrap();
+        std::fs::create_dir_all(site.join("parser")).unwrap();
+        std::fs::copy(rt.join("parser/neotest.so"), site.join("parser/neotest.so")).unwrap();
+    }
+
+    #[test]
+    fn missing_parser_queues_one_install() {
+        let Some((mut f, _site)) = install_fx("") else {
+            return;
+        };
+        open_nt(&mut f, "a.nt");
+        open_nt(&mut f, "b.nt");
+        f.s.update_syntax();
+        let reqs = f.s.take_install_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].lang, "neotest");
+        let m = f.message().unwrap();
+        assert_eq!(m.text, "installing grammar neotest…");
+        assert!(!m.error);
+        // In flight: not queued again.
+        f.s.update_syntax();
+        assert!(requested(&mut f.s).is_empty());
+    }
+
+    #[test]
+    fn install_request_carries_every_user_spec() {
+        let Some((mut f, _site)) = install_fx(
+            "[grammar.neotest]\nurl = \"https://example.invalid/n\"\nrequires = [\"base\"]\n\
+             [grammar.base]\nurl = \"https://example.invalid/b\"\n",
+        ) else {
+            return;
+        };
+        open_nt(&mut f, "a.nt");
+        f.s.update_syntax();
+        let reqs = f.s.take_install_requests();
+        assert_eq!(reqs.len(), 1);
+        let names: Vec<&str> = reqs[0].specs.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(names, ["base", "neotest"]);
+    }
+
+    #[test]
+    fn install_success_loads_and_highlights() {
+        let Some((mut f, site)) = install_fx("") else {
+            return;
+        };
+        let b = open_nt(&mut f, "a.nt");
+        f.s.update_syntax();
+        assert_eq!(requested(&mut f.s), ["neotest"]);
+        assert!(
+            f.s.buffer(b)
+                .unwrap()
+                .syntax
+                .as_ref()
+                .unwrap()
+                .layers
+                .is_empty()
+        );
+        install_fixture_parser(&site);
+        f.s.install_finished("neotest", InstallOutcome::Installed);
+        let m = f.message().unwrap();
+        assert_eq!(m.text, "grammar neotest installed");
+        assert!(!m.error);
+        f.s.update_syntax();
+        assert!(
+            !f.s.buffer(b)
+                .unwrap()
+                .syntax
+                .as_ref()
+                .unwrap()
+                .layers
+                .is_empty()
+        );
+        assert!(span_count(&f.s, b) > 0);
+        assert!(requested(&mut f.s).is_empty());
+    }
+
+    #[test]
+    fn install_failure_not_retried_until_reload() {
+        use crate::core::action::Action::*;
+        let Some((mut f, _site)) = install_fx("") else {
+            return;
+        };
+        open_nt(&mut f, "a.nt");
+        f.s.update_syntax();
+        assert_eq!(requested(&mut f.s), ["neotest"]);
+        f.s.install_finished("neotest", InstallOutcome::Failed("git not found".into()));
+        let m = f.message().unwrap();
+        assert_eq!(m.text, "treesitter: install neotest failed: git not found");
+        assert!(m.error);
+        f.s.update_syntax();
+        open_nt(&mut f, "b.nt");
+        f.s.update_syntax();
+        assert!(requested(&mut f.s).is_empty());
+        f.do_(ReloadConfig);
+        f.s.update_syntax();
+        assert_eq!(requested(&mut f.s), ["neotest"]);
+    }
+
+    #[test]
+    fn unknown_language_is_silent() {
+        let Some((mut f, _site)) = install_fx("") else {
+            return;
+        };
+        open_nt(&mut f, "a.nt");
+        f.s.update_syntax();
+        assert_eq!(requested(&mut f.s), ["neotest"]);
+        f.s.set_message(f.w, "", false);
+        f.s.install_finished("neotest", InstallOutcome::Unknown);
+        assert_eq!(f.message().unwrap().text, "");
+        open_nt(&mut f, "b.nt");
+        f.s.update_syntax();
+        assert!(requested(&mut f.s).is_empty());
+    }
+
+    #[test]
+    fn auto_install_off_queues_nothing() {
+        let Some((mut f, _site)) = install_fx("auto_install = false") else {
+            return;
+        };
+        open_nt(&mut f, "a.nt");
+        f.s.update_syntax();
+        assert!(requested(&mut f.s).is_empty());
+        assert!(f.message().is_none_or(|m| !m.text.contains("installing")));
+    }
+
+    #[test]
+    fn outdated_source_reinstalls() {
+        let Some((mut f, site)) = install_fx("") else {
+            return;
+        };
+        install_fixture_parser(&site);
+        std::fs::create_dir_all(site.join("parser-info")).unwrap();
+        std::fs::write(
+            site.join("parser-info/neotest.source"),
+            "nvim-treesitter@old",
+        )
+        .unwrap();
+        let b = open_nt(&mut f, "a.nt");
+        f.s.update_syntax();
+        assert_eq!(requested(&mut f.s), ["neotest"]);
+        // The outdated parser stays in use meanwhile.
+        assert!(
+            !f.s.buffer(b)
+                .unwrap()
+                .syntax
+                .as_ref()
+                .unwrap()
+                .layers
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn current_source_is_not_reinstalled() {
+        let Some((mut f, site)) = install_fx("") else {
+            return;
+        };
+        install_fixture_parser(&site);
+        std::fs::create_dir_all(site.join("parser-info")).unwrap();
+        let key = crate::install::source_key(None, crate::install::NVIM_TREESITTER_REV);
+        std::fs::write(site.join("parser-info/neotest.source"), key).unwrap();
+        open_nt(&mut f, "a.nt");
+        f.s.update_syntax();
+        assert!(requested(&mut f.s).is_empty());
+    }
+
+    #[test]
+    fn parser_outside_site_is_never_replaced() {
+        // The fixture parser on `runtimepath`, plus a stale site record.
+        let Some(rt) = crate::test_support::fixture_runtime() else {
+            return;
+        };
+        let Some((mut f, site)) = install_fx("") else {
+            return;
+        };
+        let cfg = f._tmp.path().join("cfg");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/neotest");
+        std::fs::write(
+            cfg.join("config.toml"),
+            format!(
+                "runtimepath = [{:?}, {:?}]\n[filetype.extension]\nnt = \"neotest\"\n",
+                rt.display().to_string(),
+                fixture.display().to_string(),
+            ),
+        )
+        .unwrap();
+        f.do_(crate::core::action::Action::ReloadConfig);
+        std::fs::create_dir_all(site.join("parser-info")).unwrap();
+        std::fs::write(
+            site.join("parser-info/neotest.source"),
+            "nvim-treesitter@old",
+        )
+        .unwrap();
+        open_nt(&mut f, "a.nt");
+        f.s.update_syntax();
+        assert!(requested(&mut f.s).is_empty());
+    }
+
+    #[test]
+    fn no_site_dir_queues_nothing() {
+        let Some(mut f) = syntax_fx() else { return };
+        let p = f._tmp.path().join("proj/a.rs");
+        std::fs::write(&p, "fn main() {}").unwrap();
+        f.do_(crate::core::action::Action::OpenFile {
+            path: p,
+            force: false,
+        });
+        f.s.update_syntax();
+        assert!(requested(&mut f.s).is_empty());
     }
 }

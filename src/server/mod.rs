@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -11,7 +13,7 @@ use std::time::Duration;
 
 use crate::core::action::Action;
 use crate::core::ids::WindowId;
-use crate::core::session::Session;
+use crate::core::session::{InstallOutcome, InstallRequest, Session};
 use crate::paths::normalize_path;
 use crate::protocol::{ClientMsg, ServerMsg, handshake, read_msg, write_msg};
 use crate::render::{CursorShape, Grid, render_window};
@@ -27,6 +29,8 @@ enum Event {
     Connected(ClientId, Sender<ServerMsg>, JoinHandle<()>),
     Msg(ClientId, ClientMsg),
     Gone(ClientId),
+    /// A background grammar install ended.
+    InstallDone(String, InstallOutcome),
 }
 
 struct Client {
@@ -99,6 +103,7 @@ impl Server {
         } = self;
         let (events_tx, events) = mpsc::channel::<Event>();
         // The accept thread may stay blocked in accept() after run returns.
+        let installs_tx = events_tx.clone();
         thread::spawn(move || accept_loop(listener, events_tx));
 
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
@@ -106,6 +111,9 @@ impl Server {
             handle_event(&mut session, &mut clients, event);
             if reconcile(&mut session, &mut clients) {
                 break;
+            }
+            for req in session.take_install_requests() {
+                spawn_install(&req, installs_tx.clone());
             }
         }
         // Unlink first: a client told "done" must not find the dying server.
@@ -179,6 +187,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                 session.detach(w);
             }
         }
+        Event::InstallDone(lang, outcome) => session.install_finished(&lang, outcome),
         Event::Msg(id, msg) => {
             let Some(client) = clients.get_mut(&id) else {
                 return;
@@ -270,6 +279,81 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     false
 }
 
+/// The arguments of `neo --install-grammar` for `req`: the language, then
+/// every user grammar entry (`--grammar-spec LANG=TOML`), so entries from
+/// Lua reach the child. The `=` forms keep a value from parsing as a flag.
+fn install_args(req: &InstallRequest) -> Vec<OsString> {
+    let mut args = vec![OsString::from(format!("--install-grammar={}", req.lang))];
+    for (lang, spec) in &req.specs {
+        match toml::to_string(spec) {
+            Ok(text) => args.push(format!("--grammar-spec={lang}={text}").into()),
+            Err(e) => eprintln!("treesitter: grammar {lang}: {e}"),
+        }
+    }
+    args
+}
+
+/// Runs `neo --install-grammar` for `req` (this executable, no shell) on a
+/// thread, which posts [`Event::InstallDone`] when it ends.
+fn spawn_install(req: &InstallRequest, events: Sender<Event>) {
+    eprintln!("installing grammar {}", req.lang);
+    match std::env::current_exe() {
+        Ok(exe) => spawn_install_with(exe, install_args(req), req.lang.clone(), events),
+        Err(e) => {
+            let _ = events.send(Event::InstallDone(
+                req.lang.clone(),
+                InstallOutcome::Failed(e.to_string()),
+            ));
+        }
+    }
+}
+
+fn spawn_install_with(program: PathBuf, args: Vec<OsString>, lang: String, events: Sender<Event>) {
+    thread::spawn(move || {
+        let outcome = run_install(program.as_os_str(), &args);
+        let _ = events.send(Event::InstallDone(lang, outcome));
+    });
+}
+
+/// Runs the installer to completion. Its stdout goes to the server log
+/// (stderr); its stderr is copied there line by line, keeping the last
+/// non-blank line for a failure. Exit 0 is `Installed`, 3 `Unknown`.
+fn run_install(program: &OsStr, args: &[OsString]) -> InstallOutcome {
+    let spawned = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(io::stderr()))
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => return InstallOutcome::Failed(e.to_string()),
+    };
+    let mut last = String::new();
+    if let Some(stderr) = child.stderr.take() {
+        let mut reader = BufReader::new(stderr);
+        let mut line = Vec::new();
+        while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            let _ = io::stderr().write_all(&line);
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim();
+            if !text.is_empty() {
+                last = text.to_string();
+            }
+            line.clear();
+        }
+    }
+    match child.wait() {
+        Ok(status) => match status.code() {
+            Some(0) => InstallOutcome::Installed,
+            Some(3) => InstallOutcome::Unknown,
+            _ if !last.is_empty() => InstallOutcome::Failed(last),
+            _ => InstallOutcome::Failed(status.to_string()),
+        },
+        Err(e) => InstallOutcome::Failed(e.to_string()),
+    }
+}
+
 fn shutdown(clients: HashMap<ClientId, Client>) {
     let mut writers = Vec::new();
     for (_, c) in clients {
@@ -279,5 +363,81 @@ fn shutdown(clients: HashMap<ClientId, Client>) {
     }
     for w in writers {
         let _ = w.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::session::{InstallOutcome, InstallRequest};
+
+    fn sh(script: &str) -> InstallOutcome {
+        run_install(
+            Path::new("/bin/sh").as_os_str(),
+            &["-c".into(), script.into()],
+        )
+    }
+
+    #[test]
+    fn install_exit_codes_map_to_outcomes() {
+        assert_eq!(sh("echo progress; exit 0"), InstallOutcome::Installed);
+        assert_eq!(sh("echo 'no source' >&2; exit 3"), InstallOutcome::Unknown);
+        assert_eq!(
+            sh("echo first >&2; echo 'git not found' >&2; exit 1"),
+            InstallOutcome::Failed("git not found".into())
+        );
+        // A trailing blank line doesn't hide the message.
+        assert_eq!(
+            sh("printf 'boom\\n\\n' >&2; exit 2"),
+            InstallOutcome::Failed("boom".into())
+        );
+        assert_eq!(
+            sh("exit 1"),
+            InstallOutcome::Failed("exit status: 1".into())
+        );
+    }
+
+    #[test]
+    fn spawn_error_is_a_failure() {
+        let InstallOutcome::Failed(m) =
+            run_install(Path::new("/nonexistent/neo-install").as_os_str(), &[])
+        else {
+            panic!("expected Failed");
+        };
+        assert!(m.contains("No such file"), "{m}");
+    }
+
+    #[test]
+    fn install_args_pass_every_spec() {
+        let spec: crate::config::GrammarSpec =
+            toml::from_str("url = \"https://example.invalid/b\"\nrequires = [\"c\"]\n").unwrap();
+        let req = InstallRequest {
+            lang: "neotest".into(),
+            specs: vec![("base".into(), spec.clone())],
+        };
+        let args = install_args(&req);
+        assert_eq!(args[0], "--install-grammar=neotest");
+        let arg = args[1].to_str().unwrap();
+        let back = crate::install::parse_grammar_spec(arg.strip_prefix("--grammar-spec=").unwrap());
+        assert_eq!(back, Ok(("base".to_string(), spec)));
+        assert_eq!(args.len(), 2);
+    }
+
+    #[test]
+    fn install_done_is_sent_on_the_event_channel() {
+        let (tx, rx) = mpsc::channel();
+        spawn_install_with(
+            Path::new("/bin/sh").into(),
+            vec!["-c".into(), "exit 3".into()],
+            "neotest".into(),
+            tx,
+        );
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::InstallDone(lang, outcome) => {
+                assert_eq!(lang, "neotest");
+                assert_eq!(outcome, InstallOutcome::Unknown);
+            }
+            _ => panic!("expected InstallDone"),
+        }
     }
 }

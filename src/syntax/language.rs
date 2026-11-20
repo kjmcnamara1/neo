@@ -4,6 +4,8 @@
 //! Helix. That is accepted: parsers come from the user's runtime path.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use libloading::Library;
@@ -28,10 +30,36 @@ pub struct Languages {
     /// `Language` (and every tree, query and parser built from it) points
     /// into the library's static data, and those can outlive any cache
     /// entry. Unloading the library would leave them dangling, so handles
-    /// are kept for the process lifetime. Note that `dlopen` of a path that
-    /// is already loaded returns the existing handle, so a parser rebuilt
-    /// at the same path is only picked up after a server restart.
+    /// are kept for the process lifetime.
     libraries: Vec<Library>,
+    /// The file each parser path held when it was last loaded. `dlopen`
+    /// matches an already-loaded library by path name, so a parser
+    /// reinstalled at the same path would hand back the stale library;
+    /// a changed file is loaded from a unique copy instead.
+    loaded: HashMap<PathBuf, FileId>,
+    /// Where those copies go (`<cache>/parsers`). Unset: a changed parser
+    /// is only picked up after a restart.
+    copy_dir: Option<PathBuf>,
+    copies: u64,
+}
+
+/// What identifies one version of a file at a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+}
+
+fn file_id(path: &Path) -> Option<FileId> {
+    let m = std::fs::metadata(path).ok()?;
+    Some(FileId {
+        dev: m.dev(),
+        ino: m.ino(),
+        len: m.len(),
+        mtime: (m.mtime(), m.mtime_nsec()),
+    })
 }
 
 impl Languages {
@@ -67,11 +95,47 @@ impl Languages {
         self.cache.clear();
     }
 
+    /// Whether `lang` has a cached result.
+    pub fn is_cached(&self, lang: &str) -> bool {
+        self.cache.contains_key(lang)
+    }
+
+    /// Forget `lang`'s cached result (after it is installed).
+    pub fn forget(&mut self, lang: &str) {
+        self.cache.remove(lang);
+    }
+
+    /// Where a parser whose file changed since it was loaded is copied to
+    /// before loading (see `loaded`).
+    pub fn set_copy_dir(&mut self, dir: PathBuf) {
+        self.copy_dir = Some(dir);
+    }
+
     fn load(&mut self, path: &Path, lang: &str) -> Result<Language, String> {
+        let id = file_id(path);
+        let changed = matches!(
+            (self.loaded.get(path), id),
+            (Some(prev), Some(now)) if *prev != now
+        );
+        let copy = match (&self.copy_dir, changed) {
+            (Some(dir), true) => {
+                self.copies += 1;
+                Some(copy_parser(path, dir, lang, self.copies)?)
+            }
+            _ => None,
+        };
         // SAFETY: loading a library runs its initializers. Parsers on the
         // runtime path are trusted the way Neovim and Helix trust them
         // (see the module docs).
-        let library = unsafe { Library::new(path) }.map_err(|e| e.to_string())?;
+        let library = unsafe { Library::new(copy.as_deref().unwrap_or(path)) };
+        if let Some(copy) = &copy {
+            // The mapping outlives the name; nothing piles up in the dir.
+            let _ = std::fs::remove_file(copy);
+        }
+        let library = library.map_err(|e| e.to_string())?;
+        if let Some(id) = id {
+            self.loaded.insert(path.to_path_buf(), id);
+        }
         let symbol = format!("tree_sitter_{}", lang.replace('-', "_"));
         // SAFETY: tree-sitter parsers export `tree_sitter_<lang>` with exactly
         // this signature: no arguments, returning a `const TSLanguage *`.
@@ -94,6 +158,25 @@ impl Languages {
         }
         Ok(language)
     }
+}
+
+/// Copies `path` to a new `dir/<lang>-<pid>-<n>.so`, so `dlopen` sees a
+/// name it hasn't loaded. `create_new` never follows or reuses a file.
+fn copy_parser(path: &Path, dir: &Path, lang: &str, n: u64) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let to = dir.join(format!("{lang}-{}-{n}.so", std::process::id()));
+    let fail = |e: std::io::Error| format!("copy to {}: {e}", to.display());
+    let mut from = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&to)
+        .map_err(fail)?;
+    if let Err(e) = std::io::copy(&mut from, &mut out) {
+        let _ = std::fs::remove_file(&to);
+        return Err(fail(e));
+    }
+    Ok(to)
 }
 
 /// Whether `lang` is a safe language name: `^[A-Za-z0-9_-]+$`. Anything
@@ -231,6 +314,63 @@ mod tests {
         assert!(matches!(langs.get(&dirs, "neotest"), LangResult::Ready(_)));
         langs.clear();
         assert!(matches!(langs.get(&dirs, "neotest"), LangResult::Missing));
+    }
+
+    /// Builds a fake `tree_sitter_neotest` whose `abi_version` is 99.
+    fn fake_neotest(out: &Path) {
+        let c = out.with_extension("c");
+        std::fs::write(
+            &c,
+            "static const unsigned v[64] = {99};\n\
+             const void *tree_sitter_neotest(void) { return v; }\n",
+        )
+        .unwrap();
+        let status = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&c)
+            .arg("-o")
+            .arg(out)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// `dlopen` hands back an already-loaded library by path name, so a
+    /// parser reinstalled at the same path (a new file renamed over the
+    /// old, as the installer does) must load from a fresh path after
+    /// `clear`.
+    #[test]
+    fn reinstalled_parser_at_same_path_loads_new_library() {
+        let Some(rt) = fixture_runtime() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("rt");
+        std::fs::create_dir_all(dir.join("parser")).unwrap();
+        let so = dir.join("parser/neotest.so");
+        std::fs::copy(rt.join("parser/neotest.so"), &so).unwrap();
+        let dirs = [dir.clone()];
+        let copies = tmp.path().join("copies");
+        let mut langs = Languages::default();
+        langs.set_copy_dir(copies.clone());
+        assert!(matches!(langs.get(&dirs, "neotest"), LangResult::Ready(_)));
+
+        let fake = tmp.path().join("fake.so");
+        fake_neotest(&fake);
+        std::fs::rename(&fake, &so).unwrap();
+        langs.clear();
+        match langs.get(&dirs, "neotest") {
+            LangResult::Failed(msg) => assert!(msg.contains("ABI 99"), "{msg}"),
+            other => panic!("stale library after reinstall: {other:?}"),
+        }
+
+        // And back: a second reinstall at the same path.
+        let real = tmp.path().join("real.so");
+        std::fs::copy(rt.join("parser/neotest.so"), &real).unwrap();
+        std::fs::rename(&real, &so).unwrap();
+        langs.clear();
+        assert!(matches!(langs.get(&dirs, "neotest"), LangResult::Ready(_)));
+        // Copies are unlinked once loaded.
+        let left = std::fs::read_dir(&copies).map_or(0, |d| d.count());
+        assert_eq!(left, 0);
     }
 
     #[test]

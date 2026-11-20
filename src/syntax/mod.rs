@@ -57,6 +57,10 @@ pub struct SyntaxLoader {
     logged: HashSet<String>,
     /// The same for [`Syntax::spans`], which only has `&self`.
     spans_logged: Mutex<HashSet<String>>,
+    /// Languages resolved (not from the cache) as `Missing` or `Ready`
+    /// since the last [`SyntaxLoader::take_resolved`]: the auto-install
+    /// candidates.
+    resolved: Vec<String>,
 }
 
 impl Default for SyntaxLoader {
@@ -79,6 +83,7 @@ impl SyntaxLoader {
             reported: HashSet::new(),
             logged: HashSet::new(),
             spans_logged: Mutex::new(HashSet::new()),
+            resolved: Vec::new(),
         }
     }
 
@@ -123,14 +128,38 @@ impl SyntaxLoader {
     /// for installing grammars on first use); `Failed` is queued once for
     /// [`SyntaxLoader::take_errors`].
     pub fn language(&mut self, lang: &str) -> Option<Language> {
+        let fresh = !self.languages.is_cached(lang);
         match self.languages.get(&self.dirs, lang) {
-            LangResult::Ready(l) => Some(l),
-            LangResult::Missing => None,
+            LangResult::Ready(l) => {
+                if fresh {
+                    self.resolved.push(lang.to_string());
+                }
+                Some(l)
+            }
+            LangResult::Missing => {
+                if fresh {
+                    self.resolved.push(lang.to_string());
+                }
+                None
+            }
             LangResult::Failed(msg) => {
                 self.report(msg);
                 None
             }
         }
+    }
+
+    /// Languages freshly resolved as `Missing` or `Ready` since the last
+    /// call (each once per cache entry). A `Failed` one is never listed.
+    pub fn take_resolved(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.resolved)
+    }
+
+    /// Forgets `lang`'s language and queries, so the next use reloads them
+    /// (after it is installed).
+    pub fn forget(&mut self, lang: &str) {
+        self.languages.forget(lang);
+        self.queries.forget(lang);
     }
 
     /// The compiled `kind` query of `lang`, if it has one.
