@@ -1,1 +1,63 @@
-fn main() {}
+use std::io;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::Parser;
+use neo::client::{self, ClientArgs};
+use neo::core::session::SpaceRequest;
+use neo::paths::{socket_path, validate_session_name};
+use neo::server::Server;
+
+#[derive(Parser)]
+#[command(version, about = "neo: a modal text editor with a session server")]
+struct Cli {
+    files: Vec<PathBuf>,
+    #[arg(long, default_value = "default")]
+    session: String,
+    #[arg(long, conflicts_with = "new_space")]
+    space: Option<String>,
+    #[arg(long)]
+    new_space: bool,
+    #[arg(long, hide = true)]
+    server: bool,
+}
+
+fn run_server(session: &str) -> ExitCode {
+    let result = socket_path(session).and_then(|sock| Server::bind(&sock, session)?.run());
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("neo server: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if let Err(msg) = validate_session_name(&cli.session) {
+        eprintln!("neo: {msg}");
+        return ExitCode::from(2);
+    }
+    if cli.server {
+        return run_server(&cli.session);
+    }
+    let space = match (cli.space, cli.new_space) {
+        (Some(name), _) => SpaceRequest::Named(name),
+        (None, true) => SpaceRequest::New,
+        (None, false) => SpaceRequest::Auto,
+    };
+    let args = ClientArgs {
+        session: cli.session,
+        space,
+        files: cli.files,
+    };
+    match client::run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("neo: {e:#}");
+            ExitCode::from(1)
+        }
+    }
+}
