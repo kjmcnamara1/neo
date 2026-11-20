@@ -1,9 +1,94 @@
-//! Query file resolution with nvim's rules (`; extends`, `; inherits:`).
-//! Produces query text only; compiling is separate.
+//! Query file resolution with nvim's rules (`; extends`, `; inherits:`),
+//! and a per-(language, kind) cache of compiled queries.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use super::language::valid_lang_name;
+use super::language::{LangResult, Languages, valid_lang_name};
+use super::predicates::{CompiledQuery, compile_with};
+
+/// Compiled queries, cached per `(lang, kind)` until [`Queries::clear`].
+#[derive(Default)]
+pub struct Queries {
+    cache: HashMap<(String, String), Option<Rc<CompiledQuery>>>,
+    /// Compile errors and warnings not yet taken.
+    errors: Vec<String>,
+    /// Predicate names defined in Lua: not warned about as unknown.
+    custom: HashSet<String>,
+}
+
+impl Queries {
+    /// The compiled `queries/<lang>/<kind>.scm`. `None` when there is no
+    /// query file, the language isn't ready (its errors are the caller's,
+    /// from [`Languages`]), or the query fails to compile. Errors and
+    /// warnings are queued once for [`Queries::take_errors`]; results,
+    /// failures included, are cached until [`Queries::clear`].
+    pub fn get(
+        &mut self,
+        dirs: &[PathBuf],
+        languages: &mut Languages,
+        lang: &str,
+        kind: &str,
+    ) -> Option<Rc<CompiledQuery>> {
+        let key = (lang.to_string(), kind.to_string());
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone();
+        }
+        let compiled = self.load(dirs, languages, lang, kind);
+        self.cache.insert(key, compiled.clone());
+        compiled
+    }
+
+    fn load(
+        &mut self,
+        dirs: &[PathBuf],
+        languages: &mut Languages,
+        lang: &str,
+        kind: &str,
+    ) -> Option<Rc<CompiledQuery>> {
+        let src = match resolve_query(dirs, lang, kind) {
+            Ok(Some(src)) => src,
+            Ok(None) => return None,
+            Err(e) => {
+                self.errors.push(e);
+                return None;
+            }
+        };
+        let LangResult::Ready(language) = languages.get(dirs, lang) else {
+            return None;
+        };
+        let custom = &self.custom;
+        match compile_with(&language, &src, &format!("{lang}/{kind}"), &|n| {
+            custom.contains(n)
+        }) {
+            Ok((compiled, warnings)) => {
+                self.errors.extend(warnings);
+                Some(Rc::new(compiled))
+            }
+            Err(e) => {
+                self.errors.push(e);
+                None
+            }
+        }
+    }
+
+    /// Sets the predicate names defined in Lua. Affects queries compiled
+    /// afterwards; matching always looks predicates up at match time.
+    pub fn set_custom_predicates(&mut self, names: HashSet<String>) {
+        self.custom = names;
+    }
+
+    /// Errors and warnings since the last call, each reported once.
+    pub fn take_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.errors)
+    }
+
+    /// Forget every compiled query (`:reload-config`, runtime path change).
+    pub fn clear(&mut self) {
+        self.cache.clear();
+    }
+}
 
 /// Resolved query text and where each piece came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +234,8 @@ fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::syntax::language::Languages;
+    use crate::test_support::fixture_runtime;
 
     fn dirs(files: &[(usize, &str, &str, &str)]) -> (tempfile::TempDir, Vec<PathBuf>) {
         let tmp = tempfile::tempdir().unwrap();
@@ -278,5 +365,47 @@ mod tests {
         ]);
         let t = text(&d, "x");
         assert_eq!(t.matches("(w) @W").count(), 2, "{t}");
+    }
+
+    #[test]
+    fn queries_cache_and_report_errors_once() {
+        let Some(rt) = fixture_runtime() else { return };
+        let (_t, mut d) = dirs(&[
+            (
+                0,
+                "neotest",
+                "highlights",
+                "(word) @w\n((word) @x (#frob? @x))\n",
+            ),
+            (0, "neotest", "injections", "((word) @x))\n"),
+        ]);
+        d.push(rt);
+        let mut langs = Languages::default();
+        let mut qs = Queries::default();
+        let a = qs.get(&d, &mut langs, "neotest", "highlights").unwrap();
+        let b = qs.get(&d, &mut langs, "neotest", "highlights").unwrap();
+        assert!(Rc::ptr_eq(&a, &b));
+        assert!(qs.get(&d, &mut langs, "neotest", "injections").is_none());
+        assert!(qs.get(&d, &mut langs, "neotest", "injections").is_none());
+        assert!(qs.get(&d, &mut langs, "nolang", "highlights").is_none());
+        assert!(qs.get(&d, &mut langs, "neotest", "folds").is_none());
+        let e = qs.take_errors();
+        assert_eq!(e.len(), 2, "{e:?}");
+        assert!(e[0].contains("frob?"), "{e:?}");
+        assert!(e[1].starts_with("query: neotest/injections: "), "{e:?}");
+        assert!(qs.take_errors().is_empty());
+
+        qs.clear();
+        let c = qs.get(&d, &mut langs, "neotest", "highlights").unwrap();
+        assert!(!Rc::ptr_eq(&a, &c));
+        assert_eq!(qs.take_errors().len(), 1);
+
+        // A predicate defined in Lua is not unknown.
+        qs.set_custom_predicates(["frob?".to_string()].into_iter().collect());
+        qs.clear();
+        qs.get(&d, &mut langs, "neotest", "highlights").unwrap();
+        assert!(qs.take_errors().is_empty());
+        // Loaded libraries must outlive the queries built from them.
+        std::mem::forget(langs);
     }
 }

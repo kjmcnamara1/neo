@@ -6,6 +6,7 @@
 //! A callback that Lua keeps and calls later fails with a Lua error.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -21,6 +22,7 @@ use crate::core::options::{Options, OptionsLayer};
 use crate::core::session::Session;
 use crate::core::typed;
 use crate::highlight::{HlAttrs, find_theme};
+use crate::syntax::predicates::{PREDICATES, is_builtin};
 
 /// Options and keys set from Lua. Sits between `config.toml` and env.
 #[derive(Clone, Debug, Default)]
@@ -163,10 +165,15 @@ fn new_state(dir: Option<&Path>) -> mlua::Result<Lua> {
         keys.set(name, proxy(&lua)?)?;
     }
     neo.set("keys", keys)?;
-    neo.set("api", lua.create_table()?)?;
+    let api = lua.create_table()?;
+    // Needs no host: it works in init.lua, at runtime, and is kept with the
+    // state (a failed init.lua keeps the previous state's predicates).
+    api.set("add_predicate", lua.create_function(add_predicate)?)?;
+    neo.set("api", api)?;
     let g = lua.globals();
     g.set("neo", neo)?;
     lua.set_named_registry_value(FNS, lua.create_table()?)?;
+    lua.set_named_registry_value(PREDICATES, lua.create_table()?)?;
     // The server's stdout is /dev/null; stderr is the session log.
     let print = lua.create_function(|_, args: Variadic<Value>| {
         let parts: mlua::Result<Vec<String>> = args.iter().map(|v| v.to_string()).collect();
@@ -182,6 +189,36 @@ fn new_state(dir: Option<&Path>) -> mlua::Result<Lua> {
         package.set("path", format!("{d}/?.lua;{d}/?/init.lua;{path}"))?;
     }
     Ok(lua)
+}
+
+/// `neo.api.add_predicate(name, fn)`: `name` without `#`, with its `?`.
+fn add_predicate(lua: &Lua, (name, f): (String, Value)) -> mlua::Result<()> {
+    let valid = name.len() > 1
+        && name.ends_with('?')
+        && !name.starts_with('#')
+        && !name.contains(|c: char| c.is_whitespace() || "()\"@;".contains(c));
+    if !valid {
+        return Err(rt(format!(
+            "add_predicate: invalid name \"{name}\" (no #, ending in ?)"
+        )));
+    }
+    if is_builtin(&name) {
+        return Err(rt(format!("add_predicate: #{name} is built in")));
+    }
+    let Value::Function(f) = f else {
+        return Err(rt("add_predicate: expected a function"));
+    };
+    lua.named_registry_value::<Table>(PREDICATES)?.set(name, f)
+}
+
+/// Names of the predicates defined with `neo.api.add_predicate`.
+pub fn predicate_names(lua: &Lua) -> HashSet<String> {
+    let Ok(t) = lua.named_registry_value::<Table>(PREDICATES) else {
+        return HashSet::new();
+    };
+    t.pairs::<String, Value>()
+        .filter_map(|kv| kv.ok().map(|(k, _)| k))
+        .collect()
 }
 
 /// Runs `body` with the `neo` callbacks bound to `host`.
@@ -861,5 +898,83 @@ mod tests {
             f.s.attach(&root, &crate::core::session::SpaceRequest::New, 80, 24);
         let m = f.s.window(w2).unwrap().message.clone().unwrap();
         assert_eq!(m.text, "init.lua: no window while init.lua runs");
+    }
+
+    #[test]
+    fn custom_predicate_from_lua() {
+        use crate::syntax::predicates::tests::{caps, neotest, src};
+        use crate::syntax::predicates::{compile_with, was_logged};
+        let Some(rt) = crate::test_support::fixture_runtime() else {
+            return;
+        };
+        let mut f = fx(80, 24);
+        init(
+            &mut f,
+            r#"neo.api.add_predicate("is-x?", function(ctx, args)
+                 return ctx.path ~= nil and ctx.path:match("x$") ~= nil
+               end)
+               neo.api.add_predicate("calls-neo?", function(ctx, args)
+                 neo.notify("hi")
+                 return true
+               end)
+               neo.api.add_predicate("ctx?", function(ctx, args)
+                 local r = ctx.range("w")
+                 return ctx.text("@w") == args[1] and ctx.kind("w") == "word"
+                   and args[2] == "@w" and ctx.text("nope") == nil
+                   and r[1] == 0 and r[2] == 2 and r[3] == 0 and r[4] == 4
+               end)"#,
+        );
+        assert_eq!(msg(&f), None);
+        let user = f.s.lua.clone().unwrap();
+        let names = super::predicate_names(&user);
+        assert!(
+            names.contains("is-x?") && names.contains("ctx?"),
+            "{names:?}"
+        );
+        let lang = neotest(&rt);
+        let query = |text: &str| {
+            let (q, w) = compile_with(&lang, &src(text), "t", &|n| names.contains(n)).unwrap();
+            assert!(w.is_empty(), "{w:?}");
+            q
+        };
+        let q = query("((word) @w (#is-x?))");
+        let x = std::path::Path::new("/a/x");
+        let y = std::path::Path::new("/a/y");
+        assert_eq!(caps(&lang, &q, "ab", Some(x), Some(&user)).len(), 1);
+        assert!(caps(&lang, &q, "ab", Some(y), Some(&user)).is_empty());
+        assert!(caps(&lang, &q, "ab", None, Some(&user)).is_empty());
+        // Without the user's Lua state the predicate never matches.
+        assert!(caps(&lang, &q, "ab", Some(x), None).is_empty());
+
+        let q = query(r#"((word) @w (#ctx? "ab" @w))"#);
+        let c = caps(&lang, &q, "x ab", None, Some(&user));
+        assert_eq!(c, vec![("w".to_string(), "ab".to_string())]);
+
+        let q = query("((word) @w (#calls-neo?))");
+        assert!(caps(&lang, &q, "a b", None, Some(&user)).is_empty());
+        assert!(was_logged("calls-neo?"));
+
+        // Runtime additions, and validation.
+        lua(
+            &mut f,
+            "neo.api.add_predicate('late?', function() return true end)",
+        )
+        .unwrap();
+        assert!(super::predicate_names(&user).contains("late?"));
+        for bad in [
+            "neo.api.add_predicate('eq?', function() end)",
+            "neo.api.add_predicate('noq', function() end)",
+            "neo.api.add_predicate('#x?', function() end)",
+            "neo.api.add_predicate('x?', 1)",
+        ] {
+            assert!(lua(&mut f, bad).is_err(), "{bad}");
+        }
+        // A failed init.lua keeps the previous state and its predicates.
+        init(
+            &mut f,
+            "neo.api.add_predicate('other?', function() end)\nerror('x')",
+        );
+        let names = super::predicate_names(f.s.lua.as_ref().unwrap());
+        assert!(names.contains("is-x?") && !names.contains("other?"));
     }
 }
