@@ -1,0 +1,522 @@
+use ropey::Rope;
+
+use crate::core::buffer::LineEnding;
+use crate::core::changeset::{Assoc, ChangeSet};
+use crate::core::selection::{Range, Selection};
+use crate::core::text::{last_line, line_end, line_start};
+
+/// One replacement of `from..to` by `ins`.
+type Edit = (usize, usize, String);
+
+/// Build a changeset from edits in any order. Overlapping edits (and
+/// identical insertions) are merged. Returns the changeset and, for each
+/// input edit, its `(start, end)` of inserted text in post-edit coordinates.
+fn build(len: usize, edits: &[Edit]) -> (ChangeSet, Vec<(usize, usize)>) {
+    let mut order: Vec<usize> = (0..edits.len()).collect();
+    order.sort_by_key(|&i| (edits[i].0, edits[i].1));
+    let mut merged: Vec<Edit> = Vec::new();
+    let mut group = vec![0; edits.len()];
+    for i in order {
+        let e = &edits[i];
+        match merged.last_mut() {
+            Some(cur) if e.0 < cur.1 || (*e == *cur && e.0 == e.1) => {
+                cur.1 = cur.1.max(e.1);
+            }
+            _ => merged.push(e.clone()),
+        }
+        group[i] = merged.len() - 1;
+    }
+    let mut placed = Vec::with_capacity(merged.len());
+    let mut delta = 0isize;
+    for (from, to, ins) in &merged {
+        let start = (*from as isize + delta) as usize;
+        let n = ins.chars().count();
+        placed.push((start, start + n));
+        delta += n as isize - (to - from) as isize;
+    }
+    let cs = ChangeSet::from_changes(
+        len,
+        merged.into_iter().map(|(f, t, s)| {
+            let s = if s.is_empty() { None } else { Some(s) };
+            (f, t, s)
+        }),
+    );
+    (cs, group.into_iter().map(|g| placed[g]).collect())
+}
+
+fn selection_from(ranges: Vec<Range>, sel: &Selection) -> Selection {
+    Selection::new(ranges, sel.primary_index())
+}
+
+pub fn insert_text(text: &Rope, sel: &Selection, s: &str) -> (ChangeSet, Selection) {
+    let edits: Vec<Edit> = sel
+        .ranges()
+        .iter()
+        .map(|r| (r.head, r.head, s.to_string()))
+        .collect();
+    let (cs, placed) = build(text.len_chars(), &edits);
+    let ranges = placed.iter().map(|&(_, e)| Range::new(e, e)).collect();
+    (cs, selection_from(ranges, sel))
+}
+
+/// Leading blanks of `line`, limited to chars before `limit`.
+fn indent_of(text: &Rope, line: usize, limit: usize) -> String {
+    let end = line_end(text, line).min(limit);
+    (line_start(text, line)..end)
+        .map(|i| text.char(i))
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect()
+}
+
+pub fn insert_newline(text: &Rope, sel: &Selection, le: LineEnding) -> (ChangeSet, Selection) {
+    let edits: Vec<Edit> = sel
+        .ranges()
+        .iter()
+        .map(|r| {
+            let pos = r.head;
+            let indent = indent_of(text, text.char_to_line(pos), pos);
+            (pos, pos, format!("{}{}", le.as_str(), indent))
+        })
+        .collect();
+    let (cs, placed) = build(text.len_chars(), &edits);
+    let ranges = placed.iter().map(|&(_, e)| Range::new(e, e)).collect();
+    (cs, selection_from(ranges, sel))
+}
+
+fn delete_gaps(
+    text: &Rope,
+    sel: &Selection,
+    span: impl Fn(&Rope, usize) -> (usize, usize),
+) -> (ChangeSet, Selection) {
+    let edits: Vec<Edit> = sel
+        .ranges()
+        .iter()
+        .map(|r| {
+            let (from, to) = span(text, r.head);
+            (from, to, String::new())
+        })
+        .collect();
+    let (cs, placed) = build(text.len_chars(), &edits);
+    let ranges = placed.iter().map(|&(s, _)| Range::new(s, s)).collect();
+    (cs, selection_from(ranges, sel))
+}
+
+pub fn delete_backward(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
+    delete_gaps(text, sel, |t, pos| {
+        if pos >= 2 && t.char(pos - 2) == '\r' && t.char(pos - 1) == '\n' {
+            (pos - 2, pos)
+        } else {
+            (pos.saturating_sub(1), pos)
+        }
+    })
+}
+
+pub fn delete_forward(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
+    delete_gaps(text, sel, |t, pos| {
+        let len = t.len_chars();
+        if pos + 1 < len && t.char(pos) == '\r' && t.char(pos + 1) == '\n' {
+            (pos, pos + 2)
+        } else {
+            (pos, (pos + 1).min(len))
+        }
+    })
+}
+
+fn delete_ranges(text: &Rope, sel: &Selection) -> (ChangeSet, Vec<(usize, usize)>) {
+    let edits: Vec<Edit> = sel
+        .ranges()
+        .iter()
+        .map(|r| (r.from(), r.to(), String::new()))
+        .collect();
+    build(text.len_chars(), &edits)
+}
+
+pub fn delete_selection(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
+    let (cs, placed) = delete_ranges(text, sel);
+    let new_len = cs.len_after();
+    let ranges = placed
+        .iter()
+        .map(|&(s, _)| Range::point(s, new_len))
+        .collect();
+    (cs, selection_from(ranges, sel))
+}
+
+pub fn delete_selection_to_gaps(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
+    let (cs, placed) = delete_ranges(text, sel);
+    let ranges = placed.iter().map(|&(s, _)| Range::new(s, s)).collect();
+    (cs, selection_from(ranges, sel))
+}
+
+pub fn paste(
+    text: &Rope,
+    sel: &Selection,
+    values: &[String],
+    before: bool,
+    count: usize,
+) -> (ChangeSet, Selection) {
+    if values.is_empty() {
+        return (ChangeSet::new(text.len_chars()), sel.clone());
+    }
+    let edits: Vec<Edit> = sel
+        .ranges()
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let value = values[i.min(values.len() - 1)].repeat(count);
+            let pos = if value.ends_with('\n') {
+                if before {
+                    line_start(text, text.char_to_line(r.from()))
+                } else {
+                    let last = if r.is_empty() { r.to() } else { r.to() - 1 };
+                    line_start(text, text.char_to_line(last) + 1)
+                }
+            } else if before {
+                r.from()
+            } else {
+                r.to()
+            };
+            (pos, pos, value)
+        })
+        .collect();
+    let (cs, placed) = build(text.len_chars(), &edits);
+    let ranges = placed.iter().map(|&(s, e)| Range::new(s, e)).collect();
+    (cs, selection_from(ranges, sel))
+}
+
+pub fn replace(text: &Rope, sel: &Selection, ch: char) -> (ChangeSet, Selection) {
+    let edits: Vec<Edit> = sel
+        .ranges()
+        .iter()
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            let s: String = (r.from()..r.to())
+                .map(|i| match text.char(i) {
+                    c @ ('\n' | '\r') => c,
+                    _ => ch,
+                })
+                .collect();
+            (r.from(), r.to(), s)
+        })
+        .collect();
+    let (cs, _) = build(text.len_chars(), &edits);
+    (cs, sel.clone())
+}
+
+/// Distinct non-empty lines touched by any range, ascending.
+fn touched_lines(text: &Rope, sel: &Selection) -> Vec<usize> {
+    let mut lines = Vec::new();
+    for r in sel.ranges() {
+        let last = if r.is_empty() { r.from() } else { r.to() - 1 };
+        for l in text.char_to_line(r.from())..=text.char_to_line(last) {
+            if line_start(text, l) < line_end(text, l) {
+                lines.push(l);
+            }
+        }
+    }
+    lines.sort_unstable();
+    lines.dedup();
+    lines
+}
+
+/// Map a selection through a line-start edit so that text inserted at a
+/// range boundary stays inside the range.
+fn map_inclusive(cs: &ChangeSet, sel: &Selection) -> Selection {
+    let ranges = sel
+        .ranges()
+        .iter()
+        .map(|r| {
+            let a = cs.map_pos(r.anchor, Assoc::Before);
+            let h = cs.map_pos(r.head, Assoc::Before);
+            Range::new(a, h)
+        })
+        .collect();
+    selection_from(ranges, sel)
+}
+
+pub fn indent(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
+    let edits: Vec<Edit> = touched_lines(text, sel)
+        .into_iter()
+        .map(|l| {
+            let s = line_start(text, l);
+            (s, s, "    ".to_string())
+        })
+        .collect();
+    let (cs, _) = build(text.len_chars(), &edits);
+    let new_sel = map_inclusive(&cs, sel);
+    (cs, new_sel)
+}
+
+pub fn unindent(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
+    let edits: Vec<Edit> = touched_lines(text, sel)
+        .into_iter()
+        .filter_map(|l| {
+            let s = line_start(text, l);
+            let end = line_end(text, l);
+            let spaces = (s..end.min(s + 4))
+                .take_while(|&i| text.char(i) == ' ')
+                .count();
+            let n = if spaces > 0 {
+                spaces
+            } else if s < end && text.char(s) == '\t' {
+                1
+            } else {
+                return None;
+            };
+            Some((s, s + n, String::new()))
+        })
+        .collect();
+    let (cs, _) = build(text.len_chars(), &edits);
+    let new_sel = cs.map_selection(sel);
+    (cs, new_sel)
+}
+
+pub fn open_line(
+    text: &Rope,
+    sel: &Selection,
+    below: bool,
+    le: LineEnding,
+) -> (ChangeSet, Selection) {
+    let mut indent_lens = Vec::new();
+    let edits: Vec<Edit> = sel
+        .ranges()
+        .iter()
+        .map(|r| {
+            let line = text.char_to_line(r.cursor());
+            let indent = indent_of(text, line, usize::MAX);
+            indent_lens.push(indent.chars().count());
+            if below {
+                let p = line_end(text, line);
+                (p, p, format!("{}{}", le.as_str(), indent))
+            } else {
+                let p = line_start(text, line);
+                (p, p, format!("{}{}", indent, le.as_str()))
+            }
+        })
+        .collect();
+    let (cs, placed) = build(text.len_chars(), &edits);
+    let ranges = placed
+        .iter()
+        .zip(&indent_lens)
+        .map(|(&(s, e), &n)| {
+            let p = if below { e } else { s + n };
+            Range::new(p, p)
+        })
+        .collect();
+    (cs, selection_from(ranges, sel))
+}
+
+pub fn select_line(text: &Rope, sel: &Selection, count: usize) -> Selection {
+    let count = count.max(1);
+    sel.clone().transform(|r| {
+        let line = text.char_to_line(r.cursor());
+        let start = line_start(text, text.char_to_line(r.from()));
+        let mut end = line_start(text, line + count);
+        if r.from() == start && r.to() == end {
+            end = line_start(text, line + 2 * count);
+        }
+        Range::new(start, end)
+    })
+}
+
+pub fn copy_selection_below(text: &Rope, sel: &Selection) -> Selection {
+    let p = sel.primary();
+    let first = p.from();
+    let last = if p.is_empty() { first } else { p.to() - 1 };
+    let last_l = text.char_to_line(last);
+    if last_l + 1 > last_line(text) {
+        return sel.clone();
+    }
+    let shift = |pos: usize| {
+        let l = text.char_to_line(pos);
+        let col = pos - line_start(text, l);
+        (line_start(text, l + 1) + col).min(line_end(text, l + 1))
+    };
+    let (nf, nl) = (shift(first), shift(last));
+    let copy = match (p.is_empty(), p.head < p.anchor) {
+        (true, _) => Range::new(nf, nf),
+        (false, false) => Range::new(nf, nl + 1),
+        (false, true) => Range::new(nl + 1, nf),
+    };
+    sel.clone().push(copy)
+}
+
+pub fn gaps_at(sel: &Selection, pos_of: impl Fn(Range) -> usize) -> Selection {
+    sel.clone().transform(|r| {
+        let p = pos_of(r);
+        Range::new(p, p)
+    })
+}
+
+pub fn gaps_to_points(text: &Rope, sel: &Selection) -> Selection {
+    let len = text.len_chars();
+    sel.clone().transform(|r| Range::point(r.head, len))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gaps(p: &[usize]) -> Selection {
+        let r = p.iter().map(|&p| Range::new(p, p)).collect::<Vec<_>>();
+        let n = r.len() - 1;
+        Selection::new(r, n)
+    }
+    fn sel(p: &[(usize, usize)]) -> Selection {
+        let r = p.iter().map(|&(a, h)| Range::new(a, h)).collect::<Vec<_>>();
+        let n = r.len() - 1;
+        Selection::new(r, n)
+    }
+    fn apply(t: &Rope, cs: &ChangeSet) -> String {
+        let mut t = t.clone();
+        cs.apply(&mut t);
+        t.to_string()
+    }
+
+    #[test]
+    fn insert_at_multiple_gaps() {
+        let t = Rope::from("ab\ncd");
+        let (cs, s) = insert_text(&t, &gaps(&[1, 4]), "X");
+        assert_eq!(apply(&t, &cs), "aXb\ncXd");
+        assert_eq!(s.ranges(), &[Range::new(2, 2), Range::new(6, 6)]);
+    }
+    #[test]
+    fn newline_copies_indent() {
+        let t = Rope::from("    ab");
+        let (cs, s) = insert_newline(&t, &gaps(&[6]), LineEnding::Lf);
+        assert_eq!(apply(&t, &cs), "    ab\n    ");
+        assert_eq!(s.primary(), Range::new(11, 11));
+        let (cs2, _) = insert_newline(&t, &gaps(&[2]), LineEnding::Crlf);
+        assert_eq!(apply(&t, &cs2), "  \r\n    ab");
+    }
+    #[test]
+    fn backspace_crlf_and_zero() {
+        let t = Rope::from("a\r\nb");
+        assert_eq!(apply(&t, &delete_backward(&t, &gaps(&[3])).0), "ab");
+        assert!(delete_backward(&t, &gaps(&[0])).0.is_identity());
+    }
+    #[test]
+    fn delete_selection_points() {
+        let t = Rope::from("hello world");
+        let (cs, s) = delete_selection(&t, &sel(&[(0, 6)]));
+        assert_eq!(apply(&t, &cs), "world");
+        assert_eq!(s.primary(), Range::new(0, 1));
+    }
+    #[test]
+    fn paste_linewise_and_charwise() {
+        let t = Rope::from("ab\ncd\n");
+        assert_eq!(
+            apply(&t, &paste(&t, &sel(&[(0, 1)]), &["X\n".into()], false, 1).0),
+            "ab\nX\ncd\n"
+        );
+        assert_eq!(
+            apply(&t, &paste(&t, &sel(&[(0, 1)]), &["X".into()], false, 2).0),
+            "aXXb\ncd\n"
+        );
+        assert_eq!(
+            apply(&t, &paste(&t, &sel(&[(3, 4)]), &["Y".into()], true, 1).0),
+            "ab\nYcd\n"
+        );
+    }
+    #[test]
+    fn paste_pairs_values_with_ranges() {
+        let t = Rope::from("a b");
+        let (cs, _) = paste(
+            &t,
+            &sel(&[(0, 1), (2, 3)]),
+            &["1".into(), "2".into()],
+            false,
+            1,
+        );
+        assert_eq!(apply(&t, &cs), "a1 b2");
+    }
+    #[test]
+    fn replace_skips_newlines() {
+        let t = Rope::from("ab\ncd");
+        assert_eq!(apply(&t, &replace(&t, &sel(&[(1, 4)]), 'x').0), "ax\nxd");
+    }
+    #[test]
+    fn indent_unindent() {
+        let t = Rope::from("a\n\n\tb");
+        let (cs, _) = indent(&t, &sel(&[(0, 5)]));
+        assert_eq!(apply(&t, &cs), "    a\n\n    \tb");
+        let u = Rope::from("      a\n\tb");
+        assert_eq!(apply(&u, &unindent(&u, &sel(&[(0, 10)])).0), "  a\nb");
+    }
+    #[test]
+    fn open_line_below_above() {
+        let t = Rope::from("  ab\ncd");
+        let (cs, s) = open_line(&t, &sel(&[(2, 3)]), true, LineEnding::Lf);
+        assert_eq!(apply(&t, &cs), "  ab\n  \ncd");
+        assert_eq!(s.primary(), Range::new(7, 7));
+        let (cs2, s2) = open_line(&t, &sel(&[(2, 3)]), false, LineEnding::Lf);
+        assert_eq!(apply(&t, &cs2), "  \n  ab\ncd");
+        assert_eq!(s2.primary(), Range::new(2, 2));
+    }
+    #[test]
+    fn x_selects_and_extends_lines() {
+        let t = Rope::from("ab\ncd\nef");
+        let s1 = select_line(&t, &sel(&[(1, 2)]), 1);
+        assert_eq!(s1.primary(), Range::new(0, 3));
+        assert_eq!(select_line(&t, &s1, 1).primary(), Range::new(0, 6));
+        assert_eq!(
+            select_line(&t, &sel(&[(7, 8)]), 1).primary(),
+            Range::new(6, 8)
+        );
+    }
+    #[test]
+    fn copy_below_clamps() {
+        let t = Rope::from("abcd\nx\n");
+        let s = copy_selection_below(&t, &sel(&[(2, 3)]));
+        assert_eq!(s.ranges().len(), 2);
+        assert_eq!(s.primary(), Range::new(6, 7));
+    }
+    #[test]
+    fn edits_at_boundaries() {
+        let e = Rope::new();
+        assert!(delete_selection(&e, &sel(&[(0, 0)])).0.is_identity());
+        assert!(delete_forward(&e, &gaps(&[0])).0.is_identity());
+        let t = Rope::from("ab");
+        let (cs, s) = delete_selection(&t, &sel(&[(1, 2)]));
+        assert_eq!(apply(&t, &cs), "a");
+        assert_eq!(s.primary(), Range::new(1, 1));
+        assert_eq!(apply(&e, &insert_text(&e, &gaps(&[0]), "z").0), "z");
+    }
+    #[test]
+    fn indent_dedups_lines_and_keeps_selection() {
+        let t = Rope::from("ab\ncd");
+        let (cs, s) = indent(&t, &gaps(&[0, 1]));
+        assert_eq!(apply(&t, &cs), "    ab\ncd");
+        assert_eq!(s.ranges(), &[Range::new(0, 0), Range::new(5, 5)]);
+        let (cs, s) = indent(&t, &sel(&[(0, 5)]));
+        assert_eq!(apply(&t, &cs), "    ab\n    cd");
+        assert_eq!(s.primary(), Range::new(0, 13));
+    }
+    #[test]
+    fn adjacent_backspace_and_crlf_overlap() {
+        let t = Rope::from("abc");
+        let (cs, s) = delete_backward(&t, &gaps(&[1, 2]));
+        assert_eq!(apply(&t, &cs), "c");
+        assert_eq!(s.ranges(), &[Range::new(0, 0)]);
+        let t = Rope::from("a\r\nb");
+        let (cs, _) = delete_backward(&t, &gaps(&[2, 3]));
+        assert_eq!(apply(&t, &cs), "ab");
+    }
+    #[test]
+    fn delete_forward_crlf_and_to_gaps() {
+        let t = Rope::from("a\r\nb");
+        assert_eq!(apply(&t, &delete_forward(&t, &gaps(&[1])).0), "ab");
+        let (cs, s) = delete_selection_to_gaps(&t, &sel(&[(0, 1), (3, 4)]));
+        assert_eq!(apply(&t, &cs), "\r\n");
+        assert_eq!(s.ranges(), &[Range::new(0, 0), Range::new(2, 2)]);
+    }
+    #[test]
+    fn gap_helpers() {
+        let t = Rope::from("abc");
+        let s = gaps_at(&sel(&[(0, 2)]), |r| r.to());
+        assert_eq!(s.primary(), Range::new(2, 2));
+        assert_eq!(
+            gaps_to_points(&t, &gaps(&[1, 3])).ranges(),
+            &[Range::new(1, 2), Range::new(3, 3)]
+        );
+    }
+}
