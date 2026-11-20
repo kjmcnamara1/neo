@@ -286,13 +286,11 @@ impl Session {
     /// Returns errors from rebuilding the highlight stack (the previous
     /// stack stays in use then).
     pub(crate) fn rebuild_config(&mut self) -> Vec<String> {
+        // Config and init.lua are each validated whole when read, so a
+        // failure here is not attributable to the Lua layer.
         match self.rebuild_config_raw() {
             Ok(()) => Vec::new(),
-            Err(e) => {
-                let lua = self.lua_layer.theme.is_some() || !self.lua_layer.highlights.is_empty();
-                let label = if lua { "init.lua" } else { "config" };
-                vec![format!("{label}: {e}")]
-            }
+            Err(e) => vec![format!("config: {e}")],
         }
     }
 
@@ -319,27 +317,36 @@ impl Session {
 
     /// Config dir, site dir, then `config.runtimepath`; missing ones skipped.
     pub fn runtime_dirs(&self) -> Vec<PathBuf> {
+        self.runtime_dirs_for(&self.config)
+    }
+
+    fn runtime_dirs_for(&self, config: &Config) -> Vec<PathBuf> {
         crate::syntax::runtime::runtime_dirs(
             self.config_dir.as_deref(),
             self.site_dir.as_deref(),
-            &self.config.runtimepath,
+            &config.runtimepath,
         )
     }
 
     /// Rebuilds `highlights` from the Lua theme, else the config theme, plus
     /// `config.highlight` and the Lua groups. On error nothing changes.
     pub(crate) fn rebuild_highlights(&mut self) -> Result<(), String> {
-        let name = self.lua_layer.theme.as_ref().or(self.config.theme.as_ref());
-        let theme = match name {
-            Some(n) => Some(find_theme(&self.runtime_dirs(), n)?),
+        self.highlights = self.build_highlights(&self.config, &self.lua_layer)?;
+        Ok(())
+    }
+
+    /// The highlight stack for `config` with `lua` on top; the Lua theme
+    /// wins over the config theme.
+    pub(crate) fn build_highlights(
+        &self,
+        config: &Config,
+        lua: &LuaLayer,
+    ) -> Result<Highlights, String> {
+        let theme = match lua.theme.as_ref().or(config.theme.as_ref()) {
+            Some(n) => Some(find_theme(&self.runtime_dirs_for(config), n)?),
             None => None,
         };
-        self.highlights = Highlights::new(
-            theme,
-            self.config.highlight.clone(),
-            &self.lua_layer.highlights,
-        )?;
-        Ok(())
+        Highlights::new(theme, config.highlight.clone(), &lua.highlights)
     }
 
     /// Recomputes a window's options from `[config, lua, env, cli, set]`.
@@ -445,16 +452,12 @@ impl Session {
                     }
                 }
             };
+        // A bad theme or highlight rejects the whole file, judged without
+        // the Lua layer.
         let toml = Config::load(&dir.join("config.toml")).and_then(|c| {
-            // A theme that can't be found rejects the whole file.
-            let prev = std::mem::replace(&mut self.config, c);
-            match self.rebuild_highlights() {
-                Ok(()) => Ok(()),
-                Err(e) => {
-                    self.config = prev;
-                    Err(e)
-                }
-            }
+            self.build_highlights(&c, &LuaLayer::default())?;
+            self.config = c;
+            Ok(())
         });
         remember(&mut self.config_error, "config", toml);
         let lua = crate::lua::load_init(self, &dir);

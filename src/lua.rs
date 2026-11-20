@@ -337,6 +337,7 @@ fn with_host<R>(
             "pane_set_hl_ns",
             scope.create_function(move |_, ns: u32| {
                 let mut h = borrow()?;
+                h.run()?;
                 h.check_ns(ns)?;
                 let (s, w) = h.run()?;
                 let focus = s.window(w).ok_or_else(|| rt("window closed"))?.focus;
@@ -415,7 +416,10 @@ fn bind_key(lua: &Lua, scope: Scope, keystr: &str, v: Value, h: &mut Host) -> Re
         _ => binding,
     };
     h.layer().keys.push((scope, seq, binding));
-    h.changed().map_err(|e| flatten(&e, CHUNK))
+    h.changed().map_err(|e| {
+        h.layer().keys.pop();
+        flatten(&e, CHUNK)
+    })
 }
 
 /// Runs `dir/init.lua` in a fresh state. On success the state and its layer
@@ -447,6 +451,8 @@ pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String>
         session.hl_namespaces = namespaces;
         result.map_err(|e| flatten(&e, INIT))?;
     }
+    // The whole layer is rejected if it breaks the highlight stack.
+    session.highlights = session.build_highlights(&session.config, &layer)?;
     session.lua = Some(lua);
     session.lua_layer = layer;
     Ok(())
@@ -742,5 +748,66 @@ mod tests {
         assert!(e.contains("cycle"), "{e}");
         // The rejected group is rolled back, so later calls still work.
         lua(&mut f, "neo.api.set_hl(0, 'Y', {bold=true})").unwrap();
+    }
+
+    #[test]
+    fn init_cycle_rejects_init_keeps_previous_layer() {
+        use crate::render::style::Color;
+        let mut f = fx(80, 24);
+        let dir = init(&mut f, "neo.api.set_hl(0, 'Selection', {bg='#000001'})");
+        std::fs::write(
+            dir.join("init.lua"),
+            "neo.api.set_hl(0, 'A', {link='B'})\nneo.api.set_hl(0, 'B', {link='A'})",
+        )
+        .unwrap();
+        f.do_(ReloadConfig);
+        let (text, error) = msg(&f).unwrap();
+        assert!(
+            error && text.starts_with("init.lua: ") && text.contains("cycle"),
+            "{text}"
+        );
+        assert_eq!(f.s.highlights.ui("Selection").bg, Color::Rgb(0, 0, 1));
+        lua(&mut f, "neo.o.tab_width = 3").unwrap();
+        assert_eq!(f.win().options.tab_width, 3);
+    }
+
+    #[test]
+    fn config_cycle_labeled_config_with_lua_highlights_present() {
+        let mut f = fx(80, 24);
+        let dir = init(&mut f, "neo.api.set_hl(0, 'Selection', {bold=true})");
+        std::fs::write(
+            dir.join("config.toml"),
+            "[highlight.A]\nlink = \"B\"\n[highlight.B]\nlink = \"A\"\n",
+        )
+        .unwrap();
+        f.do_(ReloadConfig);
+        let (text, error) = msg(&f).unwrap();
+        assert!(
+            error && text.starts_with("config: ") && text.contains("cycle"),
+            "{text}"
+        );
+        assert!(!text.contains("init.lua"), "{text}");
+        assert!(f.s.highlights.ui("Selection").bold);
+    }
+
+    #[test]
+    fn set_hl_empty_table_clears_group() {
+        use crate::render::style::Color;
+        let mut f = fx(80, 24);
+        lua(&mut f, "neo.api.set_hl(0, 'Selection', {bg='#000001'})").unwrap();
+        assert_eq!(f.s.highlights.ui("Selection").bg, Color::Rgb(0, 0, 1));
+        lua(&mut f, "neo.api.set_hl(0, 'Selection', {})").unwrap();
+        assert_ne!(f.s.highlights.ui("Selection").bg, Color::Rgb(0, 0, 1));
+    }
+
+    #[test]
+    fn pane_set_hl_ns_in_init_has_no_window() {
+        let mut f = fx(80, 24);
+        init(&mut f, "neo.api.pane_set_hl_ns(5)");
+        let root = f._tmp.path().join("proj");
+        let w2 =
+            f.s.attach(&root, &crate::core::session::SpaceRequest::New, 80, 24);
+        let m = f.s.window(w2).unwrap().message.clone().unwrap();
+        assert_eq!(m.text, "init.lua: no window while init.lua runs");
     }
 }
