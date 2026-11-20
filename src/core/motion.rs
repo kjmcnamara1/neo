@@ -1,0 +1,380 @@
+use ropey::Rope;
+use serde::{Deserialize, Serialize};
+
+use crate::core::selection::{Range, Selection};
+use crate::core::text::{
+    CharClass, char_class, first_non_ws, last_line, line_end, line_start, long_class,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindKind {
+    To,
+    Till,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Motion {
+    CharLeft,
+    CharRight,
+    LineUp,
+    LineDown,
+    NextWordStart,
+    PrevWordStart,
+    NextWordEnd,
+    NextLongWordStart,
+    PrevLongWordStart,
+    NextLongWordEnd,
+    Find {
+        ch: char,
+        kind: FindKind,
+        forward: bool,
+    },
+    FileStart,
+    FileEnd,
+    LineStart,
+    LineEnd,
+    FirstNonWhitespace,
+}
+
+/// Apply `motion` to every range, repeating it `count` times.
+pub fn apply_motion(
+    text: &Rope,
+    sel: &Selection,
+    motion: Motion,
+    count: usize,
+    extend: bool,
+) -> Selection {
+    if text.len_chars() == 0 {
+        return sel.clone();
+    }
+    let count = count.max(1);
+    sel.clone().transform(|range| match motion {
+        Motion::FileStart => {
+            let line = count.saturating_sub(1);
+            goto(
+                text,
+                range,
+                line_start(text, line.min(last_line(text))),
+                extend,
+            )
+        }
+        Motion::Find { ch, kind, forward } => {
+            find_char(text, range, ch, kind, forward, count, extend)
+        }
+        _ => {
+            let mut r = range;
+            for _ in 0..count {
+                let next = step(text, r, motion, extend);
+                if next == r {
+                    break;
+                }
+                r = next;
+            }
+            r
+        }
+    })
+}
+
+fn goto(text: &Rope, range: Range, target: usize, extend: bool) -> Range {
+    range.put_cursor(target, text.len_chars(), extend)
+}
+
+fn step(text: &Rope, range: Range, motion: Motion, extend: bool) -> Range {
+    let len = text.len_chars();
+    let c = range.cursor();
+    let line = text.char_to_line(c.min(len));
+    match motion {
+        Motion::CharLeft => goto(
+            text,
+            range,
+            c.saturating_sub(1).max(line_start(text, line)),
+            extend,
+        ),
+        Motion::CharRight => goto(text, range, (c + 1).min(line_end(text, line)), extend),
+        Motion::LineUp | Motion::LineDown => {
+            let ls = line_start(text, line);
+            let col = c.saturating_sub(ls);
+            let target = if motion == Motion::LineUp {
+                line.saturating_sub(1)
+            } else {
+                (line + 1).min(last_line(text))
+            };
+            let ts = line_start(text, target);
+            let width = line_end(text, target) - ts;
+            goto(text, range, ts + col.min(width), extend)
+        }
+        Motion::NextWordStart => next_word_start(text, range, char_class, extend),
+        Motion::NextLongWordStart => next_word_start(text, range, long_class, extend),
+        Motion::NextWordEnd => next_word_end(text, range, char_class, extend),
+        Motion::NextLongWordEnd => next_word_end(text, range, long_class, extend),
+        Motion::PrevWordStart => prev_word_start(text, range, char_class, extend),
+        Motion::PrevLongWordStart => prev_word_start(text, range, long_class, extend),
+        Motion::FileEnd => goto(text, range, line_start(text, last_line(text)), extend),
+        Motion::LineStart => goto(text, range, line_start(text, line), extend),
+        Motion::LineEnd => {
+            let (ls, le) = (line_start(text, line), line_end(text, line));
+            goto(text, range, if le > ls { le - 1 } else { ls }, extend)
+        }
+        Motion::FirstNonWhitespace => goto(text, range, first_non_ws(text, line), extend),
+        Motion::FileStart | Motion::Find { .. } => range,
+    }
+}
+
+fn word_result(range: Range, anchor: usize, head: usize, extend: bool) -> Range {
+    if extend {
+        Range::new(range.anchor, head)
+    } else {
+        Range::new(anchor, head)
+    }
+}
+
+fn next_word_start(text: &Rope, range: Range, class: fn(char) -> CharClass, extend: bool) -> Range {
+    let len = text.len_chars();
+    let cl = |i: usize| class(text.char(i));
+    let mut pos = range.cursor();
+    if pos + 1 < len && cl(pos + 1) == CharClass::Eol {
+        pos += 1;
+        while pos < len && cl(pos) == CharClass::Eol {
+            pos += 1;
+        }
+    } else if pos + 1 < len && cl(pos) != cl(pos + 1) {
+        pos += 1;
+    }
+    if pos >= len {
+        return range;
+    }
+    let start = pos;
+    let first = cl(start);
+    let mut end = start;
+    while end < len && cl(end) == first && cl(end) != CharClass::Eol {
+        end += 1;
+    }
+    while end < len && cl(end) == CharClass::Whitespace {
+        end += 1;
+    }
+    word_result(range, start, end, extend)
+}
+
+fn next_word_end(text: &Rope, range: Range, class: fn(char) -> CharClass, extend: bool) -> Range {
+    let len = text.len_chars();
+    let cl = |i: usize| class(text.char(i));
+    let mut pos = range.cursor();
+    if pos + 1 < len && cl(pos) != cl(pos + 1) {
+        pos += 1;
+    }
+    if pos >= len {
+        return range;
+    }
+    let start = pos;
+    let mut end = start;
+    while end < len && matches!(cl(end), CharClass::Whitespace | CharClass::Eol) {
+        end += 1;
+    }
+    if end < len {
+        let found = cl(end);
+        while end < len && cl(end) == found {
+            end += 1;
+        }
+    }
+    word_result(range, start, end, extend)
+}
+
+fn prev_word_start(text: &Rope, range: Range, class: fn(char) -> CharClass, extend: bool) -> Range {
+    let len = text.len_chars();
+    let cl = |i: usize| class(text.char(i));
+    let c = range.cursor();
+    if c >= len {
+        return range;
+    }
+    let mut pos = c;
+    if pos > 0 && cl(pos - 1) != cl(pos) {
+        pos -= 1;
+    }
+    // Scan left from just past `pos`: skip whitespace/eol, then one class run.
+    let mut head = pos + 1;
+    while head > 0 && matches!(cl(head - 1), CharClass::Whitespace | CharClass::Eol) {
+        head -= 1;
+    }
+    if head > 0 {
+        let found = cl(head - 1);
+        while head > 0 && cl(head - 1) == found {
+            head -= 1;
+        }
+    }
+    word_result(range, c, head, extend)
+}
+
+fn find_char(
+    text: &Rope,
+    range: Range,
+    ch: char,
+    kind: FindKind,
+    forward: bool,
+    count: usize,
+    extend: bool,
+) -> Range {
+    let len = text.len_chars();
+    let c = range.cursor();
+    let line = text.char_to_line(c.min(len));
+    let (ls, le) = (line_start(text, line), line_end(text, line));
+    let hit = |&i: &usize| text.char(i) == ch;
+    let t = if forward {
+        ((c + 1)..le).filter(hit).nth(count - 1)
+    } else {
+        (ls..c).rev().filter(hit).nth(count - 1)
+    };
+    let Some(t) = t else { return range };
+    if extend {
+        let target = match (kind, forward) {
+            (FindKind::To, _) => t,
+            (FindKind::Till, true) => t - 1,
+            (FindKind::Till, false) => t + 1,
+        };
+        return goto(text, range, target, true);
+    }
+    match (kind, forward) {
+        (FindKind::To, true) => Range::new(c, t + 1),
+        (FindKind::Till, true) => Range::new(c, if t == c + 1 { c + 1 } else { t }),
+        (FindKind::To, false) => Range::new(c + 1, t),
+        (FindKind::Till, false) => Range::new(c + 1, t + 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Motion::*;
+    use super::*;
+
+    fn s(a: usize, h: usize) -> Selection {
+        Selection::single(Range::new(a, h))
+    }
+    fn m(text: &Rope, sel: &Selection, motion: Motion) -> Selection {
+        apply_motion(text, sel, motion, 1, false)
+    }
+
+    #[test]
+    fn w_sequence() {
+        let t = Rope::from("foo bar baz");
+        assert_eq!(m(&t, &s(0, 1), NextWordStart).primary(), Range::new(0, 4));
+        assert_eq!(m(&t, &s(0, 4), NextWordStart).primary(), Range::new(4, 8));
+        assert_eq!(m(&t, &s(4, 8), NextWordStart).primary(), Range::new(8, 11));
+    }
+
+    #[test]
+    fn w_punct_and_lines_and_ws() {
+        let t = Rope::from("foo.bar");
+        assert_eq!(m(&t, &s(0, 1), NextWordStart).primary(), Range::new(0, 3));
+        assert_eq!(m(&t, &s(0, 3), NextWordStart).primary(), Range::new(3, 4));
+        let t2 = Rope::from("ab\ncd");
+        assert_eq!(m(&t2, &s(0, 1), NextWordStart).primary(), Range::new(0, 2));
+        assert_eq!(m(&t2, &s(0, 2), NextWordStart).primary(), Range::new(3, 5));
+        assert_eq!(
+            m(&Rope::from("a  b"), &s(1, 2), NextWordStart).primary(),
+            Range::new(1, 3)
+        );
+    }
+
+    #[test]
+    fn e_and_b() {
+        let t = Rope::from("foo bar baz");
+        assert_eq!(m(&t, &s(0, 1), NextWordEnd).primary(), Range::new(0, 3));
+        assert_eq!(m(&t, &s(0, 3), NextWordEnd).primary(), Range::new(3, 7));
+        assert_eq!(m(&t, &s(8, 9), PrevWordStart).primary(), Range::new(8, 4));
+        assert_eq!(m(&t, &s(8, 4), PrevWordStart).primary(), Range::new(4, 0));
+    }
+
+    #[test]
+    fn long_word() {
+        assert_eq!(
+            m(&Rope::from("foo.bar baz"), &s(0, 1), NextLongWordStart).primary(),
+            Range::new(0, 8)
+        );
+    }
+
+    #[test]
+    fn extend_keeps_anchor() {
+        let t = Rope::from("foo bar baz");
+        assert_eq!(
+            apply_motion(&t, &s(0, 4), NextWordStart, 1, true).primary(),
+            Range::new(0, 8)
+        );
+    }
+
+    #[test]
+    fn count_repeats() {
+        assert_eq!(
+            apply_motion(&Rope::from("a b c d"), &s(0, 1), NextWordStart, 3, false).primary(),
+            Range::new(4, 6)
+        );
+    }
+
+    #[test]
+    fn hjkl_clamp_within_lines() {
+        let t = Rope::from("abcd\nxy\n");
+        assert_eq!(m(&t, &s(3, 4), LineDown).primary(), Range::new(7, 8));
+        assert_eq!(m(&t, &s(7, 8), CharRight).primary(), Range::new(7, 8));
+        assert_eq!(m(&t, &s(5, 6), CharLeft).primary(), Range::new(5, 6));
+        assert_eq!(m(&t, &s(5, 6), LineDown).primary(), Range::new(5, 6));
+    }
+
+    #[test]
+    fn find_to_till() {
+        let t = Rope::from("a,b,c\nx,");
+        let f = |k, fw, sel| {
+            m(
+                &t,
+                &sel,
+                Find {
+                    ch: ',',
+                    kind: k,
+                    forward: fw,
+                },
+            )
+            .primary()
+        };
+        assert_eq!(f(FindKind::To, true, s(0, 1)), Range::new(0, 2));
+        assert_eq!(f(FindKind::Till, true, s(0, 1)), Range::new(0, 1));
+        assert_eq!(f(FindKind::To, true, s(4, 5)), Range::new(4, 5));
+        assert_eq!(f(FindKind::To, false, s(4, 5)), Range::new(5, 3));
+    }
+
+    #[test]
+    fn goto_motions() {
+        let t = Rope::from("  ab\ncd\n");
+        assert_eq!(m(&t, &s(6, 7), FileStart).primary(), Range::new(0, 1));
+        assert_eq!(m(&t, &s(0, 1), FileEnd).primary(), Range::new(5, 6));
+        assert_eq!(m(&t, &s(0, 1), LineEnd).primary(), Range::new(3, 4));
+        assert_eq!(
+            m(&t, &s(3, 4), FirstNonWhitespace).primary(),
+            Range::new(2, 3)
+        );
+        assert_eq!(
+            apply_motion(&t, &s(0, 1), FileStart, 2, false).primary(),
+            Range::new(5, 6)
+        );
+    }
+
+    #[test]
+    fn motions_on_empty_and_eof() {
+        let e = Rope::new();
+        for mo in [
+            CharLeft,
+            CharRight,
+            LineUp,
+            LineDown,
+            NextWordStart,
+            PrevWordStart,
+            NextWordEnd,
+            FileEnd,
+            LineEnd,
+        ] {
+            assert_eq!(m(&e, &s(0, 0), mo).primary(), Range::new(0, 0));
+        }
+        let t = Rope::from("ab");
+        assert_eq!(m(&t, &s(2, 2), CharLeft).primary(), Range::new(1, 2));
+        assert_eq!(m(&t, &s(1, 2), CharRight).primary(), Range::new(2, 2));
+        assert_eq!(m(&t, &s(1, 2), NextWordStart).primary(), Range::new(1, 2));
+    }
+}
