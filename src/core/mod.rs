@@ -5,6 +5,7 @@ pub mod history;
 pub mod ids;
 pub mod key;
 pub mod layout;
+pub mod registers;
 pub mod selection;
 pub mod session;
 pub mod text;

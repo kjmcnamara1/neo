@@ -1,6 +1,41 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::ids::BufferId;
+use super::changeset::ChangeSet;
+use super::history::History;
+use super::ids::{BufferId, WindowId};
+use super::selection::Selection;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineEnding {
+    Lf,
+    Crlf,
+}
+
+impl LineEnding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LineEnding::Lf => "\n",
+            LineEnding::Crlf => "\r\n",
+        }
+    }
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum WriteError {
+    #[error("no file name")]
+    NoPath,
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+struct Pending {
+    owner: WindowId,
+    changes: ChangeSet,
+    inversion: ChangeSet,
+    before: Selection,
+    after: Selection,
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum OpenError {
@@ -18,6 +53,11 @@ pub struct Buffer {
     pub id: BufferId,
     pub path: Option<PathBuf>,
     pub text: ropey::Rope,
+    pub line_ending: LineEnding,
+    history: History,
+    /// History revision at the last load or write.
+    saved: usize,
+    pending: Option<Pending>,
 }
 
 impl Buffer {
@@ -26,6 +66,10 @@ impl Buffer {
             id,
             path: None,
             text: ropey::Rope::new(),
+            line_ending: LineEnding::Lf,
+            history: History::new(),
+            saved: 0,
+            pending: None,
         }
     }
 
@@ -43,10 +87,15 @@ impl Buffer {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => ropey::Rope::new(),
             Err(e) => return Err(e.into()),
         };
+        let line_ending = detect_line_ending(&text);
         Ok(Buffer {
             id,
             path: Some(path.to_path_buf()),
             text,
+            line_ending,
+            history: History::new(),
+            saved: 0,
+            pending: None,
         })
     }
 
@@ -68,6 +117,146 @@ impl Buffer {
         }
         s
     }
+
+    pub fn modified(&self) -> bool {
+        self.pending.is_some() || self.history.current() != self.saved
+    }
+
+    pub fn display_name(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "[scratch]".to_string())
+    }
+
+    /// Apply `changes`. With `group == Some(w)` consecutive edits by `w` merge
+    /// into one pending revision (an insert session); otherwise any pending
+    /// group is committed first and this edit becomes its own revision.
+    pub fn edit(
+        &mut self,
+        changes: ChangeSet,
+        before: &Selection,
+        after: &Selection,
+        group: Option<WindowId>,
+    ) {
+        let inversion = changes.invert(&self.text);
+        changes.apply(&mut self.text);
+        if let (Some(w), Some(p)) = (group, self.pending.as_mut())
+            && p.owner == w
+        {
+            let old = std::mem::take(&mut p.changes);
+            p.changes = old.compose(changes);
+            let old_inv = std::mem::take(&mut p.inversion);
+            p.inversion = inversion.compose(old_inv);
+            p.after = after.clone();
+            return;
+        }
+        self.commit_pending();
+        match group {
+            Some(owner) => {
+                self.pending = Some(Pending {
+                    owner,
+                    changes,
+                    inversion,
+                    before: before.clone(),
+                    after: after.clone(),
+                });
+            }
+            None => self
+                .history
+                .commit(changes, inversion, before.clone(), after.clone()),
+        }
+    }
+
+    pub fn commit_pending(&mut self) {
+        if let Some(p) = self.pending.take() {
+            self.history
+                .commit(p.changes, p.inversion, p.before, p.after);
+        }
+    }
+
+    pub fn undo(&mut self) -> Option<(ChangeSet, Selection)> {
+        self.commit_pending();
+        let step = self.history.undo()?;
+        step.0.apply(&mut self.text);
+        Some(step)
+    }
+
+    pub fn redo(&mut self) -> Option<(ChangeSet, Selection)> {
+        self.commit_pending();
+        let step = self.history.redo()?;
+        step.0.apply(&mut self.text);
+        Some(step)
+    }
+
+    pub fn earlier(&mut self, n: usize) -> Option<(ChangeSet, Selection)> {
+        self.commit_pending();
+        let step = self.history.earlier(n)?;
+        step.0.apply(&mut self.text);
+        Some(step)
+    }
+
+    pub fn later(&mut self, n: usize) -> Option<(ChangeSet, Selection)> {
+        self.commit_pending();
+        let step = self.history.later(n)?;
+        step.0.apply(&mut self.text);
+        Some(step)
+    }
+
+    /// Atomically write the buffer; returns `(lines, bytes)`.
+    pub fn write(&mut self, path: Option<&Path>) -> Result<(usize, usize), WriteError> {
+        if let Some(p) = path {
+            self.path = Some(p.to_path_buf());
+        }
+        let target = self.path.clone().ok_or(WriteError::NoPath)?;
+        self.commit_pending();
+
+        let name = target
+            .file_name()
+            .ok_or(WriteError::NoPath)?
+            .to_string_lossy()
+            .into_owned();
+        let tmp = target.with_file_name(format!(".{name}.neo-{}.tmp", std::process::id()));
+        if let Err(e) = self.write_atomic(&target, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        self.saved = self.history.current();
+
+        let ends_nl =
+            self.text.len_chars() > 0 && self.text.char(self.text.len_chars() - 1) == '\n';
+        let lines = self.text.len_lines() - usize::from(ends_nl);
+        Ok((lines, self.text.len_bytes()))
+    }
+
+    fn write_atomic(&self, target: &Path, tmp: &Path) -> std::io::Result<()> {
+        let mut f = std::fs::File::create(tmp)?;
+        for chunk in self.text.chunks() {
+            f.write_all(chunk.as_bytes())?;
+        }
+        f.sync_all()?;
+        drop(f);
+        if let Ok(meta) = std::fs::metadata(target) {
+            std::fs::set_permissions(tmp, meta.permissions())?;
+        }
+        std::fs::rename(tmp, target)
+    }
+}
+
+fn detect_line_ending(text: &ropey::Rope) -> LineEnding {
+    let mut prev_cr = false;
+    for c in text.chars() {
+        if c == '\n' {
+            return if prev_cr {
+                LineEnding::Crlf
+            } else {
+                LineEnding::Lf
+            };
+        }
+        prev_cr = c == '\r';
+    }
+    LineEnding::Lf
 }
 
 #[cfg(test)]
@@ -138,5 +327,123 @@ mod tests {
             Buffer::open(BufferId(1), &p),
             Err(OpenError::NotRegular)
         ));
+    }
+
+    fn sel0() -> Selection {
+        Selection::single(crate::core::selection::Range::new(0, 0))
+    }
+
+    fn ins(len: usize, at: usize, s: &str) -> ChangeSet {
+        ChangeSet::from_changes(len, [(at, at, Some(s.to_string()))])
+    }
+
+    fn open_with(content: &str) -> (tempfile::TempDir, PathBuf, Buffer) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f.txt");
+        std::fs::write(&p, content).unwrap();
+        let b = Buffer::open(BufferId(1), &p).unwrap();
+        (dir, p, b)
+    }
+
+    #[test]
+    fn detects_crlf() {
+        let (_d, _p, b) = open_with("a\r\nb");
+        assert_eq!(b.line_ending, LineEnding::Crlf);
+        let (_d, _p, b) = open_with("a\nb\r\n");
+        assert_eq!(b.line_ending, LineEnding::Lf);
+    }
+
+    #[test]
+    fn edit_marks_modified_and_undo_clears() {
+        let mut b = Buffer::scratch(BufferId(1));
+        let s = sel0();
+        b.edit(ins(0, 0, "a"), &s, &s, None);
+        assert!(b.modified());
+        b.undo().unwrap();
+        assert!(!b.modified());
+        assert_eq!(b.text.to_string(), "");
+    }
+
+    #[test]
+    fn insert_group_is_one_revision() {
+        let mut b = Buffer::scratch(BufferId(1));
+        let s = sel0();
+        b.edit(ins(0, 0, "a"), &s, &s, Some(WindowId(1)));
+        b.edit(ins(1, 1, "b"), &s, &s, Some(WindowId(1)));
+        assert!(b.modified());
+        b.commit_pending();
+        b.undo();
+        assert_eq!(b.text.to_string(), "");
+    }
+
+    #[test]
+    fn other_window_edit_flushes_group() {
+        let mut b = Buffer::scratch(BufferId(1));
+        let s = sel0();
+        b.edit(ins(0, 0, "a"), &s, &s, Some(WindowId(1)));
+        b.edit(ins(1, 1, "Z"), &s, &s, None);
+        b.undo();
+        assert_eq!(b.text.to_string(), "a");
+        b.undo();
+        assert_eq!(b.text.to_string(), "");
+    }
+
+    #[test]
+    fn write_preserves_crlf_and_clears_modified() {
+        let (_d, p, mut b) = open_with("a\r\nb\r\n");
+        let s = sel0();
+        b.edit(ins(b.text.len_chars(), 0, "x"), &s, &s, None);
+        b.write(None).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"xa\r\nb\r\n");
+        assert!(!b.modified());
+    }
+
+    #[test]
+    fn write_failure_keeps_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let p = sub.join("f.txt");
+        std::fs::write(&p, "orig").unwrap();
+        let mut b = Buffer::open(BufferId(1), &p).unwrap();
+        let s = sel0();
+        b.edit(ins(4, 0, "x"), &s, &s, None);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let res = b.write(None);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if !rustix::process::geteuid().is_root() {
+            assert!(res.is_err());
+            assert_eq!(std::fs::read(&p).unwrap(), b"orig");
+            assert!(b.modified());
+        }
+        let leftovers = std::fs::read_dir(&sub).unwrap().count();
+        if res.is_err() {
+            assert_eq!(leftovers, 1);
+        }
+    }
+
+    #[test]
+    fn write_scratch_needs_path() {
+        assert!(matches!(
+            Buffer::scratch(BufferId(1)).write(None),
+            Err(WriteError::NoPath)
+        ));
+    }
+
+    #[test]
+    fn write_reports_lines_and_bytes() {
+        let (_d, p, mut b) = open_with("ab\ncd\n");
+        assert_eq!(b.write(Some(&p)).unwrap(), (2, 6));
+    }
+
+    #[test]
+    fn write_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, p, mut b) = open_with("a");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+        b.write(None).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
     }
 }
