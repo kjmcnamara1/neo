@@ -23,7 +23,11 @@ struct Cli {
 }
 
 fn run_server(session: &str) -> ExitCode {
-    let result = socket_path(session).and_then(|sock| Server::bind(&sock, session)?.run());
+    let result = socket_path(session).and_then(|sock| {
+        // Don't pin the first client's cwd; clients send absolute paths.
+        let _ = std::env::set_current_dir("/");
+        Server::bind(&sock, session)?.run()
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => ExitCode::SUCCESS,

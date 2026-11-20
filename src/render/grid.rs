@@ -81,10 +81,10 @@ impl Grid {
                 }
                 continue;
             }
-            let (sym, w) = if is_control(g) {
+            let (sym, w) = if is_control(g) || UnicodeWidthStr::width(g) == 0 {
                 ("\u{FFFD}", 1)
             } else {
-                (g, UnicodeWidthStr::width(g).max(1))
+                (g, UnicodeWidthStr::width(g))
             };
             if col + w > limit {
                 for c in col..limit {
@@ -154,6 +154,16 @@ mod tests {
                 .iter()
                 .all(|c| !c.symbol.chars().any(|ch| ch.is_control()))
         );
+    }
+
+    #[test]
+    fn zero_width_graphemes_sanitized() {
+        let mut g = Grid::new(3, 1);
+        g.put_line(0, 0, 3, "\u{feff}x");
+        assert_eq!(g.lines()[0], "�x ");
+        let mut g = Grid::new(3, 1);
+        g.put_line(0, 0, 3, "a\u{202e}b");
+        assert_eq!(g.lines()[0], "a�b");
     }
 
     #[test]

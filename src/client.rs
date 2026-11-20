@@ -156,10 +156,22 @@ fn paint(
     out.flush()
 }
 
+fn mismatch_hint(session: &str) -> String {
+    format!(
+        "the running neo server for session '{session}' was built from a different version; stop it with: pkill -f 'neo --server --session {session}'"
+    )
+}
+
 pub fn run(args: ClientArgs) -> anyhow::Result<()> {
     let socket = socket_path(&args.session)?;
     let mut stream = connect_or_spawn(&args.session, &socket)?;
-    handshake(&mut stream)?;
+    handshake(&mut stream).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData {
+            anyhow::Error::new(e).context(mismatch_hint(&args.session))
+        } else {
+            e.into()
+        }
+    })?;
 
     let cwd = std::env::current_dir().context("cannot read current directory")?;
     let files = args.files.iter().map(|f| normalize_path(&cwd, f)).collect();
@@ -228,6 +240,13 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crossterm::event::KeyCode as C;
+
+    #[test]
+    fn mismatch_hint_names_session_and_pkill() {
+        let h = mismatch_hint("work");
+        assert!(h.contains("session 'work'"));
+        assert!(h.contains("pkill -f 'neo --server --session work'"));
+    }
 
     #[test]
     fn shifted_char_normalized() {

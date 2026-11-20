@@ -6,6 +6,8 @@ use super::ids::BufferId;
 pub enum OpenError {
     #[error("is a directory")]
     IsDirectory,
+    #[error("not a regular file")]
+    NotRegular,
     #[error("not valid UTF-8")]
     InvalidUtf8,
     #[error(transparent)]
@@ -32,6 +34,7 @@ impl Buffer {
     pub fn open(id: BufferId, path: &Path) -> Result<Buffer, OpenError> {
         let text = match std::fs::metadata(path) {
             Ok(meta) if meta.is_dir() => return Err(OpenError::IsDirectory),
+            Ok(meta) if !meta.is_file() => return Err(OpenError::NotRegular),
             Ok(_) => {
                 let bytes = std::fs::read(path)?;
                 let s = String::from_utf8(bytes).map_err(|_| OpenError::InvalidUtf8)?;
@@ -117,5 +120,23 @@ mod tests {
         assert!(b.path.is_none());
         assert_eq!(b.line_count(), 1);
         assert_eq!(b.line(0), "");
+    }
+
+    #[test]
+    fn open_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("pipe");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &p,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            Buffer::open(BufferId(1), &p),
+            Err(OpenError::NotRegular)
+        ));
     }
 }
