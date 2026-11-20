@@ -489,7 +489,10 @@ also go to the server log.
   those patterns are disabled with a warning.
 - A custom Lua predicate has no time budget, so an infinite loop hangs the
   server, as `:lua` can.
-- Over-budget files reparse fully on each edit.
+- An over-budget file isn't reparsed on edits (each would spend the whole
+  budget). It is retried when its syntax is re-created (reload, re-detect,
+  runtime path change) or when its byte length drops below half of its
+  length at the failure (controller ruling R6).
 - Injections are re-queried over the whole tree each update.
 - An unknown injected name spawns one installer child per config load (exit
   3, silent).

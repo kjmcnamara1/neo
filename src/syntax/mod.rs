@@ -229,9 +229,13 @@ pub struct Syntax {
     pub layers: Vec<Layer>,
     /// The text changed since the last [`Syntax::update`].
     pub dirty: bool,
-    /// The last update ran out of time; layers are empty until the next
-    /// edit.
+    /// An update ran out of time; layers stay empty. Edits don't retry
+    /// (each would spend the whole budget again): only a new `Syntax`
+    /// (reload, re-detect, runtime path change) does, or the text shrinking
+    /// below half of [`Syntax::failed_len`].
     pub failed: bool,
+    /// The text's byte length when the update failed.
+    pub failed_len: usize,
 }
 
 impl Syntax {
@@ -242,11 +246,13 @@ impl Syntax {
             layers: Vec::new(),
             dirty: true,
             failed: false,
+            failed_len: 0,
         }
     }
 
     /// Tells every tree about `cs` before it is applied to `old`, and marks
-    /// the syntax dirty (which also retries after a timeout).
+    /// the syntax dirty. After a timeout, [`Syntax::update`] decides whether
+    /// to retry.
     pub fn edit(&mut self, old: &Rope, cs: &ChangeSet) {
         if cs.is_identity() {
             return;
@@ -263,7 +269,6 @@ impl Syntax {
             }
         }
         self.dirty = true;
-        self.failed = false;
     }
 
     /// Reparses a dirty syntax: the root incrementally, then the injection
@@ -271,7 +276,8 @@ impl Syntax {
     /// [`MAX_INJECTION_DEPTH`]. Warms the `highlights` and `injections`
     /// queries of every layer language. A language that isn't available
     /// leaves no layers. Running past the loader's budget drops every layer
-    /// and sets `failed` until the next edit. `Err` only for a root
+    /// and sets `failed`; later updates don't parse until the text is under
+    /// half its length at the failure. `Err` only for a root
     /// language the parser rejects.
     pub fn update(
         &mut self,
@@ -285,6 +291,9 @@ impl Syntax {
             return Ok(());
         }
         self.dirty = false;
+        if self.failed && text.len_bytes() >= self.failed_len.div_ceil(2) {
+            return Ok(());
+        }
         let old = std::mem::take(&mut self.layers);
         let Some(language) = loader.language(&self.lang) else {
             return Ok(());
@@ -305,6 +314,7 @@ impl Syntax {
             }
             Err(Stop::Timeout) => {
                 self.failed = true;
+                self.failed_len = text.len_bytes();
                 let what =
                     path.map_or_else(|| "[scratch]".to_string(), |p| p.display().to_string());
                 if loader.logged.insert(format!("timeout {what}")) {
@@ -1048,15 +1058,32 @@ mod tests {
             .unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(s.failed && !s.dirty && s.layers.is_empty());
-        // Not retried until the next edit.
+        assert_eq!(s.failed_len, text.len_bytes());
+        // Not retried without an edit.
         s.update(&text, None, &mut l, None, &Filetypes::default())
             .unwrap();
         assert!(s.failed);
-        // An edit retries; with time to spare it parses.
+        // Nor after a small edit, even with time to spare: no reparse.
         l.set_budget(Duration::from_secs(60));
+        let mut text = text;
         let cs = ChangeSet::from_changes(text.len_chars(), [(0, 0, Some("x".into()))]);
         s.edit(&text, &cs);
-        let mut text = text;
+        cs.apply(&mut text);
+        let started = std::time::Instant::now();
+        s.update(&text, None, &mut l, None, &Filetypes::default())
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(s.failed && !s.dirty && s.layers.is_empty());
+        // Deleting half the text isn't enough; deleting most of it retries.
+        let half = text.len_chars() / 2;
+        let cs = ChangeSet::from_changes(text.len_chars(), [(0, half - 100, None)]);
+        s.edit(&text, &cs);
+        cs.apply(&mut text);
+        s.update(&text, None, &mut l, None, &Filetypes::default())
+            .unwrap();
+        assert!(s.failed && s.layers.is_empty());
+        let cs = ChangeSet::from_changes(text.len_chars(), [(0, text.len_chars() - 10, None)]);
+        s.edit(&text, &cs);
         cs.apply(&mut text);
         s.update(&text, None, &mut l, None, &Filetypes::default())
             .unwrap();
