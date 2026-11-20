@@ -179,6 +179,7 @@ fn to_ct_color(c: Color) -> CtColor {
     match c {
         Color::Reset => CtColor::Reset,
         Color::Indexed(n) => CtColor::AnsiValue(n),
+        Color::Rgb(r, g, b) => CtColor::Rgb { r, g, b },
     }
 }
 
@@ -194,6 +195,15 @@ fn queue_style(out: &mut impl Write, style: Style) -> io::Result<()> {
     }
     if style.bold {
         queue!(out, SetAttribute(Attribute::Bold))?;
+    }
+    if style.italic {
+        queue!(out, SetAttribute(Attribute::Italic))?;
+    }
+    if style.underline {
+        queue!(out, SetAttribute(Attribute::Underlined))?;
+    }
+    if style.strikethrough {
+        queue!(out, SetAttribute(Attribute::CrossedOut))?;
     }
     Ok(())
 }
@@ -405,6 +415,27 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("\x1b[48;5;238m"));
         assert!(s.contains("\x1b[6 q"));
+    }
+
+    #[test]
+    fn paint_emits_rgb_and_italic() {
+        let mut out = Vec::new();
+        let st = Style {
+            fg: Color::Rgb(1, 2, 3),
+            italic: true,
+            ..Default::default()
+        };
+        paint(
+            &mut out,
+            &[cell(0, 0, "a", st)],
+            false,
+            None,
+            CursorShape::Bar,
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("\x1b[38;2;1;2;3m"));
+        assert!(s.contains("\x1b[3m"));
     }
 
     #[test]

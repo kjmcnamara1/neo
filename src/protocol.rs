@@ -9,7 +9,7 @@ use crate::core::session::SpaceRequest;
 use crate::render::{CellUpdate, CursorShape};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -199,7 +199,7 @@ mod tests {
     /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
     #[test]
     fn wire_format_snapshot() {
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
         let enc = |m: &dyn erased::Ser| m.bytes();
         let hello = ClientMsg::Hello {
             cwd: "/p".into(),
@@ -218,7 +218,8 @@ mod tests {
                 cell: Cell {
                     symbol: "a".into(),
                     style: Style {
-                        fg: Color::Indexed(1),
+                        fg: Color::Rgb(1, 2, 3),
+                        italic: true,
                         ..Default::default()
                     },
                 },
@@ -243,7 +244,9 @@ mod tests {
         );
         assert_eq!(
             enc(&draw),
-            &[0, 1, 1, 1, 2, 1, 97, 1, 1, 0, 0, 0, 1, 3, 4, 1][..],
+            &[
+                0, 1, 1, 1, 2, 1, 97, 2, 1, 2, 3, 0, 0, 0, 1, 0, 0, 1, 3, 4, 1
+            ][..],
             "Draw"
         );
         assert_eq!(enc(&ServerMsg::Exit { error: None }), &[1, 0][..], "Exit");
