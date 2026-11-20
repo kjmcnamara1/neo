@@ -34,14 +34,15 @@ overrides, themes, highlight namespaces. **5b (later):** textobjects
 The user's four files under `~/.config/nvim/after/queries` are the
 acceptance fixture. Copied into `~/.config/neo/queries/`, they must load and
 apply, given a Lua definition of `is-mise?`. `xonsh` is not in
-nvim-treesitter. It is declared as a user grammar and auto-installed. See
+nvim-treesitter. It is declared as a user grammar and auto-installed like
+every other grammar. See
 "User grammars and auto-install".
 
 ## Non-goals (5a)
 
 - Textobjects (5b), folds, indents, `locals.scm`, conceal, spell.
 - An in-editor `:ts-install` command. Installing is a CLI action, plus
-  automatic background install of user-declared grammars.
+  automatic background install on first use.
 - Helix themes or Helix queries.
 - WebAssembly grammars.
 - A 256-color fallback for RGB colors (see Known omissions).
@@ -161,17 +162,32 @@ url = "https://github.com/FoamScience/tree-sitter-xonsh"
 revision = "<commit>"   # optional: the default branch when omitted
 # location, generate, generate_from_json, requires: as in parsers.lua
 # queries = "queries"   # optional: copy query files from this repo dir
-# auto_install = false  # optional: default true
 ```
 
 Lua mirrors it: `neo.api.add_grammar("xonsh", { url = ..., ... })`. It goes
 in the Lua layer above `config.toml`, rebuilt on reload. A user entry with
 the same name as an nvim-treesitter language overrides it.
 
-**Auto-install (user requirement):** when a buffer needs a language that has
-a user grammar entry with `auto_install` (default **true**), and the parser
-is missing or its recorded revision differs from a pinned `revision`, the
-server installs it in the background:
+**Auto-install (user requirement):** one switch for **every** grammar,
+whether it comes from nvim-treesitter or a user entry:
+
+```toml
+# config.toml (top level)
+auto_install = true   # default true
+```
+
+Lua: `neo.api.set_auto_install(bool)`, in the Lua layer. *(Builder's call:
+the default is true, since the user wants grammars installed without a manual
+step. With `false`, only `neo --install-grammar` installs.)*
+
+When it is on and a buffer needs a language that has a source (a user entry
+or nvim-treesitter's list), the server installs that language in the
+background if its parser is missing from every runtime-path directory, or if
+neo's own installed copy records a revision different from the source's
+pinned revision. The second case covers a neo upgrade that bumps the
+nvim-treesitter pin. A parser found in a `runtimepath` directory neo didn't
+install, such as nvim's, counts as present and is never replaced. To
+install, the server:
 
 - It spawns `neo --install-grammar <lang>` as a child process (the same
   executable, `std::env::current_exe`). The child's output goes to the server
@@ -181,22 +197,22 @@ server installs it in the background:
   the child itself. For entries from Lua, the server passes the entry
   through a hidden argument (`--grammar-spec <json>`). *(Builder's call: the
   mechanism.)*
-- While it runs, windows showing that language say `installing grammar
-  xonsh…` on the message line. On success: `grammar xonsh installed`, the
+- While it runs, every terminal window with a pane showing that language
+  says `installing grammar xonsh…` on its message line. On success: `grammar xonsh installed`, the
   language cache entry is cleared, and affected buffers are parsed and
   redrawn. On failure, the message is `treesitter: install xonsh failed: <last
   line of stderr>` (full output in the log), and that language is not
   retried until `:reload-config`.
 - At most one install per language is in flight. Other buffers wanting it
   wait for the same result.
-- nvim-treesitter languages are **not** auto-installed. They are installed
-  with `neo --install-grammar`. *(Builder's call. An `ensure_installed`
-  list or a global switch is a Known omission.)*
+- If `git` or `tree-sitter` is missing, the first attempt reports it, for
+  example `treesitter: install python failed: git not found`. Nothing is
+  retried until `:reload-config`, so the user isn't flooded with messages.
 - Auto-install runs grammar code: `tree-sitter generate` can run the
-  grammar's `grammar.js`, and the build compiles its C. The user opted in by
-  declaring the entry, which is the same trust as nvim-treesitter. A
-  `[grammar.x]` that a malicious `config.toml` adds is out of scope, since
-  config files are already trusted (`init.lua` runs code).
+  grammar's `grammar.js`, and the build compiles its C. This is the same
+  trust nvim-treesitter's auto-install asks for: grammar sources are
+  nvim-treesitter's pinned list or entries the user declared. Config files
+  are already trusted (`init.lua` runs code).
 
 ### Loading a language
 
@@ -362,9 +378,24 @@ bg = "#3e4451"
   error only when it is the selected theme or a scan can't read its `name`.
   Scan errors are reported once.
 - With no `theme`, neo uses its **built-in default theme**, an embedded TOML.
-  It reproduces today's look: selection background is index 238, error
-  foreground is index 1, and cursors are reversed. It adds modest 16-color
-  syntax colors, so it works on any terminal.
+  **It uses only the user's terminal colors (user requirement):** the
+  terminal's default foreground and background (`Normal` is unset), the 16
+  ANSI color names, and attributes (bold, italic, reverse). There are no RGB
+  values and no 256-palette indices, so it follows whatever palette the
+  terminal is configured with. ANSI names go over the wire as palette
+  indices 0–15, which terminals map to their own palette, and are never
+  converted to RGB.
+  - UI: `Selection` uses `bg = "bright_black"`, replacing today's index 238.
+    `ErrorMsg` uses `fg = "red"`. `Cursor` uses `reverse = true`.
+    `WinSeparator` is unset.
+  - Syntax: a modest mapping onto ANSI names, for example `@keyword` →
+    magenta, `@string` → green, `@comment` → bright_black italic,
+    `@function` → blue, `@type` → yellow, `@constant`/`@number` → cyan.
+    *(Builder's call: the exact table.)*
+- The default theme's **UI groups** always sit beneath any selected theme, so
+  a theme that omits `Selection` still shows selections. Its **syntax
+  groups** apply only when no theme is selected, so they never leak into a
+  theme that deliberately leaves a capture unstyled. *(Builder's call.)*
 - Lua can select a theme too: `neo.api.set_theme("Sample Dark")`. It sits in
   the Lua layer, above `config.toml`, mirroring how `neo.o` relates to
   `[options]`.
@@ -376,18 +407,21 @@ bg = "#3e4451"
   the global namespace.
 - `neo.api.set_hl(ns, name, attrs)`, where `attrs` takes the same keys as a
   theme table. An empty table clears the group in that namespace.
-- `neo.api.win_set_hl_ns(ns)` applies to the current window, and `0` resets
-  it. The setting is per window and survives `:reload-config`.
-- Global groups stack, lowest to highest: built-in default theme (only when
-  no theme is selected) → selected theme file → `config.toml`
+- `neo.api.pane_set_hl_ns(ns)` applies to the focused **pane** (a split
+  inside a terminal window), and `0` resets it. This is nvim's
+  `nvim_win_set_hl_ns`, since an nvim "window" is a neo pane. The setting is
+  stored on the `Pane` and survives `:reload-config`.
+- Global groups stack, lowest to highest: built-in default theme (UI groups
+  always; syntax groups only when no theme is selected) → selected theme file → `config.toml`
   `[highlight.*]` → `set_hl(0, …)` from `init.lua` and plugins → `set_hl(0,
   …)` at runtime. Stacking replaces whole groups, so a higher layer's
   `@keyword` table replaces a lower one's rather than merging. *(Builder's
   call, following nvim's `nvim_set_hl` replacement semantics. Say if you
   want key-wise merging instead.)*
-- Resolution for a window: for each step of the name fallback, check the
-  window's namespace, then the global groups. `link` resolves recursively
-  with the same window context.
+- Resolution for a pane: for each step of the name fallback, check the
+  pane's namespace, then the global groups. `link` resolves recursively with
+  the same pane context. UI groups drawn outside any pane (the message line,
+  the prompt, `WinSeparator`) resolve against the global groups only.
 - `set_hl` from `init.lua` goes to the Lua layer, rebuilt on reload like
   `neo.keys`. `set_hl` from key-bound or `:lua` code modifies the live
   session state and lasts until the next reload, like `neo.o`. Namespaced
@@ -431,9 +465,8 @@ also go to the server log.
 
 - Textobjects (5b). No folds, indents, locals or conceal.
 - No 256-color approximation of RGB. Truecolor is assumed.
-- No in-editor install command. Auto-install covers only user-declared
-  grammars. There is no `ensure_installed` list for nvim-treesitter
-  languages.
+- No in-editor install command, and no `ensure_installed` list. Languages
+  install on first use.
 - The predicate set is limited to what nvim-treesitter's highlights and
   injections use. Custom directives from Lua are not supported.
 - `#set! url` and other metadata are ignored.
