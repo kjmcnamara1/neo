@@ -335,8 +335,8 @@ impl Session {
 
     /// Rebuilds the keymaps from the defaults, `config.toml` keys and Lua
     /// keys, recomputes every window's options and drops pending key state.
-    /// Returns errors from rebuilding the highlight stack (the previous
-    /// stack stays in use then).
+    /// Returns errors from building the highlight stack; then nothing
+    /// changes (keymaps, options and the previous stack stay).
     pub(crate) fn rebuild_config(&mut self) -> Vec<String> {
         // Config and init.lua are each validated whole when read, so a
         // failure here is not attributable to the Lua layer.
@@ -347,7 +347,10 @@ impl Session {
     }
 
     /// `rebuild_config` with the highlight error unlabeled.
+    /// Highlights are built and validated first: on error nothing changes.
     pub(crate) fn rebuild_config_raw(&mut self) -> Result<(), String> {
+        let highlights = self.build_highlights(&self.config, &self.lua_layer)?;
+        self.highlights = highlights;
         let mut keymaps = Keymaps::defaults();
         for (scope, keys, binding) in self.config.keys.iter().chain(&self.lua_layer.keys) {
             keymaps.bind(*scope, keys, binding.clone());
@@ -360,7 +363,7 @@ impl Session {
                 win.keys = KeyState::default();
             }
         }
-        self.rebuild_highlights()
+        Ok(())
     }
 
     pub fn set_site_dir(&mut self, dir: PathBuf) {
@@ -386,15 +389,8 @@ impl Session {
         )
     }
 
-    /// Rebuilds `highlights` from the Lua theme, else the config theme, plus
-    /// `config.highlight` and the Lua groups. On error nothing changes.
-    pub(crate) fn rebuild_highlights(&mut self) -> Result<(), String> {
-        self.highlights = self.build_highlights(&self.config, &self.lua_layer)?;
-        Ok(())
-    }
-
-    /// The highlight stack for `config` with `lua` on top; the Lua theme
-    /// wins over the config theme.
+    /// The highlight stack for `config` with `lua` on top: the Lua theme,
+    /// else the config theme, plus `config.highlight` and the Lua groups.
     pub(crate) fn build_highlights(
         &self,
         config: &Config,

@@ -261,13 +261,15 @@ fn with_host<R>(
                     ),
                 };
                 let mut h = borrow()?;
+                let prev = h.layer().options.clone();
                 let layer = &mut h.layer().options;
                 match value {
                     None => layer.clear(&name),
                     Some(v) => layer.set(&name, &v),
                 }
                 .map_err(rt)?;
-                h.changed()
+                // A rejected change must not stay in the layer.
+                h.changed().inspect_err(|_| h.layer().options = prev)
             })?,
         )?;
 
@@ -978,6 +980,30 @@ mod tests {
         );
         assert!(!text.contains("init.lua"), "{text}");
         assert!(f.s.highlights.ui("Selection").bold);
+    }
+
+    #[test]
+    fn failing_rebuild_changes_no_options_or_keys() {
+        // The theme in use is deleted, so every rebuild fails; a runtime
+        // setter must then change nothing, not half its change.
+        let mut f = fx(80, 24);
+        let themes = f._tmp.path().join("cfg").join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        std::fs::write(themes.join("t.toml"), "name = \"t\"\n").unwrap();
+        init(&mut f, "neo.api.set_theme('t')");
+        assert!(msg(&f).is_none_or(|(_, e)| !e), "{:?}", msg(&f));
+        std::fs::remove_file(themes.join("t.toml")).unwrap();
+        let before = f.win().options.tab_width;
+        let e = lua(&mut f, "neo.o.tab_width = 7").unwrap_err();
+        assert!(e.contains("not found"), "{e}");
+        assert_eq!(f.win().options.tab_width, before);
+        assert!(lua(&mut f, "neo.keys.normal['i'] = false").is_err());
+        f.s.handle_key(f.w, Key::char('i'));
+        assert_eq!(f.win().mode, Mode::Insert, "i still bound");
+        // Restoring the theme shows the rejected option never stayed.
+        std::fs::write(themes.join("t.toml"), "name = \"t\"\n").unwrap();
+        lua(&mut f, "neo.api.set_theme('t')").unwrap();
+        assert_eq!(f.win().options.tab_width, before);
     }
 
     #[test]

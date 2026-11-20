@@ -397,7 +397,7 @@ mod tests {
             },
         );
         f.s.lua_layer.highlights.insert(7, g);
-        f.s.rebuild_highlights().unwrap();
+        f.s.rebuild_config_raw().unwrap();
         let fr = frame(&f);
         let rects =
             f.s.window(f.w)
@@ -422,7 +422,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        f.s.rebuild_highlights().unwrap();
+        f.s.rebuild_config_raw().unwrap();
         let st = frame(&f).grid.get(0, 0).style;
         assert_eq!(st.fg, Color::Indexed(1));
         assert!(st.bold);
@@ -705,7 +705,7 @@ mod tests {
             },
         );
         f.s.lua_layer.highlights.insert(7, g);
-        f.s.rebuild_highlights().unwrap();
+        f.s.rebuild_config_raw().unwrap();
         let fr = frame(&f);
         let win = f.s.window(f.w).unwrap();
         let rects = win.layout.rects(win.area());
