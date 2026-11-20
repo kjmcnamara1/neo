@@ -31,7 +31,10 @@ pub fn runtime_dir_in(xdg_runtime: Option<&Path>, uid: u32) -> io::Result<PathBu
     }
     let meta = std::fs::symlink_metadata(&dir)?;
     if !meta.is_dir() {
-        return Err(io::Error::other(format!("{} is not a directory", dir.display())));
+        return Err(io::Error::other(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
     }
     if meta.uid() != uid {
         return Err(io::Error::other(format!(
@@ -63,8 +66,8 @@ pub fn log_path(session: &str) -> io::Result<PathBuf> {
     let base = match absolute_env_dir(std::env::var_os("XDG_STATE_HOME")) {
         Some(b) => b,
         None => {
-            let home = std::env::var_os("HOME")
-                .ok_or_else(|| io::Error::other("HOME is not set"))?;
+            let home =
+                std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?;
             PathBuf::from(home).join(".local/state")
         }
     };
