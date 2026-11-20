@@ -1,14 +1,19 @@
 use crate::core::visual::layout_line;
+use crate::render::style::Style;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {
     pub symbol: String,
+    pub style: Style,
 }
 
 impl Cell {
     fn blank() -> Cell {
-        Cell { symbol: " ".into() }
+        Cell {
+            symbol: " ".into(),
+            style: Style::default(),
+        }
     }
 }
 
@@ -45,14 +50,27 @@ impl Grid {
         &self.cells[i]
     }
 
-    /// Silently ignores out-of-bounds writes.
+    /// Sets the symbol and resets the style. Silently ignores out-of-bounds writes.
     pub fn set(&mut self, x: u16, y: u16, symbol: &str) {
         if let Some(i) = self.index(x, y) {
             self.cells[i].symbol = symbol.to_string();
+            self.cells[i].style = Style::default();
         }
     }
 
-    pub fn put_line(&mut self, x: u16, y: u16, max_width: u16, text: &str) {
+    /// Silently ignores out-of-bounds writes.
+    pub fn set_style(&mut self, x: u16, y: u16, style: Style) {
+        if let Some(i) = self.index(x, y) {
+            self.cells[i].style = style;
+        }
+    }
+
+    pub fn put(&mut self, x: u16, y: u16, symbol: &str, style: Style) {
+        self.set(x, y, symbol);
+        self.set_style(x, y, style);
+    }
+
+    pub fn put_line(&mut self, x: u16, y: u16, max_width: u16, text: &str, style: Style) {
         if y >= self.height || x >= self.width {
             return;
         }
@@ -67,19 +85,19 @@ impl Grid {
             if g.symbol.chars().all(|c| c == ' ') {
                 // A tab (or a plain space): one blank cell per column.
                 for c in 0..g.width {
-                    self.set(x + (col + c) as u16, y, " ");
+                    self.put(x + (col + c) as u16, y, " ", style);
                 }
             } else {
-                self.set(x + col as u16, y, &g.symbol);
+                self.put(x + col as u16, y, &g.symbol, style);
                 for c in 1..g.width {
-                    self.set(x + (col + c) as u16, y, "");
+                    self.put(x + (col + c) as u16, y, "", style);
                 }
             }
             col += g.width;
         }
         // Clear the rest of the span so stale content never lingers.
         for c in col..limit {
-            self.set(x + c as u16, y, " ");
+            self.put(x + c as u16, y, " ", style);
         }
     }
 
@@ -119,14 +137,14 @@ mod tests {
     #[test]
     fn tabs_expand_to_four() {
         let mut g = Grid::new(8, 1);
-        g.put_line(0, 0, 8, "\tx");
+        g.put_line(0, 0, 8, "\tx", Style::default());
         assert_eq!(g.lines()[0], "    x   ");
     }
 
     #[test]
     fn control_chars_sanitized() {
         let mut g = Grid::new(6, 1);
-        g.put_line(0, 0, 6, "a\x1b[2Jb");
+        g.put_line(0, 0, 6, "a\x1b[2Jb", Style::default());
         assert_eq!(g.lines()[0], "a�[2Jb");
         assert!(
             g.cells
@@ -138,31 +156,31 @@ mod tests {
     #[test]
     fn zero_width_graphemes_sanitized() {
         let mut g = Grid::new(3, 1);
-        g.put_line(0, 0, 3, "\u{feff}x");
+        g.put_line(0, 0, 3, "\u{feff}x", Style::default());
         assert_eq!(g.lines()[0], "�x ");
         let mut g = Grid::new(3, 1);
-        g.put_line(0, 0, 3, "a\u{202e}b");
+        g.put_line(0, 0, 3, "a\u{202e}b", Style::default());
         assert_eq!(g.lines()[0], "a�b");
     }
 
     #[test]
     fn c1_and_del_sanitized() {
         let mut g = Grid::new(3, 1);
-        g.put_line(0, 0, 3, "\x7f\u{9b}\0");
+        g.put_line(0, 0, 3, "\x7f\u{9b}\0", Style::default());
         assert_eq!(g.lines()[0], "���");
     }
 
     #[test]
     fn wide_char_truncated_at_edge() {
         let mut g = Grid::new(3, 1);
-        g.put_line(0, 0, 3, "ab界");
+        g.put_line(0, 0, 3, "ab界", Style::default());
         assert_eq!(g.lines()[0], "ab ");
     }
 
     #[test]
     fn wide_char_has_continuation() {
         let mut g = Grid::new(4, 1);
-        g.put_line(0, 0, 4, "界x");
+        g.put_line(0, 0, 4, "界x", Style::default());
         assert_eq!(g.get(1, 0).symbol, "");
         assert_eq!(g.lines()[0], "界x ");
     }
@@ -177,7 +195,10 @@ mod tests {
             vec![CellUpdate {
                 x: 2,
                 y: 1,
-                cell: Cell { symbol: "z".into() }
+                cell: Cell {
+                    symbol: "z".into(),
+                    style: Style::default()
+                }
             }]
         );
     }
@@ -191,8 +212,8 @@ mod tests {
     fn out_of_bounds_writes_are_clipped() {
         let mut g = Grid::new(2, 1);
         g.set(5, 5, "x");
-        g.put_line(1, 0, 10, "abc");
-        g.put_line(9, 9, 3, "abc");
+        g.put_line(1, 0, 10, "abc", Style::default());
+        g.put_line(9, 9, 3, "abc", Style::default());
         assert_eq!(g.lines()[0], " a");
     }
 }

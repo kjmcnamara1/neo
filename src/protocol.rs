@@ -136,7 +136,8 @@ mod tests {
                 x: 1,
                 y: 2,
                 cell: Cell {
-                    symbol: "é".into()
+                    symbol: "é".into(),
+                    style: Default::default(),
                 },
             }],
             cursor: Some((3, 4)),
