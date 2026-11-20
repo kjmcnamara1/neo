@@ -1,7 +1,9 @@
 pub mod keys;
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,10 +46,32 @@ pub struct Server {
     listener: UnixListener,
     socket: PathBuf,
     session: Session,
+    /// Held for the server's lifetime; the lock is released on drop/exit.
+    _lock: File,
 }
 
 impl Server {
     pub fn bind(socket: &Path, session_name: &str) -> io::Result<Server> {
+        // Serialize binders so two servers racing on a stale socket cannot
+        // remove each other's live socket. The lock file is left in place.
+        let mut lock_name = socket.as_os_str().to_owned();
+        lock_name.push(".lock");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_name)?;
+        match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "another server is starting or running on this socket",
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
         if socket.exists() {
             if UnixStream::connect(socket).is_ok() {
                 return Err(io::Error::new(
@@ -62,6 +86,7 @@ impl Server {
             listener,
             socket: socket.to_path_buf(),
             session: Session::new(session_name),
+            _lock: lock,
         })
     }
 
@@ -70,6 +95,7 @@ impl Server {
             listener,
             socket,
             mut session,
+            _lock,
         } = self;
         let (events_tx, events) = mpsc::channel::<Event>();
         // The accept thread may stay blocked in accept() after run returns.

@@ -183,9 +183,16 @@ fn disconnect_detaches_and_reattach_restores_layout() {
     c1.expect_draw();
     c1.send_keys(&[Key::ctrl('w'), Key::char('v')]);
     c1.expect_draw();
-    drop(c1);
-    // Give the server a moment to process the disconnect.
-    std::thread::sleep(Duration::from_millis(200));
+    // The server's writer closes only after it has handled our Gone, so EOF
+    // here means the detach has been processed.
+    c1.stream.shutdown(std::net::Shutdown::Write).unwrap();
+    loop {
+        match read_msg::<ServerMsg>(&mut c1.stream) {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
     let mut c2 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
     let g = c2.expect_draw();
     assert!(g.lines()[0].contains('│'));
@@ -250,6 +257,19 @@ fn bind_replaces_stale_socket() {
 fn bind_refuses_live_socket() {
     let tmp = tempfile::tempdir().unwrap();
     let (sock, _h) = start(tmp.path());
+    assert_eq!(
+        Server::bind(&sock, "t").err().unwrap().kind(),
+        ErrorKind::AddrInUse
+    );
+    assert!(sock.exists());
+}
+
+#[test]
+fn bind_refuses_when_lock_held_and_keeps_socket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("s.sock");
+    let _first = Server::bind(&sock, "t").unwrap(); // bound, never run
+    assert!(sock.exists());
     assert_eq!(
         Server::bind(&sock, "t").err().unwrap().kind(),
         ErrorKind::AddrInUse
