@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use crate::core::ids::{BufferId, PaneId, WindowId};
 use crate::core::layout::{Axis, Direction, Rect};
 use crate::core::mode::Mode;
 use crate::core::motion::{Motion, apply_motion};
+use crate::core::prompt::{Prompt, PromptKind};
 use crate::core::search::find;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Closing, SCROLLOFF, Session, Window};
@@ -71,6 +72,7 @@ pub enum Action {
     SearchNext,
     SearchPrev,
     SearchSelection,
+    OpenPrompt(PromptKind),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -209,7 +211,8 @@ impl Session {
                 self.do_move(w, motion, n);
             }
             Action::OpenFile(path) => {
-                self.open_file(w, &path)?;
+                let full = self.resolve_path(w, &path);
+                self.open_file(w, &full)?;
             }
             Action::CloseWindow { force } => {
                 if !force {
@@ -380,6 +383,9 @@ impl Session {
                 let pattern = self.search_pattern()?;
                 self.search(w, &pattern, false)?;
             }
+            Action::OpenPrompt(kind) => {
+                self.window_mut(w).expect("window exists").prompt = Some(Prompt::new(kind));
+            }
             Action::SearchSelection => {
                 let v = self.view(w);
                 let r = v.sel.primary();
@@ -408,13 +414,18 @@ impl Session {
         )))
     }
 
+    /// Makes `p` absolute against the window's space root.
+    fn resolve_path(&self, w: WindowId, p: &Path) -> PathBuf {
+        let space = self.window(w).expect("window exists").space;
+        let root = &self.space(space).expect("space exists").root;
+        crate::paths::normalize_path(root, p)
+    }
+
     fn write_buffer(&mut self, w: WindowId, path: Option<PathBuf>) -> Result<(), ActionError> {
         let buf = self.focused_buffer(w);
         let path = match path {
             Some(p) => {
-                let space = self.window(w).expect("window exists").space;
-                let root = self.space(space).expect("space exists").root.clone();
-                let full = crate::paths::normalize_path(&root, &p);
+                let full = self.resolve_path(w, &p);
                 if self
                     .buffers_iter()
                     .any(|b| b.id != buf && b.path.as_deref() == Some(&full))
@@ -618,19 +629,19 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::ids::PaneId;
     use crate::core::session::{Pane, SpaceRequest};
     use Action::*;
 
-    struct Fx {
-        _tmp: tempfile::TempDir,
-        s: Session,
-        w: WindowId,
+    pub(crate) struct Fx {
+        pub(crate) _tmp: tempfile::TempDir,
+        pub(crate) s: Session,
+        pub(crate) w: WindowId,
     }
 
-    fn fx(width: u16, height: u16) -> Fx {
+    pub(crate) fn fx(width: u16, height: u16) -> Fx {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("proj");
         std::fs::create_dir_all(root.join(".git")).unwrap();
@@ -640,56 +651,61 @@ mod tests {
     }
 
     impl Fx {
-        fn win(&self) -> &Window {
+        pub(crate) fn win(&self) -> &Window {
             self.s.window(self.w).unwrap()
         }
-        fn focus(&self) -> PaneId {
+        pub(crate) fn focus(&self) -> PaneId {
             self.win().focus
         }
-        fn buffer_of(&self, p: PaneId) -> crate::core::ids::BufferId {
+        pub(crate) fn buffer_of(&self, p: PaneId) -> crate::core::ids::BufferId {
             self.s.pane(p).unwrap().buffer
         }
-        fn scroll(&self) -> usize {
+        pub(crate) fn scroll(&self) -> usize {
             self.s.pane(self.focus()).unwrap().scroll
         }
-        fn open_text(&mut self, body: &str) {
+        pub(crate) fn open_text(&mut self, body: &str) {
             let p = self._tmp.path().join("f.txt");
             std::fs::write(&p, body).unwrap();
             self.s.apply(self.w, OpenFile(p)).unwrap();
         }
-        fn do_(&mut self, a: Action) {
+        pub(crate) fn do_(&mut self, a: Action) {
             self.s.apply(self.w, a).unwrap();
         }
-        fn do_err(&mut self, a: Action) -> ActionError {
+        pub(crate) fn do_err(&mut self, a: Action) -> ActionError {
             self.s.apply(self.w, a).unwrap_err()
         }
-        fn with(&mut self, a: Action, count: usize, register: char) -> Result<(), ActionError> {
+        pub(crate) fn with(
+            &mut self,
+            a: Action,
+            count: usize,
+            register: char,
+        ) -> Result<(), ActionError> {
             self.s.apply_with(self.w, a, Ctx { count, register })
         }
-        fn text(&self) -> String {
+        pub(crate) fn text(&self) -> String {
             let b = self.buffer_of(self.focus());
             self.s.buffer(b).unwrap().text.to_string()
         }
-        fn sel(&self) -> Selection {
+        pub(crate) fn sel(&self) -> Selection {
             self.selection_of(self.focus())
         }
-        fn set_sel(&mut self, r: Range) {
+        pub(crate) fn set_sel(&mut self, r: Range) {
             let p = self.focus();
             self.s.pane_mut(p).unwrap().selection = Selection::single(r);
         }
-        fn mode(&self) -> Mode {
+        pub(crate) fn mode(&self) -> Mode {
             self.win().mode
         }
-        fn message(&self) -> Option<crate::core::session::Message> {
+        pub(crate) fn message(&self) -> Option<crate::core::session::Message> {
             self.win().message.clone()
         }
-        fn focused_pane(&self) -> &Pane {
+        pub(crate) fn focused_pane(&self) -> &Pane {
             self.s.pane(self.focus()).unwrap()
         }
-        fn selection_of(&self, p: PaneId) -> Selection {
+        pub(crate) fn selection_of(&self, p: PaneId) -> Selection {
             self.s.pane(p).unwrap().selection.clone()
         }
-        fn open_lines(&mut self, n: usize) {
+        pub(crate) fn open_lines(&mut self, n: usize) {
             let body = (0..n).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
             let p = self._tmp.path().join("f.txt");
             std::fs::write(&p, body).unwrap();

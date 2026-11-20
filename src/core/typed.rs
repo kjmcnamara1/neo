@@ -1,0 +1,97 @@
+use std::path::PathBuf;
+
+use crate::core::action::Action;
+use crate::core::layout::Axis;
+
+/// Parses a `:` command line into the actions it runs, in order.
+pub fn parse(line: &str) -> Result<Vec<Action>, String> {
+    let line = line.trim();
+    let (name, args) = match line.split_once(char::is_whitespace) {
+        Some((n, a)) => (n, a.trim()),
+        None => (line, ""),
+    };
+    let (name, force) = match name.strip_suffix('!') {
+        Some(n) => (n, true),
+        None => (name, false),
+    };
+    let path = || (!args.is_empty()).then(|| PathBuf::from(args));
+    let split = |axis: Axis| {
+        let mut v = vec![Action::SplitPane(axis)];
+        v.extend(path().map(Action::OpenFile));
+        Ok(v)
+    };
+    let count = || {
+        if args.is_empty() {
+            Ok(1)
+        } else {
+            args.parse::<usize>()
+                .map_err(|_| format!("invalid count: {args}"))
+        }
+    };
+    match name {
+        "w" | "write" => Ok(vec![Action::Write { path: path() }]),
+        "wq" | "x" | "write-quit" => Ok(vec![Action::WriteQuit { force }]),
+        "q" | "quit" => Ok(vec![Action::ClosePane { force }]),
+        "qa" | "quit-all" | "quit-session" => Ok(vec![Action::QuitSession { force }]),
+        "e" | "edit" | "o" | "open" => path()
+            .map(|p| vec![Action::OpenFile(p)])
+            .ok_or_else(|| "missing path".to_string()),
+        "sp" | "split" | "hsplit" => split(Axis::Column),
+        "vs" | "vsplit" => split(Axis::Row),
+        "close-space" => Ok(vec![Action::CloseSpace { force }]),
+        "detach" => Ok(vec![Action::Detach]),
+        "earlier" => Ok(vec![Action::Earlier(count()?)]),
+        "later" => Ok(vec![Action::Later(count()?)]),
+        _ => Err(format!("unknown command: {name}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::action::Action::*;
+    use crate::core::layout::Axis;
+
+    #[test]
+    fn typed_table() {
+        assert_eq!(parse("w").unwrap(), vec![Write { path: None }]);
+        assert_eq!(parse("q!").unwrap(), vec![ClosePane { force: true }]);
+        assert_eq!(
+            parse("vs src/a.rs").unwrap(),
+            vec![SplitPane(Axis::Row), OpenFile("src/a.rs".into())]
+        );
+        assert_eq!(parse("earlier 3").unwrap(), vec![Earlier(3)]);
+        assert_eq!(parse("e").unwrap_err(), "missing path");
+        assert_eq!(parse("frob").unwrap_err(), "unknown command: frob");
+    }
+
+    #[test]
+    fn typed_more() {
+        assert_eq!(
+            parse("  write  a b.txt ").unwrap(),
+            vec![Write {
+                path: Some("a b.txt".into())
+            }]
+        );
+        assert_eq!(parse("wq!").unwrap(), vec![WriteQuit { force: true }]);
+        assert_eq!(parse("x").unwrap(), vec![WriteQuit { force: false }]);
+        assert_eq!(parse("qa").unwrap(), vec![QuitSession { force: false }]);
+        assert_eq!(
+            parse("quit-session!").unwrap(),
+            vec![QuitSession { force: true }]
+        );
+        assert_eq!(parse("sp").unwrap(), vec![SplitPane(Axis::Column)]);
+        assert_eq!(
+            parse("hsplit f").unwrap(),
+            vec![SplitPane(Axis::Column), OpenFile("f".into())]
+        );
+        assert_eq!(
+            parse("close-space!").unwrap(),
+            vec![CloseSpace { force: true }]
+        );
+        assert_eq!(parse("detach").unwrap(), vec![Detach]);
+        assert_eq!(parse("later").unwrap(), vec![Later(1)]);
+        assert_eq!(parse("open x").unwrap(), vec![OpenFile("x".into())]);
+        assert_eq!(parse("later x").unwrap_err(), "invalid count: x");
+    }
+}

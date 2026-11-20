@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::core::buffer::{Buffer, OpenError};
 use crate::core::changeset::ChangeSet;
 use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
+use crate::core::keymap::{KeyState, Keymap, default_keymap};
 use crate::core::layout::Layout;
 use crate::core::mode::Mode;
+use crate::core::prompt::Prompt;
 use crate::core::registers::Registers;
 use crate::core::selection::{Range, Selection};
 use crate::core::text::last_line;
@@ -55,6 +57,8 @@ pub struct Window {
     pub detached_at: Option<u64>,
     pub mode: Mode,
     pub message: Option<Message>,
+    pub keys: KeyState,
+    pub prompt: Option<Prompt>,
 }
 
 impl Window {
@@ -78,6 +82,7 @@ pub struct Session {
     panes: BTreeMap<PaneId, Pane>,
     buffers: BTreeMap<BufferId, Buffer>,
     registers: Registers,
+    pub(crate) keymaps: [Keymap; 3],
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -92,6 +97,7 @@ impl Session {
             panes: BTreeMap::new(),
             buffers: BTreeMap::new(),
             registers: Registers::default(),
+            keymaps: [Mode::Normal, Mode::Insert, Mode::Extend].map(default_keymap),
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -200,6 +206,8 @@ impl Session {
                 detached_at: None,
                 mode: Mode::default(),
                 message: None,
+                keys: KeyState::default(),
+                prompt: None,
             },
         );
         let sp = self.spaces.get_mut(&space).expect("space exists");

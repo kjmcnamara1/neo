@@ -1,0 +1,312 @@
+use crate::core::action::{Action, ActionError, Ctx};
+use crate::core::ids::WindowId;
+use crate::core::key::{Key, KeyCode};
+use crate::core::keymap::{Binding, CharAction, KeyState};
+use crate::core::mode::Mode;
+use crate::core::motion::Motion;
+use crate::core::prompt::{PromptEvent, PromptKind};
+use crate::core::session::Session;
+use crate::core::typed;
+
+const MAX_COUNT: usize = 1_000_000;
+
+fn plain_char(key: &Key) -> Option<char> {
+    match key.code {
+        KeyCode::Char(c) if !key.mods.ctrl && !key.mods.alt => Some(c),
+        _ => None,
+    }
+}
+
+fn mode_index(mode: Mode) -> usize {
+    match mode {
+        Mode::Normal => 0,
+        Mode::Insert => 1,
+        Mode::Extend => 2,
+    }
+}
+
+impl Session {
+    /// Feeds one key to the window's modal input state machine.
+    pub fn handle_key(&mut self, w: WindowId, key: Key) {
+        let Some(win) = self.window_mut(w) else {
+            return;
+        };
+        win.message = None;
+        let result = if win.prompt.is_some() {
+            self.prompt_key(w, key)
+        } else if win.keys.awaiting.is_some() {
+            self.awaiting_key(w, key)
+        } else if win.mode == Mode::Insert {
+            self.insert_key(w, key)
+        } else {
+            self.normal_key(w, key)
+        };
+        if let Err(e) = result {
+            self.set_message(w, e.to_string(), true);
+        }
+    }
+
+    fn prompt_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
+        let win = self.window_mut(w).expect("window exists");
+        let prompt = win.prompt.as_mut().expect("prompt open");
+        let kind = prompt.kind;
+        match prompt.handle(key) {
+            PromptEvent::Pending => Ok(()),
+            PromptEvent::Cancel => {
+                win.prompt = None;
+                Ok(())
+            }
+            PromptEvent::Submit(s) => {
+                win.prompt = None;
+                match kind {
+                    PromptKind::Command => {
+                        if s.trim().is_empty() {
+                            return Ok(());
+                        }
+                        for a in typed::parse(&s).map_err(ActionError::Failed)? {
+                            self.apply(w, a)?;
+                        }
+                        Ok(())
+                    }
+                    PromptKind::Search { forward } => {
+                        let a = if s.is_empty() {
+                            if forward {
+                                Action::SearchNext
+                            } else {
+                                Action::SearchPrev
+                            }
+                        } else {
+                            Action::Search {
+                                pattern: s,
+                                forward,
+                            }
+                        };
+                        self.apply(w, a)
+                    }
+                }
+            }
+        }
+    }
+
+    fn awaiting_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
+        let win = self.window_mut(w).expect("window exists");
+        let ca = win.keys.awaiting.take().expect("awaiting set");
+        let (count, register) = (win.keys.count, win.keys.register);
+        let ch = plain_char(&key);
+        if ca == CharAction::SelectRegister {
+            win.keys.pending.clear();
+            win.keys.count = None;
+            win.keys.register = ch.or(register);
+            return Ok(());
+        }
+        win.keys = KeyState::default();
+        let Some(ch) = ch else {
+            return Ok(());
+        };
+        let action = match ca {
+            CharAction::Find { kind, forward } => Action::Move(Motion::Find { ch, kind, forward }),
+            CharAction::Replace => Action::Replace(ch),
+            CharAction::SelectRegister => unreachable!("handled above"),
+        };
+        self.apply_with(w, action, ctx(count, register))
+    }
+
+    fn insert_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
+        let action = match self.keymaps[mode_index(Mode::Insert)].get(&key) {
+            Some(Binding::Action(a)) => a.clone(),
+            _ => match plain_char(&key) {
+                Some(c) => Action::InsertChar(c),
+                None => return Ok(()),
+            },
+        };
+        self.apply(w, action)
+    }
+
+    fn normal_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
+        let win = self.window_mut(w).expect("window exists");
+        let mode = win.mode;
+        if win.keys.pending.is_empty()
+            && let Some(d) = plain_char(&key).and_then(|c| c.to_digit(10))
+            && (d != 0 || win.keys.count.is_some())
+        {
+            let n = win.keys.count.unwrap_or(0) * 10 + d as usize;
+            win.keys.count = Some(n.min(MAX_COUNT));
+            return Ok(());
+        }
+        win.keys.pending.push(key);
+        let pending = win.keys.pending.clone();
+        let (count, register) = (win.keys.count, win.keys.register);
+        let mut binding = self.keymaps[mode_index(mode)].get(&pending[0]);
+        for k in &pending[1..] {
+            binding = match binding {
+                Some(Binding::Prefix(inner)) => inner.get(k),
+                _ => None,
+            };
+        }
+        let binding = binding.cloned();
+        let win = self.window_mut(w).expect("window exists");
+        match binding {
+            Some(Binding::Prefix(_)) => Ok(()),
+            Some(Binding::Char(ca)) => {
+                win.keys.awaiting = Some(ca);
+                Ok(())
+            }
+            Some(Binding::Action(a)) => {
+                win.keys = KeyState::default();
+                self.apply_with(w, a, ctx(count, register))
+            }
+            None => {
+                win.keys = KeyState::default();
+                Ok(())
+            }
+        }
+    }
+}
+
+fn ctx(count: Option<usize>, register: Option<char>) -> Ctx {
+    Ctx {
+        count: count.unwrap_or(1),
+        register: register.unwrap_or('"'),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::action::tests::{Fx, fx};
+    use crate::core::ids::WindowId;
+    use crate::core::key::{Key, KeyCode};
+    use crate::core::mode::Mode;
+    use crate::core::selection::Range;
+    use crate::core::session::{Message, Session};
+
+    fn k(s: &mut Session, w: WindowId, keys: &str) {
+        for c in keys.chars() {
+            s.handle_key(w, Key::char(c));
+        }
+    }
+    fn press_key(s: &mut Session, w: WindowId, key: Key) {
+        s.handle_key(w, key);
+    }
+    fn press(s: &mut Session, w: WindowId, code: KeyCode) {
+        s.handle_key(
+            w,
+            Key {
+                code,
+                mods: Default::default(),
+            },
+        );
+    }
+    fn with_text(body: &str) -> Fx {
+        let mut f = fx(80, 24);
+        f.open_text(body);
+        f
+    }
+    fn cursor_line(f: &Fx) -> usize {
+        let b = f.buffer_of(f.focus());
+        f.s.buffer(b)
+            .unwrap()
+            .text
+            .char_to_line(f.sel().primary().cursor())
+    }
+    fn panes(f: &Fx) -> usize {
+        f.win().layout.panes().len()
+    }
+
+    #[test]
+    fn count_and_motion() {
+        let mut f = with_text("a b c d");
+        k(&mut f.s, f.w, "3w");
+        assert_eq!(f.sel().primary(), Range::new(4, 6));
+    }
+    #[test]
+    fn goto_prefix() {
+        let mut f = with_text("a\nb\nc");
+        k(&mut f.s, f.w, "ge");
+        assert_eq!(cursor_line(&f), 2);
+        k(&mut f.s, f.w, "gg");
+        assert_eq!(cursor_line(&f), 0);
+    }
+    #[test]
+    fn find_char_awaits() {
+        let mut f = with_text("a,b");
+        k(&mut f.s, f.w, "f,");
+        assert_eq!(f.sel().primary(), Range::new(0, 2));
+    }
+    #[test]
+    fn register_prefix_then_yank() {
+        let mut f = with_text("ab");
+        k(&mut f.s, f.w, "\"ay");
+        assert_eq!(f.s.registers().get('a').unwrap(), ["a"]);
+    }
+    #[test]
+    fn insert_typing_and_escape() {
+        let mut f = with_text("");
+        k(&mut f.s, f.w, "ihi");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.text(), "hi");
+        assert_eq!(f.mode(), Mode::Normal);
+    }
+    #[test]
+    fn command_prompt_executes() {
+        let mut f = with_text("x");
+        k(&mut f.s, f.w, ":vs");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(panes(&f), 2);
+        assert!(f.win().prompt.is_none());
+    }
+    #[test]
+    fn command_error_becomes_message() {
+        let mut f = with_text("x");
+        k(&mut f.s, f.w, ":frob");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(
+            f.message(),
+            Some(Message {
+                text: "unknown command: frob".into(),
+                error: true
+            })
+        );
+    }
+    #[test]
+    fn search_prompt_and_n() {
+        let mut f = with_text("x ab ab");
+        k(&mut f.s, f.w, "/ab");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(f.sel().primary(), Range::new(2, 4));
+        k(&mut f.s, f.w, "n");
+        assert_eq!(f.sel().primary(), Range::new(5, 7));
+    }
+    #[test]
+    fn unknown_key_resets_state() {
+        let mut f = with_text("ab\ncd");
+        k(&mut f.s, f.w, "g");
+        k(&mut f.s, f.w, "z");
+        k(&mut f.s, f.w, "w");
+        assert_eq!(f.sel().primary(), Range::new(0, 2));
+    }
+    #[test]
+    fn message_cleared_by_next_key() {
+        let mut f = with_text("x");
+        k(&mut f.s, f.w, ":frob");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert!(f.message().is_some());
+        k(&mut f.s, f.w, "l");
+        assert!(f.message().is_none());
+    }
+    #[test]
+    fn ctrl_w_still_splits() {
+        let mut f = with_text("x");
+        press_key(&mut f.s, f.w, Key::ctrl('w'));
+        k(&mut f.s, f.w, "v");
+        assert_eq!(panes(&f), 2);
+    }
+    #[test]
+    fn open_resolves_relative_to_space_root() {
+        let mut f = with_text("x");
+        let root = f._tmp.path().join("proj");
+        std::fs::write(root.join("rel.txt"), "hello").unwrap();
+        k(&mut f.s, f.w, ":e rel.txt");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(f.text(), "hello");
+    }
+}
