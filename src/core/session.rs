@@ -1,0 +1,560 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::buffer::{Buffer, OpenError};
+use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
+use crate::core::layout::Layout;
+use crate::paths::project_root;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpaceRequest {
+    Auto,
+    Named(String),
+    New,
+}
+
+pub struct Space {
+    pub id: SpaceId,
+    pub name: String,
+    pub root: PathBuf,
+    pub windows: Vec<WindowId>,
+    pub buffers: Vec<BufferId>,
+}
+
+pub struct Window {
+    pub id: WindowId,
+    pub space: SpaceId,
+    pub layout: Layout,
+    pub focus: PaneId,
+    pub width: u16,
+    pub height: u16,
+    pub detached_at: Option<u64>,
+}
+
+impl Window {
+    pub fn is_attached(&self) -> bool {
+        self.detached_at.is_none()
+    }
+}
+
+pub struct Pane {
+    pub id: PaneId,
+    pub buffer: BufferId,
+    pub scroll: usize,
+}
+
+pub struct Session {
+    pub name: String,
+    spaces: BTreeMap<SpaceId, Space>,
+    windows: BTreeMap<WindowId, Window>,
+    panes: BTreeMap<PaneId, Pane>,
+    buffers: BTreeMap<BufferId, Buffer>,
+    next_id: u64,
+    detach_seq: u64,
+    finished: bool,
+}
+
+impl Session {
+    pub fn new(name: impl Into<String>) -> Session {
+        Session {
+            name: name.into(),
+            spaces: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            panes: BTreeMap::new(),
+            buffers: BTreeMap::new(),
+            next_id: 1,
+            detach_seq: 0,
+            finished: false,
+        }
+    }
+
+    fn alloc(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn new_pane(&mut self, buffer: BufferId) -> PaneId {
+        let id = PaneId(self.alloc());
+        self.panes.insert(
+            id,
+            Pane {
+                id,
+                buffer,
+                scroll: 0,
+            },
+        );
+        id
+    }
+
+    fn unique_space_name(&self, base: &str) -> String {
+        let taken = |n: &str| self.spaces.values().any(|s| s.name == n);
+        if !taken(base) {
+            return base.to_string();
+        }
+        (2..)
+            .map(|i| format!("{base}-{i}"))
+            .find(|n| !taken(n))
+            .expect("unbounded range")
+    }
+
+    fn create_space(&mut self, name: Option<&str>, root: PathBuf) -> SpaceId {
+        let base = match name {
+            Some(n) => n.to_string(),
+            None => root
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "root".to_string()),
+        };
+        let name = self.unique_space_name(&base);
+        let id = SpaceId(self.alloc());
+        self.spaces.insert(
+            id,
+            Space {
+                id,
+                name,
+                root,
+                windows: Vec::new(),
+                buffers: Vec::new(),
+            },
+        );
+        id
+    }
+
+    pub fn attach(&mut self, cwd: &Path, req: &SpaceRequest, width: u16, height: u16) -> WindowId {
+        let root = project_root(cwd);
+        let existing = match req {
+            SpaceRequest::Auto => self.spaces.values().find(|s| s.root == root).map(|s| s.id),
+            SpaceRequest::Named(n) => self.spaces.values().find(|s| &s.name == n).map(|s| s.id),
+            SpaceRequest::New => None,
+        };
+        let space = existing.unwrap_or_else(|| {
+            let name = match req {
+                SpaceRequest::Named(n) => Some(n.as_str()),
+                _ => None,
+            };
+            self.create_space(name, root)
+        });
+
+        let reuse = self.spaces[&space]
+            .windows
+            .iter()
+            .filter_map(|w| self.windows.get(w))
+            .filter_map(|w| w.detached_at.map(|at| (at, w.id)))
+            .max()
+            .map(|(_, id)| id);
+        if let Some(id) = reuse {
+            let win = self.windows.get_mut(&id).expect("window exists");
+            win.detached_at = None;
+            win.width = width;
+            win.height = height;
+            return id;
+        }
+
+        let buffer = BufferId(self.alloc());
+        self.buffers.insert(buffer, Buffer::scratch(buffer));
+        let pane = self.new_pane(buffer);
+        let id = WindowId(self.alloc());
+        self.windows.insert(
+            id,
+            Window {
+                id,
+                space,
+                layout: Layout::new(pane),
+                focus: pane,
+                width,
+                height,
+                detached_at: None,
+            },
+        );
+        let sp = self.spaces.get_mut(&space).expect("space exists");
+        sp.windows.push(id);
+        sp.buffers.push(buffer);
+        id
+    }
+
+    pub fn detach(&mut self, w: WindowId) {
+        if let Some(win) = self.windows.get_mut(&w) {
+            self.detach_seq += 1;
+            win.detached_at = Some(self.detach_seq);
+        }
+    }
+
+    pub fn resize(&mut self, w: WindowId, width: u16, height: u16) {
+        if let Some(win) = self.windows.get_mut(&w) {
+            win.width = width;
+            win.height = height;
+        }
+    }
+
+    pub fn open_file(&mut self, w: WindowId, path: &Path) -> Result<BufferId, OpenError> {
+        let (space, focus) = {
+            let win = self.windows.get(&w).expect("open_file: unknown window");
+            (win.space, win.focus)
+        };
+        let buf = match self
+            .buffers
+            .values()
+            .find(|b| b.path.as_deref() == Some(path))
+        {
+            Some(b) => b.id,
+            None => {
+                let id = BufferId(self.next_id);
+                let buffer = Buffer::open(id, path)?;
+                self.next_id += 1;
+                self.buffers.insert(id, buffer);
+                id
+            }
+        };
+        let pane = self.panes.get_mut(&focus).expect("focused pane exists");
+        let old = pane.buffer;
+        pane.buffer = buf;
+        pane.scroll = 0;
+        let sp = self.spaces.get_mut(&space).expect("space exists");
+        if !sp.buffers.contains(&buf) {
+            sp.buffers.push(buf);
+        }
+        if old != buf {
+            let old_is_scratch = self.buffers.get(&old).is_some_and(|b| b.path.is_none());
+            if old_is_scratch && !self.panes.values().any(|p| p.buffer == old) {
+                self.buffers.remove(&old);
+                for s in self.spaces.values_mut() {
+                    s.buffers.retain(|b| *b != old);
+                }
+            }
+        }
+        Ok(buf)
+    }
+
+    pub fn close_window(&mut self, w: WindowId) {
+        let Some(win) = self.windows.remove(&w) else {
+            return;
+        };
+        for p in win.layout.panes() {
+            self.panes.remove(&p);
+        }
+        let empty = match self.spaces.get_mut(&win.space) {
+            Some(sp) => {
+                sp.windows.retain(|x| *x != w);
+                sp.windows.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.close_space(win.space);
+        }
+    }
+
+    pub fn close_space(&mut self, s: SpaceId) {
+        let Some(space) = self.spaces.remove(&s) else {
+            return;
+        };
+        for w in space.windows {
+            if let Some(win) = self.windows.remove(&w) {
+                for p in win.layout.panes() {
+                    self.panes.remove(&p);
+                }
+            }
+        }
+        let keep: BTreeSet<BufferId> = self
+            .spaces
+            .values()
+            .flat_map(|s| s.buffers.iter().copied())
+            .collect();
+        self.buffers.retain(|id, _| keep.contains(id));
+        if self.spaces.is_empty() {
+            self.finished = true;
+        }
+    }
+
+    pub fn quit(&mut self) {
+        self.finished = true;
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    pub fn space(&self, id: SpaceId) -> Option<&Space> {
+        self.spaces.get(&id)
+    }
+
+    pub fn window(&self, id: WindowId) -> Option<&Window> {
+        self.windows.get(&id)
+    }
+
+    pub fn pane(&self, id: PaneId) -> Option<&Pane> {
+        self.panes.get(&id)
+    }
+
+    pub fn buffer(&self, id: BufferId) -> Option<&Buffer> {
+        self.buffers.get(&id)
+    }
+
+    pub fn spaces(&self) -> impl Iterator<Item = &Space> {
+        self.spaces.values()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use SpaceRequest::*;
+    use std::path::PathBuf;
+
+    fn project(tmp: &tempfile::TempDir, name: &str) -> PathBuf {
+        let p = tmp.path().join(name);
+        std::fs::create_dir_all(p.join(".git")).unwrap();
+        p
+    }
+
+    fn space_of(s: &Session, w: WindowId) -> SpaceId {
+        s.window(w).unwrap().space
+    }
+
+    fn focused_buffer(s: &Session, w: WindowId) -> BufferId {
+        s.pane(s.window(w).unwrap().focus).unwrap().buffer
+    }
+
+    fn file(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, "hello\n").unwrap();
+        p
+    }
+
+    #[test]
+    fn fresh_session_not_finished() {
+        assert!(!Session::new("t").is_finished());
+    }
+
+    #[test]
+    fn auto_attach_same_root_shares_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "p");
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let mut s = Session::new("t");
+        let w1 = s.attach(&root.join("sub"), &Auto, 80, 24);
+        let w2 = s.attach(&root, &Auto, 80, 24);
+        assert_ne!(w1, w2);
+        assert_eq!(space_of(&s, w1), space_of(&s, w2));
+        assert_eq!(s.spaces().count(), 1);
+        assert_eq!(s.space(space_of(&s, w1)).unwrap().windows.len(), 2);
+    }
+
+    #[test]
+    fn different_roots_make_different_spaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (project(&tmp, "a"), project(&tmp, "b"));
+        let mut s = Session::new("t");
+        let wa = s.attach(&a, &Auto, 80, 24);
+        let wb = s.attach(&b, &Auto, 80, 24);
+        assert_ne!(space_of(&s, wa), space_of(&s, wb));
+    }
+
+    #[test]
+    fn new_space_dedupes_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "proj");
+        let mut s = Session::new("t");
+        s.attach(&root, &Auto, 80, 24);
+        let w = s.attach(&root, &New, 80, 24);
+        assert_eq!(s.space(space_of(&s, w)).unwrap().name, "proj-2");
+        let w = s.attach(&root, &New, 80, 24);
+        assert_eq!(s.space(space_of(&s, w)).unwrap().name, "proj-3");
+    }
+
+    #[test]
+    fn named_space_joined_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (project(&tmp, "a"), project(&tmp, "b"));
+        let mut s = Session::new("t");
+        let w1 = s.attach(&a, &Named("x".into()), 80, 24);
+        let w2 = s.attach(&b, &Named("x".into()), 80, 24);
+        assert_eq!(space_of(&s, w1), space_of(&s, w2));
+        let sp = s.space(space_of(&s, w1)).unwrap();
+        assert_eq!(sp.name, "x");
+        assert_eq!(sp.root, a);
+    }
+
+    #[test]
+    fn detach_then_attach_reuses_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "p");
+        let mut s = Session::new("t");
+        let w = s.attach(&root, &Auto, 80, 24);
+        s.detach(w);
+        assert!(!s.window(w).unwrap().is_attached());
+        let w2 = s.attach(&root, &Auto, 100, 30);
+        assert_eq!(w, w2);
+        let win = s.window(w).unwrap();
+        assert_eq!((win.width, win.height), (100, 30));
+        assert!(win.is_attached());
+    }
+
+    #[test]
+    fn reattach_picks_most_recently_detached() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "p");
+        let mut s = Session::new("t");
+        let w1 = s.attach(&root, &Auto, 80, 24);
+        let w2 = s.attach(&root, &Auto, 80, 24);
+        s.detach(w1);
+        s.detach(w2);
+        assert_eq!(s.attach(&root, &Auto, 80, 24), w2);
+        assert_eq!(s.attach(&root, &Auto, 80, 24), w1);
+    }
+
+    #[test]
+    fn resize_updates_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "p");
+        let mut s = Session::new("t");
+        let w = s.attach(&root, &Auto, 80, 24);
+        s.resize(w, 50, 10);
+        let win = s.window(w).unwrap();
+        assert_eq!((win.width, win.height), (50, 10));
+    }
+
+    #[test]
+    fn open_file_dedupes_by_path_across_spaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (project(&tmp, "a"), project(&tmp, "b"));
+        let p = file(tmp.path(), "f.txt");
+        let mut s = Session::new("t");
+        let wa = s.attach(&a, &Auto, 80, 24);
+        let wb = s.attach(&b, &Auto, 80, 24);
+        let b1 = s.open_file(wa, &p).unwrap();
+        let b2 = s.open_file(wb, &p).unwrap();
+        assert_eq!(b1, b2);
+        assert!(s.space(space_of(&s, wa)).unwrap().buffers.contains(&b1));
+        assert!(s.space(space_of(&s, wb)).unwrap().buffers.contains(&b1));
+        assert_eq!(focused_buffer(&s, wa), b1);
+    }
+
+    #[test]
+    fn open_file_resets_scroll() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "p");
+        let p = file(tmp.path(), "f.txt");
+        let mut s = Session::new("t");
+        let w = s.attach(&root, &Auto, 80, 24);
+        let pane = s.window(w).unwrap().focus;
+        s.panes.get_mut(&pane).unwrap().scroll = 7;
+        s.open_file(w, &p).unwrap();
+        assert_eq!(s.pane(pane).unwrap().scroll, 0);
+    }
+
+    #[test]
+    fn open_file_drops_replaced_scratch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "p");
+        let p = file(tmp.path(), "f.txt");
+        let mut s = Session::new("t");
+        let w = s.attach(&root, &Auto, 80, 24);
+        let scratch = focused_buffer(&s, w);
+        s.open_file(w, &p).unwrap();
+        assert!(s.buffer(scratch).is_none());
+        assert!(!s.space(space_of(&s, w)).unwrap().buffers.contains(&scratch));
+    }
+
+    #[test]
+    fn open_file_keeps_scratch_shown_elsewhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "p");
+        let p = file(tmp.path(), "f.txt");
+        let mut s = Session::new("t");
+        let w = s.attach(&root, &Auto, 80, 24);
+        let scratch = focused_buffer(&s, w);
+        let extra = s.new_pane(scratch);
+        let focus = s.window(w).unwrap().focus;
+        s.windows
+            .get_mut(&w)
+            .unwrap()
+            .layout
+            .split(focus, extra, crate::core::layout::Axis::Row);
+        s.open_file(w, &p).unwrap();
+        assert!(s.buffer(scratch).is_some());
+    }
+
+    #[test]
+    fn open_file_error_leaves_pane_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "p");
+        let mut s = Session::new("t");
+        let w = s.attach(&root, &Auto, 80, 24);
+        let before = focused_buffer(&s, w);
+        assert!(s.open_file(w, tmp.path()).is_err());
+        assert_eq!(focused_buffer(&s, w), before);
+        assert!(s.buffer(before).is_some());
+    }
+
+    #[test]
+    fn closing_last_window_closes_space_and_finishes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "p");
+        let mut s = Session::new("t");
+        let w = s.attach(&root, &Auto, 80, 24);
+        let pane = s.window(w).unwrap().focus;
+        s.close_window(w);
+        assert_eq!(s.spaces().count(), 0);
+        assert!(s.window(w).is_none());
+        assert!(s.pane(pane).is_none());
+        assert!(s.is_finished());
+    }
+
+    #[test]
+    fn closing_one_of_two_windows_keeps_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "p");
+        let mut s = Session::new("t");
+        let w1 = s.attach(&root, &Auto, 80, 24);
+        let w2 = s.attach(&root, &Auto, 80, 24);
+        s.close_window(w1);
+        assert_eq!(s.spaces().count(), 1);
+        assert_eq!(s.space(space_of(&s, w2)).unwrap().windows, vec![w2]);
+        assert!(!s.is_finished());
+    }
+
+    #[test]
+    fn close_space_removes_detached_windows_and_unshared_buffers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (ra, rb) = (project(&tmp, "a"), project(&tmp, "b"));
+        let shared_p = file(tmp.path(), "shared.txt");
+        let only_p = file(tmp.path(), "only.txt");
+        let mut s = Session::new("t");
+        let w1 = s.attach(&ra, &Auto, 80, 24);
+        let w2 = s.attach(&ra, &Auto, 80, 24);
+        let wb = s.attach(&rb, &Auto, 80, 24);
+        let shared = s.open_file(w1, &shared_p).unwrap();
+        s.open_file(wb, &shared_p).unwrap();
+        let only_a = s.open_file(w2, &only_p).unwrap();
+        s.detach(w2);
+        let a = space_of(&s, w1);
+        s.close_space(a);
+        assert!(s.window(w1).is_none() && s.window(w2).is_none());
+        assert!(s.space(a).is_none());
+        assert!(s.buffer(shared).is_some());
+        assert!(s.buffer(only_a).is_none());
+        assert!(!s.is_finished());
+    }
+
+    #[test]
+    fn closing_last_space_finishes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "p");
+        let mut s = Session::new("t");
+        let w = s.attach(&root, &Auto, 80, 24);
+        let sp = space_of(&s, w);
+        s.close_space(sp);
+        assert!(s.is_finished());
+    }
+
+    #[test]
+    fn quit_finishes() {
+        let mut s = Session::new("t");
+        s.quit();
+        assert!(s.is_finished());
+    }
+}
