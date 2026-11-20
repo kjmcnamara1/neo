@@ -141,6 +141,17 @@ fn modelines(text: &str) -> Modelines {
     m
 }
 
+/// The `; inherits:` targets that aren't parenthesized (optional). The
+/// installer installs them as dependencies.
+pub fn required_inherits(text: &str) -> Vec<String> {
+    modelines(text)
+        .inherits
+        .into_iter()
+        .filter(|(_, optional)| !optional)
+        .map(|(name, _)| name)
+        .collect()
+}
+
 /// Resolves `queries/<lang>/<kind>.scm` across `dirs`. `Ok(None)` when no
 /// file exists, or `lang` isn't a valid name.
 pub fn resolve_query(

@@ -32,6 +32,23 @@ struct Cli {
     force: bool,
     #[arg(long, hide = true)]
     server: bool,
+    /// Install or update tree-sitter grammars (no LANG: reinstall every
+    /// installed one). Needs `git` and the `tree-sitter` CLI.
+    #[arg(
+        long,
+        value_name = "LANG",
+        num_args = 0..,
+        conflicts_with_all = ["files", "space", "new_space", "kill_server"]
+    )]
+    install_grammar: Option<Vec<String>>,
+    /// A grammar entry `LANG=TOML` merged over config.toml's `[grammar.*]`.
+    #[arg(
+        long,
+        hide = true,
+        value_name = "LANG=TOML",
+        requires = "install_grammar"
+    )]
+    grammar_spec: Vec<String>,
 }
 
 fn run_server(session: &str) -> ExitCode {
@@ -57,6 +74,64 @@ fn run_server(session: &str) -> ExitCode {
     }
 }
 
+/// `neo --install-grammar`: runs in this process, never contacts a server.
+/// Exits 0 on success, 3 when every failure is an unknown language, else 1.
+fn install_grammar(langs: Vec<String>, specs: &[String]) -> ExitCode {
+    use neo::install::{InstallError, Installer, NVIM_TREESITTER_REV, NVIM_TREESITTER_URL, Tools};
+    let (Some(site), Some(cache)) = (neo::paths::site_dir(), neo::paths::cache_dir()) else {
+        eprintln!("cannot find the data and cache dirs: HOME is not set");
+        return ExitCode::from(1);
+    };
+    let mut user = match config_dir().map(|d| neo::config::Config::load(&d.join("config.toml"))) {
+        Some(Ok(c)) => c.grammar,
+        Some(Err(e)) => {
+            eprintln!("config: {e}");
+            return ExitCode::from(1);
+        }
+        None => Default::default(),
+    };
+    for arg in specs {
+        match neo::install::parse_grammar_spec(arg) {
+            Ok((lang, spec)) => {
+                user.insert(lang, spec);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let installer = Installer {
+        site,
+        cache,
+        tools: Tools::default(),
+        user,
+        nvim_ts_url: NVIM_TREESITTER_URL.into(),
+        nvim_ts_rev: NVIM_TREESITTER_REV.into(),
+    };
+    let langs = if langs.is_empty() {
+        let installed = installer.installed();
+        if installed.is_empty() {
+            println!("no grammars installed");
+            return ExitCode::SUCCESS;
+        }
+        installed
+    } else {
+        langs
+    };
+    match installer.install(&langs, &mut io::stdout()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            // The last stderr line is what auto-install reports.
+            eprintln!("{e}");
+            match e {
+                InstallError::Unknown(_) => ExitCode::from(3),
+                _ => ExitCode::from(1),
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Err(msg) = validate_session_name(&cli.session) {
@@ -65,6 +140,9 @@ fn main() -> ExitCode {
     }
     if cli.server {
         return run_server(&cli.session);
+    }
+    if let Some(langs) = cli.install_grammar {
+        return install_grammar(langs, &cli.grammar_spec);
     }
     if cli.kill_server {
         return match client::kill_server(&cli.session, cli.force) {
