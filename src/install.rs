@@ -126,6 +126,14 @@ impl Installer {
             visiting: HashSet::new(),
             nvim: None,
         };
+        // One install at a time per cache: the server's children and a
+        // manual `neo --install-grammar` share the nvim-treesitter clone
+        // and dependency query dirs. Held until this returns.
+        let _lock = if langs.iter().any(|l| valid_lang_name(l)) {
+            Some(lock_cache(&run.cache, run.out)?)
+        } else {
+            None
+        };
         let mut errors = Vec::new();
         for lang in langs {
             match run.install_one(lang) {
@@ -157,6 +165,30 @@ impl Installer {
             }
         }
     }
+}
+
+/// Takes an exclusive `flock` on `<cache>/install.lock`, waiting (with a
+/// note to `out`) while another install holds it.
+fn lock_cache(cache: &Path, out: &mut dyn Write) -> Result<std::fs::File, InstallError> {
+    use rustix::fs::{FlockOperation, flock};
+    std::fs::create_dir_all(cache).map_err(|e| io_failed("create", cache, e))?;
+    let path = cache.join("install.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| io_failed("open", &path, e))?;
+    let lock_err = |e: rustix::io::Errno| io_failed("lock", &path, e.into());
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
+            let _ = writeln!(out, "waiting for another grammar install to finish");
+            flock(&file, FlockOperation::LockExclusive).map_err(lock_err)?;
+        }
+        Err(e) => return Err(lock_err(e)),
+    }
+    Ok(file)
 }
 
 enum Source {
@@ -965,6 +997,49 @@ mod tests {
                 "w (required by y): no grammar source for w".into()
             ))
         );
+    }
+
+    /// A `Write` that forwards each write over a channel, so a test can
+    /// see output while `install` is still running on another thread.
+    struct ChanOut(std::sync::mpsc::Sender<String>);
+
+    impl Write for ChanOut {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _ = self.0.send(String::from_utf8_lossy(buf).into_owned());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn install_waits_for_the_cache_lock() {
+        use rustix::fs::{FlockOperation, flock};
+        use std::time::Duration;
+        let mut e = env();
+        e.inst.tools.git = e.root.join("no-git").into(); // fail fast once locked
+        std::fs::create_dir_all(&e.inst.cache).unwrap();
+        let held = std::fs::File::create(e.inst.cache.join("install.lock")).unwrap();
+        flock(&held, FlockOperation::LockExclusive).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let inst = e.inst;
+        let t = std::thread::spawn(move || {
+            let r = inst.install(&langs(&["x"]), &mut ChanOut(tx));
+            let _ = done_tx.send(());
+            (r, inst)
+        });
+        let first = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            first.contains("waiting for another grammar install"),
+            "{first}"
+        );
+        assert!(done_rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(held);
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (r, _inst) = t.join().unwrap();
+        assert!(r.is_err(), "{r:?}");
     }
 
     #[test]

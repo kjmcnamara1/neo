@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -107,13 +107,22 @@ impl Server {
         thread::spawn(move || accept_loop(listener, events_tx));
 
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
+        let mut installs =
+            InstallQueue::new(move |req: &InstallRequest| spawn_install(req, installs_tx.clone()));
         while let Ok(event) = events.recv() {
+            let finished = match &event {
+                Event::InstallDone(lang, _) => Some(lang.clone()),
+                _ => None,
+            };
             handle_event(&mut session, &mut clients, event);
             if reconcile(&mut session, &mut clients) {
                 break;
             }
+            if let Some(lang) = finished {
+                installs.finished(&lang);
+            }
             for req in session.take_install_requests() {
-                spawn_install(&req, installs_tx.clone());
+                installs.push(req);
             }
         }
         // Unlink first: a client told "done" must not find the dying server.
@@ -277,6 +286,54 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         client.last_cursor_shape = frame.cursor_shape;
     }
     false
+}
+
+/// Background installs, one child at a time: concurrent children would
+/// race in the shared nvim-treesitter clone and dependency query dirs.
+/// Requests wait in FIFO order; one already running or queued for the same
+/// language is dropped.
+struct InstallQueue<F: FnMut(&InstallRequest)> {
+    spawn: F,
+    running: Option<String>,
+    pending: VecDeque<InstallRequest>,
+}
+
+impl<F: FnMut(&InstallRequest)> InstallQueue<F> {
+    fn new(spawn: F) -> Self {
+        InstallQueue {
+            spawn,
+            running: None,
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn push(&mut self, req: InstallRequest) {
+        if self.running.as_deref() == Some(req.lang.as_str())
+            || self.pending.iter().any(|p| p.lang == req.lang)
+        {
+            return;
+        }
+        self.pending.push_back(req);
+        self.start_next();
+    }
+
+    /// The install of `lang` ended: start the next one.
+    fn finished(&mut self, lang: &str) {
+        if self.running.as_deref() == Some(lang) {
+            self.running = None;
+            self.start_next();
+        }
+    }
+
+    fn start_next(&mut self) {
+        if self.running.is_some() {
+            return;
+        }
+        if let Some(req) = self.pending.pop_front() {
+            (self.spawn)(&req);
+            self.running = Some(req.lang);
+        }
+    }
 }
 
 /// The arguments of `neo --install-grammar` for `req`: the language, then
@@ -501,6 +558,47 @@ mod tests {
         let back = crate::install::parse_grammar_spec(arg.strip_prefix("--grammar-spec=").unwrap());
         assert_eq!(back, Ok(("base".to_string(), spec)));
         assert_eq!(args.len(), 2);
+    }
+
+    #[test]
+    fn install_queue_runs_one_child_at_a_time() {
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = spawned.clone();
+        let mut q = InstallQueue::new(move |req: &InstallRequest| {
+            log.borrow_mut().push(req.lang.clone());
+            spawn_install_with(
+                Path::new("/bin/sh").into(),
+                vec!["-c".into(), "exit 0".into()],
+                req.lang.clone(),
+                tx.clone(),
+            );
+        });
+        let req = |l: &str| InstallRequest {
+            lang: l.into(),
+            specs: Vec::new(),
+        };
+        q.push(req("a"));
+        q.push(req("b"));
+        q.push(req("a")); // running: dropped
+        q.push(req("b")); // queued: dropped
+        assert_eq!(*spawned.borrow(), ["a"]);
+        let Event::InstallDone(lang, outcome) = rx.recv_timeout(Duration::from_secs(10)).unwrap()
+        else {
+            panic!("expected InstallDone");
+        };
+        assert_eq!((lang.as_str(), outcome), ("a", InstallOutcome::Installed));
+        q.finished("zz"); // not the running one: ignored
+        assert_eq!(*spawned.borrow(), ["a"]);
+        q.finished(&lang);
+        assert_eq!(*spawned.borrow(), ["a", "b"]);
+        let Event::InstallDone(lang, _) = rx.recv_timeout(Duration::from_secs(10)).unwrap() else {
+            panic!("expected InstallDone");
+        };
+        assert_eq!(lang, "b");
+        q.finished(&lang);
+        assert_eq!(*spawned.borrow(), ["a", "b"]);
+        assert!(q.running.is_none() && q.pending.is_empty());
     }
 
     #[test]

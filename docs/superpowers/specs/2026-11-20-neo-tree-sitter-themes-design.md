@@ -193,6 +193,11 @@ install, the server:
   executable, `std::env::current_exe`). The child's output goes to the server
   log. A thread waits for the child and posts a completion event on the
   server's existing `mpsc` channel. The server thread never blocks.
+- At most one child runs at a time. Further requests wait in FIFO order
+  (deduplicated by language), and the next starts when the running one
+  ends. Every install, manual or not, holds an exclusive `flock` on
+  `<cache>/install.lock`, so a manual `neo --install-grammar` and the
+  server's child never share the cache at once.
 - The child needs the grammar entry. Entries from `config.toml` are read by
   the child itself. For entries from Lua, the server passes the entry
   through a hidden argument (`--grammar-spec <json>`). *(Builder's call: the
