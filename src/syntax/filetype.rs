@@ -115,10 +115,14 @@ impl Filetypes {
     }
 }
 
-/// The language for an injection's name (`` ```sh ``): a user extension,
-/// then the built-in aliases, else the name itself. `None` when the result
-/// isn't a valid language name (the name comes from document content).
+/// The language for an injection's name (`` ```sh ``), lowercased first:
+/// a user extension, then the built-in aliases, else the name itself.
+/// `None` when the result isn't a valid language name (the name comes from
+/// document content).
 pub fn lang_for_injection(name: &str, user: &Filetypes) -> Option<String> {
+    // nvim lowercases the name first: ```Python is python.
+    let name = name.to_lowercase();
+    let name = name.as_str();
     let lang = user
         .extension
         .get(name)
@@ -188,6 +192,16 @@ mod tests {
             Some("lua")
         );
         assert_eq!(lang_for_injection("../x", &Filetypes::default()), None);
+        // Lowercased first, as nvim does, then aliased.
+        assert_eq!(
+            lang_for_injection("Python", &Filetypes::default()).as_deref(),
+            Some("python")
+        );
+        assert_eq!(lang_for_injection("XSH", &u).as_deref(), Some("xonsh"));
+        assert_eq!(
+            lang_for_injection("SH", &Filetypes::default()).as_deref(),
+            Some("bash")
+        );
     }
 
     #[test]
