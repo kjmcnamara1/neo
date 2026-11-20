@@ -1,0 +1,328 @@
+use crate::core::action::{Action, InsertPos};
+use crate::core::key::Key;
+use crate::core::keymap::{Binding, CharAction, Keymap};
+use crate::core::keyparse::parse_keys;
+use crate::core::layout::{Axis, Direction};
+use crate::core::mode::Mode;
+use crate::core::motion::{FindKind, Motion};
+use crate::core::prompt::PromptKind;
+use crate::core::typed;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    /// Applies to Normal and Extend.
+    Normal,
+    Extend,
+    Insert,
+}
+
+/// Resolves an action name (or a `:` command that yields one action) to a binding.
+pub fn binding_by_name(name: &str) -> Result<Binding, String> {
+    if let Some(cmd) = name.strip_prefix(':') {
+        let mut actions = typed::parse(cmd)?;
+        return match actions.len() {
+            0 => Err(format!("unknown action: {name}")),
+            1 => Ok(Binding::Action(actions.remove(0))),
+            _ => Err(format!("binds more than one action: {name}")),
+        };
+    }
+    let act = Binding::Action;
+    let mv = |m: Motion| Binding::Action(Action::Move(m));
+    let find = |kind, forward| Binding::Char(CharAction::Find { kind, forward });
+    Ok(match name {
+        "move_char_left" => mv(Motion::CharLeft),
+        "move_char_right" => mv(Motion::CharRight),
+        "move_line_down" => mv(Motion::LineDown),
+        "move_line_up" => mv(Motion::LineUp),
+        "move_next_word_start" => mv(Motion::NextWordStart),
+        "move_prev_word_start" => mv(Motion::PrevWordStart),
+        "move_next_word_end" => mv(Motion::NextWordEnd),
+        "move_next_long_word_start" => mv(Motion::NextLongWordStart),
+        "move_prev_long_word_start" => mv(Motion::PrevLongWordStart),
+        "move_next_long_word_end" => mv(Motion::NextLongWordEnd),
+        "move_line_start" => mv(Motion::LineStart),
+        "move_line_end" => mv(Motion::LineEnd),
+        "move_file_start" => mv(Motion::FileStart),
+        "move_file_end" => mv(Motion::FileEnd),
+        "move_first_non_whitespace" => mv(Motion::FirstNonWhitespace),
+        "find_to_forward" => find(FindKind::To, true),
+        "find_till_forward" => find(FindKind::Till, true),
+        "find_to_backward" => find(FindKind::To, false),
+        "find_till_backward" => find(FindKind::Till, false),
+        "replace_char" => Binding::Char(CharAction::Replace),
+        "select_register" => Binding::Char(CharAction::SelectRegister),
+        "insert_before" => act(Action::EnterInsert(InsertPos::Before)),
+        "insert_after" => act(Action::EnterInsert(InsertPos::After)),
+        "insert_line_start" => act(Action::EnterInsert(InsertPos::LineStart)),
+        "insert_line_end" => act(Action::EnterInsert(InsertPos::LineEnd)),
+        "open_line_below" => act(Action::OpenLine { below: true }),
+        "open_line_above" => act(Action::OpenLine { below: false }),
+        "exit_insert" => act(Action::ExitInsert),
+        "insert_newline" => act(Action::InsertNewline),
+        "insert_tab" => act(Action::InsertTab),
+        "delete_backward" => act(Action::DeleteBackward),
+        "delete_forward" => act(Action::DeleteForward),
+        "delete" => act(Action::Delete),
+        "change" => act(Action::Change),
+        "yank" => act(Action::Yank),
+        "paste_after" => act(Action::Paste { before: false }),
+        "paste_before" => act(Action::Paste { before: true }),
+        "indent" => act(Action::Indent),
+        "unindent" => act(Action::Unindent),
+        "toggle_extend" => act(Action::ToggleExtend),
+        "select_line" => act(Action::SelectLine),
+        "select_all" => act(Action::SelectAll),
+        "collapse_selection" => act(Action::CollapseSelection),
+        "flip_selection" => act(Action::FlipSelection),
+        "keep_primary" => act(Action::KeepPrimary),
+        "remove_primary" => act(Action::RemovePrimary),
+        "copy_selection_below" => act(Action::CopySelectionBelow),
+        "undo" => act(Action::Undo),
+        "redo" => act(Action::Redo),
+        "earlier" => act(Action::Earlier(1)),
+        "later" => act(Action::Later(1)),
+        "search_forward" => act(Action::OpenPrompt(PromptKind::Search { forward: true })),
+        "search_backward" => act(Action::OpenPrompt(PromptKind::Search { forward: false })),
+        "search_next" => act(Action::SearchNext),
+        "search_prev" => act(Action::SearchPrev),
+        "search_selection" => act(Action::SearchSelection),
+        "command_prompt" => act(Action::OpenPrompt(PromptKind::Command)),
+        "scroll_half_page_down" => act(Action::ScrollHalfPage { down: true }),
+        "scroll_half_page_up" => act(Action::ScrollHalfPage { down: false }),
+        "split_vertical" => act(Action::SplitPane(Axis::Row)),
+        "split_horizontal" => act(Action::SplitPane(Axis::Column)),
+        "focus_left" => act(Action::FocusPane(Direction::Left)),
+        "focus_down" => act(Action::FocusPane(Direction::Down)),
+        "focus_up" => act(Action::FocusPane(Direction::Up)),
+        "focus_right" => act(Action::FocusPane(Direction::Right)),
+        "close_pane" => act(Action::ClosePane { force: false }),
+        "close_window" => act(Action::CloseWindow { force: false }),
+        "close_space" => act(Action::CloseSpace { force: false }),
+        "quit_session" => act(Action::QuitSession { force: false }),
+        "write" => act(Action::Write { path: None }),
+        "write_quit" => act(Action::WriteQuit { force: false }),
+        "detach" => act(Action::Detach),
+        _ => return Err(format!("unknown action: {name}")),
+    })
+}
+
+/// The built-in bindings: (scope, key string, action name).
+pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
+    (Scope::Normal, "h", "move_char_left"),
+    (Scope::Normal, "left", "move_char_left"),
+    (Scope::Normal, "l", "move_char_right"),
+    (Scope::Normal, "right", "move_char_right"),
+    (Scope::Normal, "j", "move_line_down"),
+    (Scope::Normal, "down", "move_line_down"),
+    (Scope::Normal, "k", "move_line_up"),
+    (Scope::Normal, "up", "move_line_up"),
+    (Scope::Normal, "w", "move_next_word_start"),
+    (Scope::Normal, "b", "move_prev_word_start"),
+    (Scope::Normal, "e", "move_next_word_end"),
+    (Scope::Normal, "W", "move_next_long_word_start"),
+    (Scope::Normal, "B", "move_prev_long_word_start"),
+    (Scope::Normal, "E", "move_next_long_word_end"),
+    (Scope::Normal, "home", "move_line_start"),
+    (Scope::Normal, "end", "move_line_end"),
+    (Scope::Normal, "g g", "move_file_start"),
+    (Scope::Normal, "g e", "move_file_end"),
+    (Scope::Normal, "g h", "move_line_start"),
+    (Scope::Normal, "g l", "move_line_end"),
+    (Scope::Normal, "g s", "move_first_non_whitespace"),
+    (Scope::Normal, "f", "find_to_forward"),
+    (Scope::Normal, "t", "find_till_forward"),
+    (Scope::Normal, "F", "find_to_backward"),
+    (Scope::Normal, "T", "find_till_backward"),
+    (Scope::Normal, "r", "replace_char"),
+    (Scope::Normal, "\"", "select_register"),
+    (Scope::Normal, "i", "insert_before"),
+    (Scope::Normal, "a", "insert_after"),
+    (Scope::Normal, "I", "insert_line_start"),
+    (Scope::Normal, "A", "insert_line_end"),
+    (Scope::Normal, "o", "open_line_below"),
+    (Scope::Normal, "O", "open_line_above"),
+    (Scope::Normal, "v", "toggle_extend"),
+    (Scope::Normal, "x", "select_line"),
+    (Scope::Normal, "%", "select_all"),
+    (Scope::Normal, ";", "collapse_selection"),
+    (Scope::Normal, "alt-;", "flip_selection"),
+    (Scope::Normal, ",", "keep_primary"),
+    (Scope::Normal, "alt-,", "remove_primary"),
+    (Scope::Normal, "C", "copy_selection_below"),
+    (Scope::Normal, "d", "delete"),
+    (Scope::Normal, "c", "change"),
+    (Scope::Normal, "y", "yank"),
+    (Scope::Normal, "p", "paste_after"),
+    (Scope::Normal, "P", "paste_before"),
+    (Scope::Normal, ">", "indent"),
+    (Scope::Normal, "<", "unindent"),
+    (Scope::Normal, "u", "undo"),
+    (Scope::Normal, "U", "redo"),
+    (Scope::Normal, "alt-u", "earlier"),
+    (Scope::Normal, "alt-U", "later"),
+    (Scope::Normal, "/", "search_forward"),
+    (Scope::Normal, "?", "search_backward"),
+    (Scope::Normal, "n", "search_next"),
+    (Scope::Normal, "N", "search_prev"),
+    (Scope::Normal, "*", "search_selection"),
+    (Scope::Normal, ":", "command_prompt"),
+    (Scope::Normal, "ctrl-d", "scroll_half_page_down"),
+    (Scope::Normal, "ctrl-u", "scroll_half_page_up"),
+    (Scope::Normal, "ctrl-w v", "split_vertical"),
+    (Scope::Normal, "ctrl-w s", "split_horizontal"),
+    (Scope::Normal, "ctrl-w h", "focus_left"),
+    (Scope::Normal, "ctrl-w j", "focus_down"),
+    (Scope::Normal, "ctrl-w k", "focus_up"),
+    (Scope::Normal, "ctrl-w l", "focus_right"),
+    (Scope::Normal, "ctrl-w q", "close_pane"),
+    (Scope::Normal, "ctrl-w Q", "close_window"),
+    (Scope::Normal, "ctrl-w X", "close_space"),
+    (Scope::Normal, "ctrl-w Z", "quit_session"),
+    (Scope::Insert, "esc", "exit_insert"),
+    (Scope::Insert, "enter", "insert_newline"),
+    (Scope::Insert, "tab", "insert_tab"),
+    (Scope::Insert, "backspace", "delete_backward"),
+    (Scope::Insert, "delete", "delete_forward"),
+    (Scope::Insert, "left", "move_char_left"),
+    (Scope::Insert, "right", "move_char_right"),
+    (Scope::Insert, "up", "move_line_up"),
+    (Scope::Insert, "down", "move_line_down"),
+    (Scope::Insert, "home", "move_line_start"),
+    (Scope::Insert, "end", "move_line_end"),
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct Keymaps {
+    normal: Keymap,
+    insert: Keymap,
+    extend: Keymap,
+}
+
+impl Keymaps {
+    /// Builds the default keymaps from `DEFAULT_KEYS`. Panics on a bad row.
+    pub fn defaults() -> Keymaps {
+        let mut ks = Keymaps::default();
+        for (scope, keys, name) in DEFAULT_KEYS {
+            let keys = parse_keys(keys).unwrap_or_else(|e| panic!("bad default key {keys:?}: {e}"));
+            let b = binding_by_name(name).unwrap_or_else(|e| panic!("bad default {name:?}: {e}"));
+            ks.bind(*scope, &keys, Some(b));
+        }
+        // Extend starts as a copy of Normal, so Esc is added after the Normal rows.
+        ks.extend.bind(
+            &parse_keys("esc").expect("esc parses"),
+            binding_by_name("toggle_extend").expect("toggle_extend exists"),
+        );
+        ks
+    }
+
+    /// Binds (or with `None`, unbinds) `keys`. `Scope::Normal` also applies to Extend.
+    pub fn bind(&mut self, scope: Scope, keys: &[Key], b: Option<Binding>) {
+        let maps: &mut [&mut Keymap] = match scope {
+            Scope::Normal => &mut [&mut self.normal, &mut self.extend],
+            Scope::Extend => &mut [&mut self.extend],
+            Scope::Insert => &mut [&mut self.insert],
+        };
+        for m in maps {
+            match &b {
+                Some(b) => m.bind(keys, b.clone()),
+                None => m.unbind(keys),
+            }
+        }
+    }
+
+    pub fn mode(&self, mode: Mode) -> &Keymap {
+        match mode {
+            Mode::Normal => &self.normal,
+            Mode::Insert => &self.insert,
+            Mode::Extend => &self.extend,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolve(m: &Keymap, s: &str) -> Binding {
+        let ks = parse_keys(s).unwrap();
+        let mut b = m.get(&ks[0]).cloned();
+        for k in &ks[1..] {
+            b = match b {
+                Some(Binding::Prefix(inner)) => inner.get(k).cloned(),
+                _ => None,
+            };
+        }
+        b.unwrap_or_else(|| panic!("{s} unbound"))
+    }
+
+    #[test]
+    fn default_rows_all_valid() {
+        for (_, keys, name) in DEFAULT_KEYS {
+            assert!(parse_keys(keys).is_ok(), "{keys}");
+            assert!(binding_by_name(name).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn names_resolve() {
+        assert!(matches!(
+            binding_by_name("undo"),
+            Ok(Binding::Action(Action::Undo))
+        ));
+        assert!(matches!(
+            binding_by_name(":w"),
+            Ok(Binding::Action(Action::Write { path: None }))
+        ));
+        assert_eq!(
+            binding_by_name(":vs x").unwrap_err(),
+            "binds more than one action: :vs x"
+        );
+        assert_eq!(binding_by_name("nope").unwrap_err(), "unknown action: nope");
+    }
+
+    #[test]
+    fn defaults_match_previous_map() {
+        let ks = Keymaps::defaults();
+        let n = ks.mode(Mode::Normal);
+        assert!(matches!(
+            resolve(n, "h"),
+            Binding::Action(Action::Move(Motion::CharLeft))
+        ));
+        assert!(matches!(
+            resolve(n, "g g"),
+            Binding::Action(Action::Move(Motion::FileStart))
+        ));
+        assert!(matches!(
+            resolve(n, "ctrl-w v"),
+            Binding::Action(Action::SplitPane(Axis::Row))
+        ));
+        assert!(matches!(
+            resolve(n, "f"),
+            Binding::Char(CharAction::Find {
+                kind: FindKind::To,
+                forward: true
+            })
+        ));
+        assert!(matches!(
+            resolve(n, "\""),
+            Binding::Char(CharAction::SelectRegister)
+        ));
+        assert!(matches!(
+            resolve(n, "alt-u"),
+            Binding::Action(Action::Earlier(1))
+        ));
+        assert!(matches!(
+            resolve(ks.mode(Mode::Insert), "esc"),
+            Binding::Action(Action::ExitInsert)
+        ));
+        let e = ks.mode(Mode::Extend);
+        assert!(matches!(
+            resolve(e, "esc"),
+            Binding::Action(Action::ToggleExtend)
+        ));
+        assert!(matches!(
+            resolve(e, "h"),
+            Binding::Action(Action::Move(Motion::CharLeft))
+        ));
+    }
+}

@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::bindings::Keymaps;
 use crate::core::buffer::{Buffer, OpenError};
 use crate::core::changeset::ChangeSet;
 use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
-use crate::core::keymap::{KeyState, Keymap, default_keymap};
+use crate::core::keymap::KeyState;
 use crate::core::layout::Layout;
 use crate::core::mode::Mode;
 use crate::core::options::Options;
@@ -85,7 +86,7 @@ pub struct Session {
     panes: BTreeMap<PaneId, Pane>,
     buffers: BTreeMap<BufferId, Buffer>,
     registers: Registers,
-    pub(crate) keymaps: [Keymap; 3],
+    pub(crate) keymaps: Keymaps,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -100,7 +101,7 @@ impl Session {
             panes: BTreeMap::new(),
             buffers: BTreeMap::new(),
             registers: Registers::default(),
-            keymaps: [Mode::Normal, Mode::Insert, Mode::Extend].map(default_keymap),
+            keymaps: Keymaps::defaults(),
             next_id: 1,
             detach_seq: 0,
             finished: false,

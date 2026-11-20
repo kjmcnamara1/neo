@@ -17,14 +17,6 @@ fn plain_char(key: &Key) -> Option<char> {
     }
 }
 
-fn mode_index(mode: Mode) -> usize {
-    match mode {
-        Mode::Normal => 0,
-        Mode::Insert => 1,
-        Mode::Extend => 2,
-    }
-}
-
 impl Session {
     /// Feeds one key to the window's modal input state machine.
     pub fn handle_key(&mut self, w: WindowId, key: Key) {
@@ -112,7 +104,7 @@ impl Session {
     }
 
     fn insert_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
-        let action = match self.keymaps[mode_index(Mode::Insert)].get(&key) {
+        let action = match self.keymaps.mode(Mode::Insert).get(&key) {
             Some(Binding::Action(a)) => a.clone(),
             _ => match plain_char(&key) {
                 Some(c) => Action::InsertChar(c),
@@ -136,7 +128,7 @@ impl Session {
         win.keys.pending.push(key);
         let pending = win.keys.pending.clone();
         let (count, register) = (win.keys.count, win.keys.register);
-        let mut binding = self.keymaps[mode_index(mode)].get(&pending[0]);
+        let mut binding = self.keymaps.mode(mode).get(&pending[0]);
         for k in &pending[1..] {
             binding = match binding {
                 Some(Binding::Prefix(inner)) => inner.get(k),

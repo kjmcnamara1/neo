@@ -1,4 +1,5 @@
 pub mod action;
+pub mod bindings;
 pub mod buffer;
 pub mod changeset;
 pub mod edit;
