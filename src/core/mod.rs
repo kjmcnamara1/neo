@@ -1,3 +1,4 @@
+pub mod action;
 pub mod buffer;
 pub mod ids;
 pub mod key;

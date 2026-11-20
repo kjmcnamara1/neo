@@ -76,7 +76,7 @@ impl Session {
         id
     }
 
-    fn new_pane(&mut self, buffer: BufferId) -> PaneId {
+    pub(crate) fn new_pane(&mut self, buffer: BufferId) -> PaneId {
         let id = PaneId(self.alloc());
         self.panes.insert(
             id,
@@ -295,6 +295,30 @@ impl Session {
 
     pub fn spaces(&self) -> impl Iterator<Item = &Space> {
         self.spaces.values()
+    }
+
+    pub(crate) fn window_mut(&mut self, id: WindowId) -> Option<&mut Window> {
+        self.windows.get_mut(&id)
+    }
+
+    pub(crate) fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+        self.panes.get_mut(&id)
+    }
+
+    /// Drops a pane from the arena, and its buffer too if that buffer is a
+    /// scratch buffer no other pane shows.
+    pub(crate) fn drop_pane(&mut self, id: PaneId) {
+        let Some(pane) = self.panes.remove(&id) else {
+            return;
+        };
+        let b = pane.buffer;
+        let scratch = self.buffers.get(&b).is_some_and(|x| x.path.is_none());
+        if scratch && !self.panes.values().any(|p| p.buffer == b) {
+            self.buffers.remove(&b);
+            for s in self.spaces.values_mut() {
+                s.buffers.retain(|x| *x != b);
+            }
+        }
     }
 }
 
