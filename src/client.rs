@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{self, BufWriter, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -19,6 +20,7 @@ use crossterm::terminal::{
 };
 
 use crate::core::key::{Key, KeyCode, Modifiers};
+use crate::core::options::OPTION_NAMES;
 use crate::core::session::SpaceRequest;
 use crate::paths::{log_path, normalize_path, socket_path};
 use crate::protocol::{ClientMsg, ServerMsg, handshake, read_msg, write_msg};
@@ -29,6 +31,33 @@ pub struct ClientArgs {
     pub session: String,
     pub space: SpaceRequest,
     pub files: Vec<PathBuf>,
+    /// Raw `--set name=value` flags.
+    pub set: Vec<String>,
+}
+
+/// Collects `NEO_*` variables whose lowercased suffix is a known option
+/// name. Non-UTF-8 entries are skipped; the prefix match is case-sensitive.
+fn collect_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(String, String)> {
+    vars.into_iter()
+        .filter_map(|(k, v)| {
+            let (k, v) = (k.into_string().ok()?, v.into_string().ok()?);
+            let name = k.strip_prefix("NEO_")?.to_lowercase();
+            OPTION_NAMES.contains(&name.as_str()).then_some((name, v))
+        })
+        .collect()
+}
+
+/// Splits `--set` flags on the first `=`. Validation of names and values
+/// happens in the session.
+fn split_set_flags(flags: &[String]) -> Result<Vec<(String, String)>, String> {
+    flags
+        .iter()
+        .map(|f| {
+            f.split_once('=')
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .ok_or_else(|| format!("--set expects name=value, got: {f}"))
+        })
+        .collect()
 }
 
 /// Connects to the session socket, spawning a detached server if needed.
@@ -222,6 +251,8 @@ fn mismatch_hint(session: &str) -> String {
 }
 
 pub fn run(args: ClientArgs) -> anyhow::Result<()> {
+    let cli = split_set_flags(&args.set).map_err(|e| anyhow!(e))?;
+    let env = collect_env(std::env::vars_os());
     let socket = socket_path(&args.session)?;
     let mut stream = connect_or_spawn(&args.session, &socket)?;
     handshake(&mut stream).map_err(|e| {
@@ -243,6 +274,8 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
             files,
             width,
             height,
+            env,
+            cli,
         },
     )?;
 
@@ -417,6 +450,43 @@ mod tests {
         let k = key_from_crossterm(ev).unwrap();
         assert_eq!(k.code, KeyCode::BackTab);
         assert!(!k.mods.shift);
+    }
+
+    #[test]
+    fn env_collection_known_names_only() {
+        use std::os::unix::ffi::OsStringExt;
+        let os = |s: &str| OsString::from(s);
+        let vars = vec![
+            (os("NEO_TAB_WIDTH"), os("2")),
+            (os("NEO_BOGUS"), os("1")),
+            (os("neo_scrolloff"), os("3")),
+            (os("HOME"), os("/h")),
+            (os("NEO_INDENT_WIDTH"), OsString::from_vec(vec![0xff])),
+            (OsString::from_vec(vec![b'N', 0xff]), os("1")),
+            (os("NEO_SCROLLOFF"), os("7")),
+        ];
+        assert_eq!(
+            collect_env(vars),
+            vec![
+                ("tab_width".to_string(), "2".to_string()),
+                ("scrolloff".to_string(), "7".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn set_flags_split_on_first_equals() {
+        let ok = split_set_flags(&["tab_width=2".into(), "a=b=c".into(), "x=".into()]).unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                ("tab_width".to_string(), "2".to_string()),
+                ("a".to_string(), "b=c".to_string()),
+                ("x".to_string(), String::new()),
+            ]
+        );
+        let err = split_set_flags(&["tab_width".into()]).unwrap_err();
+        assert_eq!(err, "--set expects name=value, got: tab_width");
     }
 
     #[test]

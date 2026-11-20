@@ -189,12 +189,16 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     files,
                     width,
                     height,
+                    env,
+                    cli,
                 } => {
                     if client.window.is_some() {
                         return;
                     }
                     let w = session.attach(&cwd, &space, width.min(MAX_DIM), height.min(MAX_DIM));
                     client.window = Some(w);
+                    // Errors are shown on the window by set_overrides.
+                    session.set_overrides(w, &env, &cli);
                     client.last = None;
                     for f in files {
                         let path = normalize_path(&cwd, &f);

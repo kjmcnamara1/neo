@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::core::action::ActionError;
 use crate::core::bindings::Keymaps;
 use crate::core::buffer::{Buffer, OpenError};
 use crate::core::changeset::ChangeSet;
@@ -11,7 +12,7 @@ use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
 use crate::core::keymap::KeyState;
 use crate::core::layout::Layout;
 use crate::core::mode::Mode;
-use crate::core::options::Options;
+use crate::core::options::{Options, OptionsLayer};
 use crate::core::prompt::Prompt;
 use crate::core::registers::Registers;
 use crate::core::selection::{Range, Selection};
@@ -51,6 +52,14 @@ pub struct Space {
     pub buffers: Vec<BufferId>,
 }
 
+/// Per-window option layers above the session-wide `config.toml` layer.
+#[derive(Default)]
+pub struct WindowLayers {
+    pub env: OptionsLayer,
+    pub cli: OptionsLayer,
+    pub set: OptionsLayer,
+}
+
 pub struct Window {
     pub id: WindowId,
     pub space: SpaceId,
@@ -64,6 +73,7 @@ pub struct Window {
     pub keys: KeyState,
     pub prompt: Option<Prompt>,
     pub options: Options,
+    pub layers: WindowLayers,
 }
 
 impl Window {
@@ -222,6 +232,7 @@ impl Session {
                 keys: KeyState::default(),
                 prompt: None,
                 options: Options::resolve(&[&self.config.options]),
+                layers: WindowLayers::default(),
             },
         );
         self.show_config_error(id);
@@ -246,11 +257,80 @@ impl Session {
         }
         self.keymaps = keymaps;
         self.config = config;
-        let options = Options::resolve(&[&self.config.options]);
-        for win in self.windows.values_mut() {
-            win.options = options;
-            win.keys = KeyState::default();
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.recompute_options(id);
+            if let Some(win) = self.windows.get_mut(&id) {
+                win.keys = KeyState::default();
+            }
         }
+    }
+
+    /// Recomputes a window's options from `[config, env, cli, set]`.
+    fn recompute_options(&mut self, w: WindowId) {
+        if let Some(win) = self.windows.get_mut(&w) {
+            win.options = Options::resolve(&[
+                &self.config.options,
+                &win.layers.env,
+                &win.layers.cli,
+                &win.layers.set,
+            ]);
+        }
+    }
+
+    /// Replaces the window's env and cli layers (keeping the `:set` layer)
+    /// and recomputes its options. Returns one error per bad entry; valid
+    /// entries still apply. Errors are also appended to the window message.
+    pub fn set_overrides(
+        &mut self,
+        w: WindowId,
+        env: &[(String, String)],
+        cli: &[(String, String)],
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut build = |entries: &[(String, String)], label: &dyn Fn(&str) -> String| {
+            let mut layer = OptionsLayer::default();
+            for (name, value) in entries {
+                if let Err(e) = layer.set(name, value) {
+                    errors.push(format!("{}: {e}", label(name)));
+                }
+            }
+            layer
+        };
+        let env_layer = build(env, &|n| format!("NEO_{}", n.to_uppercase()));
+        let cli_layer = build(cli, &|n| format!("--set {n}"));
+        let Some(win) = self.windows.get_mut(&w) else {
+            return errors;
+        };
+        win.layers.env = env_layer;
+        win.layers.cli = cli_layer;
+        self.recompute_options(w);
+        if !errors.is_empty() {
+            let joined = errors.join("; ");
+            let text = match self.windows.get(&w).and_then(|win| win.message.as_ref()) {
+                Some(m) if m.error => format!("{}; {joined}", m.text),
+                _ => joined,
+            };
+            self.set_message(w, text, true);
+        }
+        errors
+    }
+
+    /// `:set`: updates the window's `set` layer. An invalid value changes
+    /// nothing.
+    pub(crate) fn set_option(
+        &mut self,
+        w: WindowId,
+        name: &str,
+        value: &str,
+    ) -> Result<(), ActionError> {
+        let win = self.windows.get_mut(&w).ok_or(ActionError::NoSuchWindow)?;
+        win.layers
+            .set
+            .set(name, value)
+            .map_err(ActionError::Failed)?;
+        self.recompute_options(w);
+        Ok(())
     }
 
     /// Remembers the config path and applies the file. On error the defaults

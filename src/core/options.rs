@@ -1,5 +1,8 @@
 use serde::Deserialize;
 
+/// Every option name, as accepted by `OptionsLayer::set`.
+pub const OPTION_NAMES: &[&str] = &["tab_width", "indent_width", "scrolloff"];
+
 /// Resolved editor options for one window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {

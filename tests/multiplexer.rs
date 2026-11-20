@@ -41,6 +41,20 @@ impl TestClient {
         width: u16,
         height: u16,
     ) -> TestClient {
+        Self::connect_opts(sock, cwd, space, files, width, height, vec![], vec![])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_opts(
+        sock: &Path,
+        cwd: &Path,
+        space: SpaceRequest,
+        files: &[&str],
+        width: u16,
+        height: u16,
+        env: Vec<(String, String)>,
+        cli: Vec<(String, String)>,
+    ) -> TestClient {
         let mut stream = UnixStream::connect(sock).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -54,6 +68,8 @@ impl TestClient {
                 files: files.iter().map(PathBuf::from).collect(),
                 width,
                 height,
+                env,
+                cli,
             },
         )
         .unwrap();
@@ -399,4 +415,56 @@ fn hello_open_error_shown_as_message() {
     std::fs::create_dir(a.join("d")).unwrap();
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["d"]);
     c1.expect_draw_until(|g| g.lines()[23].starts_with("open d:"));
+}
+
+fn kv(n: &str, v: &str) -> Vec<(String, String)> {
+    vec![(n.to_string(), v.to_string())]
+}
+
+#[test]
+fn hello_cli_option_sets_tab_width() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, _h) = start(tmp.path());
+    let x_col = |name: &str, cli: Vec<(String, String)>| {
+        let dir = proj(tmp.path(), name);
+        std::fs::write(dir.join("f.txt"), "\tx\n").unwrap();
+        let mut c = TestClient::connect_opts(
+            &sock,
+            &dir,
+            SpaceRequest::Auto,
+            &["f.txt"],
+            80,
+            24,
+            vec![],
+            cli,
+        );
+        let g = c.expect_draw_until(|g| g.lines()[0].contains('x'));
+        g.lines()[0].chars().position(|ch| ch == 'x').unwrap()
+    };
+    let default = x_col("a", vec![]);
+    let two = x_col("b", kv("tab_width", "2"));
+    assert_eq!(default, two + 2);
+}
+
+#[test]
+fn hello_invalid_env_shows_error_in_draw() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, _h) = start(tmp.path());
+    let a = proj(tmp.path(), "a");
+    let mut c = TestClient::connect_opts(
+        &sock,
+        &a,
+        SpaceRequest::Auto,
+        &[],
+        80,
+        24,
+        kv("tab_width", "abc"),
+        vec![],
+    );
+    let g = c.expect_draw_until(|g| {
+        g.lines()
+            .last()
+            .is_some_and(|l| l.contains("NEO_TAB_WIDTH: invalid value for tab_width: abc"))
+    });
+    assert!(g.lines().last().unwrap().contains("NEO_TAB_WIDTH"));
 }

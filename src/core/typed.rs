@@ -40,6 +40,21 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "vs" | "vsplit" => split(Axis::Row),
         "close-space" => Ok(vec![Action::CloseSpace { force }]),
         "detach" => Ok(vec![Action::Detach]),
+        "set" => {
+            let usage = || "usage: :set <option> <value>".to_string();
+            let (n, v) = match args.split_once('=') {
+                Some((n, v)) => (n.trim(), v.trim()),
+                None => args.split_once(char::is_whitespace).ok_or_else(usage)?,
+            };
+            let v = v.trim();
+            if n.is_empty() || v.is_empty() || v.contains(char::is_whitespace) {
+                return Err(usage());
+            }
+            Ok(vec![Action::SetOption {
+                name: n.to_string(),
+                value: v.to_string(),
+            }])
+        }
         "reload-config" => Ok(vec![Action::ReloadConfig]),
         "earlier" => Ok(vec![Action::Earlier(count()?)]),
         "later" => Ok(vec![Action::Later(count()?)]),
@@ -70,6 +85,26 @@ mod tests {
         assert_eq!(parse("earlier 3").unwrap(), vec![Earlier(3)]);
         assert_eq!(parse("e").unwrap_err(), "missing path");
         assert_eq!(parse("frob").unwrap_err(), "unknown command: frob");
+    }
+
+    #[test]
+    fn typed_set() {
+        let set = |n: &str, v: &str| {
+            vec![SetOption {
+                name: n.into(),
+                value: v.into(),
+            }]
+        };
+        assert_eq!(parse("set tab_width 2").unwrap(), set("tab_width", "2"));
+        assert_eq!(parse("set tab_width=2").unwrap(), set("tab_width", "2"));
+        assert_eq!(parse("set  tab_width = 2").unwrap(), set("tab_width", "2"));
+        for bad in ["set", "set tab_width", "set a b c", "set =2", "set a="] {
+            assert_eq!(
+                parse(bad).unwrap_err(),
+                "usage: :set <option> <value>",
+                "{bad}"
+            );
+        }
     }
 
     #[test]

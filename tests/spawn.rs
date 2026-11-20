@@ -87,6 +87,8 @@ fn binary_server_mode_serves_and_quits() {
             files: vec![],
             width: 40,
             height: 10,
+            env: vec![],
+            cli: vec![],
         },
     )
     .unwrap();
@@ -125,6 +127,8 @@ fn second_server_exits_quietly() {
             files: vec![],
             width: 40,
             height: 10,
+            env: vec![],
+            cli: vec![],
         },
     )
     .unwrap();

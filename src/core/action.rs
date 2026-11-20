@@ -43,6 +43,7 @@ pub enum Action {
     QuitSession { force: bool },
     Detach,
     ReloadConfig,
+    SetOption { name: String, value: String },
     Write { path: Option<PathBuf> },
     WriteQuit { force: bool },
     Move(Motion),
@@ -242,6 +243,7 @@ impl Session {
             }
             Action::Detach => self.detach(w),
             Action::ReloadConfig => self.reload_config(w),
+            Action::SetOption { name, value } => self.set_option(w, &name, &value)?,
             Action::Write { path } => self.write_buffer(w, path)?,
             Action::WriteQuit { force } => {
                 self.write_buffer(w, None)?;
@@ -658,7 +660,7 @@ impl Session {
 pub(crate) mod tests {
     use super::*;
     use crate::core::ids::PaneId;
-    use crate::core::key::Key;
+    use crate::core::key::{Key, KeyCode};
     use crate::core::session::{Pane, SpaceRequest};
     use Action::*;
 
@@ -1455,6 +1457,128 @@ pub(crate) mod tests {
         assert_eq!(f.win().options.scrolloff, 1);
         f.s.handle_key(f.w, Key::char('q'));
         assert_eq!(f.text(), "bc\n");
+    }
+
+    fn pair(n: &str, v: &str) -> Vec<(String, String)> {
+        vec![(n.to_string(), v.to_string())]
+    }
+
+    #[test]
+    fn set_overrides_are_per_window() {
+        let mut f = fx(80, 24);
+        let root = f._tmp.path().join("proj");
+        let b = f.s.attach(&root, &SpaceRequest::New, 80, 24);
+        let errs = f.s.set_overrides(f.w, &pair("tab_width", "2"), &[]);
+        assert!(errs.is_empty());
+        assert_eq!(f.win().options.tab_width, 2);
+        assert_eq!(f.s.window(b).unwrap().options.tab_width, 4);
+    }
+
+    #[test]
+    fn layers_resolve_in_precedence_order() {
+        let mut f = fx(80, 24);
+        let p = cfg_file(&f, "c.toml", "[options]\ntab_width = 8\n");
+        f.s.load_config(p);
+        assert_eq!(f.win().options.tab_width, 8);
+        f.s.set_overrides(f.w, &pair("tab_width", "2"), &[]);
+        assert_eq!(f.win().options.tab_width, 2);
+        f.s.set_overrides(f.w, &pair("tab_width", "2"), &pair("tab_width", "3"));
+        assert_eq!(f.win().options.tab_width, 3);
+        f.do_(SetOption {
+            name: "tab_width".into(),
+            value: "5".into(),
+        });
+        assert_eq!(f.win().options.tab_width, 5);
+        // Reload keeps the per-window layers on top.
+        f.do_(ReloadConfig);
+        assert_eq!(f.win().options.tab_width, 5);
+    }
+
+    #[test]
+    fn set_command_errors_and_forms() {
+        let mut f = fx(80, 24);
+        f.s.handle_key(f.w, Key::char(':'));
+        for c in "set tab_width 0".chars() {
+            f.s.handle_key(f.w, Key::char(c));
+        }
+        f.s.handle_key(
+            f.w,
+            Key {
+                code: KeyCode::Enter,
+                mods: Default::default(),
+            },
+        );
+        assert_eq!(msg(&f), Some(("tab_width must be 1-16".to_string(), true)));
+        assert_eq!(f.win().options.tab_width, 4);
+        for a in crate::core::typed::parse("set scrolloff=0").unwrap() {
+            f.s.apply(f.w, a).unwrap();
+        }
+        assert_eq!(f.win().options.scrolloff, 0);
+        let e = f.s.apply(
+            f.w,
+            SetOption {
+                name: "nope".into(),
+                value: "1".into(),
+            },
+        );
+        assert_eq!(e.unwrap_err().to_string(), "unknown option: nope");
+    }
+
+    #[test]
+    fn set_overrides_reports_each_bad_entry() {
+        let mut f = fx(80, 24);
+        let errs = f.s.set_overrides(
+            f.w,
+            &pair("tab_width", "abc"),
+            &[
+                ("bogus".into(), "1".into()),
+                ("scrolloff".into(), "2".into()),
+            ],
+        );
+        assert_eq!(
+            errs,
+            vec![
+                "NEO_TAB_WIDTH: invalid value for tab_width: abc".to_string(),
+                "--set bogus: unknown option: bogus".to_string(),
+            ]
+        );
+        assert_eq!(f.win().options.scrolloff, 2);
+    }
+
+    #[test]
+    fn reattach_replaces_env_and_cli_keeps_set() {
+        let mut f = fx(80, 24);
+        let root = f._tmp.path().join("proj");
+        f.s.set_overrides(f.w, &pair("tab_width", "2"), &[]);
+        f.do_(SetOption {
+            name: "indent_width".into(),
+            value: "2".into(),
+        });
+        f.s.detach(f.w);
+        let w2 = f.s.attach(&root, &SpaceRequest::Auto, 80, 24);
+        assert_eq!(w2, f.w);
+        f.s.set_overrides(w2, &[], &pair("scrolloff", "1"));
+        let o = f.win().options;
+        assert_eq!((o.tab_width, o.indent_width, o.scrolloff), (4, 2, 1));
+    }
+
+    #[test]
+    fn override_errors_append_to_config_error() {
+        let mut f = fx(80, 24);
+        let p = cfg_file(&f, "c.toml", "[bogus]\n");
+        f.s.load_config(p);
+        let root = f._tmp.path().join("proj");
+        let w2 = f.s.attach(&root, &SpaceRequest::New, 80, 24);
+        f.s.set_overrides(w2, &pair("tab_width", "x"), &[]);
+        let m = f.s.window(w2).unwrap().message.clone().unwrap();
+        assert!(m.error);
+        assert!(m.text.starts_with("config: "), "{}", m.text);
+        assert!(
+            m.text
+                .ends_with("; NEO_TAB_WIDTH: invalid value for tab_width: x"),
+            "{}",
+            m.text
+        );
     }
 
     #[test]

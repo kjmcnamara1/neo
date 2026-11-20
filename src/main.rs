@@ -18,6 +18,9 @@ struct Cli {
     space: Option<String>,
     #[arg(long)]
     new_space: bool,
+    /// Set an option for this terminal, e.g. `--set tab_width=2` (repeatable).
+    #[arg(long = "set", value_name = "NAME=VALUE")]
+    set: Vec<String>,
     #[arg(long, hide = true)]
     server: bool,
 }
@@ -60,6 +63,7 @@ fn main() -> ExitCode {
         session: cli.session,
         space,
         files: cli.files,
+        set: cli.set,
     };
     match client::run(args) {
         Ok(()) => ExitCode::SUCCESS,

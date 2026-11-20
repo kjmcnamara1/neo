@@ -9,7 +9,7 @@ use crate::core::session::SpaceRequest;
 use crate::render::{CellUpdate, CursorShape};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -20,6 +20,10 @@ pub enum ClientMsg {
         files: Vec<PathBuf>,
         width: u16,
         height: u16,
+        /// `NEO_*` option variables (lowercased option name, value).
+        env: Vec<(String, String)>,
+        /// `--set name=value` flags.
+        cli: Vec<(String, String)>,
     },
     Key(Key),
     Resize {
@@ -126,6 +130,8 @@ mod tests {
             files: vec!["/tmp/x/f.txt".into()],
             width: 80,
             height: 24,
+            env: vec![("tab_width".into(), "2".into())],
+            cli: vec![("scrolloff".into(), "1".into())],
         }
     }
 
@@ -189,7 +195,7 @@ mod tests {
     /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
     #[test]
     fn wire_format_snapshot() {
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 3);
         let enc = |m: &dyn erased::Ser| m.bytes();
         let hello = ClientMsg::Hello {
             cwd: "/p".into(),
@@ -197,6 +203,8 @@ mod tests {
             files: vec![],
             width: 80,
             height: 24,
+            env: vec![("a".into(), "b".into())],
+            cli: vec![],
         };
         let draw = ServerMsg::Draw {
             clear: true,
@@ -214,7 +222,11 @@ mod tests {
             cursor: Some((3, 4)),
             cursor_shape: CursorShape::Bar,
         };
-        assert_eq!(enc(&hello), &[0, 2, 47, 112, 0, 0, 80, 24][..], "Hello");
+        assert_eq!(
+            enc(&hello),
+            &[0, 2, 47, 112, 0, 0, 80, 24, 1, 1, 97, 1, 98, 0][..],
+            "Hello"
+        );
         assert_eq!(
             enc(&ClientMsg::Key(Key::ctrl('w'))),
             &[1, 0, 1, 119, 1, 0, 0][..],
