@@ -1,0 +1,249 @@
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::core::key::Key;
+use crate::core::session::SpaceRequest;
+use crate::render::CellUpdate;
+
+/// Wire protocol version. Bump on any wire-type change.
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum ClientMsg {
+    Hello {
+        cwd: PathBuf,
+        space: SpaceRequest,
+        files: Vec<PathBuf>,
+        width: u16,
+        height: u16,
+    },
+    Key(Key),
+    Resize {
+        width: u16,
+        height: u16,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum ServerMsg {
+    Draw {
+        clear: bool,
+        cells: Vec<CellUpdate>,
+        cursor: Option<(u16, u16)>,
+    },
+    Exit {
+        error: Option<String>,
+    },
+}
+
+pub fn handshake(stream: &mut (impl Read + Write)) -> io::Result<()> {
+    // If the peer already closed, the write fails with BrokenPipe; the read
+    // below then reports the peer's EOF (or any version it managed to send).
+    let sent = stream
+        .write_all(&PROTOCOL_VERSION.to_le_bytes())
+        .and_then(|()| stream.flush());
+    match sent {
+        Err(e)
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            return Err(e);
+        }
+        _ => {}
+    }
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf)?;
+    let peer = u32::from_le_bytes(buf);
+    if peer != PROTOCOL_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "protocol mismatch: peer {peer}, ours {PROTOCOL_VERSION}; quit the running neo session and retry"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub fn write_msg<T: Serialize>(w: &mut impl Write, msg: &T) -> io::Result<()> {
+    let body = postcard::to_stdvec(msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let len = u32::try_from(body.len())
+        .ok()
+        .filter(|&l| l <= MAX_FRAME)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "frame too large"))?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(&body);
+    w.write_all(&frame)?;
+    w.flush()
+}
+
+pub fn read_msg<T: DeserializeOwned>(r: &mut impl Read) -> io::Result<Option<T>> {
+    let mut prefix = [0u8; 4];
+    let mut got = 0;
+    while got < prefix.len() {
+        match r.read(&mut prefix[got..]) {
+            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let len = u32::from_le_bytes(prefix);
+    if len > MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("frame of {len} bytes exceeds maximum of {MAX_FRAME}"),
+        ));
+    }
+    let mut body = vec![0u8; len as usize];
+    r.read_exact(&mut body)?;
+    postcard::from_bytes(&body)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::Cell;
+    use std::io::{Cursor, ErrorKind};
+    use std::os::unix::net::UnixStream;
+
+    fn hello() -> ClientMsg {
+        ClientMsg::Hello {
+            cwd: "/tmp/x".into(),
+            space: SpaceRequest::Named("a".into()),
+            files: vec!["/tmp/x/f.txt".into()],
+            width: 80,
+            height: 24,
+        }
+    }
+
+    #[test]
+    fn roundtrip_messages() {
+        let draw = ServerMsg::Draw {
+            clear: true,
+            cells: vec![CellUpdate {
+                x: 1,
+                y: 2,
+                cell: Cell {
+                    symbol: "é".into()
+                },
+            }],
+            cursor: Some((3, 4)),
+        };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &ClientMsg::Key(Key::ctrl('w'))).unwrap();
+        write_msg(&mut buf, &hello()).unwrap();
+        write_msg(
+            &mut buf,
+            &ClientMsg::Resize {
+                width: 1,
+                height: 2,
+            },
+        )
+        .unwrap();
+        write_msg(&mut buf, &draw).unwrap();
+        write_msg(
+            &mut buf,
+            &ServerMsg::Exit {
+                error: Some("e".into()),
+            },
+        )
+        .unwrap();
+        let mut cur = Cursor::new(buf);
+        assert_eq!(
+            read_msg::<ClientMsg>(&mut cur).unwrap(),
+            Some(ClientMsg::Key(Key::ctrl('w')))
+        );
+        assert_eq!(read_msg::<ClientMsg>(&mut cur).unwrap(), Some(hello()));
+        assert_eq!(
+            read_msg::<ClientMsg>(&mut cur).unwrap(),
+            Some(ClientMsg::Resize {
+                width: 1,
+                height: 2
+            })
+        );
+        assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), Some(draw));
+        assert_eq!(
+            read_msg::<ServerMsg>(&mut cur).unwrap(),
+            Some(ServerMsg::Exit {
+                error: Some("e".into())
+            })
+        );
+        assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), None);
+    }
+
+    #[test]
+    fn clean_eof_is_none() {
+        assert_eq!(
+            read_msg::<ClientMsg>(&mut Cursor::new(vec![])).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn partial_prefix_is_error() {
+        let err = read_msg::<ClientMsg>(&mut Cursor::new(vec![1u8, 0])).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn truncated_body_is_error() {
+        let mut buf = 10u32.to_le_bytes().to_vec();
+        buf.extend_from_slice(&[0, 1, 2]);
+        let err = read_msg::<ClientMsg>(&mut Cursor::new(buf)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn oversize_frame_rejected() {
+        let buf = (MAX_FRAME + 1).to_le_bytes().to_vec();
+        let err = read_msg::<ClientMsg>(&mut Cursor::new(buf)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn garbage_body_rejected() {
+        let mut buf = 3u32.to_le_bytes().to_vec();
+        buf.extend_from_slice(&[0xff; 3]);
+        let err = read_msg::<ClientMsg>(&mut Cursor::new(buf)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn handshake_matching_ok() {
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || handshake(&mut b));
+        let ra = handshake(&mut a);
+        let rb = t.join().unwrap();
+        assert!(ra.is_ok() && rb.is_ok());
+    }
+
+    #[test]
+    fn handshake_mismatch_errors() {
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        b.write_all(&999u32.to_le_bytes()).unwrap();
+        let err = handshake(&mut a).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(err.to_string().contains("protocol mismatch"));
+        assert!(err.to_string().contains("peer 999"));
+    }
+
+    #[test]
+    fn handshake_peer_closed_is_eof() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        drop(b);
+        let err = handshake(&mut a).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+    }
+}
