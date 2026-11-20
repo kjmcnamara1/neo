@@ -12,7 +12,11 @@ use crate::core::session::{Pane, Session};
 use crate::core::text::inside_crlf;
 use crate::core::visual::{char_col, layout_line};
 use crate::highlight::Highlights;
+use crate::syntax::SyntaxLoader;
+use crate::syntax::predicates::MatchEnv;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CursorShape {
@@ -66,6 +70,8 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             focused,
             tab_width,
             &session.highlights,
+            &session.syntax,
+            session.lua.as_ref(),
         ) {
             cursor = Some(pos);
         }
@@ -122,7 +128,8 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
 }
 
 /// Draws one pane; returns the terminal cursor position when `focused` and
-/// the primary cursor is visible.
+/// the primary cursor is visible. Each glyph is styled Normal, then its
+/// winning syntax span, then Selection, then Cursor.
 #[allow(clippy::too_many_arguments)]
 fn render_pane(
     grid: &mut Grid,
@@ -133,8 +140,23 @@ fn render_pane(
     focused: bool,
     tab_width: usize,
     hl: &Highlights,
+    loader: &SyntaxLoader,
+    user_lua: Option<&mlua::Lua>,
 ) -> Option<(u16, u16)> {
     let normal = hl.resolve(pane.hl_ns, "Normal");
+    let lines = buffer.line_count();
+    let first = pane.scroll.min(lines);
+    let last = pane.scroll.saturating_add(rect.height as usize).min(lines);
+    let visible = buffer.text.line_to_char(first)..buffer.text.line_to_char(last);
+    let syntax = syntax_styles(
+        buffer,
+        visible.clone(),
+        pane.hl_ns,
+        normal,
+        hl,
+        loader,
+        user_lua,
+    );
     let selection = hl.resolve(pane.hl_ns, "Selection");
     let cursor_style = hl.resolve(pane.hl_ns, "Cursor");
     let ranges = pane.selection.ranges();
@@ -164,10 +186,15 @@ fn render_pane(
             let selected = ranges
                 .iter()
                 .any(|r| !r.is_empty() && r.from() < abs_end && abs_start < r.to());
+            let base = abs_start
+                .checked_sub(visible.start)
+                .and_then(|i| syntax.get(i))
+                .copied()
+                .unwrap_or(normal);
             let style = if selected {
-                normal.overlaid(selection)
+                base.overlaid(selection)
             } else {
-                normal
+                base
             };
             if g.col < hscroll {
                 // Cut by the left edge: the visible part is blank.
@@ -232,6 +259,49 @@ fn render_pane(
         }
     }
     terminal_cursor
+}
+
+/// The style of each char in `visible`: Normal, overlaid with the style of
+/// the covering span with the greatest `(priority, depth, order)`. Groups
+/// resolve once per call, through the pane's namespace `ns`.
+///
+/// Rendering holds `&Session`, so this only uses queries the loader has
+/// already compiled; `Session::update_syntax` (run before every render)
+/// warms them. A layer whose query isn't compiled draws unhighlighted.
+fn syntax_styles(
+    buffer: &Buffer,
+    visible: std::ops::Range<usize>,
+    ns: u32,
+    normal: Style,
+    hl: &Highlights,
+    loader: &SyntaxLoader,
+    user_lua: Option<&mlua::Lua>,
+) -> Vec<Style> {
+    let mut styles = vec![normal; visible.len()];
+    let Some(syntax) = &buffer.syntax else {
+        return styles;
+    };
+    let env = MatchEnv {
+        text: &buffer.text,
+        path: buffer.path.as_deref(),
+        patterns_lua: &loader.patterns_lua,
+        user_lua,
+    };
+    let mut spans = syntax.spans(&buffer.text, visible.clone(), loader, &env);
+    // Painted lowest first, so the winner is painted last.
+    spans.sort_by_key(|s| (s.priority, s.depth, s.order));
+    let mut resolved: HashMap<Arc<str>, Style> = HashMap::new();
+    for s in &spans {
+        let style = *resolved
+            .entry(s.group.clone())
+            .or_insert_with(|| normal.overlaid(hl.resolve(ns, &s.group)));
+        let from = s.start.max(visible.start) - visible.start;
+        let to = s.end.min(visible.end).saturating_sub(visible.start);
+        if from < to {
+            styles[from..to].fill(style);
+        }
+    }
+    styles
 }
 
 #[cfg(test)]
@@ -491,6 +561,167 @@ mod tests {
             assert_eq!(frame.grid.width, w);
             assert_eq!(frame.grid.height, h);
         }
+    }
+
+    /// A session whose config maps `*.nt` to the fixture grammar, showing
+    /// `content` as `f.nt`, parsed. `user_hl` becomes the user's
+    /// `queries/neotest/highlights.scm` when given. `None` without `cc`.
+    fn syn_fx(width: u16, height: u16, content: &str, user_hl: Option<&str>) -> Option<Fx> {
+        let rt = crate::test_support::fixture_runtime()?;
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/neotest");
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("config.toml"),
+            format!(
+                "runtimepath = [{:?}, {:?}]\n[filetype.extension]\nnt = \"neotest\"\n",
+                rt.display().to_string(),
+                fixture.display().to_string()
+            ),
+        )
+        .unwrap();
+        if let Some(q) = user_hl {
+            let dir = cfg.join("queries/neotest");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("highlights.scm"), q).unwrap();
+        }
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let mut s = Session::new("t");
+        s.load_config(cfg);
+        let w = s.attach(&root, &SpaceRequest::Auto, width, height);
+        let msg = s.window(w).unwrap().message.as_ref();
+        assert!(!msg.is_some_and(|m| m.error), "{msg:?}");
+        let p = root.join("f.nt");
+        std::fs::write(&p, content).unwrap();
+        s.apply(
+            w,
+            Action::OpenFile {
+                path: p,
+                force: false,
+            },
+        )
+        .unwrap();
+        s.update_syntax();
+        Some(Fx { _tmp: tmp, s, w })
+    }
+
+    #[test]
+    fn syntax_colors_drawn() {
+        let Some(f) = syn_fx(20, 3, "if 12 ; c", None) else {
+            return;
+        };
+        let fr = frame(&f);
+        let at = |x| fr.grid.get(x, 0).style;
+        assert_eq!(at(0).fg, Color::Indexed(5));
+        assert_eq!(at(1).fg, Color::Indexed(5));
+        assert_eq!(at(3).fg, Color::Indexed(6));
+        assert_eq!(at(6).fg, Color::Indexed(8));
+        assert!(at(6).italic);
+        assert!(at(8).italic, "the comment runs to the line end");
+        // The space between is unstyled.
+        assert_eq!(at(2).fg, Color::Reset);
+    }
+
+    #[test]
+    fn priority_wins() {
+        let q = "; extends\n((word) @string (#set! priority 110))\n";
+        let Some(f) = syn_fx(20, 3, "if 12", Some(q)) else {
+            return;
+        };
+        let fr = frame(&f);
+        // `@string` is green in the default theme.
+        assert_eq!(fr.grid.get(0, 0).style.fg, Color::Indexed(2));
+        assert_eq!(fr.grid.get(3, 0).style.fg, Color::Indexed(6));
+    }
+
+    #[test]
+    fn injected_layer_beats_parent() {
+        let Some(f) = syn_fx(20, 3, "(neo \"if\")", None) else {
+            return;
+        };
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(6, 0).style.fg, Color::Indexed(5));
+        assert_eq!(fr.grid.get(7, 0).style.fg, Color::Indexed(5));
+        // The quotes are the parent's string.
+        assert_eq!(fr.grid.get(5, 0).style.fg, Color::Indexed(2));
+    }
+
+    #[test]
+    fn selection_keeps_syntax_fg() {
+        let Some(mut f) = syn_fx(20, 3, "if 12", None) else {
+            return;
+        };
+        set_sel(&mut f, vec![Range::new(0, 2)], 0);
+        let st = frame(&f).grid.get(0, 0).style;
+        assert_eq!(st.fg, Color::Indexed(5));
+        assert_eq!(st.bg, Color::Indexed(8));
+    }
+
+    #[test]
+    fn pane_namespace_recolors_syntax() {
+        use crate::highlight::{Groups, HlAttrs};
+        let Some(mut f) = syn_fx(21, 3, "if", None) else {
+            return;
+        };
+        f.s.apply(f.w, Action::SplitPane(Axis::Row)).unwrap();
+        let focus = f.s.window(f.w).unwrap().focus;
+        f.s.pane_mut(focus).unwrap().hl_ns = 7;
+        let mut g = Groups::new();
+        g.insert(
+            "@keyword".into(),
+            HlAttrs {
+                fg: Some(Color::Rgb(1, 2, 3)),
+                ..HlAttrs::default()
+            },
+        );
+        f.s.lua_layer.highlights.insert(7, g);
+        f.s.rebuild_highlights().unwrap();
+        let fr = frame(&f);
+        let win = f.s.window(f.w).unwrap();
+        let rects = win.layout.rects(win.area());
+        assert_eq!(rects.len(), 2);
+        for (id, rect) in rects {
+            let want = if id == focus {
+                Color::Rgb(1, 2, 3)
+            } else {
+                Color::Indexed(5)
+            };
+            // Column 1: column 0 of the focused pane holds its cursor.
+            assert_eq!(fr.grid.get(rect.x + 1, 0).style.fg, want);
+        }
+    }
+
+    #[test]
+    fn fallback_lang_suffix() {
+        let Some(f) = syn_fx(20, 3, "if", None) else {
+            return;
+        };
+        let b =
+            f.s.buffer(f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer)
+                .unwrap();
+        let env = crate::syntax::predicates::MatchEnv {
+            text: &b.text,
+            path: b.path.as_deref(),
+            patterns_lua: &f.s.syntax.patterns_lua,
+            user_lua: None,
+        };
+        let spans = b
+            .syntax
+            .as_ref()
+            .unwrap()
+            .spans(&b.text, 0..2, &f.s.syntax, &env);
+        assert!(
+            spans.iter().any(|s| &*s.group == "@keyword.neotest"),
+            "{spans:?}"
+        );
+        assert_eq!(
+            f.s.highlights.resolve(0, "@keyword.neotest").fg,
+            Color::Indexed(5)
+        );
+        assert_eq!(frame(&f).grid.get(1, 0).style.fg, Color::Indexed(5));
     }
 
     #[test]

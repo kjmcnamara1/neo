@@ -443,8 +443,12 @@ impl Session {
         } else {
             self.set_message(w, errors.join("; "), true);
         }
-        // After the message, so syntax errors are appended to it.
-        self.update_syntax();
+        // After the message, so syntax errors are appended to it. Not
+        // inside Lua (`neo.cmd("reload-config")`): custom predicates would
+        // re-enter it; the server's reconcile reparses before rendering.
+        if !self.in_lua {
+            self.update_syntax();
+        }
     }
 
     /// Reads both config files; a file that fails keeps its previous layer.
@@ -1473,6 +1477,28 @@ mod tests {
             m.error && m.text.contains("query: neotest/highlights: "),
             "{m:?}"
         );
+    }
+
+    #[test]
+    fn reload_config_inside_lua_defers_reparse() {
+        let Some(mut f) = syntax_fx() else { return };
+        let p = f._tmp.path().join("proj/f.nt");
+        std::fs::write(&p, "(a)").unwrap();
+        f.do_(crate::core::action::Action::OpenFile {
+            path: p,
+            force: false,
+        });
+        f.s.update_syntax();
+        let b = focused_buffer(&f.s, f.w);
+        // As under `neo.cmd("reload-config")`: custom predicates must not
+        // run while Lua is active, so the reparse waits for `reconcile`.
+        f.s.in_lua = true;
+        f.s.reload_config(f.w);
+        f.s.in_lua = false;
+        assert!(f.s.buffer(b).unwrap().syntax.is_none());
+        f.s.update_syntax();
+        let syn = f.s.buffer(b).unwrap().syntax.as_ref().unwrap();
+        assert!(!syn.dirty && !syn.layers.is_empty());
     }
 
     #[test]

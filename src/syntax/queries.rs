@@ -40,6 +40,15 @@ impl Queries {
         compiled
     }
 
+    /// The cached result of [`Queries::get`], without compiling: `None`
+    /// when `(lang, kind)` was never asked for or has no usable query.
+    pub fn cached(&self, lang: &str, kind: &str) -> Option<Arc<CompiledQuery>> {
+        self.cache
+            .get(&(lang.to_string(), kind.to_string()))
+            .cloned()
+            .flatten()
+    }
+
     fn load(
         &mut self,
         dirs: &[PathBuf],

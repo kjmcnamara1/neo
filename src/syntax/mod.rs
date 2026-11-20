@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ropey::Rope;
@@ -32,8 +32,12 @@ use queries::Queries;
 pub const PARSE_BUDGET: Duration = Duration::from_millis(200);
 /// Injection layers nest at most this deep (the root is depth 0).
 pub const MAX_INJECTION_DEPTH: u32 = 8;
-/// In-progress matches one injections query cursor may hold (as nvim).
+/// In-progress matches one query cursor may hold (as nvim).
 const MATCH_LIMIT: u32 = 256;
+/// The highlights query bound, per match limit (as nvim).
+pub const QUERY_MATCH_LIMIT: u32 = MATCH_LIMIT;
+/// Wall-clock time one [`Syntax::spans`] call may spend in queries.
+pub const SPANS_BUDGET: Duration = Duration::from_millis(50);
 
 /// Session-wide syntax state: the runtime path, loaded languages, compiled
 /// queries and a parser.
@@ -51,6 +55,8 @@ pub struct SyntaxLoader {
     reported: HashSet<String>,
     /// Log-only notices (timeouts) already logged.
     logged: HashSet<String>,
+    /// The same for [`Syntax::spans`], which only has `&self`.
+    spans_logged: Mutex<HashSet<String>>,
 }
 
 impl Default for SyntaxLoader {
@@ -72,6 +78,7 @@ impl SyntaxLoader {
             errors: Vec::new(),
             reported: HashSet::new(),
             logged: HashSet::new(),
+            spans_logged: Mutex::new(HashSet::new()),
         }
     }
 
@@ -95,6 +102,18 @@ impl SyntaxLoader {
         self.queries.clear();
         self.reported.clear();
         self.logged.clear();
+        self.spans_logged
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Logs `msg` once per [`SyntaxLoader::clear`], from `&self`.
+    fn log_once(&self, msg: String) {
+        let mut seen = self.spans_logged.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.insert(msg.clone()) {
+            eprintln!("{msg}");
+        }
     }
 
     /// The one place a language is resolved. `Missing` is silent (the hook
@@ -115,6 +134,15 @@ impl SyntaxLoader {
     pub fn query(&mut self, lang: &str, kind: &str) -> Option<Arc<CompiledQuery>> {
         self.queries
             .get(&self.dirs, &mut self.languages, lang, kind)
+    }
+
+    /// The `kind` query of `lang` only if it is already compiled: never
+    /// reads or compiles, so rendering (which holds `&Session`) can use it.
+    /// [`Syntax::update`] warms the `highlights` and `injections` queries of
+    /// every layer language, so a layer whose query isn't cached here is one
+    /// with no query (or a broken one).
+    pub fn cached_query(&self, lang: &str, kind: &str) -> Option<Arc<CompiledQuery>> {
+        self.queries.cached(lang, kind)
     }
 
     /// Queues `msg` for [`SyntaxLoader::take_errors`] unless it was already
@@ -146,6 +174,21 @@ pub struct Layer {
     /// text).
     pub ranges: Vec<tree_sitter::Range>,
     pub depth: u32,
+}
+
+/// One highlight capture over chars `start..end`, as a group name like
+/// `@keyword.lua`. Among the spans covering a char, the one with the
+/// greatest `(priority, depth, order)` wins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HlSpan {
+    pub start: usize,
+    pub end: usize,
+    pub group: Arc<str>,
+    pub priority: u32,
+    /// The layer's injection depth: deeper layers beat their parents.
+    pub depth: u32,
+    /// The pattern index: later patterns win ties.
+    pub order: u32,
 }
 
 /// A buffer's syntax: its root tree plus injection layers, ordered by depth.
@@ -243,6 +286,115 @@ impl Syntax {
             }
             Err(Stop::Error(e)) => Err(e),
         }
+    }
+}
+
+impl Syntax {
+    /// The highlight captures of every layer over `chars` (clamped to the
+    /// text), as `@<capture>.<layer lang>` groups. Captures named `_…` are
+    /// skipped. Uses only queries the loader already compiled (see
+    /// [`SyntaxLoader::cached_query`]): [`Syntax::update`] warms them, so
+    /// rendering never compiles. A layer without a cached query, or one that
+    /// runs past [`SPANS_BUDGET`] or [`QUERY_MATCH_LIMIT`], adds no spans
+    /// this call (logged once).
+    pub fn spans(
+        &self,
+        text: &Rope,
+        chars: std::ops::Range<usize>,
+        loader: &SyntaxLoader,
+        env: &MatchEnv,
+    ) -> Vec<HlSpan> {
+        let len = text.len_chars();
+        let chars = chars.start.min(len)..chars.end.min(len);
+        if chars.is_empty() {
+            return Vec::new();
+        }
+        let bytes = text.char_to_byte(chars.start)..text.char_to_byte(chars.end);
+        let deadline = Instant::now().checked_add(SPANS_BUDGET);
+        let expired = || deadline.is_some_and(|d| Instant::now() >= d);
+        let mut out = Vec::new();
+        for layer in &self.layers {
+            let visible = layer.ranges.is_empty()
+                || layer
+                    .ranges
+                    .iter()
+                    .any(|r| r.start_byte < bytes.end && bytes.start < r.end_byte);
+            if !visible {
+                continue;
+            }
+            let Some(q) = loader.cached_query(&layer.lang, "highlights") else {
+                continue;
+            };
+            // One group name per capture, built once per layer.
+            let groups: Vec<Option<Arc<str>>> = q
+                .query
+                .capture_names()
+                .iter()
+                .map(|n| (!n.starts_with('_')).then(|| format!("@{n}.{}", layer.lang).into()))
+                .collect();
+            let timed_out = Cell::new(false);
+            let mut progress = |_: &QueryCursorState| {
+                if expired() {
+                    timed_out.set(true);
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            };
+            let mut cursor = QueryCursor::new();
+            cursor.set_match_limit(QUERY_MATCH_LIMIT);
+            cursor.set_byte_range(bytes.clone());
+            let provider = |node: Node| bytes_of(text, node.byte_range());
+            let mut matches = cursor.matches_with_options(
+                &q.query,
+                layer.tree.root_node(),
+                provider,
+                QueryCursorOptions::new().progress_callback(&mut progress),
+            );
+            let mut spans = Vec::new();
+            while let Some(m) = matches.next() {
+                let Some(meta) = eval(&q.patterns[m.pattern_index], m, &q.query, env) else {
+                    continue;
+                };
+                for (idx, r) in &meta.ranges {
+                    let Some(group) = groups.get(*idx as usize).and_then(Option::clone) else {
+                        continue;
+                    };
+                    let r = r.start.min(text.len_bytes())..r.end.min(text.len_bytes());
+                    if r.start >= r.end || r.end <= bytes.start || bytes.end <= r.start {
+                        continue;
+                    }
+                    spans.push(HlSpan {
+                        start: text.byte_to_char(r.start),
+                        end: text.byte_to_char(r.end),
+                        group,
+                        priority: meta.priority,
+                        depth: layer.depth,
+                        order: m.pattern_index as u32,
+                    });
+                }
+            }
+            drop(matches);
+            if timed_out.get() {
+                loader.log_once(format!(
+                    "treesitter: {}: highlighting took over {}ms; shown unhighlighted",
+                    layer.lang,
+                    SPANS_BUDGET.as_millis()
+                ));
+                // Every later layer would time out too.
+                break;
+            }
+            if cursor.did_exceed_match_limit() {
+                loader.log_once(format!(
+                    "treesitter: {}: highlights query hit the match limit ({QUERY_MATCH_LIMIT}); \
+                     shown unhighlighted",
+                    layer.lang
+                ));
+                continue;
+            }
+            out.extend(spans);
+        }
+        out
     }
 }
 
@@ -893,6 +1045,97 @@ mod tests {
         .unwrap();
         assert!(s.layers.is_empty() && !s.failed && !s.dirty);
         assert!(l.take_errors().is_empty());
+    }
+
+    fn env<'a>(text: &'a Rope, l: &'a SyntaxLoader) -> MatchEnv<'a> {
+        MatchEnv {
+            text,
+            path: None,
+            patterns_lua: &l.patterns_lua,
+            user_lua: None,
+        }
+    }
+
+    /// `(start, end, group, priority, depth, order)`, sorted.
+    fn span_list(
+        s: &Syntax,
+        text: &Rope,
+        chars: std::ops::Range<usize>,
+        l: &SyntaxLoader,
+    ) -> Vec<(usize, usize, String, u32, u32, u32)> {
+        let mut v: Vec<_> = s
+            .spans(text, chars, l, &env(text, l))
+            .into_iter()
+            .map(|h| {
+                (
+                    h.start,
+                    h.end,
+                    h.group.to_string(),
+                    h.priority,
+                    h.depth,
+                    h.order,
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn cached_query_only_returns_compiled() {
+        let Some(rt) = fixture_runtime() else { return };
+        let mut l = loader(vec![rt, fixture_dir()]);
+        assert!(l.cached_query("neotest", "highlights").is_none());
+        let _ = parsed(&Rope::from_str("(a)"), &mut l);
+        assert!(l.cached_query("neotest", "highlights").is_some());
+        assert!(l.cached_query("neotest", "injections").is_some());
+        assert!(l.cached_query("neotest", "folds").is_none());
+    }
+
+    #[test]
+    fn spans_in_char_range_with_layers() {
+        let Some(rt) = fixture_runtime() else { return };
+        let mut l = loader(vec![rt, fixture_dir()]);
+        // `é` is two bytes: char and byte offsets differ after it.
+        let text = Rope::from_str("é 12\n(neo \"if\")\n7");
+        let s = parsed(&text, &mut l);
+        let all = span_list(&s, &text, 0..text.len_chars(), &l);
+        let num = |a, b| (a, b, "@number.neotest".to_string(), 100, 0, 1);
+        assert!(all.contains(&num(2, 4)), "{all:?}");
+        assert!(all.contains(&num(16, 17)), "{all:?}");
+        // The injected `if` is a keyword at depth 1 (pattern 4).
+        assert!(
+            all.contains(&(11, 13, "@keyword.neotest".to_string(), 100, 1, 4)),
+            "{all:?}"
+        );
+        // The parent's string covers it at depth 0.
+        assert!(
+            all.contains(&(10, 14, "@string.neotest".to_string(), 100, 0, 2)),
+            "{all:?}"
+        );
+        // Only line 0: nothing from later lines.
+        let first = span_list(&s, &text, 0..5, &l);
+        assert_eq!(first, vec![num(2, 4)]);
+    }
+
+    #[test]
+    fn spans_skip_underscore_captures_and_keep_priority() {
+        let Some(rt) = fixture_runtime() else { return };
+        let user = tempfile::tempdir().unwrap();
+        let q = user.path().join("queries/neotest");
+        std::fs::create_dir_all(&q).unwrap();
+        std::fs::write(
+            q.join("highlights.scm"),
+            "((number) @_hidden)\n((word) @string (#set! priority 110))\n",
+        )
+        .unwrap();
+        let mut l = loader(vec![user.path().to_path_buf(), rt, fixture_dir()]);
+        let text = Rope::from_str("x 1");
+        let s = parsed(&text, &mut l);
+        assert_eq!(
+            span_list(&s, &text, 0..3, &l),
+            vec![(0, 1, "@string.neotest".to_string(), 110, 0, 1)]
+        );
     }
 
     #[test]
