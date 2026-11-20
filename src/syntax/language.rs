@@ -28,15 +28,26 @@ pub struct Languages {
     /// `Language` (and every tree, query and parser built from it) points
     /// into the library's static data, and those can outlive any cache
     /// entry. Unloading the library would leave them dangling, so handles
-    /// are kept for the process lifetime. A reload loads a fresh handle;
-    /// the old one is leaked deliberately.
+    /// are kept for the process lifetime. Note that `dlopen` of a path that
+    /// is already loaded returns the existing handle, so a parser rebuilt
+    /// at the same path is only picked up after a server restart.
     libraries: Vec<Library>,
 }
 
 impl Languages {
     /// Load `lang` from the first runtime-path dir that has its parser.
     /// Results, including failures, are cached until [`Languages::clear`].
+    ///
+    /// The cache is keyed by language name only, not by `dirs`: callers
+    /// must `clear()` whenever the runtime path changes.
+    ///
+    /// `lang` may come from buffer text (injections, fence info strings),
+    /// so names failing [`valid_lang_name`] are rejected before any path
+    /// is built from them.
     pub fn get(&mut self, dirs: &[PathBuf], lang: &str) -> LangResult {
+        if !valid_lang_name(lang) {
+            return LangResult::Failed(format!("treesitter: {lang}: invalid language name"));
+        }
         if let Some(cached) = self.cache.get(lang) {
             return cached.clone();
         }
@@ -85,8 +96,21 @@ impl Languages {
     }
 }
 
+/// Whether `lang` is a safe language name: `^[A-Za-z0-9_-]+$`. Anything
+/// else (`/`, `.`, empty) could escape `parser/` when joined into a path.
+pub fn valid_lang_name(lang: &str) -> bool {
+    !lang.is_empty()
+        && lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// The first `dir/parser/<lang>.so` that exists, in runtime-path order.
+/// `None` for names failing [`valid_lang_name`].
 pub fn find_parser(dirs: &[PathBuf], lang: &str) -> Option<PathBuf> {
+    if !valid_lang_name(lang) {
+        return None;
+    }
     dirs.iter()
         .map(|dir| dir.join("parser").join(format!("{lang}.so")))
         .find(|path| path.is_file())
@@ -127,6 +151,34 @@ mod tests {
         match langs.get(&[dir.path().to_path_buf()], "bad") {
             LangResult::Failed(msg) => assert!(msg.starts_with("treesitter: bad:"), "{msg}"),
             other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invalid_names_are_rejected_before_any_path_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let parser = dir.path().join("parser");
+        std::fs::create_dir_all(&parser).unwrap();
+        // Files these names would reach if joined unchecked.
+        std::fs::write(dir.path().join("x.so"), b"x").unwrap();
+        std::fs::write(parser.join("a.b.so"), b"x").unwrap();
+        let abs = dir.path().join("abs");
+        std::fs::write(dir.path().join("abs.so"), b"x").unwrap();
+        let abs = abs.to_str().unwrap().to_string();
+        let dirs = [dir.path().to_path_buf()];
+        let mut langs = Languages::default();
+        for lang in ["../x", abs.as_str(), "a.b", ""] {
+            assert!(!valid_lang_name(lang), "{lang}");
+            assert_eq!(find_parser(&dirs, lang), None, "{lang}");
+            match langs.get(&dirs, lang) {
+                LangResult::Failed(msg) => {
+                    assert_eq!(msg, format!("treesitter: {lang}: invalid language name"))
+                }
+                other => panic!("{lang}: expected Failed, got {other:?}"),
+            }
+        }
+        for lang in ["rust", "c_sharp", "old-abi", "Go2"] {
+            assert!(valid_lang_name(lang), "{lang}");
         }
     }
 

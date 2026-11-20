@@ -1,5 +1,6 @@
 //! Test-only helpers shared by unit tests.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -21,6 +22,9 @@ pub fn fixture_runtime() -> Option<PathBuf> {
     rt
 }
 
+/// Skips (returns `None`) only when `cc` is not installed. Any other failure
+/// (temp dir setup, `cc` exiting non-zero) panics, so a broken fixture can't
+/// silently skip every test that needs it.
 fn build_fixture() -> Option<PathBuf> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/neotest/src");
     // Kept for the process lifetime: tests load the .so from here, and a
@@ -28,18 +32,28 @@ fn build_fixture() -> Option<PathBuf> {
     let dir = tempfile::Builder::new()
         .prefix("neo-fixture-")
         .tempdir()
-        .ok()?
+        .expect("fixture: create temp dir")
         .keep();
     let parser_dir = dir.join("parser");
-    std::fs::create_dir_all(&parser_dir).ok()?;
+    std::fs::create_dir_all(&parser_dir).expect("fixture: create parser dir");
     let out = parser_dir.join("neotest.so");
-    let status = Command::new("cc")
+    let output = match Command::new("cc")
         .args(["-shared", "-fPIC", "-O1", "-I"])
         .arg(&src)
         .arg(src.join("parser.c"))
         .arg("-o")
         .arg(&out)
-        .status()
-        .ok()?;
-    status.success().then_some(dir)
+        .output()
+    {
+        Ok(output) => output,
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(e) => panic!("fixture: spawning cc failed: {e}"),
+    };
+    assert!(
+        output.status.success(),
+        "fixture: cc failed ({}):\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Some(dir)
 }
