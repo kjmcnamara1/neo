@@ -21,6 +21,15 @@ struct Cli {
     /// Set an option for this terminal, e.g. `--set tab_width=2` (repeatable).
     #[arg(long = "set", value_name = "NAME=VALUE")]
     set: Vec<String>,
+    /// Stop the session's server (refuses if buffers have unsaved changes).
+    #[arg(
+        long,
+        conflicts_with_all = ["files", "space", "new_space", "set"]
+    )]
+    kill_server: bool,
+    /// With --kill-server, stop even if buffers have unsaved changes.
+    #[arg(long, requires = "kill_server")]
+    force: bool,
     #[arg(long, hide = true)]
     server: bool,
 }
@@ -53,6 +62,15 @@ fn main() -> ExitCode {
     }
     if cli.server {
         return run_server(&cli.session);
+    }
+    if cli.kill_server {
+        return match client::kill_server(&cli.session, cli.force) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("neo: {e:#}");
+                ExitCode::from(1)
+            }
+        };
     }
     let space = match (cli.space, cli.new_space) {
         (Some(name), _) => SpaceRequest::Named(name),

@@ -569,6 +569,31 @@ impl Session {
         }
     }
 
+    /// Comma-joined display names of the modified buffers `closing` would
+    /// lose, or `None` when nothing would be lost.
+    pub(crate) fn unsaved_names(&self, closing: Closing) -> Option<String> {
+        let lost = self.unsaved_lost_by(closing);
+        if lost.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = lost
+            .iter()
+            .filter_map(|b| self.buffer(*b))
+            .map(|b| b.display_name())
+            .collect();
+        Some(names.join(", "))
+    }
+
+    /// Stops the session for `neo --kill-server`; refuses (unless `force`)
+    /// when a modified buffer would be lost.
+    pub fn try_shutdown(&mut self, force: bool) -> Result<(), String> {
+        if !force && let Some(names) = self.unsaved_names(Closing::Session) {
+            return Err(format!("unsaved changes: {names}; use --force to override"));
+        }
+        self.quit();
+        Ok(())
+    }
+
     pub fn quit(&mut self) {
         self.finished = true;
     }
@@ -1000,6 +1025,39 @@ mod tests {
         let w = s.attach(&root, &Auto, 80, 24);
         let sp = space_of(&s, w);
         s.close_space(sp);
+        assert!(s.is_finished());
+    }
+
+    #[test]
+    fn shutdown_refuses_unsaved_unless_forced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("p");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("f.txt"), "abc").unwrap();
+        let mut s = Session::new("t");
+        let w = s.attach(&root, &Auto, 80, 24);
+        s.apply(
+            w,
+            crate::core::action::Action::OpenFile {
+                path: "f.txt".into(),
+                force: false,
+            },
+        )
+        .unwrap();
+        s.handle_key(w, crate::core::key::Key::char('i'));
+        s.handle_key(w, crate::core::key::Key::char('Z'));
+        let err = s.try_shutdown(false).unwrap_err();
+        assert!(err.contains("unsaved changes:") && err.contains("use --force"));
+        assert!(!s.is_finished());
+        s.try_shutdown(true).unwrap();
+        assert!(s.is_finished());
+    }
+
+    #[test]
+    fn shutdown_clean_session_finishes() {
+        let mut s = Session::new("t");
+        s.try_shutdown(false).unwrap();
         assert!(s.is_finished());
     }
 

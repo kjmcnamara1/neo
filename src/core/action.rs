@@ -421,19 +421,12 @@ impl Session {
     }
 
     fn check_unsaved(&self, closing: Closing) -> Result<(), ActionError> {
-        let lost = self.unsaved_lost_by(closing);
-        if lost.is_empty() {
-            return Ok(());
+        match self.unsaved_names(closing) {
+            Some(names) => Err(failed(format!(
+                "unsaved changes: {names}; add ! to override"
+            ))),
+            None => Ok(()),
         }
-        let names: Vec<String> = lost
-            .iter()
-            .filter_map(|b| self.buffer(*b))
-            .map(|b| b.display_name())
-            .collect();
-        Err(failed(format!(
-            "unsaved changes: {}; add ! to override",
-            names.join(", ")
-        )))
     }
 
     /// Makes `p` absolute against the window's space root.

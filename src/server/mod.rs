@@ -211,6 +211,12 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     let Some(w) = client.window else { return };
                     session.handle_key(w, key);
                 }
+                ClientMsg::Shutdown { force } => {
+                    // The success reply is flushed by `shutdown`, which joins
+                    // every writer before the server exits.
+                    let error = session.try_shutdown(force).err();
+                    let _ = client.tx.send(ServerMsg::Exit { error });
+                }
                 ClientMsg::Resize { width, height } => {
                     let Some(w) = client.window else { return };
                     session.resize(w, width.min(MAX_DIM), height.min(MAX_DIM));

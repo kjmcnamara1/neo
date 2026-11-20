@@ -468,3 +468,50 @@ fn hello_invalid_env_shows_error_in_draw() {
     });
     assert!(g.lines().last().unwrap().contains("NEO_TAB_WIDTH"));
 }
+
+fn send_shutdown(sock: &Path, force: bool) -> ServerMsg {
+    let mut stream = UnixStream::connect(sock).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    handshake(&mut stream).unwrap();
+    write_msg(&mut stream, &ClientMsg::Shutdown { force }).unwrap();
+    read_msg::<ServerMsg>(&mut stream).unwrap().unwrap()
+}
+
+#[test]
+fn shutdown_on_clean_server_replies_and_stops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, h) = start(tmp.path());
+    assert_eq!(send_shutdown(&sock, false), ServerMsg::Exit { error: None });
+    h.join().unwrap().unwrap();
+    assert!(!sock.exists());
+}
+
+#[test]
+fn shutdown_refused_with_unsaved_edit_keeps_serving() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, h) = start(tmp.path());
+    let a = proj(tmp.path(), "a");
+    std::fs::write(a.join("f.txt"), "abc").unwrap();
+    let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["f.txt"]);
+    c1.expect_draw();
+    c1.send_keys("iZ");
+    c1.send_key(esc());
+    c1.expect_draw_until(|g| g.lines()[0].contains("Zabc"));
+    match send_shutdown(&sock, false) {
+        ServerMsg::Exit { error: Some(e) } => {
+            assert!(
+                e.contains("unsaved changes:") && e.contains("--force"),
+                "{e}"
+            );
+        }
+        other => panic!("expected refusal, got {other:?}"),
+    }
+    assert!(!h.is_finished());
+    c1.send_key(Key::char('u'));
+    c1.expect_draw();
+    assert_eq!(send_shutdown(&sock, true), ServerMsg::Exit { error: None });
+    assert!(c1.recv_until_exit().is_ok());
+    h.join().unwrap().unwrap();
+}

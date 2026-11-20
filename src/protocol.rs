@@ -9,7 +9,7 @@ use crate::core::session::SpaceRequest;
 use crate::render::{CellUpdate, CursorShape};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -29,6 +29,10 @@ pub enum ClientMsg {
     Resize {
         width: u16,
         height: u16,
+    },
+    /// `neo --kill-server`; may be the only message on a connection.
+    Shutdown {
+        force: bool,
     },
 }
 
@@ -195,7 +199,7 @@ mod tests {
     /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
     #[test]
     fn wire_format_snapshot() {
-        assert_eq!(PROTOCOL_VERSION, 3);
+        assert_eq!(PROTOCOL_VERSION, 4);
         let enc = |m: &dyn erased::Ser| m.bytes();
         let hello = ClientMsg::Hello {
             cwd: "/p".into(),
@@ -231,6 +235,11 @@ mod tests {
             enc(&ClientMsg::Key(Key::ctrl('w'))),
             &[1, 0, 1, 119, 1, 0, 0][..],
             "Key"
+        );
+        assert_eq!(
+            enc(&ClientMsg::Shutdown { force: true }),
+            &[3, 1][..],
+            "Shutdown"
         );
         assert_eq!(
             enc(&draw),

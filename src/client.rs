@@ -250,6 +250,30 @@ fn mismatch_hint(session: &str) -> String {
     )
 }
 
+/// Asks the running server for `session` to shut down. Never spawns one.
+pub fn kill_server(session: &str, force: bool) -> anyhow::Result<()> {
+    kill_server_at(&socket_path(session)?, session, force)
+}
+
+pub fn kill_server_at(socket: &Path, session: &str, force: bool) -> anyhow::Result<()> {
+    let mut stream = UnixStream::connect(socket)
+        .map_err(|_| anyhow!("no neo server running for session {session}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    handshake(&mut stream).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData {
+            anyhow::Error::new(e).context(mismatch_hint(session))
+        } else {
+            e.into()
+        }
+    })?;
+    write_msg(&mut stream, &ClientMsg::Shutdown { force })?;
+    match read_msg::<ServerMsg>(&mut stream)? {
+        Some(ServerMsg::Exit { error: None }) => Ok(()),
+        Some(ServerMsg::Exit { error: Some(e) }) => Err(anyhow!(e)),
+        Some(_) | None => Err(anyhow!("server closed the connection without replying")),
+    }
+}
+
 pub fn run(args: ClientArgs) -> anyhow::Result<()> {
     let cli = split_set_flags(&args.set).map_err(|e| anyhow!(e))?;
     let env = collect_env(std::env::vars_os());
@@ -415,6 +439,13 @@ mod tests {
         let h = mismatch_hint("work");
         assert!(h.contains("session 'work'"));
         assert!(h.contains("pkill -f 'neo --server --session work'"));
+    }
+
+    #[test]
+    fn kill_server_without_server_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = kill_server_at(&tmp.path().join("none.sock"), "work", false).unwrap_err();
+        assert_eq!(err.to_string(), "no neo server running for session work");
     }
 
     #[test]
