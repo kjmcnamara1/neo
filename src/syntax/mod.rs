@@ -83,12 +83,15 @@ impl SyntaxLoader {
     }
 
     /// The runtime path. Caches are keyed by language name only, so a
-    /// different path clears them.
-    pub fn set_dirs(&mut self, dirs: Vec<PathBuf>) {
-        if dirs != self.dirs {
-            self.dirs = dirs;
-            self.clear();
+    /// different path clears them; `true` then, and the caller must reparse
+    /// every syntax (clean ones would never re-warm their queries).
+    pub fn set_dirs(&mut self, dirs: Vec<PathBuf>) -> bool {
+        if dirs == self.dirs {
+            return false;
         }
+        self.dirs = dirs;
+        self.clear();
+        true
     }
 
     pub fn dirs(&self) -> &[PathBuf] {
@@ -295,8 +298,9 @@ impl Syntax {
     /// skipped. Uses only queries the loader already compiled (see
     /// [`SyntaxLoader::cached_query`]): [`Syntax::update`] warms them, so
     /// rendering never compiles. A layer without a cached query, or one that
-    /// runs past [`SPANS_BUDGET`] or [`QUERY_MATCH_LIMIT`], adds no spans
-    /// this call (logged once).
+    /// runs past [`SPANS_BUDGET`], adds no spans this call; one that hits
+    /// [`QUERY_MATCH_LIMIT`] keeps the matches it found. Bounds are logged
+    /// once.
     pub fn spans(
         &self,
         text: &Rope,
@@ -385,12 +389,12 @@ impl Syntax {
                 break;
             }
             if cursor.did_exceed_match_limit() {
+                // Some matches were dropped; keep the rest (as nvim).
                 loader.log_once(format!(
                     "treesitter: {}: highlights query hit the match limit ({QUERY_MATCH_LIMIT}); \
-                     shown unhighlighted",
+                     highlighting may be incomplete",
                     layer.lang
                 ));
-                continue;
             }
             out.extend(spans);
         }

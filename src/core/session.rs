@@ -501,7 +501,13 @@ impl Session {
     /// reparses the dirty ones. New syntax errors are logged and shown once
     /// on every attached window. Called before rendering.
     pub fn update_syntax(&mut self) {
-        self.syntax.set_dirs(self.runtime_dirs());
+        if self.syntax.set_dirs(self.runtime_dirs()) {
+            // The caches were cleared: re-detect and reparse every buffer,
+            // which also re-warms the queries rendering relies on.
+            for b in self.buffers.values_mut() {
+                b.syntax = None;
+            }
+        }
         if let Some(lua) = &self.lua {
             self.syntax
                 .queries
@@ -1477,6 +1483,41 @@ mod tests {
             m.error && m.text.contains("query: neotest/highlights: "),
             "{m:?}"
         );
+    }
+
+    fn span_count(s: &Session, b: BufferId) -> usize {
+        let buf = s.buffer(b).unwrap();
+        let env = crate::syntax::predicates::MatchEnv {
+            text: &buf.text,
+            path: buf.path.as_deref(),
+            patterns_lua: &s.syntax.patterns_lua,
+            user_lua: None,
+        };
+        buf.syntax.as_ref().map_or(0, |syn| {
+            syn.spans(&buf.text, 0..buf.text.len_chars(), &s.syntax, &env)
+                .len()
+        })
+    }
+
+    #[test]
+    fn runtime_dir_appearing_keeps_clean_buffers_highlighted() {
+        let Some(mut f) = syntax_fx() else { return };
+        let site = f._tmp.path().join("site");
+        f.s.set_site_dir(site.clone());
+        let p = f._tmp.path().join("proj/f.nt");
+        std::fs::write(&p, "(if 1)").unwrap();
+        f.do_(crate::core::action::Action::OpenFile {
+            path: p,
+            force: false,
+        });
+        f.s.update_syntax();
+        let b = focused_buffer(&f.s, f.w);
+        assert!(span_count(&f.s, b) > 0);
+        // The runtime path changes (clearing the query cache) while the
+        // buffer is clean.
+        std::fs::create_dir_all(&site).unwrap();
+        f.s.update_syntax();
+        assert!(span_count(&f.s, b) > 0);
     }
 
     #[test]

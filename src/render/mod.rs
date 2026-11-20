@@ -129,7 +129,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
 
 /// Draws one pane; returns the terminal cursor position when `focused` and
 /// the primary cursor is visible. Each glyph is styled Normal, then its
-/// winning syntax span, then Selection, then Cursor.
+/// syntax spans (lowest key first), then Selection, then Cursor.
 #[allow(clippy::too_many_arguments)]
 fn render_pane(
     grid: &mut Grid,
@@ -261,9 +261,11 @@ fn render_pane(
     terminal_cursor
 }
 
-/// The style of each char in `visible`: Normal, overlaid with the style of
-/// the covering span with the greatest `(priority, depth, order)`. Groups
-/// resolve once per call, through the pane's namespace `ns`.
+/// The style of each char in `visible`: Normal, then every covering span's
+/// style overlaid in ascending `(priority, depth, order)`, so a higher span
+/// overrides only what its group sets and an unstyled group (`@spell`, an
+/// undefined `@variable`) lets lower spans show through. Groups resolve
+/// once per call, through the pane's namespace `ns`.
 ///
 /// Rendering holds `&Session`, so this only uses queries the loader has
 /// already compiled; `Session::update_syntax` (run before every render)
@@ -288,17 +290,22 @@ fn syntax_styles(
         user_lua,
     };
     let mut spans = syntax.spans(&buffer.text, visible.clone(), loader, &env);
-    // Painted lowest first, so the winner is painted last.
+    // Overlaid lowest first, so the highest key has the last word.
     spans.sort_by_key(|s| (s.priority, s.depth, s.order));
     let mut resolved: HashMap<Arc<str>, Style> = HashMap::new();
     for s in &spans {
-        let style = *resolved
+        let group = *resolved
             .entry(s.group.clone())
-            .or_insert_with(|| normal.overlaid(hl.resolve(ns, &s.group)));
+            .or_insert_with(|| hl.resolve(ns, &s.group));
+        if group == Style::default() {
+            continue;
+        }
         let from = s.start.max(visible.start) - visible.start;
         let to = s.end.min(visible.end).saturating_sub(visible.start);
         if from < to {
-            styles[from..to].fill(style);
+            for st in &mut styles[from..to] {
+                *st = st.overlaid(group);
+            }
         }
     }
     styles
@@ -647,6 +654,26 @@ mod tests {
         assert_eq!(fr.grid.get(7, 0).style.fg, Color::Indexed(5));
         // The quotes are the parent's string.
         assert_eq!(fr.grid.get(5, 0).style.fg, Color::Indexed(2));
+    }
+
+    #[test]
+    fn unstyled_injected_capture_keeps_parent_style() {
+        // `x` is `@variable` (no style) in the injected layer: the parent
+        // string's green shows through.
+        let Some(f) = syn_fx(20, 3, "(neo \"x\")", None) else {
+            return;
+        };
+        assert_eq!(frame(&f).grid.get(6, 0).style.fg, Color::Indexed(2));
+    }
+
+    #[test]
+    fn unstyled_stacked_capture_falls_through() {
+        // `@spell` (unstyled) shares the pattern with `@keyword`.
+        let q = "; extends\n((word) @keyword @spell)\n";
+        let Some(f) = syn_fx(20, 3, "abc", Some(q)) else {
+            return;
+        };
+        assert_eq!(frame(&f).grid.get(1, 0).style.fg, Color::Indexed(5));
     }
 
     #[test]
