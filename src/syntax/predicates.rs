@@ -443,12 +443,14 @@ pub fn rewrite_match_names(text: &str) -> String {
 }
 
 /// Translates the vim regex subset nvim-treesitter uses (magic mode) to a
-/// Rust regex.
+/// Rust regex. `\c` anywhere makes the whole pattern ignore case; `\C` is
+/// dropped (case is matched by default).
 pub fn vim_to_rust(vim: &str) -> Result<String, String> {
     let c: Vec<char> = vim.chars().collect();
     let mut out = String::new();
     let mut i = 0;
     let mut branch_start = true;
+    let mut ignore_case = false;
     let lit =
         |out: &mut String, ch: char| out.push_str(&regex::escape(ch.encode_utf8(&mut [0; 4])));
     while i < c.len() {
@@ -458,6 +460,11 @@ pub fn vim_to_rust(vim: &str) -> Result<String, String> {
                 let n = *c.get(i + 1).ok_or("trailing backslash")?;
                 i += 2;
                 let class = match n {
+                    'c' | 'C' => {
+                        ignore_case |= n == 'c';
+                        branch_start = at_start; // matches no text
+                        continue;
+                    }
                     '(' => {
                         branch_start = true;
                         "("
@@ -545,6 +552,9 @@ pub fn vim_to_rust(vim: &str) -> Result<String, String> {
             ch => lit(&mut out, ch),
         }
         i += 1;
+    }
+    if ignore_case {
+        out.insert_str(0, "(?i)");
     }
     Ok(out)
 }
@@ -1305,6 +1315,19 @@ pub(crate) mod tests {
             assert!(vim_to_rust(bad).is_err(), "{bad}");
         }
         assert!(regex::Regex::new(&ok(r"^\(ab\|cd\)$")).is_ok());
+    }
+
+    #[test]
+    fn vim_regex_case_flags() {
+        let ok = |vim: &str| vim_to_rust(vim).unwrap();
+        assert_eq!(ok(r"\cabc"), "(?i)abc");
+        assert_eq!(ok(r"ab\cc"), "(?i)abc");
+        assert_eq!(ok(r"\c^ab$"), "(?i)^ab$");
+        assert_eq!(ok(r"\Cabc"), "abc");
+        assert_eq!(ok(r"\C^ab"), "^ab");
+        let re = regex::Regex::new(&ok(r"^\cset\(_property\)\=$")).unwrap();
+        assert!(re.is_match("SET_Property") && re.is_match("set"));
+        assert!(!regex::Regex::new(&ok(r"\Cset")).unwrap().is_match("SET"));
     }
 
     #[test]

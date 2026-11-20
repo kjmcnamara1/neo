@@ -485,8 +485,9 @@ also go to the server log.
   needed by a pane that scrolls into new injected content is compiled on the
   next event.
 - The vim-regex translation covers nvim-treesitter's usage, not all of vim
-  regex. At the pinned commit it rejects `\c` (cmake, eds) and `\@` (pug);
-  those patterns are disabled with a warning.
+  regex. `\c` (anywhere) makes the pattern ignore case and `\C` is dropped.
+  At the pinned commit it rejects `\@` (pug); those patterns are disabled
+  with a warning.
 - A custom Lua predicate has no time budget, so an infinite loop hangs the
   server, as `:lua` can.
 - An over-budget file isn't reparsed on edits (each would spend the whole
