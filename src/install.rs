@@ -18,6 +18,9 @@ use crate::syntax::queries::required_inherits;
 
 pub const NVIM_TREESITTER_REV: &str = "9a168f6357ed21c3a636e1727bc7d382abc451b8";
 pub const NVIM_TREESITTER_URL: &str = "https://github.com/nvim-treesitter/nvim-treesitter";
+pub const NVIM_TS_TEXTOBJECTS_REV: &str = "5c7b0263797dfd1bd6202f2b219f3b53a80b2187";
+pub const NVIM_TS_TEXTOBJECTS_URL: &str =
+    "https://github.com/nvim-treesitter/nvim-treesitter-textobjects";
 
 pub struct Tools {
     pub git: OsString,
@@ -52,13 +55,15 @@ pub struct Installer {
     pub user: BTreeMap<String, GrammarSpec>,
     pub nvim_ts_url: String,
     pub nvim_ts_rev: String,
+    pub textobjects_url: String,
+    pub textobjects_rev: String,
 }
 
 /// What `site/parser-info/<lang>.source` records: where the parser came from.
-pub fn source_key(spec: Option<&GrammarSpec>, nvim_rev: &str) -> String {
+pub fn source_key(spec: Option<&GrammarSpec>, nvim_rev: &str, textobjects_rev: &str) -> String {
     match spec {
         Some(s) => format!("user:{}@{}", s.url, git_ref(s)),
-        None => format!("nvim-treesitter@{nvim_rev}"),
+        None => format!("nvim-treesitter@{nvim_rev}+textobjects@{textobjects_rev}"),
     }
 }
 
@@ -125,6 +130,7 @@ impl Installer {
             failed: HashMap::new(),
             visiting: HashSet::new(),
             nvim: None,
+            textobjects: false,
         };
         // One install at a time per cache: the server's children and a
         // manual `neo --install-grammar` share the nvim-treesitter clone
@@ -217,6 +223,8 @@ struct Run<'a> {
     failed: HashMap<String, InstallError>,
     visiting: HashSet<String>,
     nvim: Option<NvimTs>,
+    /// The textobjects checkout is at the pinned commit (this run).
+    textobjects: bool,
 }
 
 impl Run<'_> {
@@ -268,8 +276,9 @@ impl Run<'_> {
                     self.install_dep(r, lang)?;
                 }
                 let queries = self.nvim_queries(lang);
-                self.install_inherits(lang, queries.as_deref())?;
-                self.copy_queries(lang, queries.as_deref())?;
+                let files = self.query_files(lang, queries.as_deref())?;
+                self.install_inherits(lang, &files)?;
+                self.copy_queries(lang, &files)?;
                 self.say(&format!("installed {lang} (queries only)"));
                 Ok(())
             }
@@ -299,18 +308,23 @@ impl Run<'_> {
         } else {
             self.nvim_queries(lang)
         };
-        self.install_inherits(lang, queries.as_deref())?;
+        let files = self.query_files(lang, queries.as_deref())?;
+        self.install_inherits(lang, &files)?;
 
         let dir = match &spec.location {
             Some(l) => inside(&repo, l, "location")?,
             None => repo.clone(),
         };
         self.build(lang, spec, &dir)?;
-        self.copy_queries(lang, queries.as_deref())?;
+        self.copy_queries(lang, &files)?;
 
         let info = self.site.join("parser-info");
         std::fs::create_dir_all(&info).map_err(|e| io_failed("create", &info, e))?;
-        let key = source_key(user.then_some(spec), &self.inst.nvim_ts_rev);
+        let key = source_key(
+            user.then_some(spec),
+            &self.inst.nvim_ts_rev,
+            &self.inst.textobjects_rev,
+        );
         for (ext, text) in [("revision", rev.as_str()), ("source", key.as_str())] {
             let p = info.join(format!("{lang}.{ext}"));
             std::fs::write(&p, text).map_err(|e| io_failed("write", &p, e))?;
@@ -361,12 +375,61 @@ impl Run<'_> {
         built
     }
 
+    /// The query files to install for `lang`: `dir`'s `*.scm`, plus the
+    /// textobjects checkout's `textobjects.scm` when `dir` has none. The
+    /// checkout is fetched only when that is needed; a language it lacks
+    /// just gets no `textobjects.scm`.
+    fn query_files(
+        &mut self,
+        lang: &str,
+        dir: Option<&Path>,
+    ) -> Result<Vec<PathBuf>, InstallError> {
+        let mut files = scm_files(dir);
+        if !files
+            .iter()
+            .any(|f| f.file_name() == Some("textobjects.scm".as_ref()))
+        {
+            self.ensure_textobjects()?;
+            let extra = self
+                .cache
+                .join("nvim-treesitter-textobjects/queries")
+                .join(lang)
+                .join("textobjects.scm");
+            if extra.is_file() {
+                files.push(extra);
+            }
+        }
+        Ok(files)
+    }
+
+    /// Checks out nvim-treesitter-textobjects at the pinned commit
+    /// (fetching only when HEAD differs), at most once per run.
+    fn ensure_textobjects(&mut self) -> Result<(), InstallError> {
+        if self.textobjects {
+            return Ok(());
+        }
+        let dir = self.cache.join("nvim-treesitter-textobjects");
+        let rev = self.inst.textobjects_rev.clone();
+        let head = if dir.join(".git").exists() {
+            self.git_rev(&dir).ok()
+        } else {
+            None
+        };
+        if head.as_deref() != Some(rev.as_str()) {
+            let url = self.inst.textobjects_url.clone();
+            self.say(&format!("fetching nvim-treesitter-textobjects {rev}"));
+            self.fetch(&dir, &url, &rev)?;
+        }
+        self.textobjects = true;
+        Ok(())
+    }
+
     /// Installs the required `; inherits:` targets of every query file in
-    /// `dir`, before the language that inherits them.
-    fn install_inherits(&mut self, lang: &str, dir: Option<&Path>) -> Result<(), InstallError> {
+    /// `files`, before the language that inherits them.
+    fn install_inherits(&mut self, lang: &str, files: &[PathBuf]) -> Result<(), InstallError> {
         let mut targets = Vec::new();
-        for file in scm_files(dir) {
-            if let Ok(text) = std::fs::read_to_string(&file) {
+        for file in files {
+            if let Ok(text) = std::fs::read_to_string(file) {
                 targets.extend(required_inherits(&text));
             }
         }
@@ -377,13 +440,12 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Replaces `site/queries/<lang>/` wholesale with `src`'s `*.scm` files
-    /// (removes it when there is no source).
-    fn copy_queries(&mut self, lang: &str, src: Option<&Path>) -> Result<(), InstallError> {
+    /// Replaces `site/queries/<lang>/` wholesale with `files` (removes it
+    /// when there are none).
+    fn copy_queries(&mut self, lang: &str, files: &[PathBuf]) -> Result<(), InstallError> {
         let root = self.site.join("queries");
         let dest = root.join(lang);
         let pid = std::process::id();
-        let files = scm_files(src);
         if files.is_empty() {
             return match std::fs::remove_dir_all(&dest) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_failed("remove", &dest, e)),
@@ -395,7 +457,7 @@ impl Run<'_> {
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&old);
         std::fs::create_dir_all(&tmp).map_err(|e| io_failed("create", &tmp, e))?;
-        for f in &files {
+        for f in files {
             let to = tmp.join(f.file_name().unwrap_or_default());
             if let Err(e) = std::fs::copy(f, &to) {
                 let _ = std::fs::remove_dir_all(&tmp);
@@ -735,13 +797,51 @@ mod tests {
             user: BTreeMap::new(),
             nvim_ts_url: root.join("no-nvim-ts").display().to_string(),
             nvim_ts_rev: NVIM_TREESITTER_REV.into(),
+            textobjects_url: root.join("no-textobjects").display().to_string(),
+            textobjects_rev: NVIM_TS_TEXTOBJECTS_REV.into(),
         };
-        Env {
+        let mut e = Env {
             _tmp: tmp,
             root,
             log,
             inst,
+        };
+        if has_git() {
+            fake_textobjects(&mut e, &[("none/textobjects.scm", "")]);
         }
+        e
+    }
+
+    /// A fake nvim-treesitter-textobjects checkout holding `queries/<path>`.
+    fn fake_textobjects(e: &mut Env, queries: &[(&str, &str)]) {
+        let dir = e.root.join("textobjects");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths: Vec<String> = queries
+            .iter()
+            .map(|(p, _)| format!("queries/{p}"))
+            .collect();
+        let files: Vec<(&str, &str)> = paths
+            .iter()
+            .zip(queries)
+            .map(|(p, (_, t))| (p.as_str(), *t))
+            .collect();
+        let rev = repo(&dir, &files);
+        e.inst.textobjects_url = dir.display().to_string();
+        e.inst.textobjects_rev = rev;
+    }
+
+    /// A `git` wrapper that logs its arguments, then runs the real one.
+    fn logging_git(e: &mut Env) -> PathBuf {
+        let log = e.root.join("git.log");
+        let script = e.root.join("git-logged");
+        let text = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec git \"$@\"\n",
+            log.display()
+        );
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        e.inst.tools.git = script.into();
+        log
     }
 
     fn spec(url: &str) -> GrammarSpec {
@@ -821,12 +921,191 @@ mod tests {
     #[test]
     fn source_keys() {
         let mut s = spec("u");
-        assert_eq!(source_key(Some(&s), "r"), "user:u@HEAD");
+        assert_eq!(source_key(Some(&s), "r", "t"), "user:u@HEAD");
         s.branch = Some("dev".into());
-        assert_eq!(source_key(Some(&s), "r"), "user:u@dev");
+        assert_eq!(source_key(Some(&s), "r", "t"), "user:u@dev");
         s.revision = Some("abc".into());
-        assert_eq!(source_key(Some(&s), "r"), "user:u@abc");
-        assert_eq!(source_key(None, "r"), "nvim-treesitter@r");
+        assert_eq!(source_key(Some(&s), "r", "t"), "user:u@abc");
+        assert_eq!(
+            source_key(None, "r", "t"),
+            "nvim-treesitter@r+textobjects@t"
+        );
+    }
+
+    #[test]
+    fn source_key_records_both_pins() {
+        assert_eq!(
+            source_key(None, "aaa", "bbb"),
+            "nvim-treesitter@aaa+textobjects@bbb"
+        );
+    }
+
+    fn python_lua(e: &Env, gp: &str, extra: &str) -> String {
+        format!(
+            "return {{\n  python = {{ install_info = {{ url = '{}', revision = '{gp}' }} }},\n  ecma = {{ readme_note = 'q' }},\n{extra}}}\n",
+            e.root.join("gp").display()
+        )
+    }
+
+    #[test]
+    fn installs_textobjects_query() {
+        if !has_git() {
+            return;
+        }
+        let mut e = env();
+        let gp = repo(&e.root.join("gp"), &[("grammar.js", "p")]);
+        let lua = python_lua(&e, &gp, "");
+        fake_nvim_ts(&mut e, &lua, &[("python/highlights.scm", "(p) @p\n")]);
+        fake_textobjects(
+            &mut e,
+            &[("python/textobjects.scm", "(x) @function.outer\n")],
+        );
+        let (r, out) = run(&e, &["python"]);
+        r.unwrap_or_else(|err| panic!("{err}\n{out}"));
+        let q = e.inst.site.join("queries/python");
+        assert_eq!(read(q.join("highlights.scm")), "(p) @p\n");
+        assert_eq!(read(q.join("textobjects.scm")), "(x) @function.outer\n");
+        assert_eq!(
+            read(e.inst.site.join("parser-info/python.source")),
+            format!(
+                "nvim-treesitter@{}+textobjects@{}",
+                e.inst.nvim_ts_rev, e.inst.textobjects_rev
+            )
+        );
+    }
+
+    #[test]
+    fn textobjects_inherits_installs_dep() {
+        if !has_git() {
+            return;
+        }
+        let mut e = env();
+        let gp = repo(&e.root.join("gp"), &[("grammar.js", "p")]);
+        let lua = python_lua(&e, &gp, "");
+        fake_nvim_ts(
+            &mut e,
+            &lua,
+            &[
+                ("python/highlights.scm", "(p) @p\n"),
+                ("ecma/highlights.scm", "(e) @e\n"),
+            ],
+        );
+        fake_textobjects(
+            &mut e,
+            &[(
+                "python/textobjects.scm",
+                "; inherits: ecma\n(x) @function.outer",
+            )],
+        );
+        let (r, out) = run(&e, &["python"]);
+        r.unwrap_or_else(|err| panic!("{err}\n{out}"));
+        assert_eq!(
+            read(e.inst.site.join("queries/ecma/highlights.scm")),
+            "(e) @e\n"
+        );
+        let (ei, pi) = (
+            out.find("installed ecma").unwrap(),
+            out.find("installed python").unwrap(),
+        );
+        assert!(ei < pi, "{out}");
+    }
+
+    #[test]
+    fn user_textobjects_wins() {
+        if !has_git() {
+            return;
+        }
+        let mut e = env();
+        let g = e.root.join("gx");
+        repo(
+            &g,
+            &[
+                ("grammar.js", "module.exports = grammar({});"),
+                ("queries/highlights.scm", "(x) @x\n"),
+                ("queries/textobjects.scm", "(mine) @function.outer\n"),
+            ],
+        );
+        let mut s = spec(&g.display().to_string());
+        s.queries = Some("queries".into());
+        e.inst.user.insert("x".into(), s);
+        fake_textobjects(
+            &mut e,
+            &[("x/textobjects.scm", "(theirs) @function.outer\n")],
+        );
+        let log = logging_git(&mut e);
+        let (r, out) = run(&e, &["x"]);
+        r.unwrap_or_else(|err| panic!("{err}\n{out}"));
+        assert_eq!(
+            read(e.inst.site.join("queries/x/textobjects.scm")),
+            "(mine) @function.outer\n"
+        );
+        let url = e.inst.textobjects_url.clone();
+        assert!(!read(log).contains(&url), "textobjects fetched needlessly");
+    }
+
+    #[test]
+    fn textobjects_fetched_once_per_run() {
+        if !has_git() {
+            return;
+        }
+        let mut e = env();
+        let gp = repo(&e.root.join("gp"), &[("grammar.js", "p")]);
+        let lua = python_lua(
+            &e,
+            &gp,
+            &format!(
+                "  rust = {{ install_info = {{ url = '{}', revision = '{gp}' }} }},\n",
+                e.root.join("gp").display()
+            ),
+        );
+        fake_nvim_ts(
+            &mut e,
+            &lua,
+            &[
+                ("python/highlights.scm", "(p) @p\n"),
+                ("rust/highlights.scm", "(r) @r\n"),
+            ],
+        );
+        fake_textobjects(
+            &mut e,
+            &[
+                ("python/textobjects.scm", "(a) @a\n"),
+                ("rust/textobjects.scm", "(b) @b\n"),
+            ],
+        );
+        let log = logging_git(&mut e);
+        let (r, out) = run(&e, &["python", "rust"]);
+        r.unwrap_or_else(|err| panic!("{err}\n{out}"));
+        let url = e.inst.textobjects_url.clone();
+        let fetches = read(&log)
+            .lines()
+            .filter(|l| l.contains(" fetch ") && l.contains(&url))
+            .count();
+        assert_eq!(fetches, 1);
+        // A second run finds HEAD at the pin and fetches nothing more.
+        let (r, out) = run(&e, &["python"]);
+        r.unwrap_or_else(|err| panic!("{err}\n{out}"));
+        let fetches = read(&log)
+            .lines()
+            .filter(|l| l.contains(" fetch ") && l.contains(&url))
+            .count();
+        assert_eq!(fetches, 1);
+    }
+
+    #[test]
+    fn textobjects_fetch_failure_is_an_error() {
+        if !has_git() {
+            return;
+        }
+        let mut e = env();
+        user_grammar(&mut e);
+        e.inst.textobjects_url = e.root.join("missing-textobjects").display().to_string();
+        e.inst.textobjects_rev = "0".repeat(40);
+        let (r, _) = run(&e, &["x"]);
+        match r {
+            Err(InstallError::Failed(m)) => assert!(m.starts_with("git fetch: "), "{m}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -885,7 +1164,10 @@ mod tests {
         assert_eq!(read(site.join("parser-info/y.revision")), gy);
         assert_eq!(
             read(site.join("parser-info/y.source")),
-            format!("nvim-treesitter@{}", e.inst.nvim_ts_rev)
+            format!(
+                "nvim-treesitter@{}+textobjects@{}",
+                e.inst.nvim_ts_rev, e.inst.textobjects_rev
+            )
         );
         // Requirements install first.
         let (zi, yi) = (

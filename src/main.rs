@@ -119,6 +119,8 @@ fn install_grammar(langs: Vec<String>, specs: &[String]) -> ExitCode {
         user,
         nvim_ts_url: NVIM_TREESITTER_URL.into(),
         nvim_ts_rev: NVIM_TREESITTER_REV.into(),
+        textobjects_url: neo::install::NVIM_TS_TEXTOBJECTS_URL.into(),
+        textobjects_rev: neo::install::NVIM_TS_TEXTOBJECTS_REV.into(),
     };
     let langs = if langs.is_empty() {
         let installed = installer.installed();

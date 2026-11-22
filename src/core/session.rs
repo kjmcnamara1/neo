@@ -596,7 +596,11 @@ impl Session {
         };
         let specs = self.grammar_specs();
         recorded.trim_end()
-            != crate::install::source_key(specs.get(lang), crate::install::NVIM_TREESITTER_REV)
+            != crate::install::source_key(
+                specs.get(lang),
+                crate::install::NVIM_TREESITTER_REV,
+                crate::install::NVIM_TS_TEXTOBJECTS_REV,
+            )
     }
 
     /// Attached windows with a pane showing a buffer of `lang`, or one
@@ -2152,7 +2156,11 @@ mod tests {
         };
         install_fixture_parser(&site);
         std::fs::create_dir_all(site.join("parser-info")).unwrap();
-        let key = crate::install::source_key(None, crate::install::NVIM_TREESITTER_REV);
+        let key = crate::install::source_key(
+            None,
+            crate::install::NVIM_TREESITTER_REV,
+            crate::install::NVIM_TS_TEXTOBJECTS_REV,
+        );
         std::fs::write(site.join("parser-info/neotest.source"), key).unwrap();
         open_nt(&mut f, "a.nt");
         f.s.update_syntax();
