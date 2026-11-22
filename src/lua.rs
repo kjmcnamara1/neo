@@ -799,17 +799,9 @@ fn source_plugins(
     errors
 }
 
-/// Runs `dir/init.lua` in a fresh state, after the system runtime's
-/// plugins. On success the state and its layer replace the session's; on
-/// an `init.lua` error both stay as they were. A missing file gives an
-/// empty layer. Plugin errors go to `session.runtime_errors`.
-pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String> {
-    let path = dir.join(INIT);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => Some(t),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
+/// A fresh state that ran the system runtime's plugins, then `init` when
+/// given, and its layer. Plugin errors go to `session.runtime_errors`.
+fn build_state(session: &mut Session, init: Option<&str>) -> Result<(Lua, LuaLayer), String> {
     let dirs = session.runtime_dirs();
     let lua = new_state(&dirs).map_err(|e| flatten(&e, INIT))?;
     let mut layer = LuaLayer::default();
@@ -825,7 +817,7 @@ pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String>
         &mut namespaces,
         system.as_deref(),
     );
-    let result = match text {
+    let result = match init {
         Some(text) => {
             let host = Host::Init {
                 layer: &mut layer,
@@ -834,7 +826,7 @@ pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String>
                 namespaces: &mut namespaces,
             };
             with_host(&lua, host, || {
-                lua.load(text.as_str()).set_name(format!("@{INIT}")).exec()
+                lua.load(text).set_name(format!("@{INIT}")).exec()
             })
         }
         None => Ok(()),
@@ -842,11 +834,40 @@ pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String>
     session.hl_namespaces = namespaces;
     session.runtime_errors = plugin_errors;
     result.map_err(|e| flatten(&e, INIT))?;
-    // The whole layer is rejected if it breaks the highlight stack.
+    Ok((lua, layer))
+}
+
+/// Makes `lua` and `layer` the session's, unless the layer breaks the
+/// highlight stack (then the whole layer is rejected).
+fn install_state(session: &mut Session, lua: Lua, layer: LuaLayer) -> Result<(), String> {
     session.highlights = session.build_highlights(&session.config, &layer)?;
     session.lua = Some(lua);
     session.lua_layer = layer;
     Ok(())
+}
+
+/// Runs `dir/init.lua` in a fresh state, after the system runtime's
+/// plugins. On success the state and its layer replace the session's; on
+/// an `init.lua` error both stay as they were, or, when there is no state
+/// yet (startup), a state that ran only the plugins is installed so their
+/// keys still work. A missing file gives an empty layer. Plugin errors go
+/// to `session.runtime_errors`.
+pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String> {
+    let path = dir.join(INIT);
+    let result = match std::fs::read_to_string(&path) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+    .and_then(|text| build_state(session, text.as_deref()))
+    .and_then(|(lua, layer)| install_state(session, lua, layer));
+    if result.is_err()
+        && session.lua.is_none()
+        && let Ok((lua, layer)) = build_state(session, None)
+    {
+        let _ = install_state(session, lua, layer);
+    }
+    result
 }
 
 impl Session {

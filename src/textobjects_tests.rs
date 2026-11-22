@@ -823,3 +823,26 @@ fn user_nvim_config_ports() {
     assert_eq!(prim(&f), Range::new(3, 6));
     assert_eq!(msg(&f), None);
 }
+
+#[test]
+fn broken_init_lua_at_startup_keeps_plugin_keys() {
+    let mut f = fx(80, 24);
+    f.s.set_system_runtime(runtime());
+    let dir = cfg(&f);
+    std::fs::write(dir.join("init.lua"), "this is not lua").unwrap();
+    f.s.load_config(dir);
+    f.open_text("f(x)");
+    cursor(&mut f, 2);
+    keys(&mut f, "m a (");
+    assert_eq!(f.text(), "f(x)");
+    assert_eq!(prim(&f), Range::new(1, 4));
+    // The init.lua error is still reported.
+    let w2 = f.s.attach(
+        &f._tmp.path().join("proj"),
+        &crate::core::session::SpaceRequest::New,
+        80,
+        24,
+    );
+    let m = f.s.window(w2).unwrap().message.clone().unwrap();
+    assert!(m.text.starts_with("init.lua:"), "{}", m.text);
+}
