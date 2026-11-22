@@ -13,7 +13,9 @@ cargo build --release
 ./target/release/neo path/to/file.txt   # or: cargo run --release -- path/to/file.txt
 ```
 
-To put it on your `PATH`, run `cargo install --path .`.
+To put it on your `PATH`, run `mise run install`. It runs `cargo install` into `$PREFIX` (default `~/.local`) and copies `runtime/` to `$PREFIX/share/neo/runtime`. A plain `cargo install --path .` installs only the binary, so the Lua plugins (textobjects) are missing unless `NEO_RUNTIME` points at a `runtime/` directory.
+
+neo finds its **system runtime directory** (the Lua plugins it ships) in this order, first existing wins: `$NEO_RUNTIME`, `<exe dir>/../share/neo/runtime`, then the `runtime/` of the source checkout it was built from. Running `cargo run` from a checkout therefore works without installing. If none exists, the window shows `runtime: no runtime directory found (set NEO_RUNTIME)` and neo runs without the plugins.
 
 ```
 neo [FILES]... [--session NAME] [--space NAME | --new-space] [--set NAME=VALUE]...
@@ -249,10 +251,15 @@ neo looks for `parser/`, `queries/` and `themes/` in these directories, in order
 1. the config directory (`$XDG_CONFIG_HOME/neo`, else `~/.config/neo`): your own queries and themes
 2. the site directory (`$XDG_DATA_HOME/neo/site`, else `~/.local/share/neo/site`): where the installer writes
 3. the entries of the top-level `config.toml` key `runtimepath`, in order. Each must be absolute or start with `~`.
+4. the system runtime directory (see [Build and run](#build-and-run)), last, so your files override it.
 
 ```toml
 runtimepath = ["~/.local/share/nvim/site"]   # e.g. reuse nvim's parsers
 ```
+
+Each directory's `lua/` is also on Lua's `package.path`, in the same order, ahead of LuaJIT's defaults.
+
+**Plugins.** Before `init.lua` runs, in every new Lua state, neo sources the system runtime's `plugin/*.lua` in file-name order. (Only the system runtime's `plugin/` is sourced.) The bundled `plugin/textobjects.lua` defines the [textobject](#textobjects) keys, so `init.lua` can add to or override them. A plugin error shows as `runtime: <file>: <error>`, its changes are rolled back, and `init.lua` still loads.
 
 A parser is `parser/<lang>.so` in the first directory that has one. Language names (in filetype tables, injections and grammar entries) must match `[A-Za-z0-9_-]+`.
 
@@ -277,7 +284,7 @@ neo --install-grammar python toml bash   # install (or update) these
 neo --install-grammar                    # reinstall every grammar in site/parser/
 ```
 
-The installer runs in the client process and needs `git` and the [`tree-sitter` CLI](https://github.com/tree-sitter/tree-sitter/tree/master/cli). Grammar sources come from a pinned commit of [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter) (its `parsers.lua`), fetched into `$XDG_CACHE_HOME/neo/nvim-treesitter` (else `~/.cache/neo/nvim-treesitter`). For each language, plus its `requires` and the languages its queries `; inherits:`, it fetches the grammar repo at its pinned revision, builds it with `tree-sitter build` (after `tree-sitter generate` when the entry asks for it), installs `site/parser/<lang>.so` and copies nvim-treesitter's `queries/<lang>/*.scm` to `site/queries/<lang>/`. The parser is written to a temp file and renamed into place, so a running server is unaffected until it reloads the language. A parser reinstalled at a path the server already loaded is loaded from a uniquely named copy, so the new build takes effect without a restart.
+The installer runs in the client process and needs `git` and the [`tree-sitter` CLI](https://github.com/tree-sitter/tree-sitter/tree/master/cli). Grammar sources come from a pinned commit of [nvim-treesitter](https://github.com/nvim-treesitter/nvim-treesitter) (its `parsers.lua`), fetched into `$XDG_CACHE_HOME/neo/nvim-treesitter` (else `~/.cache/neo/nvim-treesitter`). For each language, plus its `requires` and the languages its queries `; inherits:`, it fetches the grammar repo at its pinned revision, builds it with `tree-sitter build` (after `tree-sitter generate` when the entry asks for it), installs `site/parser/<lang>.so` and copies nvim-treesitter's `queries/<lang>/*.scm` to `site/queries/<lang>/`. It also fetches [nvim-treesitter-textobjects](https://github.com/nvim-treesitter/nvim-treesitter-textobjects) at a pinned commit and copies its `textobjects.scm` for the language (the one a language lacks is simply skipped). A failed textobjects fetch fails that install. The parser is written to a temp file and renamed into place, so a running server is unaffected until it reloads the language. A parser reinstalled at a path the server already loaded is loaded from a uniquely named copy, so the new build takes effect without a restart.
 
 It prints progress and exits with `0` on success, `3` when every failure is an unknown language, `4` when `git` or `tree-sitter` is missing, and `1` otherwise. After a failed language it keeps going with the others. A missing tool stops it at once.
 
@@ -297,6 +304,8 @@ queries = "queries"      # optional: copy the repo's queries/ to site/queries/xo
 User grammars bring no queries unless `queries` names a directory in the repo. Otherwise keep them in `~/.config/neo/queries/<lang>/`. The installer reads `[grammar.*]` from `config.toml`, never from `init.lua`.
 
 **Auto-install.** With the top-level `auto_install = true` (the default), the server installs a missing grammar in the background the first time a buffer (or an injection) needs it. It does the same when neo's own copy was built from a different source: another `[grammar.*]` url or revision, or another nvim-treesitter pin after a neo upgrade. A parser found in a `runtimepath` directory neo didn't install, such as nvim's, is never replaced. The server runs `neo --install-grammar <lang>` as a child process, whose output goes to the server log, and keeps editing meanwhile. One install runs at a time; others wait their turn, and a manual `neo --install-grammar` waits for a running one (they share a lock in the cache directory). Windows showing that language say `installing grammar <lang>…`, then `grammar <lang> installed`, and the affected buffers are reparsed. A failure shows `treesitter: install <lang> failed: <reason>` and that language isn't retried until `:reload-config`. A language with no source at all fails silently. A missing `git` or `tree-sitter` is reported once (`treesitter: install python failed: git not found`), and auto-install then pauses until `:reload-config`. Set `auto_install = false` to install only with `neo --install-grammar`.
+
+**Grammars installed before textobjects existed** have no `textobjects.scm`. neo records the source as `nvim-treesitter@<rev>+textobjects@<rev>`, so those compare stale. With auto-install on, each is reinstalled once, the first time a file of that language is opened. With `auto_install = false`, or for a `[grammar.*]` grammar, run `neo --install-grammar <lang>` again to pick up the textobjects queries.
 
 Auto-install builds grammar code: `tree-sitter generate` may run a grammar's `grammar.js`, and the build compiles its C. Sources are nvim-treesitter's pinned list or entries you declared, the same trust nvim-treesitter's own auto-install asks for.
 
@@ -386,6 +395,126 @@ These go in `init.lua` (rebuilt on every `:reload-config`) or run at runtime (th
 
 In a pane with a namespace, each step of a group's name fallback checks the namespace first, then the global groups. UI groups outside panes (the message line, `WinSeparator`) use the global groups only.
 
+### Lua API for plugins
+
+These read and change the focused buffer and need a window, like `neo.cmd`, so call them from a bound function or `:lua`. **Positions** are a 0-based row and a 0-based **byte** column, as `{ row, col }`. Ends are exclusive. A `RANGE` is `{ start_row, start_col, end_row, end_col }`. Columns index the line without its line ending, and `(row + 1, 0)` includes the line break.
+
+| Function | Does |
+|---|---|
+| `neo.line_count()` | the number of lines |
+| `neo.lines(first, last)` | a list of the lines in rows `[first, last)` (end exclusive, clamped), without line endings |
+| `neo.selections()` | a list of `{ anchor = {row, col}, head = {row, col} }`, plus `.primary` (1-based index) |
+| `neo.set_selections(list, primary)` | replace the selections. An entry is `{ anchor, head }`, or `{ cursor = {row, col} }`, which moves that selection's cursor (extending in Extend mode). Positions inside a CRLF break are corrected. An empty list or a bad position is an error |
+| `neo.getkey(fn)` | call `fn(key)` with the name of the next key (`"a"`, `"esc"`, `"ctrl-x"`, …). A bound function returns first and `fn` runs later |
+| `neo.prompt(label, fn)` | show a prompt; submitting calls `fn(text)`, cancelling calls nothing |
+| `neo.treesitter.matches(kind, first, last)` | the matches of the `kind` query (`"textobjects"`, `"highlights"`, …) for rows `[first, last)` of the focused buffer in every syntax layer, as `{ { lang = "python", captures = { ["function.outer"] = RANGE, ... } }, ... }`. Predicates and directives are applied. A capture of several nodes yields the range spanning them. It returns `nil, "timeout"` when the query runs over its time budget |
+
+## Textobjects
+
+Textobjects follow [mini.ai](https://github.com/echasnovski/mini.nvim/blob/main/readmes/mini-ai.md): `m a <id>` selects *around* an object, `m i <id>` *inside* it. They are a Lua plugin (`runtime/plugin/textobjects.lua`, `runtime/lua/neo/textobjects/`) bound in Normal and Extend mode. A count picks the n-th object. Every selection is searched on its own, so multiple selections work.
+
+| Keys | Does |
+|---|---|
+| `m a <id>` | select around the object |
+| `m i <id>` | select inside the object |
+| `g [ <id>` | move to the left edge of the object (Extend: extend there) |
+| `g ] <id>` | move to the right edge of the object (Extend: extend there) |
+| `n` or `l` after the prefix | search the **n**ext or **l**ast object instead of the one around the cursor: `m a n f`, `g ] l q` |
+| `esc` | cancel |
+
+`g [` and `g ]` use the `a` object. From Lua, `require("neo.textobjects").goto(side, "i", id, opts)` reaches the inner one. Because `n` and `l` are taken after the prefix, an object bound to `l` is typed `m i l l` (or `m i n l`), as in mini.ai.
+
+### Built-in objects
+
+| Id | Object |
+|---|---|
+| `b`, `(` `)` `[` `]` `{` `}` | brackets. `b` is any of `()`, `[]`, `{}`. `)`, `]`, `}` use the nearest pair; the opening character takes balanced text and its inside trims whitespace |
+| `<` `>` | angle brackets |
+| `q`, `"` `'` `` ` `` | quotes. `q` is any of the three |
+| `t` | an HTML or XML tag with its content |
+| `f` | a function call, `name(...)`; the name may contain dots |
+| `a` | an argument inside brackets. `a` includes one adjacent comma |
+| `?` | prompts for the left and right edges, then selects between them |
+| other punctuation or space | the text between two of that character, e.g. `m i ,` |
+
+Quote pairs match only within one line, and `pair` does not skip escaped delimiters (mini.ai does the same).
+
+### Defining objects
+
+```lua
+local to = require("neo.textobjects")
+to.add {
+  x = { pair = { "(", ")" } },          -- replaces any object with id "x"
+  y = false,                            -- removes the object
+}
+```
+
+Each definition has exactly one matcher. `to.add` raises an error naming the object for a bad one.
+
+| Matcher | Meaning |
+|---|---|
+| `query = { a = CAPS, i = CAPS }` | tree-sitter. `CAPS` is a capture name such as `"@function.outer"`, or a list of them. Uses the language's `textobjects.scm`, with nvim-treesitter-textobjects' capture names, and works inside injections. A missing `a` or `i` means the object has no such type |
+| `pattern = PAT` | a Lua pattern, or a list of them. `a` is the match. `inner` is a pattern run on the match with exactly two empty `()` captures; they mark the inner part, e.g. `inner = "^.-%(().*()%)$"`. Without `inner`, `i` equals `a` |
+| `pair = { OPEN, CLOSE }` | two strings, or a list of such pairs. One-character different delimiters match balanced text, longer ones the shortest span, identical ones adjacent occurrences on a line |
+| `find = function(ctx) ... end` | returns a list of `{ a = RANGE, i = RANGE }` (see [Lua API](#lua-api-for-plugins) for `RANGE`). `ctx` holds `ai_type`, `id`, `reference` (the selection as a RANGE), `window` (`first_row`, `last_row`), `buffer_range`, `lines(first, last)`, `matches(first, last)` and `input` |
+
+Two optional keys: `inner` (with `pattern`, as above) and `input = { "Label: ", ... }`, which prompts for each label when the object is used. The answers replace `%1`, `%2`, … in `pattern` (escaped) and `pair`, and are `ctx.input` for `find`. `?` is built this way. `to.add` with `false` on a punctuation id restores the paired-character fallback (the text between two of that character) rather than disabling it.
+
+### Search
+
+```lua
+to.config.n_lines = 500                  -- rows searched above and below each selection
+to.config.search_method = "cover_or_next"
+```
+
+| Method | Picks |
+|---|---|
+| `cover` | an object around the selection |
+| `cover_or_next` (default) | `cover`, else the next one |
+| `cover_or_prev` | `cover`, else the previous one |
+| `cover_or_nearest` | `cover`, else the nearest |
+| `next`, `prev`, `nearest` | ignore covering objects |
+
+`n` and `l` after the prefix pass `next` and `prev`. `require("neo.textobjects").select(ai, id, { count, search, input })` does a selection from your own bound function, and `goto(side, ai, id, opts)` a move. Both return whether anything was found. Messages: `no <id> textobject found`, `empty <id> textobject`, `no textobject <id>` and `textobject search timed out` (the tree-sitter query ran over its time budget).
+
+### Extra objects
+
+`require("neo.textobjects.extra")` provides objects that ship unbound. Bind them to letters of your choice.
+
+| Name | Object |
+|---|---|
+| `extra.indent` | the block of lines indented at least as much as the cursor's line. `a` adds the less-indented lines around it |
+| `extra.line` | the line. `i` skips its leading whitespace |
+| `extra.number` | a number; `i` is the integer digits |
+| `extra.buffer` | the whole buffer. `i` drops blank lines at the ends |
+| `extra.call` | a function call whose name has no dots (the built-in `f` allows dots) |
+
+### Example: a Neovim mini.ai config
+
+This `init.lua` is a translation of a typical mini.ai setup that uses nvim-treesitter-textobjects captures:
+
+```lua
+local to = require("neo.textobjects")
+local extra = require("neo.textobjects.extra")
+to.config.n_lines = 500
+to.add {
+  o = { query = { a = { "@block.outer", "@conditional.outer", "@loop.outer" },
+                  i = { "@block.inner", "@conditional.inner", "@loop.inner" } } },
+  A = { query = { a = "@assignment.outer", i = "@assignment.inner" } },
+  m = { query = { a = "@function.outer",   i = "@function.inner" } },
+  c = { query = { a = "@comment.outer",    i = "@comment.inner" } },
+  C = { query = { a = "@class.outer",      i = "@class.inner" } },
+  Q = { pattern = [[(["'])%1%1.-%1%1%1]], inner = "^...().-()...$" },
+  e = { pattern = { "%u[%l%d]+%f[^%l%d]", "%f[%S][%l%d]+%f[^%l%d]",
+                    "%f[%P][%l%d]+%f[^%l%d]", "^[%l%d]+%f[^%l%d]" } },
+  i = extra.indent, l = extra.line, N = extra.number, B = extra.buffer,
+  f = extra.call,   -- no dots in the name; the built-in f allows dots
+  F = { pattern = "%f[%w_%.][%w_%.]+%b()", inner = "^.-%(().*()%)$" },
+}
+```
+
+The query objects need `textobjects.scm` for the language (see [Installing grammars](#installing-grammars)). Then `m a m` selects around a function, `m i m` its body, `m a n m` the next function and `g ] m` moves to the end of the next one.
+
 ## Unsaved changes and detaching
 
 - A close or quit that would drop a modified buffer is **refused** with `unsaved changes: <names>; add ! to override`. This covers `:q`, `:qa`, `:close-space`, `ctrl-w q/Q/X/Z`, and `:e` from a modified `[scratch]`. Add `!` to force it: `:q!`, `:qa!`, `:e! file`.
@@ -408,7 +537,8 @@ To end everything: `:qa` (or `:qa!` to discard changes). To stop a server from a
 These are known gaps; they are planned for later:
 
 - Configuration covers only three options, key bindings and highlighting.
-- No textobjects, `s` split-select, macros, marks or jumplist.
+- No `s` split-select, macros, marks or jumplist. No surround or dot-repeat.
+- No diagnostic textobject until LSP. Textobject patterns search only the `n_lines` window around each selection.
 - Highlighting uses only `highlights.scm` and `injections.scm`: no folds, indents, locals or conceal. There is no 256-color fallback for RGB colors (truecolor is assumed), no in-editor install command and no `ensure_installed` list. Parsers stay loaded until the server exits.
 - A custom Lua predicate has no time limit, like `:lua`: an infinite loop in one hangs the server.
 - A file over the parse time limit stays unhighlighted while you edit it. It is retried only after `:reload-config`, or once its size drops below half of what it was when parsing timed out. Injections are re-queried over the whole tree on each update.

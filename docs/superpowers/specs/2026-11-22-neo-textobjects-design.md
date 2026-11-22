@@ -335,7 +335,7 @@ exclusive.
 - Submit calls `fn(text)` window-bound. Cancel calls nothing.
 - It is needed for `?`, and is general enough for later plugins.
 
-**`neo.treesitter.matches(kind, first_row, last_row)`.**
+**`neo.treesitter.matches(kind, first_row, last_row)`** (rows `[first_row, last_row)`, the end row exclusive)**.**
 - Runs the focused buffer's `kind` query in every syntax layer
   intersecting the rows.
 - Returns `{ { lang = "python", captures = { ["function.outer"] = RANGE, ... } }, ... }`,
