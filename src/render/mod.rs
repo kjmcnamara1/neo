@@ -104,9 +104,10 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
     if win.height >= 1 {
         let y = win.height - 1;
         if let Some(prompt) = &win.prompt {
-            let text = format!("{}{}", prompt.prefix(), prompt.line);
+            let prefix = prompt.prefix_text();
+            let text = format!("{prefix}{}", prompt.line);
             grid.put_line(0, y, win.width, &text, Style::default(), tab_width);
-            let col = 1 + char_col(&prompt.line, prompt.cursor, tab_width);
+            let col = prefix.chars().count() + char_col(&prompt.line, prompt.cursor, tab_width);
             let col = col.min(win.width.saturating_sub(1) as usize) as u16;
             cursor = (win.width > 0).then_some((col, y));
             cursor_shape = CursorShape::Bar;
@@ -503,10 +504,23 @@ mod tests {
     }
 
     #[test]
+    fn lua_prompt_shows_label() {
+        let mut f = fx(20, 4, "abc");
+        let mut p = Prompt::lua(1, "Left: ".into());
+        p.line = "(".into();
+        p.cursor = 1;
+        f.s.window_mut(f.w).unwrap().prompt = Some(p);
+        let fr = frame(&f);
+        assert!(fr.grid.lines()[3].starts_with("Left: ("));
+        assert_eq!(fr.cursor, Some((7, 3)));
+    }
+
+    #[test]
     fn prompt_overlay() {
         let mut f = fx(20, 4, "abc");
         f.s.window_mut(f.w).unwrap().prompt = Some(Prompt {
             kind: PromptKind::Command,
+            label: String::new(),
             line: "wq".into(),
             cursor: 2,
         });

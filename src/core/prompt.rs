@@ -6,12 +6,18 @@ use crate::core::key::{Key, KeyCode};
 #[serde(rename_all = "snake_case")]
 pub enum PromptKind {
     Command,
-    Search { forward: bool },
+    Search {
+        forward: bool,
+    },
+    /// A Lua function (id in `neo.pending`) gets the submitted text.
+    Lua(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prompt {
     pub kind: PromptKind,
+    /// Text shown before the line for `PromptKind::Lua`.
+    pub label: String,
     pub line: String,
     /// Cursor position, counted in chars.
     pub cursor: usize,
@@ -27,13 +33,30 @@ impl Prompt {
     pub fn new(kind: PromptKind) -> Prompt {
         Prompt {
             kind,
+            label: String::new(),
             line: String::new(),
             cursor: 0,
         }
     }
 
+    pub fn lua(id: u32, label: String) -> Prompt {
+        Prompt {
+            label,
+            ..Prompt::new(PromptKind::Lua(id))
+        }
+    }
+
+    /// What the prompt line starts with on screen.
+    pub fn prefix_text(&self) -> String {
+        match self.kind {
+            PromptKind::Lua(_) => self.label.clone(),
+            _ => self.prefix().to_string(),
+        }
+    }
+
     pub fn prefix(&self) -> char {
         match self.kind {
+            PromptKind::Lua(_) => ':',
             PromptKind::Command => ':',
             PromptKind::Search { forward: true } => '/',
             PromptKind::Search { forward: false } => '?',

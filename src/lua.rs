@@ -16,10 +16,11 @@ use crate::config::one_line;
 use crate::core::action::{Action, ActionError, Ctx};
 use crate::core::bindings::{KeyEntry, SCOPES, Scope, binding_by_name, check_entry};
 use crate::core::ids::WindowId;
-use crate::core::keymap::Binding;
+use crate::core::keymap::{Binding, CharAction};
 use crate::core::keyparse::parse_keys;
 use crate::core::mode::Mode;
 use crate::core::options::{Options, OptionsLayer};
+use crate::core::prompt::Prompt;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::Session;
 use crate::core::text;
@@ -48,10 +49,18 @@ pub enum LuaCall {
     Function(usize, usize),
     /// A chunk of source (`:lua <code>`).
     Chunk(String),
+    /// A `neo.getkey` callback (pending id) and the key's name.
+    Key(u32, String),
+    /// A `neo.prompt` callback (pending id) and the submitted text.
+    Prompt(u32, String),
 }
 
 /// Registry table holding the functions bound to keys.
 const FNS: &str = "neo.fns";
+/// Registry table of one-shot `getkey`/`prompt` callbacks by id.
+const PENDING: &str = "neo.pending";
+/// Registry integer: the last pending id handed out.
+const PENDING_NEXT: &str = "neo.pending_next";
 const INIT: &str = "init.lua";
 const CHUNK: &str = ":lua";
 
@@ -123,6 +132,25 @@ impl Host<'_> {
     }
 }
 
+/// Stores a one-shot callback and returns its id.
+fn add_pending(lua: &Lua, f: Function) -> mlua::Result<u32> {
+    let id = lua.named_registry_value::<u32>(PENDING_NEXT)? + 1;
+    lua.set_named_registry_value(PENDING_NEXT, id)?;
+    let pending: Table = lua.named_registry_value(PENDING)?;
+    pending.raw_set(id, f)?;
+    Ok(id)
+}
+
+/// Removes and returns a pending callback; `None` when the state was rebuilt.
+fn take_pending(lua: &Lua, id: u32) -> mlua::Result<Option<Function>> {
+    let pending: Table = lua.named_registry_value(PENDING)?;
+    let f: Option<Function> = pending.raw_get(id)?;
+    if f.is_some() {
+        pending.raw_set(id, Value::Nil)?;
+    }
+    Ok(f)
+}
+
 fn rt(msg: impl Into<String>) -> mlua::Error {
     mlua::Error::runtime(msg.into())
 }
@@ -179,6 +207,8 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     let g = lua.globals();
     g.set("neo", neo)?;
     lua.set_named_registry_value(FNS, lua.create_table()?)?;
+    lua.set_named_registry_value(PENDING, lua.create_table()?)?;
+    lua.set_named_registry_value(PENDING_NEXT, 0u32)?;
     lua.set_named_registry_value(PREDICATES, lua.create_table()?)?;
     // The server's stdout is /dev/null; stderr is the session log.
     let print = lua.create_function(|_, args: Variadic<Value>| {
@@ -319,6 +349,28 @@ fn with_host<R>(
                 let mut h = borrow()?;
                 let (s, w) = h.run()?;
                 s.set_message(w, msg, error.unwrap_or(false));
+                Ok(())
+            })?,
+        )?;
+        neo.set(
+            "getkey",
+            scope.create_function(move |lua, f: Function| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let id = add_pending(lua, f)?;
+                let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
+                win.keys.awaiting = Some(CharAction::Lua(id));
+                Ok(())
+            })?,
+        )?;
+        neo.set(
+            "prompt",
+            scope.create_function(move |lua, (label, f): (String, Function)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let id = add_pending(lua, f)?;
+                let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
+                win.prompt = Some(Prompt::lua(id, label));
                 Ok(())
             })?,
         )?;
@@ -749,6 +801,13 @@ pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String>
 }
 
 impl Session {
+    /// Forgets a `getkey`/`prompt` callback that will never be called.
+    pub(crate) fn drop_pending(&mut self, id: u32) {
+        if let Some(lua) = &self.lua {
+            let _ = take_pending(lua, id);
+        }
+    }
+
     pub(crate) fn run_lua(&mut self, w: WindowId, call: LuaCall) -> Result<(), ActionError> {
         let fail = |e: String| ActionError::Failed(format!("lua: {e}"));
         if self.in_lua {
@@ -763,7 +822,7 @@ impl Session {
             }
         };
         let chunk = match call {
-            LuaCall::Function(..) => INIT,
+            LuaCall::Function(..) | LuaCall::Key(..) | LuaCall::Prompt(..) => INIT,
             LuaCall::Chunk(_) => CHUNK,
         };
         self.in_lua = true;
@@ -773,6 +832,10 @@ impl Session {
                 let f: Function = fns.raw_get(i)?;
                 f.call::<()>(count)
             }
+            LuaCall::Key(id, name) | LuaCall::Prompt(id, name) => match take_pending(&lua, id)? {
+                Some(f) => f.call::<()>(name),
+                None => Ok(()),
+            },
             LuaCall::Chunk(code) => lua.load(code).set_name(format!("={CHUNK}")).exec(),
         });
         self.in_lua = false;
@@ -1441,5 +1504,101 @@ mod tests {
         f.s.load_config(f._tmp.path().join("cfg"));
         f.s.handle_key(f.w, Key::char('Z'));
         assert_eq!(panes(&f), 2);
+    }
+
+    const GETKEY: &str =
+        "neo.keys.normal[\"m x\"] = function(c) neo.getkey(function(k) neo.notify(k .. c) end) end";
+
+    fn press(f: &mut Fx, keys: &[Key]) {
+        for k in keys {
+            f.s.handle_key(f.w, *k);
+        }
+    }
+
+    fn mx(f: &mut Fx) {
+        press(f, &[Key::char('m'), Key::char('x')]);
+    }
+
+    fn text_of(f: &Fx) -> Option<String> {
+        msg(f).map(|m| m.0)
+    }
+
+    #[test]
+    fn getkey_receives_next_key() {
+        let mut f = fx(80, 24);
+        f.open_text("a\nb\nc\n");
+        init(&mut f, GETKEY);
+        press(&mut f, &[Key::char('3')]);
+        mx(&mut f);
+        press(&mut f, &[Key::char('_')]);
+        assert_eq!(text_of(&f).as_deref(), Some("_3"));
+        press(&mut f, &[Key::char('j')]);
+        assert_eq!(f.sel().primary(), Range::new(2, 3));
+    }
+
+    #[test]
+    fn getkey_esc_and_ctrl_keys() {
+        let mut f = fx(80, 24);
+        f.open_text("a\nb\n");
+        init(&mut f, GETKEY);
+        press(&mut f, &[Key::char('m'), Key::char('x')]);
+        press(
+            &mut f,
+            &[crate::core::keyparse::parse_keys("esc").unwrap()[0]],
+        );
+        assert_eq!(text_of(&f).as_deref(), Some("esc1"));
+        mx(&mut f);
+        press(&mut f, &[Key::ctrl('x')]);
+        assert_eq!(text_of(&f).as_deref(), Some("ctrl-x1"));
+    }
+
+    #[test]
+    fn getkey_chain() {
+        let mut f = fx(80, 24);
+        f.open_text("a\n");
+        init(
+            &mut f,
+            "neo.keys.normal[\"m x\"] = function() neo.getkey(function(a) neo.getkey(function(b) neo.notify(a .. b) end) end) end",
+        );
+        mx(&mut f);
+        press(&mut f, &[Key::char('a'), Key::char('b')]);
+        assert_eq!(text_of(&f).as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn getkey_survives_reload() {
+        let mut f = fx(80, 24);
+        f.open_text("a\nb\nc\n");
+        init(&mut f, GETKEY);
+        mx(&mut f);
+        f.s.reload_config(f.w);
+        press(&mut f, &[Key::char('_')]);
+        assert_eq!(text_of(&f), None);
+        press(&mut f, &[Key::char('j')]);
+        assert_eq!(f.sel().primary(), Range::new(2, 3));
+    }
+
+    #[test]
+    fn prompt_submits_text() {
+        let mut f = fx(80, 24);
+        f.open_text("a\n");
+        init(
+            &mut f,
+            "neo.keys.normal[\"m x\"] = function() neo.prompt(\"Left: \", function(t) neo.notify(t) end) end",
+        );
+        mx(&mut f);
+        press(&mut f, &[Key::char('(')]);
+        press(
+            &mut f,
+            &[crate::core::keyparse::parse_keys("enter").unwrap()[0]],
+        );
+        assert_eq!(text_of(&f).as_deref(), Some("("));
+        mx(&mut f);
+        press(&mut f, &[Key::char('(')]);
+        press(
+            &mut f,
+            &[crate::core::keyparse::parse_keys("esc").unwrap()[0]],
+        );
+        assert_eq!(text_of(&f), None);
     }
 }

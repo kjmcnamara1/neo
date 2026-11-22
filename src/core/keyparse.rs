@@ -14,6 +14,40 @@ pub fn parse_keys(s: &str) -> Result<Vec<Key>, String> {
     Ok(keys)
 }
 
+/// The zed-style name of `k`, the inverse of `parse_keys` for one key.
+pub fn key_name(k: &Key) -> String {
+    let mut out = String::new();
+    if k.mods.ctrl {
+        out.push_str("ctrl-");
+    }
+    if k.mods.alt {
+        out.push_str("alt-");
+    }
+    if k.mods.shift {
+        out.push_str("shift-");
+    }
+    match k.code {
+        KeyCode::Char(' ') => out.push_str("space"),
+        KeyCode::Char(c) => out.push(c),
+        KeyCode::Enter => out.push_str("enter"),
+        KeyCode::Esc => out.push_str("esc"),
+        KeyCode::Backspace => out.push_str("backspace"),
+        KeyCode::Tab => out.push_str("tab"),
+        KeyCode::BackTab => out.push_str("backtab"),
+        KeyCode::Delete => out.push_str("delete"),
+        KeyCode::Up => out.push_str("up"),
+        KeyCode::Down => out.push_str("down"),
+        KeyCode::Left => out.push_str("left"),
+        KeyCode::Right => out.push_str("right"),
+        KeyCode::Home => out.push_str("home"),
+        KeyCode::End => out.push_str("end"),
+        KeyCode::PageUp => out.push_str("pageup"),
+        KeyCode::PageDown => out.push_str("pagedown"),
+        KeyCode::F(n) => out.push_str(&format!("f{n}")),
+    }
+    out
+}
+
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
@@ -97,6 +131,17 @@ fn parse_token(token: &str) -> Result<Key, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_name_roundtrip() {
+        for name in [
+            "a", "A", "esc", "ctrl-x", "ctrl-S", "alt-;", "space", "enter", "tab", "backtab", "%",
+        ] {
+            let k = one(name);
+            assert_eq!(key_name(&k), name);
+            assert_eq!(parse_keys(&key_name(&k)).unwrap(), vec![k]);
+        }
+    }
 
     fn one(s: &str) -> Key {
         let v = parse_keys(s).unwrap();
