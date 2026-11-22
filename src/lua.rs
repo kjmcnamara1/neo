@@ -157,9 +157,9 @@ fn metatable(t: &Table) -> mlua::Result<Table> {
         .ok_or_else(|| rt("neo proxy lost its metatable"))
 }
 
-/// A fresh state with the `neo` table. `dir` (the config directory) adds
-/// `dir/lua` to `package.path`.
-fn new_state(dir: Option<&Path>) -> mlua::Result<Lua> {
+/// A fresh state with the `neo` table. Each of `dirs` adds `dir/lua` to
+/// `package.path`, in order, ahead of the defaults.
+fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     let lua = Lua::new();
     let neo = lua.create_table()?;
     neo.set("o", proxy(&lua)?)?;
@@ -184,13 +184,14 @@ fn new_state(dir: Option<&Path>) -> mlua::Result<Lua> {
         Ok(())
     })?;
     g.set("print", print)?;
-    if let Some(dir) = dir {
-        let package: Table = g.get("package")?;
-        let path: String = package.get("path")?;
-        let lua_dir = dir.join("lua");
-        let d = lua_dir.display();
-        package.set("path", format!("{d}/?.lua;{d}/?/init.lua;{path}"))?;
+    let package: Table = g.get("package")?;
+    let mut path: String = package.get("path")?;
+    for dir in dirs.iter().rev() {
+        let d = dir.join("lua");
+        let d = d.display();
+        path = format!("{d}/?.lua;{d}/?/init.lua;{path}");
     }
+    package.set("path", path)?;
     Ok(lua)
 }
 
@@ -553,9 +554,60 @@ fn bind_key(lua: &Lua, scope: Scope, keystr: &str, v: Value, h: &mut Host) -> Re
     })
 }
 
-/// Runs `dir/init.lua` in a fresh state. On success the state and its layer
-/// replace the session's; on error both stay as they were. A missing file
-/// gives an empty layer.
+/// Runs the system runtime's `plugin/*.lua` (sorted by file name), each
+/// against `layer`. A failing file's layer changes are rolled back and its
+/// error returned; loading continues.
+fn source_plugins(
+    lua: &Lua,
+    layer: &mut LuaLayer,
+    base: &OptionsLayer,
+    dirs: &[PathBuf],
+    namespaces: &mut Vec<String>,
+    system: Option<&Path>,
+) -> Vec<String> {
+    let Some(system) = system else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(system.join("plugin")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "lua"))
+        .collect();
+    files.sort();
+    let mut errors = Vec::new();
+    for path in files {
+        let name = path.display().to_string();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("runtime: {name}: {e}"));
+                continue;
+            }
+        };
+        let saved = layer.clone();
+        let host = Host::Init {
+            layer,
+            base,
+            dirs,
+            namespaces,
+        };
+        let result = with_host(lua, host, || {
+            lua.load(text.as_str()).set_name(format!("@{name}")).exec()
+        });
+        if let Err(e) = result {
+            *layer = saved;
+            errors.push(format!("runtime: {name}: {}", flatten(&e, &name)));
+        }
+    }
+    errors
+}
+
+/// Runs `dir/init.lua` in a fresh state, after the system runtime's
+/// plugins. On success the state and its layer replace the session's; on
+/// an `init.lua` error both stay as they were. A missing file gives an
+/// empty layer. Plugin errors go to `session.runtime_errors`.
 pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String> {
     let path = dir.join(INIT);
     let text = match std::fs::read_to_string(&path) {
@@ -563,25 +615,38 @@ pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String>
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let lua = new_state(Some(dir)).map_err(|e| flatten(&e, INIT))?;
+    let dirs = session.runtime_dirs();
+    let lua = new_state(&dirs).map_err(|e| flatten(&e, INIT))?;
     let mut layer = LuaLayer::default();
-    if let Some(text) = text {
-        let base = session.config.options.clone();
-        let dirs = session.runtime_dirs();
-        // Namespaces outlive reloads, so they are lent to init and put back.
-        let mut namespaces = std::mem::take(&mut session.hl_namespaces);
-        let host = Host::Init {
-            layer: &mut layer,
-            base: &base,
-            dirs: &dirs,
-            namespaces: &mut namespaces,
-        };
-        let result = with_host(&lua, host, || {
-            lua.load(text.as_str()).set_name(format!("@{INIT}")).exec()
-        });
-        session.hl_namespaces = namespaces;
-        result.map_err(|e| flatten(&e, INIT))?;
-    }
+    let base = session.config.options.clone();
+    // Namespaces outlive reloads, so they are lent to init and put back.
+    let mut namespaces = std::mem::take(&mut session.hl_namespaces);
+    let system = session.system_runtime().map(Path::to_path_buf);
+    let plugin_errors = source_plugins(
+        &lua,
+        &mut layer,
+        &base,
+        &dirs,
+        &mut namespaces,
+        system.as_deref(),
+    );
+    let result = match text {
+        Some(text) => {
+            let host = Host::Init {
+                layer: &mut layer,
+                base: &base,
+                dirs: &dirs,
+                namespaces: &mut namespaces,
+            };
+            with_host(&lua, host, || {
+                lua.load(text.as_str()).set_name(format!("@{INIT}")).exec()
+            })
+        }
+        None => Ok(()),
+    };
+    session.hl_namespaces = namespaces;
+    session.runtime_errors = plugin_errors;
+    result.map_err(|e| flatten(&e, INIT))?;
     // The whole layer is rejected if it breaks the highlight stack.
     session.highlights = session.build_highlights(&session.config, &layer)?;
     session.lua = Some(lua);
@@ -598,7 +663,7 @@ impl Session {
         let lua = match &self.lua {
             Some(l) => l.clone(),
             None => {
-                let l = new_state(self.config_dir()).map_err(|e| fail(flatten(&e, CHUNK)))?;
+                let l = new_state(&self.runtime_dirs()).map_err(|e| fail(flatten(&e, CHUNK)))?;
                 self.lua = Some(l.clone());
                 l
             }
@@ -1107,5 +1172,126 @@ mod tests {
         );
         let names = super::predicate_names(f.s.lua.as_ref().unwrap());
         assert!(names.contains("is-x?") && !names.contains("other?"));
+    }
+
+    /// A system runtime under the fixture's temp dir with the given files.
+    fn runtime(f: &mut Fx, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let dir = f._tmp.path().join("sys");
+        for (name, text) in files {
+            let p = dir.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        f.s.set_system_runtime(dir.clone());
+        dir
+    }
+
+    fn panes(f: &Fx) -> usize {
+        f.s.window(f.w).unwrap().layout.panes().len()
+    }
+
+    #[test]
+    fn plugins_run_before_init_lua() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\n");
+        runtime(
+            &mut f,
+            &[("plugin/a.lua", "neo.keys.normal['Z'] = ':vsplit'")],
+        );
+        init(&mut f, "neo.keys.normal['Z'] = nil");
+        f.s.handle_key(f.w, Key::char('Z'));
+        assert_eq!(panes(&f), 1);
+    }
+
+    #[test]
+    fn plugins_run_in_sorted_order() {
+        let mut f = fx(80, 24);
+        runtime(
+            &mut f,
+            &[
+                ("plugin/b.lua", "neo.o.tab_width = 4"),
+                ("plugin/a.lua", "neo.o.tab_width = 2"),
+            ],
+        );
+        init(&mut f, "");
+        assert_eq!(f.win().options.tab_width, 4);
+    }
+
+    #[test]
+    fn runtime_lua_dir_on_package_path() {
+        let mut f = fx(80, 24);
+        runtime(
+            &mut f,
+            &[
+                ("lua/sysmod.lua", "return {v=1}"),
+                ("lua/shadow.lua", "return {v='sys'}"),
+            ],
+        );
+        let cfg = f._tmp.path().join("cfg/lua");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("shadow.lua"), "return {v='user'}").unwrap();
+        init(
+            &mut f,
+            "assert(require('sysmod').v == 1)\nassert(require('shadow').v == 'user')",
+        );
+        assert!(f.s.window(f.w).unwrap().message.is_none(), "{:?}", msg(&f));
+    }
+
+    #[test]
+    fn broken_plugin_file_keeps_init() {
+        let mut f = fx(80, 24);
+        let sys = runtime(
+            &mut f,
+            &[("plugin/a.lua", "neo.o.tab_width = 3; error('boom')")],
+        );
+        init(&mut f, "neo.o.indent_width = 6");
+        let errors = f.s.runtime_errors.clone();
+        assert_eq!(errors.len(), 1);
+        let want = format!("runtime: {}/plugin/a.lua: ", sys.display());
+        assert!(errors[0].starts_with(&want), "{}", errors[0]);
+        assert!(errors[0].contains("boom"), "{}", errors[0]);
+        let o = f.win().options;
+        assert_eq!(o.indent_width, 6);
+        assert_ne!(o.tab_width, 3);
+        let w2 = f.s.attach(
+            &f._tmp.path().join("proj"),
+            &crate::core::session::SpaceRequest::New,
+            80,
+            24,
+        );
+        let m = f.s.window(w2).unwrap().message.clone().unwrap();
+        assert_eq!(m.text, errors[0]);
+    }
+
+    #[test]
+    fn missing_runtime_warns_once() {
+        let mut f = fx(80, 24);
+        f.s.note_missing_runtime();
+        init(&mut f, "");
+        let want = "runtime: no runtime directory found (set NEO_RUNTIME)";
+        let w2 = f.s.attach(
+            &f._tmp.path().join("proj"),
+            &crate::core::session::SpaceRequest::New,
+            80,
+            24,
+        );
+        let m = f.s.window(w2).unwrap().message.clone().unwrap();
+        assert_eq!(m.text, want);
+        f.do_(ReloadConfig);
+        assert_eq!(msg(&f), Some((want.to_string(), true)));
+    }
+
+    #[test]
+    fn plugins_load_without_init_lua() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\n");
+        runtime(
+            &mut f,
+            &[("plugin/a.lua", "neo.keys.normal['Z'] = ':vsplit'")],
+        );
+        f.s.load_config(f._tmp.path().join("cfg"));
+        f.s.handle_key(f.w, Key::char('Z'));
+        assert_eq!(panes(&f), 2);
     }
 }

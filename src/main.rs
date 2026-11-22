@@ -62,6 +62,13 @@ fn run_server(session: &str) -> ExitCode {
         if let Some(dir) = neo::paths::cache_dir() {
             server.session_mut().set_cache_dir(dir);
         }
+        match neo::paths::system_runtime_dir() {
+            Some(dir) => server.session_mut().set_system_runtime(dir),
+            None => {
+                eprintln!("runtime: no runtime directory found (set NEO_RUNTIME)");
+                server.session_mut().note_missing_runtime();
+            }
+        }
         if let Some(dir) = config_dir() {
             server.session_mut().load_config(dir);
         }

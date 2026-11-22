@@ -1,0 +1,10 @@
+[env]
+PREFIX = "{{ get_env(name='PREFIX', default=env.HOME ~ '/.local') }}"
+
+[tasks.install]
+description = "Install neo and its runtime to $PREFIX"
+run = [
+  "cargo install --locked --path . --root \"$PREFIX\"",
+  "rm -rf \"$PREFIX/share/neo/runtime.new\" && mkdir -p \"$PREFIX/share/neo\" && cp -R runtime \"$PREFIX/share/neo/runtime.new\"",
+  "rm -rf \"$PREFIX/share/neo/runtime\" && mv \"$PREFIX/share/neo/runtime.new\" \"$PREFIX/share/neo/runtime\"",
+]

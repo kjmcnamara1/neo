@@ -163,6 +163,12 @@ pub struct Session {
     install_requests: Vec<InstallRequest>,
     config_error: Option<String>,
     init_error: Option<String>,
+    /// Plugin failures from the last `load_config`/`reload_config`, each
+    /// already prefixed `runtime: `.
+    pub(crate) runtime_errors: Vec<String>,
+    /// Set by `note_missing_runtime`; shown with the config errors.
+    runtime_missing: bool,
+    system_runtime: Option<PathBuf>,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -196,6 +202,9 @@ impl Session {
             install_requests: Vec::new(),
             config_error: None,
             init_error: None,
+            runtime_errors: Vec::new(),
+            runtime_missing: false,
+            system_runtime: None,
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -330,7 +339,14 @@ impl Session {
     fn config_errors(&self) -> Vec<String> {
         let toml = self.config_error.iter().map(|e| format!("config: {e}"));
         let lua = self.init_error.iter().map(|e| format!("init.lua: {e}"));
-        toml.chain(lua).collect()
+        toml.chain(lua).chain(self.runtime_messages()).collect()
+    }
+
+    fn runtime_messages(&self) -> impl Iterator<Item = String> + '_ {
+        let missing = self
+            .runtime_missing
+            .then(|| "runtime: no runtime directory found (set NEO_RUNTIME)".to_string());
+        self.runtime_errors.iter().cloned().chain(missing)
     }
 
     /// Rebuilds the keymaps from the defaults, `config.toml` keys and Lua
@@ -376,7 +392,23 @@ impl Session {
         self.syntax.languages.set_copy_dir(dir.join("parsers"));
     }
 
-    /// Config dir, site dir, then `config.runtimepath`; missing ones skipped.
+    /// The system runtime: its `lua/` is on `package.path` and its
+    /// `plugin/*.lua` run before `init.lua`.
+    pub fn set_system_runtime(&mut self, dir: PathBuf) {
+        self.system_runtime = Some(dir);
+    }
+
+    pub fn system_runtime(&self) -> Option<&Path> {
+        self.system_runtime.as_deref()
+    }
+
+    /// Records that no system runtime was found; shown like a config error.
+    pub fn note_missing_runtime(&mut self) {
+        self.runtime_missing = true;
+    }
+
+    /// Config dir, site dir, `config.runtimepath`, then the system runtime;
+    /// missing ones skipped.
     pub fn runtime_dirs(&self) -> Vec<PathBuf> {
         self.runtime_dirs_for(&self.config)
     }
@@ -386,6 +418,7 @@ impl Session {
             self.config_dir.as_deref(),
             self.site_dir.as_deref(),
             &config.runtimepath,
+            self.system_runtime.as_deref(),
         )
     }
 
@@ -650,10 +683,6 @@ impl Session {
         self.update_syntax();
     }
 
-    pub(crate) fn config_dir(&self) -> Option<&Path> {
-        self.config_dir.as_deref()
-    }
-
     pub(crate) fn reload_config(&mut self, w: WindowId) {
         let errors = self.read_config(false);
         if errors.is_empty() {
@@ -698,6 +727,7 @@ impl Session {
         remember(&mut self.config_error, "config", toml);
         let lua = crate::lua::load_init(self, &dir);
         remember(&mut self.init_error, "init.lua", lua);
+        errors.extend(self.runtime_messages());
         let rebuild = self.rebuild_config();
         errors.extend(rebuild);
         // Parsers, queries, filetypes or predicates may have changed:
