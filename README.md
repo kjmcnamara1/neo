@@ -15,7 +15,7 @@ cargo build --release
 
 To put it on your `PATH`, run `mise run install`. It runs `cargo install` into `$PREFIX` (default `~/.local`) and copies `runtime/` to `$PREFIX/share/neo/runtime`. A plain `cargo install --path .` installs only the binary, so the Lua plugins (textobjects) are missing unless `NEO_RUNTIME` points at a `runtime/` directory.
 
-neo finds its **system runtime directory** (the Lua plugins it ships) in this order, first existing wins: `$NEO_RUNTIME`, `<exe dir>/../share/neo/runtime`, then the `runtime/` of the source checkout it was built from. Running `cargo run` from a checkout therefore works without installing. If none exists, the window shows `runtime: no runtime directory found (set NEO_RUNTIME)` and neo runs without the plugins.
+neo finds its **system runtime directory** (the Lua plugins it ships) in this order, first existing wins: `$NEO_RUNTIME` (an absolute path; a relative one is ignored), `<exe dir>/../share/neo/runtime`, then the `runtime/` of the source checkout it was built from. Running `cargo run` from a checkout therefore works without installing. If none exists, the window shows `runtime: no runtime directory found (set NEO_RUNTIME)` and neo runs without the plugins.
 
 ```
 neo [FILES]... [--session NAME] [--space NAME | --new-space] [--set NAME=VALUE]...
@@ -238,7 +238,7 @@ local m = require("mine")                 -- loads lua/mine.lua from the config 
 
 `neo.text()` returns the focused buffer's text, `neo.path()` its path (or nil) and `neo.mode()` the mode (`"normal"`, `"insert"`, `"extend"`). `neo.cmd`, `neo.action`, `neo.notify` and these readers need a window, so they only work in a bound function or `:lua`, not while `init.lua` itself runs. `neo.o` and `neo.keys` work everywhere; at runtime they change the whole session. `print` writes to the server log. `neo.api` holds the highlighting, theme and grammar functions (see [Lua API](#lua-api)).
 
-If `init.lua` raises an error, the whole file is rejected, like a broken `config.toml`: on reload the previous Lua state and settings stay, and the window shows `init.lua: <error>`. `:reload-config` reruns `init.lua` in a fresh Lua state. Errors in a bound function or `:lua` show as `lua: <error>`. Lua can't run more Lua (`neo.cmd("lua …")` inside Lua is an error). There is no time limit: a Lua infinite loop hangs the server.
+If `init.lua` raises an error, the whole file is rejected, like a broken `config.toml`: on reload the previous Lua state and settings stay, and the window shows `init.lua: <error>`. At server start the runtime plugins (textobjects) still load without it. `:reload-config` reruns `init.lua` in a fresh Lua state. Errors in a bound function or `:lua` show as `lua: <error>`. Lua can't run more Lua (`neo.cmd("lua …")` inside Lua is an error). There is no time limit: a Lua infinite loop hangs the server.
 
 ## Syntax highlighting and themes
 
