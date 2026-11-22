@@ -120,7 +120,10 @@ local function pair(def, win, input, out)
 end
 
 -- The regions `find` returns for `ctx`, raw (a missing `i` equals `a`).
-function M.find(def, ctx)
+-- `seen` maps a list `find` returned before to its result, so a `find`
+-- that returns one cached list for several selections yields the same
+-- table each time.
+function M.find(def, ctx, seen)
   local regions = def.find(ctx)
   if regions == nil then
     return {}
@@ -128,7 +131,11 @@ function M.find(def, ctx)
   if type(regions) ~= "table" then
     error(string.format('textobject "%s": find must return a list of regions', ctx.id), 0)
   end
+  if seen[regions] then
+    return seen[regions]
+  end
   local out = {}
+  seen[regions] = out
   for _, r in ipairs(regions) do
     local i = r.a
     if r.i ~= nil then

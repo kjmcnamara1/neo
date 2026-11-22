@@ -852,5 +852,11 @@ Expected: PASS.
 - `pattern` and `pair` searches cover only the search window (`n_lines`
   around each selection; selections whose windows overlap share their
   union). `query` and `find` objects larger than it are found.
+- Because overlapping selections share a window, one cursor's `next`/`prev`
+  or count result can reach objects up to `n_lines` past its own window when
+  another cursor is nearby.
+- A `query`/`find` object that grows the window is re-read per selection
+  group: one huge object (say a class spanning a 200k-line file) with many
+  far-apart cursors costs one whole-file read per group.
 - Only the system runtime directory's `plugin/` is sourced, not other
   runtime dirs'.

@@ -147,6 +147,7 @@ local function run(ai, id, def, opts, side)
       shared = matchers.query(def, ai, first, last)
       first, last = matchers.extent(shared, first, last, line_count)
     elseif def.find then
+      local seen = {}
       for _, k in ipairs(g) do
         local r = refs[k]
         own[k] = matchers.find(def, {
@@ -162,7 +163,7 @@ local function run(ai, id, def, opts, side)
             return neo.treesitter.matches("textobjects", f, l)
           end,
           input = opts.input,
-        })
+        }, seen)
         first, last = matchers.extent(own[k], first, last, line_count)
       end
     end
