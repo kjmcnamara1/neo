@@ -18,8 +18,11 @@ use crate::core::bindings::{KeyEntry, SCOPES, Scope, binding_by_name, check_entr
 use crate::core::ids::WindowId;
 use crate::core::keymap::Binding;
 use crate::core::keyparse::parse_keys;
+use crate::core::mode::Mode;
 use crate::core::options::{Options, OptionsLayer};
+use crate::core::selection::{Range, Selection};
 use crate::core::session::Session;
+use crate::core::text;
 use crate::core::typed;
 use crate::highlight::{HlAttrs, find_theme};
 use crate::syntax::predicates::{PREDICATES, is_builtin};
@@ -325,6 +328,97 @@ fn with_host<R>(
                 let mut h = borrow()?;
                 let (s, w) = h.run()?;
                 Ok(focused_buffer(s, w)?.text.to_string())
+            })?,
+        )?;
+        neo.set(
+            "line_count",
+            scope.create_function(move |_, ()| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                Ok(focused_buffer(s, w)?.text.len_lines())
+            })?,
+        )?;
+        neo.set(
+            "lines",
+            scope.create_function(move |lua, (first, last): (usize, usize)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let t = &focused_buffer(s, w)?.text;
+                let out = lua.create_table()?;
+                let last = last.min(t.len_lines().saturating_sub(1));
+                for row in first..=last {
+                    let (a, b) = (text::line_start(t, row), text::line_end(t, row));
+                    out.push(t.slice(a..b).to_string())?;
+                }
+                Ok(out)
+            })?,
+        )?;
+        neo.set(
+            "selections",
+            scope.create_function(move |lua, ()| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let t = &focused_buffer(s, w)?.text;
+                let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+                let sel = &s
+                    .pane(win.focus)
+                    .ok_or_else(|| rt("no focused pane"))?
+                    .selection;
+                let pos = |ch| -> mlua::Result<Table> {
+                    let (r, c) = text::char_to_pos(t, ch);
+                    lua.create_sequence_from([r, c])
+                };
+                let out = lua.create_table()?;
+                for r in sel.ranges() {
+                    let e = lua.create_table()?;
+                    e.set("anchor", pos(r.anchor)?)?;
+                    e.set("head", pos(r.head)?)?;
+                    out.push(e)?;
+                }
+                out.set("primary", sel.primary_index() + 1)?;
+                Ok(out)
+            })?,
+        )?;
+        neo.set(
+            "set_selections",
+            scope.create_function(move |_, (list, primary): (Table, Option<usize>)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let n = list.raw_len();
+                if n == 0 {
+                    return Err(rt("set_selections: empty list"));
+                }
+                let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+                let (focus, extend) = (win.focus, win.mode == Mode::Extend);
+                let pane = s.pane(focus).ok_or_else(|| rt("no focused pane"))?;
+                let t = &focused_buffer(s, w)?.text;
+                let len = t.len_chars();
+                let pos = |v: Value| -> mlua::Result<usize> {
+                    let Value::Table(p) = v else {
+                        return Err(rt("set_selections: position must be {row, col}"));
+                    };
+                    let (r, c): (usize, usize) = (p.get(1)?, p.get(2)?);
+                    text::pos_to_char(t, r, c).map_err(rt)
+                };
+                let mut ranges = Vec::with_capacity(n);
+                for i in 1..=n {
+                    let e: Table = list.get(i)?;
+                    let cursor: Value = e.get("cursor")?;
+                    ranges.push(if matches!(cursor, Value::Nil) {
+                        Range::new(pos(e.get("anchor")?)?, pos(e.get("head")?)?)
+                    } else {
+                        let sel = &pane.selection;
+                        let cur = sel.ranges().get(i - 1).copied();
+                        cur.unwrap_or_else(|| sel.primary())
+                            .put_cursor(pos(cursor)?, len, extend)
+                    });
+                }
+                let primary = primary.unwrap_or(1).clamp(1, n) - 1;
+                let sel = text::crlf_safe(t, Selection::new(ranges, primary).clamp(len));
+                s.pane_mut(focus)
+                    .ok_or_else(|| rt("no focused pane"))?
+                    .selection = sel;
+                Ok(())
             })?,
         )?;
         neo.set(
@@ -692,6 +786,7 @@ mod tests {
     use crate::core::action::tests::{Fx, fx};
     use crate::core::key::Key;
     use crate::core::mode::Mode;
+    use crate::core::selection::Range;
 
     fn init(f: &mut Fx, lua: &str) -> std::path::PathBuf {
         let dir = f._tmp.path().join("cfg");
@@ -708,6 +803,59 @@ mod tests {
     fn lua(f: &mut Fx, code: &str) -> Result<(), String> {
         f.s.apply(f.w, EvalLua(code.to_string()))
             .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn lines_and_count() {
+        let mut f = fx(80, 24);
+        f.open_text("aé\r\nxy\n");
+        lua(&mut f, r#"assert(neo.line_count()==3); local l=neo.lines(0,5); assert(#l==3 and l[1]=="aé" and l[2]=="xy" and l[3]=="")"#).unwrap();
+    }
+
+    #[test]
+    fn selections_roundtrip() {
+        let mut f = fx(80, 24);
+        f.open_text("aé\r\nxy\n");
+        f.set_sel(Range::new(1, 2));
+        lua(&mut f, "local s=neo.selections(); assert(s.primary==1 and s[1].anchor[2]==1 and s[1].head[2]==3)").unwrap();
+    }
+
+    #[test]
+    fn set_selections_multibyte_crlf() {
+        let mut f = fx(80, 24);
+        f.open_text("aé\r\nxy\n");
+        lua(&mut f, "neo.set_selections({{anchor={0,0},head={1,0}}})").unwrap();
+        assert_eq!(f.sel().primary(), Range::new(0, 4));
+        let e = lua(&mut f, "neo.set_selections({{anchor={0,0},head={0,2}}})").unwrap_err();
+        assert!(e.contains("inside a character"), "{e}");
+        let e = lua(&mut f, "neo.set_selections({})").unwrap_err();
+        assert!(e.contains("empty list"), "{e}");
+    }
+
+    #[test]
+    fn set_selections_cursor_extend() {
+        let mut f = fx(80, 24);
+        f.open_text("aé\r\nxy\n");
+        f.set_sel(Range::new(0, 1));
+        lua(&mut f, "neo.set_selections({{cursor={1,1}}})").unwrap();
+        assert_eq!(f.sel().primary(), Range::new(5, 6));
+        f.set_sel(Range::new(0, 1));
+        f.do_(crate::core::action::Action::ToggleExtend);
+        lua(&mut f, "neo.set_selections({{cursor={1,1}}})").unwrap();
+        assert_eq!(f.sel().primary(), Range::new(0, 6));
+    }
+
+    #[test]
+    fn set_selections_multiple_primary() {
+        let mut f = fx(80, 24);
+        f.open_text("aé\r\nxy\n");
+        lua(
+            &mut f,
+            "neo.set_selections({{anchor={0,0},head={0,1}},{anchor={1,0},head={1,1}}}, 2)",
+        )
+        .unwrap();
+        let sel = f.sel();
+        assert_eq!((sel.ranges().len(), sel.primary_index()), (2, 1));
     }
 
     #[test]
