@@ -11,3 +11,5 @@ pub mod server;
 pub mod syntax;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod textobjects_tests;

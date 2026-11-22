@@ -3,11 +3,13 @@ use crate::core::complete::complete_command_line;
 use crate::core::ids::WindowId;
 use crate::core::key::{Key, KeyCode};
 use crate::core::keymap::{Binding, CharAction, KeyState};
+use crate::core::keyparse::key_name;
 use crate::core::mode::Mode;
 use crate::core::motion::Motion;
 use crate::core::prompt::{PromptEvent, PromptKind};
 use crate::core::session::Session;
 use crate::core::typed;
+use crate::lua::LuaCall;
 
 const MAX_COUNT: usize = 1_000_000;
 
@@ -56,10 +58,17 @@ impl Session {
             });
             return Ok(());
         }
+        let id = match kind {
+            PromptKind::Lua(id) => Some(id),
+            _ => None,
+        };
         match prompt.handle(key) {
             PromptEvent::Pending => Ok(()),
             PromptEvent::Cancel => {
                 win.prompt = None;
+                if let Some(id) = id {
+                    self.drop_pending(id);
+                }
                 Ok(())
             }
             PromptEvent::Submit(s) => {
@@ -74,6 +83,7 @@ impl Session {
                         }
                         Ok(())
                     }
+                    PromptKind::Lua(id) => self.run_lua(w, LuaCall::Prompt(id, s)),
                     PromptKind::Search { forward } => {
                         let a = if s.is_empty() {
                             if forward {
@@ -98,6 +108,10 @@ impl Session {
         let win = self.window_mut(w).expect("window exists");
         let ca = win.keys.awaiting.take().expect("awaiting set");
         let (count, register) = (win.keys.count, win.keys.register);
+        if let CharAction::Lua(id) = ca {
+            win.keys = KeyState::default();
+            return self.run_lua(w, LuaCall::Key(id, key_name(&key)));
+        }
         let ch = plain_char(&key);
         if ca == CharAction::SelectRegister {
             win.keys.pending.clear();
@@ -112,7 +126,7 @@ impl Session {
         let action = match ca {
             CharAction::Find { kind, forward } => Action::Move(Motion::Find { ch, kind, forward }),
             CharAction::Replace => Action::Replace(ch),
-            CharAction::SelectRegister => unreachable!("handled above"),
+            CharAction::SelectRegister | CharAction::Lua(_) => unreachable!("handled above"),
         };
         self.apply_with(w, action, ctx(count, register))
     }

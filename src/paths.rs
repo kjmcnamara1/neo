@@ -103,6 +103,34 @@ fn cache_dir_in(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> 
     Some(base.join("neo"))
 }
 
+/// The system runtime directory (holds `plugin/` and `lua/`): `$NEO_RUNTIME`,
+/// else `<exe dir>/../share/neo/runtime`, else the source tree's `runtime/`.
+/// The first that exists wins.
+pub fn system_runtime_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    system_runtime_dir_in(
+        std::env::var_os("NEO_RUNTIME"),
+        exe,
+        Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime")),
+    )
+}
+
+fn system_runtime_dir_in(
+    env: Option<std::ffi::OsString>,
+    exe: Option<PathBuf>,
+    built_in: &Path,
+) -> Option<PathBuf> {
+    let installed = exe
+        .as_deref()
+        .and_then(|e| e.parent()?.parent())
+        .map(|prefix| prefix.join("share/neo/runtime"));
+    absolute_env_dir(env)
+        .into_iter()
+        .chain(installed)
+        .chain(Some(built_in.to_path_buf()))
+        .find(|p| p.is_dir())
+}
+
 pub fn log_path(session: &str) -> io::Result<PathBuf> {
     let base = match absolute_env_dir(std::env::var_os("XDG_STATE_HOME")) {
         Some(b) => b,
@@ -262,5 +290,27 @@ mod tests {
             normalize_path(&canon, Path::new("new.rs")),
             canon.join("new.rs")
         );
+    }
+
+    #[test]
+    fn system_runtime_order() {
+        let t = tempfile::tempdir().unwrap();
+        let env = t.path().join("env");
+        let built = t.path().join("built");
+        let prefix = t.path().join("prefix");
+        let installed = prefix.join("share/neo/runtime");
+        for d in [&env, &built, &installed] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let exe = Some(prefix.join("bin/neo"));
+        let got = |env: Option<PathBuf>, exe: Option<PathBuf>, built: &Path| {
+            system_runtime_dir_in(env.map(Into::into), exe, built)
+        };
+        assert_eq!(got(Some(env.clone()), exe.clone(), &built), Some(env));
+        assert_eq!(got(None, exe, &built), Some(installed));
+        assert_eq!(got(None, None, &built), Some(built.clone()));
+        assert_eq!(got(None, None, &t.path().join("nope")), None);
+        // A relative $NEO_RUNTIME is ignored.
+        assert_eq!(got(Some("rel".into()), None, &built), Some(built));
     }
 }

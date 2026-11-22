@@ -23,7 +23,8 @@ use crate::highlight::{Groups, Highlights, find_theme};
 use crate::lua::LuaLayer;
 use crate::paths::project_root;
 use crate::syntax::filetype::Filetypes;
-use crate::syntax::{Syntax, SyntaxLoader};
+use crate::syntax::predicates::MatchEnv;
+use crate::syntax::{Syntax, SyntaxLoader, TsMatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Closing {
@@ -163,6 +164,12 @@ pub struct Session {
     install_requests: Vec<InstallRequest>,
     config_error: Option<String>,
     init_error: Option<String>,
+    /// Plugin failures from the last `load_config`/`reload_config`, each
+    /// already prefixed `runtime: `.
+    pub(crate) runtime_errors: Vec<String>,
+    /// Set by `note_missing_runtime`; shown with the config errors.
+    runtime_missing: bool,
+    system_runtime: Option<PathBuf>,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -196,6 +203,9 @@ impl Session {
             install_requests: Vec::new(),
             config_error: None,
             init_error: None,
+            runtime_errors: Vec::new(),
+            runtime_missing: false,
+            system_runtime: None,
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -330,7 +340,14 @@ impl Session {
     fn config_errors(&self) -> Vec<String> {
         let toml = self.config_error.iter().map(|e| format!("config: {e}"));
         let lua = self.init_error.iter().map(|e| format!("init.lua: {e}"));
-        toml.chain(lua).collect()
+        toml.chain(lua).chain(self.runtime_messages()).collect()
+    }
+
+    fn runtime_messages(&self) -> impl Iterator<Item = String> + '_ {
+        let missing = self
+            .runtime_missing
+            .then(|| "runtime: no runtime directory found (set NEO_RUNTIME)".to_string());
+        self.runtime_errors.iter().cloned().chain(missing)
     }
 
     /// Rebuilds the keymaps from the defaults, `config.toml` keys and Lua
@@ -376,7 +393,23 @@ impl Session {
         self.syntax.languages.set_copy_dir(dir.join("parsers"));
     }
 
-    /// Config dir, site dir, then `config.runtimepath`; missing ones skipped.
+    /// The system runtime: its `lua/` is on `package.path` and its
+    /// `plugin/*.lua` run before `init.lua`.
+    pub fn set_system_runtime(&mut self, dir: PathBuf) {
+        self.system_runtime = Some(dir);
+    }
+
+    pub fn system_runtime(&self) -> Option<&Path> {
+        self.system_runtime.as_deref()
+    }
+
+    /// Records that no system runtime was found; shown like a config error.
+    pub fn note_missing_runtime(&mut self) {
+        self.runtime_missing = true;
+    }
+
+    /// Config dir, site dir, `config.runtimepath`, then the system runtime;
+    /// missing ones skipped.
     pub fn runtime_dirs(&self) -> Vec<PathBuf> {
         self.runtime_dirs_for(&self.config)
     }
@@ -386,6 +419,7 @@ impl Session {
             self.config_dir.as_deref(),
             self.site_dir.as_deref(),
             &config.runtimepath,
+            self.system_runtime.as_deref(),
         )
     }
 
@@ -562,7 +596,11 @@ impl Session {
         };
         let specs = self.grammar_specs();
         recorded.trim_end()
-            != crate::install::source_key(specs.get(lang), crate::install::NVIM_TREESITTER_REV)
+            != crate::install::source_key(
+                specs.get(lang),
+                crate::install::NVIM_TREESITTER_REV,
+                crate::install::NVIM_TS_TEXTOBJECTS_REV,
+            )
     }
 
     /// Attached windows with a pane showing a buffer of `lang`, or one
@@ -650,10 +688,6 @@ impl Session {
         self.update_syntax();
     }
 
-    pub(crate) fn config_dir(&self) -> Option<&Path> {
-        self.config_dir.as_deref()
-    }
-
     pub(crate) fn reload_config(&mut self, w: WindowId) {
         let errors = self.read_config(false);
         if errors.is_empty() {
@@ -698,6 +732,7 @@ impl Session {
         remember(&mut self.config_error, "config", toml);
         let lua = crate::lua::load_init(self, &dir);
         remember(&mut self.init_error, "init.lua", lua);
+        errors.extend(self.runtime_messages());
         let rebuild = self.rebuild_config();
         errors.extend(rebuild);
         // Parsers, queries, filetypes or predicates may have changed:
@@ -738,30 +773,14 @@ impl Session {
         // (buffer, language) pairs that may need an install.
         let mut wants = Vec::new();
         for b in self.buffers.values_mut() {
-            let lang = b.path.as_deref().and_then(|p| filetypes.detect(p));
-            match (&b.syntax, lang) {
-                (Some(s), Some(lang)) if s.lang == lang => {}
-                (_, Some(lang)) => {
-                    // A new buffer of a language being installed waits too.
-                    if self.installing.contains(&lang) {
-                        wants.push((b.id, lang.clone()));
-                    }
-                    b.syntax = Some(Syntax::new(lang));
-                }
-                (_, None) => b.syntax = None,
-            }
-            if let Some(syntax) = b.syntax.as_mut()
-                && let Err(e) = syntax.update(
-                    &b.text,
-                    b.path.as_deref(),
-                    &mut self.syntax,
-                    self.lua.as_ref(),
-                    &filetypes,
-                )
-            {
-                self.syntax.report(e);
-            }
-            wants.extend(self.syntax.take_resolved().into_iter().map(|l| (b.id, l)));
+            Self::refresh_syntax(
+                b,
+                &mut self.syntax,
+                self.lua.as_ref(),
+                &filetypes,
+                &self.installing,
+                &mut wants,
+            );
         }
         if !wants.is_empty() {
             self.queue_installs(wants);
@@ -784,6 +803,86 @@ impl Session {
                 self.push_error(w, e.clone());
             }
         }
+    }
+
+    /// One buffer's step of [`Session::update_syntax`]: re-detects its
+    /// language, then reparses it if dirty. Languages that may need an
+    /// install are added to `wants`.
+    fn refresh_syntax(
+        b: &mut Buffer,
+        loader: &mut SyntaxLoader,
+        lua: Option<&mlua::Lua>,
+        filetypes: &Filetypes,
+        installing: &BTreeSet<String>,
+        wants: &mut Vec<(BufferId, String)>,
+    ) {
+        let lang = b.path.as_deref().and_then(|p| filetypes.detect(p));
+        match (&b.syntax, lang) {
+            (Some(s), Some(lang)) if s.lang == lang => {}
+            (_, Some(lang)) => {
+                // A new buffer of a language being installed waits too.
+                if installing.contains(&lang) {
+                    wants.push((b.id, lang.clone()));
+                }
+                b.syntax = Some(Syntax::new(lang));
+            }
+            (_, None) => b.syntax = None,
+        }
+        if let Some(syntax) = b.syntax.as_mut()
+            && let Err(e) = syntax.update(&b.text, b.path.as_deref(), loader, lua, filetypes)
+        {
+            loader.report(e);
+        }
+        wants.extend(loader.take_resolved().into_iter().map(|l| (b.id, l)));
+    }
+
+    /// The `kind` query's matches (e.g. `textobjects`) over lines `rows`
+    /// (end exclusive) of `buf`, after bringing that buffer's syntax up to
+    /// date. `Ok(Some(vec![]))` without syntax, parser or query; `Ok(None)`
+    /// when the query timed out.
+    pub fn buffer_matches(
+        &mut self,
+        buf: BufferId,
+        kind: &str,
+        rows: std::ops::Range<usize>,
+    ) -> Result<Option<Vec<TsMatch>>, String> {
+        if kind.is_empty() || !kind.bytes().all(|c| c.is_ascii_lowercase() || c == b'_') {
+            return Err(format!("invalid query kind \"{kind}\""));
+        }
+        let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
+        let Some(b) = self.buffers.get_mut(&buf) else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut wants = Vec::new();
+        Self::refresh_syntax(
+            b,
+            &mut self.syntax,
+            self.lua.as_ref(),
+            &filetypes,
+            &self.installing,
+            &mut wants,
+        );
+        if !wants.is_empty() {
+            self.queue_installs(wants);
+        }
+        let Some(b) = self.buffers.get(&buf) else {
+            return Ok(Some(Vec::new()));
+        };
+        let Some(syntax) = &b.syntax else {
+            return Ok(Some(Vec::new()));
+        };
+        let t = &b.text;
+        let first = t.char_to_byte(crate::core::text::line_start(t, rows.start));
+        let last = t.char_to_byte(crate::core::text::line_start(t, rows.end));
+        // `Lua` is a handle: cloning ends the borrow of the loader.
+        let patterns_lua = self.syntax.patterns_lua.clone();
+        let env = MatchEnv {
+            text: t,
+            path: b.path.as_deref(),
+            patterns_lua: &patterns_lua,
+            user_lua: self.lua.as_ref(),
+        };
+        Ok(syntax.matches(t, first..last, kind, &mut self.syntax, &env))
     }
 
     pub fn detach(&mut self, w: WindowId) {
@@ -2057,7 +2156,11 @@ mod tests {
         };
         install_fixture_parser(&site);
         std::fs::create_dir_all(site.join("parser-info")).unwrap();
-        let key = crate::install::source_key(None, crate::install::NVIM_TREESITTER_REV);
+        let key = crate::install::source_key(
+            None,
+            crate::install::NVIM_TREESITTER_REV,
+            crate::install::NVIM_TS_TEXTOBJECTS_REV,
+        );
         std::fs::write(site.join("parser-info/neotest.source"), key).unwrap();
         open_nt(&mut f, "a.nt");
         f.s.update_syntax();

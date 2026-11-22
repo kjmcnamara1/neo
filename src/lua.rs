@@ -9,17 +9,22 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use mlua::{Function, Lua, Table, Value, Variadic};
+use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value, Variadic};
 
 use crate::config::one_line;
 use crate::core::action::{Action, ActionError, Ctx};
 use crate::core::bindings::{KeyEntry, SCOPES, Scope, binding_by_name, check_entry};
 use crate::core::ids::WindowId;
-use crate::core::keymap::Binding;
+use crate::core::keymap::{Binding, CharAction};
 use crate::core::keyparse::parse_keys;
+use crate::core::mode::Mode;
 use crate::core::options::{Options, OptionsLayer};
+use crate::core::prompt::Prompt;
+use crate::core::selection::{Range, Selection};
 use crate::core::session::Session;
+use crate::core::text;
 use crate::core::typed;
 use crate::highlight::{HlAttrs, find_theme};
 use crate::syntax::predicates::{PREDICATES, is_builtin};
@@ -45,10 +50,20 @@ pub enum LuaCall {
     Function(usize, usize),
     /// A chunk of source (`:lua <code>`).
     Chunk(String),
+    /// A `neo.getkey` callback (pending id) and the key's name.
+    Key(u32, String),
+    /// A `neo.prompt` callback (pending id) and the submitted text.
+    Prompt(u32, String),
 }
 
 /// Registry table holding the functions bound to keys.
 const FNS: &str = "neo.fns";
+/// Registry table of one-shot `getkey`/`prompt` callbacks by id.
+const PENDING: &str = "neo.pending";
+/// The last pending id handed out. Process-wide, so an id never repeats
+/// across states: a window still waiting on an old state's callback (an
+/// open prompt survives a reload) can't run a new state's.
+static PENDING_NEXT: AtomicU32 = AtomicU32::new(0);
 const INIT: &str = "init.lua";
 const CHUNK: &str = ":lua";
 
@@ -120,6 +135,24 @@ impl Host<'_> {
     }
 }
 
+/// Stores a one-shot callback and returns its id.
+fn add_pending(lua: &Lua, f: Function) -> mlua::Result<u32> {
+    let id = PENDING_NEXT.fetch_add(1, Ordering::Relaxed) + 1;
+    let pending: Table = lua.named_registry_value(PENDING)?;
+    pending.raw_set(id, f)?;
+    Ok(id)
+}
+
+/// Removes and returns a pending callback; `None` when the state was rebuilt.
+fn take_pending(lua: &Lua, id: u32) -> mlua::Result<Option<Function>> {
+    let pending: Table = lua.named_registry_value(PENDING)?;
+    let f: Option<Function> = pending.raw_get(id)?;
+    if f.is_some() {
+        pending.raw_set(id, Value::Nil)?;
+    }
+    Ok(f)
+}
+
 fn rt(msg: impl Into<String>) -> mlua::Error {
     mlua::Error::runtime(msg.into())
 }
@@ -157,9 +190,9 @@ fn metatable(t: &Table) -> mlua::Result<Table> {
         .ok_or_else(|| rt("neo proxy lost its metatable"))
 }
 
-/// A fresh state with the `neo` table. `dir` (the config directory) adds
-/// `dir/lua` to `package.path`.
-fn new_state(dir: Option<&Path>) -> mlua::Result<Lua> {
+/// A fresh state with the `neo` table. Each of `dirs` adds `dir/lua` to
+/// `package.path`, in order, ahead of the defaults.
+fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     let lua = Lua::new();
     let neo = lua.create_table()?;
     neo.set("o", proxy(&lua)?)?;
@@ -173,9 +206,11 @@ fn new_state(dir: Option<&Path>) -> mlua::Result<Lua> {
     // state (a failed init.lua keeps the previous state's predicates).
     api.set("add_predicate", lua.create_function(add_predicate)?)?;
     neo.set("api", api)?;
+    neo.set("treesitter", lua.create_table()?)?;
     let g = lua.globals();
     g.set("neo", neo)?;
     lua.set_named_registry_value(FNS, lua.create_table()?)?;
+    lua.set_named_registry_value(PENDING, lua.create_table()?)?;
     lua.set_named_registry_value(PREDICATES, lua.create_table()?)?;
     // The server's stdout is /dev/null; stderr is the session log.
     let print = lua.create_function(|_, args: Variadic<Value>| {
@@ -184,13 +219,14 @@ fn new_state(dir: Option<&Path>) -> mlua::Result<Lua> {
         Ok(())
     })?;
     g.set("print", print)?;
-    if let Some(dir) = dir {
-        let package: Table = g.get("package")?;
-        let path: String = package.get("path")?;
-        let lua_dir = dir.join("lua");
-        let d = lua_dir.display();
-        package.set("path", format!("{d}/?.lua;{d}/?/init.lua;{path}"))?;
+    let package: Table = g.get("package")?;
+    let mut path: String = package.get("path")?;
+    for dir in dirs.iter().rev() {
+        let d = dir.join("lua");
+        let d = d.display();
+        path = format!("{d}/?.lua;{d}/?/init.lua;{path}");
     }
+    package.set("path", path)?;
     Ok(lua)
 }
 
@@ -319,11 +355,172 @@ fn with_host<R>(
             })?,
         )?;
         neo.set(
+            "getkey",
+            scope.create_function(move |lua, f: Function| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let id = add_pending(lua, f)?;
+                let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
+                win.keys.awaiting = Some(CharAction::Lua(id));
+                Ok(())
+            })?,
+        )?;
+        neo.set(
+            "prompt",
+            scope.create_function(move |lua, (label, f): (String, Function)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let id = add_pending(lua, f)?;
+                let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
+                win.prompt = Some(Prompt::lua(id, label));
+                Ok(())
+            })?,
+        )?;
+        neo.set(
             "text",
             scope.create_function(move |_, ()| {
                 let mut h = borrow()?;
                 let (s, w) = h.run()?;
                 Ok(focused_buffer(s, w)?.text.to_string())
+            })?,
+        )?;
+        neo.set(
+            "line_count",
+            scope.create_function(move |_, ()| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                Ok(focused_buffer(s, w)?.text.len_lines())
+            })?,
+        )?;
+        neo.set(
+            "lines",
+            scope.create_function(move |lua, (first, last): (usize, usize)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let t = &focused_buffer(s, w)?.text;
+                let out = lua.create_table()?;
+                // Rows `[first, last)`, clamped.
+                for row in first..last.min(t.len_lines()) {
+                    let (a, b) = (text::line_start(t, row), text::line_end(t, row));
+                    out.push(t.slice(a..b).to_string())?;
+                }
+                Ok(out)
+            })?,
+        )?;
+        let ts: Table = neo.get("treesitter")?;
+        ts.set(
+            "matches",
+            scope.create_function(
+                move |lua,
+                      (kind, first, last): (String, usize, usize)|
+                      -> mlua::Result<MultiValue> {
+                    let mut h = borrow()?;
+                    let (s, w) = h.run()?;
+                    let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+                    let buf = s
+                        .pane(win.focus)
+                        .ok_or_else(|| rt("no focused pane"))?
+                        .buffer;
+                    // Rows `[first, last)`, like `neo.lines`.
+                    let rows = first..last.max(first);
+                    let found = match s.buffer_matches(buf, &kind, rows).map_err(rt)? {
+                        Some(found) => found,
+                        None => {
+                            return (Value::Nil, "timeout").into_lua_multi(lua);
+                        }
+                    };
+                    let t = &focused_buffer(s, w)?.text;
+                    let pos =
+                        |byte: usize| text::char_to_pos(t, t.byte_to_char(byte.min(t.len_bytes())));
+                    let out = lua.create_table()?;
+                    for m in found {
+                        let caps = lua.create_table()?;
+                        for (name, r) in m.captures {
+                            let (sr, sc) = pos(r.start);
+                            let (er, ec) = pos(r.end);
+                            caps.set(name, lua.create_sequence_from([sr, sc, er, ec])?)?;
+                        }
+                        let e = lua.create_table()?;
+                        e.set("lang", m.lang)?;
+                        e.set("captures", caps)?;
+                        out.push(e)?;
+                    }
+                    out.into_lua_multi(lua)
+                },
+            )?,
+        )?;
+        neo.set(
+            "selections",
+            scope.create_function(move |lua, ()| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let t = &focused_buffer(s, w)?.text;
+                let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+                let sel = &s
+                    .pane(win.focus)
+                    .ok_or_else(|| rt("no focused pane"))?
+                    .selection;
+                let pos = |ch| -> mlua::Result<Table> {
+                    let (r, c) = text::char_to_pos(t, ch);
+                    lua.create_sequence_from([r, c])
+                };
+                let out = lua.create_table()?;
+                for r in sel.ranges() {
+                    let e = lua.create_table()?;
+                    e.set("anchor", pos(r.anchor)?)?;
+                    e.set("head", pos(r.head)?)?;
+                    out.push(e)?;
+                }
+                out.set("primary", sel.primary_index() + 1)?;
+                Ok(out)
+            })?,
+        )?;
+        neo.set(
+            "set_selections",
+            scope.create_function(move |_, (list, primary): (Table, Option<usize>)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let n = list.raw_len();
+                if n == 0 {
+                    return Err(rt("set_selections: empty list"));
+                }
+                let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+                let (focus, extend) = (win.focus, win.mode == Mode::Extend);
+                let pane = s.pane(focus).ok_or_else(|| rt("no focused pane"))?;
+                let t = &focused_buffer(s, w)?.text;
+                let len = t.len_chars();
+                let pos = |v: Value| -> mlua::Result<usize> {
+                    let Value::Table(p) = v else {
+                        return Err(rt("set_selections: position must be {row, col}"));
+                    };
+                    let (r, c): (usize, usize) = (p.get(1)?, p.get(2)?);
+                    text::pos_to_char(t, r, c).map_err(rt)
+                };
+                let mut ranges = Vec::with_capacity(n);
+                for i in 1..=n {
+                    let e: Table = list.get(i)?;
+                    let cursor: Value = e.get("cursor")?;
+                    ranges.push(if matches!(cursor, Value::Nil) {
+                        let r = Range::new(pos(e.get("anchor")?)?, pos(e.get("head")?)?);
+                        // Only the EOF cell may be empty.
+                        if r.is_empty() {
+                            Range::point(r.head.min(len), len)
+                        } else {
+                            r
+                        }
+                    } else {
+                        let sel = &pane.selection;
+                        let cur = sel.ranges().get(i - 1).copied();
+                        cur.unwrap_or_else(|| sel.primary())
+                            .put_cursor(pos(cursor)?, len, extend)
+                    });
+                }
+                let primary = primary.unwrap_or(1).clamp(1, n) - 1;
+                let sel = text::crlf_safe(t, Selection::new(ranges, primary).clamp(len));
+                s.pane_mut(focus)
+                    .ok_or_else(|| rt("no focused pane"))?
+                    .selection = sel;
+                Ok(())
             })?,
         )?;
         neo.set(
@@ -553,43 +750,135 @@ fn bind_key(lua: &Lua, scope: Scope, keystr: &str, v: Value, h: &mut Host) -> Re
     })
 }
 
-/// Runs `dir/init.lua` in a fresh state. On success the state and its layer
-/// replace the session's; on error both stay as they were. A missing file
-/// gives an empty layer.
-pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String> {
-    let path = dir.join(INIT);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => Some(t),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+/// Runs the system runtime's `plugin/*.lua` (sorted by file name), each
+/// against `layer`. A failing file's layer changes are rolled back and its
+/// error returned; loading continues.
+fn source_plugins(
+    lua: &Lua,
+    layer: &mut LuaLayer,
+    base: &OptionsLayer,
+    dirs: &[PathBuf],
+    namespaces: &mut Vec<String>,
+    system: Option<&Path>,
+) -> Vec<String> {
+    let Some(system) = system else {
+        return Vec::new();
     };
-    let lua = new_state(Some(dir)).map_err(|e| flatten(&e, INIT))?;
-    let mut layer = LuaLayer::default();
-    if let Some(text) = text {
-        let base = session.config.options.clone();
-        let dirs = session.runtime_dirs();
-        // Namespaces outlive reloads, so they are lent to init and put back.
-        let mut namespaces = std::mem::take(&mut session.hl_namespaces);
-        let host = Host::Init {
-            layer: &mut layer,
-            base: &base,
-            dirs: &dirs,
-            namespaces: &mut namespaces,
+    let Ok(entries) = std::fs::read_dir(system.join("plugin")) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "lua"))
+        .collect();
+    files.sort();
+    let mut errors = Vec::new();
+    for path in files {
+        let name = path.display().to_string();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("runtime: {name}: {e}"));
+                continue;
+            }
         };
-        let result = with_host(&lua, host, || {
-            lua.load(text.as_str()).set_name(format!("@{INIT}")).exec()
+        let saved = layer.clone();
+        let host = Host::Init {
+            layer,
+            base,
+            dirs,
+            namespaces,
+        };
+        let result = with_host(lua, host, || {
+            lua.load(text.as_str()).set_name(format!("@{name}")).exec()
         });
-        session.hl_namespaces = namespaces;
-        result.map_err(|e| flatten(&e, INIT))?;
+        if let Err(e) = result {
+            *layer = saved;
+            errors.push(format!("runtime: {name}: {}", flatten(&e, &name)));
+        }
     }
-    // The whole layer is rejected if it breaks the highlight stack.
+    errors
+}
+
+/// A fresh state that ran the system runtime's plugins, then `init` when
+/// given, and its layer. Plugin errors go to `session.runtime_errors`.
+fn build_state(session: &mut Session, init: Option<&str>) -> Result<(Lua, LuaLayer), String> {
+    let dirs = session.runtime_dirs();
+    let lua = new_state(&dirs).map_err(|e| flatten(&e, INIT))?;
+    let mut layer = LuaLayer::default();
+    let base = session.config.options.clone();
+    // Namespaces outlive reloads, so they are lent to init and put back.
+    let mut namespaces = std::mem::take(&mut session.hl_namespaces);
+    let system = session.system_runtime().map(Path::to_path_buf);
+    let plugin_errors = source_plugins(
+        &lua,
+        &mut layer,
+        &base,
+        &dirs,
+        &mut namespaces,
+        system.as_deref(),
+    );
+    let result = match init {
+        Some(text) => {
+            let host = Host::Init {
+                layer: &mut layer,
+                base: &base,
+                dirs: &dirs,
+                namespaces: &mut namespaces,
+            };
+            with_host(&lua, host, || {
+                lua.load(text).set_name(format!("@{INIT}")).exec()
+            })
+        }
+        None => Ok(()),
+    };
+    session.hl_namespaces = namespaces;
+    session.runtime_errors = plugin_errors;
+    result.map_err(|e| flatten(&e, INIT))?;
+    Ok((lua, layer))
+}
+
+/// Makes `lua` and `layer` the session's, unless the layer breaks the
+/// highlight stack (then the whole layer is rejected).
+fn install_state(session: &mut Session, lua: Lua, layer: LuaLayer) -> Result<(), String> {
     session.highlights = session.build_highlights(&session.config, &layer)?;
     session.lua = Some(lua);
     session.lua_layer = layer;
     Ok(())
 }
 
+/// Runs `dir/init.lua` in a fresh state, after the system runtime's
+/// plugins. On success the state and its layer replace the session's; on
+/// an `init.lua` error both stay as they were, or, when there is no state
+/// yet (startup), a state that ran only the plugins is installed so their
+/// keys still work. A missing file gives an empty layer. Plugin errors go
+/// to `session.runtime_errors`.
+pub(crate) fn load_init(session: &mut Session, dir: &Path) -> Result<(), String> {
+    let path = dir.join(INIT);
+    let result = match std::fs::read_to_string(&path) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+    .and_then(|text| build_state(session, text.as_deref()))
+    .and_then(|(lua, layer)| install_state(session, lua, layer));
+    if result.is_err()
+        && session.lua.is_none()
+        && let Ok((lua, layer)) = build_state(session, None)
+    {
+        let _ = install_state(session, lua, layer);
+    }
+    result
+}
+
 impl Session {
+    /// Forgets a `getkey`/`prompt` callback that will never be called.
+    pub(crate) fn drop_pending(&mut self, id: u32) {
+        if let Some(lua) = &self.lua {
+            let _ = take_pending(lua, id);
+        }
+    }
+
     pub(crate) fn run_lua(&mut self, w: WindowId, call: LuaCall) -> Result<(), ActionError> {
         let fail = |e: String| ActionError::Failed(format!("lua: {e}"));
         if self.in_lua {
@@ -598,13 +887,13 @@ impl Session {
         let lua = match &self.lua {
             Some(l) => l.clone(),
             None => {
-                let l = new_state(self.config_dir()).map_err(|e| fail(flatten(&e, CHUNK)))?;
+                let l = new_state(&self.runtime_dirs()).map_err(|e| fail(flatten(&e, CHUNK)))?;
                 self.lua = Some(l.clone());
                 l
             }
         };
         let chunk = match call {
-            LuaCall::Function(..) => INIT,
+            LuaCall::Function(..) | LuaCall::Key(..) | LuaCall::Prompt(..) => INIT,
             LuaCall::Chunk(_) => CHUNK,
         };
         self.in_lua = true;
@@ -614,6 +903,10 @@ impl Session {
                 let f: Function = fns.raw_get(i)?;
                 f.call::<()>(count)
             }
+            LuaCall::Key(id, name) | LuaCall::Prompt(id, name) => match take_pending(&lua, id)? {
+                Some(f) => f.call::<()>(name),
+                None => Ok(()),
+            },
             LuaCall::Chunk(code) => lua.load(code).set_name(format!("={CHUNK}")).exec(),
         });
         self.in_lua = false;
@@ -627,6 +920,7 @@ mod tests {
     use crate::core::action::tests::{Fx, fx};
     use crate::core::key::Key;
     use crate::core::mode::Mode;
+    use crate::core::selection::Range;
 
     fn init(f: &mut Fx, lua: &str) -> std::path::PathBuf {
         let dir = f._tmp.path().join("cfg");
@@ -643,6 +937,201 @@ mod tests {
     fn lua(f: &mut Fx, code: &str) -> Result<(), String> {
         f.s.apply(f.w, EvalLua(code.to_string()))
             .map_err(|e| e.to_string())
+    }
+
+    /// An `Fx` mapping `*.nt` to the fixture grammar, with `body` open in
+    /// `f.nt`. `None` without `cc`.
+    fn nt_fx(body: &str) -> Option<Fx> {
+        let rt = crate::test_support::fixture_runtime()?;
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/neotest");
+        let mut f = fx(80, 24);
+        let cfg = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("config.toml"),
+            format!(
+                "runtimepath = [{:?}, {:?}]\n[filetype.extension]\nnt = \"neotest\"\n",
+                rt.display().to_string(),
+                fixture.display().to_string()
+            ),
+        )
+        .unwrap();
+        f.s.load_config(cfg);
+        let p = f._tmp.path().join("f.nt");
+        std::fs::write(&p, body).unwrap();
+        f.s.apply(
+            f.w,
+            OpenFile {
+                path: p,
+                force: false,
+            },
+        )
+        .unwrap();
+        Some(f)
+    }
+
+    #[test]
+    fn matches_without_parser_is_empty() {
+        let mut f = fx(80, 24);
+        f.open_text("(a b)");
+        lua(
+            &mut f,
+            r#"assert(#neo.treesitter.matches("textobjects", 0, 10) == 0)"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn matches_returns_ranges() {
+        let Some(mut f) = nt_fx("(a\n b)") else {
+            return;
+        };
+        lua(
+            &mut f,
+            r#"local ms = neo.treesitter.matches("textobjects", 0, 10)
+            local found
+            for _, m in ipairs(ms) do
+              assert(m.lang == "neotest")
+              if m.captures["list.outer"] then found = m.captures["list.outer"] end
+            end
+            assert(found and found[1] == 0 and found[2] == 0 and found[3] == 1 and found[4] == 3, "no outer")"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn matches_last_row_is_exclusive() {
+        let Some(mut f) = nt_fx("(a)\n(b)\n(c)") else {
+            return;
+        };
+        lua(
+            &mut f,
+            r#"local function outers(first, last)
+              local rows = {}
+              for _, m in ipairs(neo.treesitter.matches("textobjects", first, last)) do
+                local r = m.captures["list.outer"]
+                if r then rows[#rows + 1] = r[1] end
+              end
+              table.sort(rows)
+              return table.concat(rows, ",")
+            end
+            assert(outers(0, 1) == "0", outers(0, 1))
+            assert(outers(1, 2) == "1", outers(1, 2))
+            assert(outers(0, 3) == "0,1,2", outers(0, 3))
+            assert(outers(1, 1) == "", outers(1, 1))"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn matches_timeout_returns_nil() {
+        let Some(mut f) = nt_fx("(a b)") else { return };
+        f.s.syntax.set_match_budget(std::time::Duration::ZERO);
+        lua(
+            &mut f,
+            r#"local ms, err = neo.treesitter.matches("textobjects", 0, 10)
+            assert(ms == nil and err == "timeout")"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn matches_after_edit_in_same_call() {
+        let Some(mut f) = nt_fx("(a)") else { return };
+        f.set_sel(Range::new(0, 1));
+        lua(
+            &mut f,
+            r#"local function outers()
+              local n = 0
+              for _, m in ipairs(neo.treesitter.matches("textobjects", 0, 10)) do
+                if m.captures["list.outer"] then n = n + 1 end
+              end
+              return n
+            end
+            assert(outers() == 1)
+            neo.action("delete")
+            assert(neo.text() == "a)")
+            assert(outers() == 0)"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn matches_rejects_bad_kind() {
+        let Some(mut f) = nt_fx("(a)") else { return };
+        let buf = f.buffer_of(f.focus());
+        let e = f.s.buffer_matches(buf, "Bad/kind", 0..1).unwrap_err();
+        assert!(e.contains("invalid query kind"), "{e}");
+        let e = lua(&mut f, r#"neo.treesitter.matches("../x", 0, 1)"#).unwrap_err();
+        assert!(e.contains("invalid query kind"), "{e}");
+    }
+
+    #[test]
+    fn lines_and_count() {
+        let mut f = fx(80, 24);
+        f.open_text("aé\r\nxy\n");
+        lua(&mut f, r#"assert(neo.line_count()==3); local l=neo.lines(0,5); assert(#l==3 and l[1]=="aé" and l[2]=="xy" and l[3]==""); assert(#neo.lines(1,1)==0); local m=neo.lines(1,2); assert(#m==1 and m[1]=="xy")"#).unwrap();
+    }
+
+    #[test]
+    fn selections_roundtrip() {
+        let mut f = fx(80, 24);
+        f.open_text("aé\r\nxy\n");
+        f.set_sel(Range::new(1, 2));
+        lua(&mut f, "local s=neo.selections(); assert(s.primary==1 and s[1].anchor[2]==1 and s[1].head[2]==3)").unwrap();
+    }
+
+    #[test]
+    fn set_selections_multibyte_crlf() {
+        let mut f = fx(80, 24);
+        f.open_text("aé\r\nxy\n");
+        lua(&mut f, "neo.set_selections({{anchor={0,0},head={1,0}}})").unwrap();
+        assert_eq!(f.sel().primary(), Range::new(0, 4));
+        let e = lua(&mut f, "neo.set_selections({{anchor={0,0},head={0,2}}})").unwrap_err();
+        assert!(e.contains("inside a character"), "{e}");
+        let e = lua(&mut f, "neo.set_selections({})").unwrap_err();
+        assert!(e.contains("empty list"), "{e}");
+    }
+
+    #[test]
+    fn set_selections_cursor_extend() {
+        let mut f = fx(80, 24);
+        f.open_text("aé\r\nxy\n");
+        f.set_sel(Range::new(0, 1));
+        lua(&mut f, "neo.set_selections({{cursor={1,1}}})").unwrap();
+        assert_eq!(f.sel().primary(), Range::new(5, 6));
+        f.set_sel(Range::new(0, 1));
+        f.do_(crate::core::action::Action::ToggleExtend);
+        lua(&mut f, "neo.set_selections({{cursor={1,1}}})").unwrap();
+        assert_eq!(f.sel().primary(), Range::new(0, 6));
+    }
+
+    #[test]
+    fn set_selections_empty_range_becomes_cursor() {
+        let mut f = fx(80, 24);
+        f.open_text("ab\r\ncd");
+        lua(&mut f, "neo.set_selections({{anchor={0,1},head={0,1}}})").unwrap();
+        assert_eq!(f.sel().primary(), Range::new(1, 2));
+        // On a CRLF line end, the cursor covers both chars.
+        lua(&mut f, "neo.set_selections({{anchor={0,2},head={0,2}}})").unwrap();
+        assert_eq!(f.sel().primary(), Range::new(2, 4));
+        // At EOF it stays the empty EOF cell.
+        lua(&mut f, "neo.set_selections({{anchor={1,2},head={1,2}}})").unwrap();
+        assert_eq!(f.sel().primary(), Range::new(6, 6));
+    }
+
+    #[test]
+    fn set_selections_multiple_primary() {
+        let mut f = fx(80, 24);
+        f.open_text("aé\r\nxy\n");
+        lua(
+            &mut f,
+            "neo.set_selections({{anchor={0,0},head={0,1}},{anchor={1,0},head={1,1}}}, 2)",
+        )
+        .unwrap();
+        let sel = f.sel();
+        assert_eq!((sel.ranges().len(), sel.primary_index()), (2, 1));
     }
 
     #[test]
@@ -1107,5 +1596,251 @@ mod tests {
         );
         let names = super::predicate_names(f.s.lua.as_ref().unwrap());
         assert!(names.contains("is-x?") && !names.contains("other?"));
+    }
+
+    /// A system runtime under the fixture's temp dir with the given files.
+    fn runtime(f: &mut Fx, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let dir = f._tmp.path().join("sys");
+        for (name, text) in files {
+            let p = dir.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        f.s.set_system_runtime(dir.clone());
+        dir
+    }
+
+    fn panes(f: &Fx) -> usize {
+        f.s.window(f.w).unwrap().layout.panes().len()
+    }
+
+    #[test]
+    fn plugins_run_before_init_lua() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\n");
+        runtime(
+            &mut f,
+            &[("plugin/a.lua", "neo.keys.normal['Z'] = ':vsplit'")],
+        );
+        init(&mut f, "neo.keys.normal['Z'] = nil");
+        f.s.handle_key(f.w, Key::char('Z'));
+        assert_eq!(panes(&f), 1);
+    }
+
+    #[test]
+    fn plugins_run_in_sorted_order() {
+        let mut f = fx(80, 24);
+        runtime(
+            &mut f,
+            &[
+                ("plugin/b.lua", "neo.o.tab_width = 4"),
+                ("plugin/a.lua", "neo.o.tab_width = 2"),
+            ],
+        );
+        init(&mut f, "");
+        assert_eq!(f.win().options.tab_width, 4);
+    }
+
+    #[test]
+    fn runtime_lua_dir_on_package_path() {
+        let mut f = fx(80, 24);
+        runtime(
+            &mut f,
+            &[
+                ("lua/sysmod.lua", "return {v=1}"),
+                ("lua/shadow.lua", "return {v='sys'}"),
+            ],
+        );
+        let cfg = f._tmp.path().join("cfg/lua");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("shadow.lua"), "return {v='user'}").unwrap();
+        init(
+            &mut f,
+            "assert(require('sysmod').v == 1)\nassert(require('shadow').v == 'user')",
+        );
+        assert!(f.s.window(f.w).unwrap().message.is_none(), "{:?}", msg(&f));
+    }
+
+    #[test]
+    fn broken_plugin_file_keeps_init() {
+        let mut f = fx(80, 24);
+        let sys = runtime(
+            &mut f,
+            &[("plugin/a.lua", "neo.o.tab_width = 3; error('boom')")],
+        );
+        init(&mut f, "neo.o.indent_width = 6");
+        let errors = f.s.runtime_errors.clone();
+        assert_eq!(errors.len(), 1);
+        let want = format!("runtime: {}/plugin/a.lua: ", sys.display());
+        assert!(errors[0].starts_with(&want), "{}", errors[0]);
+        assert!(errors[0].contains("boom"), "{}", errors[0]);
+        let o = f.win().options;
+        assert_eq!(o.indent_width, 6);
+        assert_ne!(o.tab_width, 3);
+        let w2 = f.s.attach(
+            &f._tmp.path().join("proj"),
+            &crate::core::session::SpaceRequest::New,
+            80,
+            24,
+        );
+        let m = f.s.window(w2).unwrap().message.clone().unwrap();
+        assert_eq!(m.text, errors[0]);
+    }
+
+    #[test]
+    fn missing_runtime_warns_once() {
+        let mut f = fx(80, 24);
+        f.s.note_missing_runtime();
+        init(&mut f, "");
+        let want = "runtime: no runtime directory found (set NEO_RUNTIME)";
+        let w2 = f.s.attach(
+            &f._tmp.path().join("proj"),
+            &crate::core::session::SpaceRequest::New,
+            80,
+            24,
+        );
+        let m = f.s.window(w2).unwrap().message.clone().unwrap();
+        assert_eq!(m.text, want);
+        f.do_(ReloadConfig);
+        assert_eq!(msg(&f), Some((want.to_string(), true)));
+    }
+
+    #[test]
+    fn plugins_load_without_init_lua() {
+        let mut f = fx(80, 24);
+        f.open_text("abc\n");
+        runtime(
+            &mut f,
+            &[("plugin/a.lua", "neo.keys.normal['Z'] = ':vsplit'")],
+        );
+        f.s.load_config(f._tmp.path().join("cfg"));
+        f.s.handle_key(f.w, Key::char('Z'));
+        assert_eq!(panes(&f), 2);
+    }
+
+    const GETKEY: &str =
+        "neo.keys.normal[\"m x\"] = function(c) neo.getkey(function(k) neo.notify(k .. c) end) end";
+
+    fn press(f: &mut Fx, keys: &[Key]) {
+        for k in keys {
+            f.s.handle_key(f.w, *k);
+        }
+    }
+
+    fn mx(f: &mut Fx) {
+        press(f, &[Key::char('m'), Key::char('x')]);
+    }
+
+    fn text_of(f: &Fx) -> Option<String> {
+        msg(f).map(|m| m.0)
+    }
+
+    #[test]
+    fn getkey_receives_next_key() {
+        let mut f = fx(80, 24);
+        f.open_text("a\nb\nc\n");
+        init(&mut f, GETKEY);
+        press(&mut f, &[Key::char('3')]);
+        mx(&mut f);
+        press(&mut f, &[Key::char('_')]);
+        assert_eq!(text_of(&f).as_deref(), Some("_3"));
+        press(&mut f, &[Key::char('j')]);
+        assert_eq!(f.sel().primary(), Range::new(2, 3));
+    }
+
+    #[test]
+    fn getkey_esc_and_ctrl_keys() {
+        let mut f = fx(80, 24);
+        f.open_text("a\nb\n");
+        init(&mut f, GETKEY);
+        press(&mut f, &[Key::char('m'), Key::char('x')]);
+        press(
+            &mut f,
+            &[crate::core::keyparse::parse_keys("esc").unwrap()[0]],
+        );
+        assert_eq!(text_of(&f).as_deref(), Some("esc1"));
+        mx(&mut f);
+        press(&mut f, &[Key::ctrl('x')]);
+        assert_eq!(text_of(&f).as_deref(), Some("ctrl-x1"));
+    }
+
+    #[test]
+    fn getkey_chain() {
+        let mut f = fx(80, 24);
+        f.open_text("a\n");
+        init(
+            &mut f,
+            "neo.keys.normal[\"m x\"] = function() neo.getkey(function(a) neo.getkey(function(b) neo.notify(a .. b) end) end) end",
+        );
+        mx(&mut f);
+        press(&mut f, &[Key::char('a'), Key::char('b')]);
+        assert_eq!(text_of(&f).as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn getkey_survives_reload() {
+        let mut f = fx(80, 24);
+        f.open_text("a\nb\nc\n");
+        init(&mut f, GETKEY);
+        mx(&mut f);
+        f.s.reload_config(f.w);
+        press(&mut f, &[Key::char('_')]);
+        assert_eq!(text_of(&f), None);
+        press(&mut f, &[Key::char('j')]);
+        assert_eq!(f.sel().primary(), Range::new(2, 3));
+    }
+
+    #[test]
+    fn pending_ids_not_reused_after_reload() {
+        let mut f = fx(80, 24);
+        f.open_text("a\n");
+        init(
+            &mut f,
+            "neo.keys.normal[\"m x\"] = function() neo.prompt(\"old: \", function() end) end",
+        );
+        // `f.w`'s prompt belongs to the old state.
+        mx(&mut f);
+        f.s.reload_config(f.w);
+        let w2 = f.s.attach(
+            &f._tmp.path().join("proj"),
+            &crate::core::session::SpaceRequest::New,
+            80,
+            24,
+        );
+        f.s.apply(
+            w2,
+            EvalLua("neo.prompt('new: ', function() neo.notify('new state') end)".to_string()),
+        )
+        .unwrap();
+        press(
+            &mut f,
+            &[crate::core::keyparse::parse_keys("enter").unwrap()[0]],
+        );
+        assert_eq!(text_of(&f), None);
+    }
+
+    #[test]
+    fn prompt_submits_text() {
+        let mut f = fx(80, 24);
+        f.open_text("a\n");
+        init(
+            &mut f,
+            "neo.keys.normal[\"m x\"] = function() neo.prompt(\"Left: \", function(t) neo.notify(t) end) end",
+        );
+        mx(&mut f);
+        press(&mut f, &[Key::char('(')]);
+        press(
+            &mut f,
+            &[crate::core::keyparse::parse_keys("enter").unwrap()[0]],
+        );
+        assert_eq!(text_of(&f).as_deref(), Some("("));
+        mx(&mut f);
+        press(&mut f, &[Key::char('(')]);
+        press(
+            &mut f,
+            &[crate::core::keyparse::parse_keys("esc").unwrap()[0]],
+        );
+        assert_eq!(text_of(&f), None);
     }
 }

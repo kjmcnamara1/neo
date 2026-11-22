@@ -14,6 +14,40 @@ pub fn parse_keys(s: &str) -> Result<Vec<Key>, String> {
     Ok(keys)
 }
 
+/// The zed-style name of `k`, the inverse of `parse_keys` for one key.
+pub fn key_name(k: &Key) -> String {
+    let mut out = String::new();
+    if k.mods.ctrl {
+        out.push_str("ctrl-");
+    }
+    if k.mods.alt {
+        out.push_str("alt-");
+    }
+    if k.mods.shift {
+        out.push_str("shift-");
+    }
+    match k.code {
+        KeyCode::Char(' ') => out.push_str("space"),
+        KeyCode::Char(c) => out.push(c),
+        KeyCode::Enter => out.push_str("enter"),
+        KeyCode::Esc => out.push_str("esc"),
+        KeyCode::Backspace => out.push_str("backspace"),
+        KeyCode::Tab => out.push_str("tab"),
+        KeyCode::BackTab => out.push_str("backtab"),
+        KeyCode::Delete => out.push_str("delete"),
+        KeyCode::Up => out.push_str("up"),
+        KeyCode::Down => out.push_str("down"),
+        KeyCode::Left => out.push_str("left"),
+        KeyCode::Right => out.push_str("right"),
+        KeyCode::Home => out.push_str("home"),
+        KeyCode::End => out.push_str("end"),
+        KeyCode::PageUp => out.push_str("pageup"),
+        KeyCode::PageDown => out.push_str("pagedown"),
+        KeyCode::F(n) => out.push_str(&format!("f{n}")),
+    }
+    out
+}
+
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
@@ -94,37 +128,6 @@ fn parse_token(token: &str) -> Result<Key, String> {
     Ok(Key { code, mods })
 }
 
-/// Formats a key the way `parse_keys` reads it ("ctrl-w", "space", "G").
-pub fn key_name(key: &Key) -> String {
-    let base = match key.code {
-        KeyCode::Char(' ') => "space".to_string(),
-        KeyCode::Char(c) => c.to_string(),
-        KeyCode::Enter => "enter".to_string(),
-        KeyCode::Esc => "esc".to_string(),
-        KeyCode::Backspace => "backspace".to_string(),
-        KeyCode::Tab => "tab".to_string(),
-        KeyCode::BackTab => "backtab".to_string(),
-        KeyCode::Delete => "delete".to_string(),
-        KeyCode::Up => "up".to_string(),
-        KeyCode::Down => "down".to_string(),
-        KeyCode::Left => "left".to_string(),
-        KeyCode::Right => "right".to_string(),
-        KeyCode::Home => "home".to_string(),
-        KeyCode::End => "end".to_string(),
-        KeyCode::PageUp => "pageup".to_string(),
-        KeyCode::PageDown => "pagedown".to_string(),
-        KeyCode::F(n) => format!("f{n}"),
-    };
-    let m = key.mods;
-    let mut s = String::new();
-    for (on, p) in [(m.ctrl, "ctrl-"), (m.alt, "alt-"), (m.shift, "shift-")] {
-        if on {
-            s.push_str(p);
-        }
-    }
-    s + &base
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,8 +143,16 @@ mod tests {
             "shift-up",
             "backtab",
             "ctrl-alt-x",
+            "a",
+            "esc",
+            "ctrl-S",
+            "enter",
+            "tab",
+            "%",
         ] {
-            assert_eq!(key_name(&one(s)), s);
+            let k = one(s);
+            assert_eq!(key_name(&k), s);
+            assert_eq!(parse_keys(&key_name(&k)).unwrap(), vec![k]);
         }
     }
 

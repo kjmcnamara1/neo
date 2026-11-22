@@ -6,9 +6,14 @@ use crate::core::motion::FindKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CharAction {
-    Find { kind: FindKind, forward: bool },
+    Find {
+        kind: FindKind,
+        forward: bool,
+    },
     Replace,
     SelectRegister,
+    /// A Lua function (id in `neo.pending`) waiting for the next key.
+    Lua(u32),
 }
 
 #[derive(Clone, Debug)]

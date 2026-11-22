@@ -88,6 +88,32 @@ pub fn inside_crlf(text: &Rope, pos: usize) -> bool {
     pos > 0 && pos < text.len_chars() && text.char(pos - 1) == '\r' && text.char(pos) == '\n'
 }
 
+/// Char index of 0-based `row` and byte column `col` (excluding the line
+/// ending). The row clamps to the last line, the column to the line text.
+pub fn pos_to_char(text: &Rope, row: usize, col: usize) -> Result<usize, String> {
+    let row = row.min(text.len_lines() - 1);
+    let start = line_start(text, row);
+    let end = line_end(text, row);
+    let start_byte = text.char_to_byte(start);
+    let col = col.min(text.char_to_byte(end) - start_byte);
+    let byte = start_byte + col;
+    let ch = text.byte_to_char(byte);
+    if text.char_to_byte(ch) != byte {
+        return Err(format!("column {col} is inside a character on row {row}"));
+    }
+    Ok(ch)
+}
+
+/// `(row, byte column)` of a char index. A char inside a line ending maps to
+/// the end of the line text.
+pub fn char_to_pos(text: &Rope, ch: usize) -> (usize, usize) {
+    let ch = ch.min(text.len_chars());
+    let row = text.char_to_line(ch);
+    let start = line_start(text, row);
+    let at = ch.min(line_end(text, row));
+    (row, text.char_to_byte(at) - text.char_to_byte(start))
+}
+
 /// Treats every CRLF pair as one unit: no range edge or gap may fall between
 /// `\r` and `\n`. Range starts and gaps snap before the `\r`, range ends
 /// snap past the `\n`.
@@ -111,6 +137,16 @@ pub fn crlf_safe(text: &Rope, sel: Selection) -> Selection {
 mod tests {
     use super::*;
     use ropey::Rope;
+    #[test]
+    fn pos_roundtrip_multibyte_crlf() {
+        let r = Rope::from("aé\r\nxy");
+        assert_eq!(pos_to_char(&r, 0, 3), Ok(2));
+        assert!(pos_to_char(&r, 0, 2).is_err());
+        assert_eq!(pos_to_char(&r, 1, 0), Ok(4));
+        assert_eq!(pos_to_char(&r, 0, 99), Ok(2));
+        assert_eq!(char_to_pos(&r, 3), (0, 3));
+        assert_eq!(char_to_pos(&r, 5), (1, 1));
+    }
     #[test]
     fn char_classes() {
         assert_eq!(char_class('a'), CharClass::Word);
