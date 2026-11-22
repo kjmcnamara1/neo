@@ -1,0 +1,478 @@
+//! The textobjects plugin (`runtime/lua/neo/textobjects/`), driven through
+//! keys on a session that loads the repo's system runtime.
+
+use std::path::PathBuf;
+
+use crate::core::action::Action::{EvalLua, OpenFile, ToggleExtend};
+use crate::core::action::tests::{Fx, fx};
+use crate::core::keyparse::parse_keys;
+use crate::core::selection::{Range, Selection};
+
+/// `(` and `q` as plain definitions, so these tests don't rely on built-ins.
+const DEFS: &str = r#"require('neo.textobjects').add{
+  ['('] = {pair={'(',')'}},
+  q = {pair={{'"','"'},{"'","'"}}},
+}"#;
+
+fn runtime() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"))
+}
+
+fn cfg(f: &Fx) -> PathBuf {
+    let dir = f._tmp.path().join("cfg");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A session with the plugin loaded and `text` open.
+fn tx(text: &str) -> Fx {
+    let mut f = fx(80, 24);
+    f.s.set_system_runtime(runtime());
+    let dir = cfg(&f);
+    f.s.load_config(dir);
+    assert!(f.s.runtime_errors.is_empty(), "{:?}", f.s.runtime_errors);
+    f.open_text(text);
+    lua(&mut f, DEFS).unwrap();
+    f
+}
+
+fn lua(f: &mut Fx, code: &str) -> Result<(), String> {
+    f.s.apply(f.w, EvalLua(code.to_string()))
+        .map_err(|e| e.to_string())
+}
+
+/// Feeds space-separated `keyparse` names.
+fn keys(f: &mut Fx, s: &str) {
+    for k in parse_keys(s).unwrap() {
+        f.s.handle_key(f.w, k);
+    }
+}
+
+fn cursor(f: &mut Fx, at: usize) {
+    f.set_sel(Range::new(at, at + 1));
+}
+
+fn msg(f: &Fx) -> Option<String> {
+    f.message().map(|m| m.text)
+}
+
+fn prim(f: &Fx) -> Range {
+    f.sel().primary()
+}
+
+#[test]
+fn select_pair_around_inside() {
+    let mut f = tx("f(a, b)");
+    cursor(&mut f, 2);
+    keys(&mut f, "m a (");
+    assert_eq!(prim(&f), Range::new(1, 7));
+    cursor(&mut f, 2);
+    keys(&mut f, "m i (");
+    assert_eq!(prim(&f), Range::new(2, 6));
+    assert_eq!(msg(&f), None);
+}
+
+#[test]
+fn count_grows_to_enclosing() {
+    let mut f = tx("((x))");
+    cursor(&mut f, 2);
+    keys(&mut f, "2 m a (");
+    assert_eq!(prim(&f), Range::new(0, 5));
+    cursor(&mut f, 2);
+    keys(&mut f, "m a (");
+    assert_eq!(prim(&f), Range::new(1, 4));
+    keys(&mut f, "m a (");
+    assert_eq!(prim(&f), Range::new(0, 5));
+}
+
+#[test]
+fn next_and_last() {
+    let mut f = tx("(a) x (b) (c)");
+    cursor(&mut f, 4);
+    keys(&mut f, "m a n (");
+    assert_eq!(prim(&f), Range::new(6, 9));
+    cursor(&mut f, 4);
+    keys(&mut f, "m a l (");
+    assert_eq!(prim(&f), Range::new(0, 3));
+    cursor(&mut f, 4);
+    keys(&mut f, "2 m a n (");
+    assert_eq!(prim(&f), Range::new(10, 13));
+}
+
+#[test]
+fn cover_or_next_default() {
+    let mut f = tx("(a) x (b) (c)");
+    cursor(&mut f, 4);
+    keys(&mut f, "m a (");
+    assert_eq!(prim(&f), Range::new(6, 9));
+}
+
+#[test]
+fn search_methods() {
+    let cases: &[(&str, Option<Range>)] = &[
+        ("cover", None),
+        ("cover_or_prev", Some(Range::new(0, 3))),
+        ("cover_or_nearest", Some(Range::new(0, 3))),
+        ("next", Some(Range::new(9, 12))),
+        ("prev", Some(Range::new(0, 3))),
+        ("nearest", Some(Range::new(0, 3))),
+    ];
+    for (method, want) in cases {
+        let mut f = tx("(a)  x   (b)");
+        lua(
+            &mut f,
+            &format!("require('neo.textobjects').config.search_method = '{method}'"),
+        )
+        .unwrap();
+        cursor(&mut f, 5);
+        keys(&mut f, "m a (");
+        match want {
+            Some(r) => {
+                assert_eq!(prim(&f), *r, "{method}");
+                assert_eq!(msg(&f), None, "{method}");
+            }
+            None => {
+                assert_eq!(prim(&f), Range::new(5, 6), "{method}");
+                assert_eq!(
+                    msg(&f).as_deref(),
+                    Some("no ( textobject found"),
+                    "{method}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn identical_delims_pair_consecutive() {
+    let mut f = tx(r#"a "b" c "d""#);
+    cursor(&mut f, 6);
+    keys(&mut f, "m i q");
+    assert_eq!(prim(&f), Range::new(5, 8));
+}
+
+#[test]
+fn pattern_with_inner() {
+    let mut f = tx(r#"x = """doc""""#);
+    lua(
+        &mut f,
+        r#"require('neo.textobjects').add{Q={pattern=[[(["'])%1%1.-%1%1%1]], inner="^...().-()...$"}}"#,
+    )
+    .unwrap();
+    cursor(&mut f, 8);
+    keys(&mut f, "m i Q");
+    assert_eq!(prim(&f), Range::new(7, 10));
+    cursor(&mut f, 8);
+    keys(&mut f, "m a Q");
+    assert_eq!(prim(&f), Range::new(4, 13));
+}
+
+#[test]
+fn pattern_alternatives_multiline() {
+    let mut f = tx("[[a\nb]]");
+    lua(
+        &mut f,
+        r#"require('neo.textobjects').add{k={pattern={"<<.->>", "%[%[.-%]%]"}}}"#,
+    )
+    .unwrap();
+    cursor(&mut f, 2);
+    keys(&mut f, "m a k");
+    assert_eq!(prim(&f), Range::new(0, 7));
+}
+
+/// The fixture grammar for `*.nt`, the plugin, and `body` open. `None`
+/// without `cc`.
+fn nt_tx(body: &str) -> Option<Fx> {
+    let rt = crate::test_support::fixture_runtime()?;
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/neotest");
+    let mut f = fx(80, 24);
+    f.s.set_system_runtime(runtime());
+    let dir = cfg(&f);
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "runtimepath = [{:?}, {:?}]\n[filetype.extension]\nnt = \"neotest\"\n",
+            rt.display().to_string(),
+            fixture.display().to_string()
+        ),
+    )
+    .unwrap();
+    f.s.load_config(dir);
+    let p = f._tmp.path().join("f.nt");
+    std::fs::write(&p, body).unwrap();
+    f.s.apply(
+        f.w,
+        OpenFile {
+            path: p,
+            force: false,
+        },
+    )
+    .unwrap();
+    lua(&mut f, LIST).unwrap();
+    Some(f)
+}
+
+const LIST: &str =
+    r#"require('neo.textobjects').add{L={query={a="@list.outer", i="@list.inner"}}}"#;
+
+#[test]
+fn query_object() {
+    let Some(mut f) = nt_tx("(a (b c) d)") else {
+        return;
+    };
+    cursor(&mut f, 4);
+    keys(&mut f, "m a L");
+    assert_eq!(prim(&f), Range::new(3, 8));
+    cursor(&mut f, 4);
+    keys(&mut f, "m i L");
+    assert_eq!(prim(&f), Range::new(4, 7));
+}
+
+#[test]
+fn query_timeout_reports() {
+    let Some(mut f) = nt_tx("(a (b c) d)") else {
+        return;
+    };
+    f.s.syntax.set_match_budget(std::time::Duration::ZERO);
+    cursor(&mut f, 4);
+    keys(&mut f, "m a L");
+    assert_eq!(prim(&f), Range::new(4, 5));
+    assert_eq!(msg(&f).as_deref(), Some("textobject search timed out"));
+}
+
+#[test]
+fn query_object_without_query_reports_not_found() {
+    let mut f = tx("(a (b c) d)");
+    lua(&mut f, LIST).unwrap();
+    cursor(&mut f, 4);
+    keys(&mut f, "m a L");
+    assert_eq!(prim(&f), Range::new(4, 5));
+    assert_eq!(msg(&f).as_deref(), Some("no L textobject found"));
+}
+
+#[test]
+fn find_object_and_error() {
+    let mut f = tx("ab\ncd");
+    lua(
+        &mut f,
+        "require('neo.textobjects').add{B={find=function(ctx) return {{a=ctx.buffer_range}} end},
+         E={find=function() error('bad find') end}}",
+    )
+    .unwrap();
+    cursor(&mut f, 1);
+    keys(&mut f, "m a B");
+    assert_eq!(prim(&f), Range::new(0, 5));
+    cursor(&mut f, 1);
+    keys(&mut f, "m a E");
+    assert_eq!(prim(&f), Range::new(1, 2));
+    let m = msg(&f).unwrap();
+    assert!(m.starts_with("lua:") && m.contains("bad find"), "{m}");
+}
+
+#[test]
+fn find_ctx_fields() {
+    let mut f = tx("ab\ncd");
+    lua(
+        &mut f,
+        r#"require('neo.textobjects').add{C={find=function(ctx)
+          assert(ctx.ai_type == "i" and ctx.id == "C")
+          local r = ctx.reference
+          assert(r[1] == 1 and r[2] == 1 and r[3] == 1 and r[4] == 2, "reference")
+          assert(ctx.window.first_row == 0 and ctx.window.last_row == 2, "window")
+          assert(ctx.lines(1, 2)[1] == "cd")
+          assert(#ctx.matches(0, 2) == 0)
+          return {{a={0,0,1,2}, i={1,0,1,2}}}
+        end}}"#,
+    )
+    .unwrap();
+    cursor(&mut f, 4);
+    keys(&mut f, "m i C");
+    assert_eq!(msg(&f), None);
+    assert_eq!(prim(&f), Range::new(3, 5));
+}
+
+#[test]
+fn input_object() {
+    let mut f = tx("x <y> z");
+    lua(
+        &mut f,
+        r#"require('neo.textobjects').add{['?']={input={"L: ","R: "}, pair={"%1","%2"}}}"#,
+    )
+    .unwrap();
+    cursor(&mut f, 3);
+    keys(&mut f, "m a ? < enter > enter");
+    assert_eq!(prim(&f), Range::new(2, 5));
+    assert_eq!(msg(&f), None);
+    cursor(&mut f, 3);
+    keys(&mut f, "m a ? esc");
+    assert_eq!(prim(&f), Range::new(3, 4));
+    assert_eq!(msg(&f), None);
+    assert!(f.win().prompt.is_none());
+}
+
+#[test]
+fn input_pattern_is_escaped() {
+    let mut f = tx("ay .y");
+    lua(
+        &mut f,
+        r#"require('neo.textobjects').add{p={input={"S: "}, pattern="%1y"}}"#,
+    )
+    .unwrap();
+    cursor(&mut f, 0);
+    keys(&mut f, "m a p . enter");
+    assert_eq!(prim(&f), Range::new(3, 5));
+}
+
+#[test]
+fn empty_object() {
+    let mut f = tx("()");
+    cursor(&mut f, 0);
+    keys(&mut f, "m i (");
+    assert_eq!(prim(&f), Range::new(0, 1));
+    assert_eq!(msg(&f).as_deref(), Some("empty ( textobject"));
+}
+
+#[test]
+fn multi_cursor_partial_match() {
+    let mut f = tx("(a) b");
+    lua(
+        &mut f,
+        "require('neo.textobjects').config.search_method = 'cover'",
+    )
+    .unwrap();
+    let p = f.focus();
+    f.s.pane_mut(p).unwrap().selection =
+        Selection::new(vec![Range::new(1, 2), Range::new(4, 5)], 0);
+    keys(&mut f, "m a (");
+    assert_eq!(f.sel().ranges(), &[Range::new(0, 3), Range::new(4, 5)]);
+    assert_eq!(msg(&f), None);
+}
+
+#[test]
+fn select_pair_multibyte_crlf() {
+    let mut f = tx("(é\r\nx)");
+    cursor(&mut f, 1);
+    keys(&mut f, "m i (");
+    assert_eq!(prim(&f), Range::new(1, 5));
+    cursor(&mut f, 1);
+    keys(&mut f, "m a (");
+    assert_eq!(prim(&f), Range::new(0, 6));
+}
+
+#[test]
+fn unknown_id() {
+    let mut f = tx("abc");
+    cursor(&mut f, 1);
+    keys(&mut f, "m a Z");
+    assert_eq!(msg(&f).as_deref(), Some("no textobject Z"));
+    assert_eq!(prim(&f), Range::new(1, 2));
+}
+
+#[test]
+fn esc_cancels() {
+    let mut f = tx("f(a)");
+    cursor(&mut f, 2);
+    keys(&mut f, "m a esc (");
+    assert_eq!(prim(&f), Range::new(2, 3));
+    keys(&mut f, "m i n esc");
+    assert_eq!(prim(&f), Range::new(2, 3));
+    assert_eq!(msg(&f), None);
+}
+
+#[test]
+fn add_validation() {
+    let mut f = tx("(x)");
+    let e = lua(
+        &mut f,
+        r#"require('neo.textobjects').add{x={pair={"(",")"},find=print}}"#,
+    )
+    .unwrap_err();
+    assert!(
+        e.contains(r#"textobject "x": expected exactly one of query, pattern, pair, find"#),
+        "{e}"
+    );
+    let e = lua(&mut f, r#"require('neo.textobjects').add{y={}}"#).unwrap_err();
+    assert!(e.contains(r#"textobject "y": expected exactly one"#), "{e}");
+    let e = lua(
+        &mut f,
+        r#"require('neo.textobjects').add{x={pair={"(",")"},inner="()()"}}"#,
+    )
+    .unwrap_err();
+    assert!(e.contains(r#"textobject "x": inner needs pattern"#), "{e}");
+    let e = lua(
+        &mut f,
+        r#"require('neo.textobjects').add{x={pattern="a+",inner="^a()"}}"#,
+    )
+    .unwrap_err();
+    assert!(
+        e.contains(r#"textobject "x": inner needs exactly two () positions"#),
+        "{e}"
+    );
+    lua(
+        &mut f,
+        r#"require('neo.textobjects').add{x={pair={"(",")"}}}"#,
+    )
+    .unwrap();
+    cursor(&mut f, 1);
+    keys(&mut f, "m a x");
+    assert_eq!(prim(&f), Range::new(0, 3));
+    lua(&mut f, "require('neo.textobjects').add{x=false}").unwrap();
+    cursor(&mut f, 1);
+    keys(&mut f, "m a x");
+    assert_eq!(msg(&f).as_deref(), Some("no textobject x"));
+}
+
+#[test]
+fn select_from_lua_returns_found() {
+    let mut f = tx("(a) b");
+    cursor(&mut f, 1);
+    lua(
+        &mut f,
+        "local to = require('neo.textobjects')
+         assert(to.config.n_lines == 500 and to.config.search_method == 'cover_or_next')
+         assert(to.select('a', '(', {count = 1}) == true)
+         assert(to.select('a', '(', {search = 'next'}) == false)",
+    )
+    .unwrap();
+    assert_eq!(prim(&f), Range::new(0, 3));
+}
+
+#[test]
+fn n_lines_bounds_the_window() {
+    let mut f = tx("(\na\nb\nc\n)");
+    lua(&mut f, "require('neo.textobjects').config.n_lines = 1").unwrap();
+    cursor(&mut f, 4);
+    keys(&mut f, "m a (");
+    assert_eq!(msg(&f).as_deref(), Some("no ( textobject found"));
+    lua(&mut f, "require('neo.textobjects').config.n_lines = 2").unwrap();
+    keys(&mut f, "m a (");
+    assert_eq!(prim(&f), Range::new(0, 9));
+}
+
+#[test]
+fn extend_mode_replaces() {
+    let mut f = tx("x (a, b)");
+    cursor(&mut f, 3);
+    f.do_(ToggleExtend);
+    keys(&mut f, "m a (");
+    assert_eq!(prim(&f), Range::new(2, 8));
+}
+
+#[test]
+fn user_can_unbind_default_keys() {
+    let mut f = fx(80, 24);
+    f.s.set_system_runtime(runtime());
+    let dir = cfg(&f);
+    std::fs::write(
+        dir.join("init.lua"),
+        format!("{DEFS}\nneo.keys.normal[\"m a\"] = nil"),
+    )
+    .unwrap();
+    f.s.load_config(dir);
+    f.open_text("f(a, b)");
+    cursor(&mut f, 2);
+    keys(&mut f, "m a (");
+    assert_eq!(prim(&f), Range::new(2, 3));
+    keys(&mut f, "m i (");
+    assert_eq!(prim(&f), Range::new(2, 6));
+}

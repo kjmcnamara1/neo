@@ -398,8 +398,8 @@ fn with_host<R>(
                 let (s, w) = h.run()?;
                 let t = &focused_buffer(s, w)?.text;
                 let out = lua.create_table()?;
-                let last = last.min(t.len_lines().saturating_sub(1));
-                for row in first..=last {
+                // Rows `[first, last)`, clamped.
+                for row in first..last.min(t.len_lines()) {
                     let (a, b) = (text::line_start(t, row), text::line_end(t, row));
                     out.push(t.slice(a..b).to_string())?;
                 }
@@ -1018,7 +1018,7 @@ mod tests {
     fn lines_and_count() {
         let mut f = fx(80, 24);
         f.open_text("aé\r\nxy\n");
-        lua(&mut f, r#"assert(neo.line_count()==3); local l=neo.lines(0,5); assert(#l==3 and l[1]=="aé" and l[2]=="xy" and l[3]=="")"#).unwrap();
+        lua(&mut f, r#"assert(neo.line_count()==3); local l=neo.lines(0,5); assert(#l==3 and l[1]=="aé" and l[2]=="xy" and l[3]==""); assert(#neo.lines(1,1)==0); local m=neo.lines(1,2); assert(#m==1 and m[1]=="xy")"#).unwrap();
     }
 
     #[test]
