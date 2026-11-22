@@ -500,7 +500,13 @@ fn with_host<R>(
                     let e: Table = list.get(i)?;
                     let cursor: Value = e.get("cursor")?;
                     ranges.push(if matches!(cursor, Value::Nil) {
-                        Range::new(pos(e.get("anchor")?)?, pos(e.get("head")?)?)
+                        let r = Range::new(pos(e.get("anchor")?)?, pos(e.get("head")?)?);
+                        // Only the EOF cell may be empty.
+                        if r.is_empty() {
+                            Range::point(r.head.min(len), len)
+                        } else {
+                            r
+                        }
                     } else {
                         let sel = &pane.selection;
                         let cur = sel.ranges().get(i - 1).copied();
@@ -1077,6 +1083,20 @@ mod tests {
         f.do_(crate::core::action::Action::ToggleExtend);
         lua(&mut f, "neo.set_selections({{cursor={1,1}}})").unwrap();
         assert_eq!(f.sel().primary(), Range::new(0, 6));
+    }
+
+    #[test]
+    fn set_selections_empty_range_becomes_cursor() {
+        let mut f = fx(80, 24);
+        f.open_text("ab\r\ncd");
+        lua(&mut f, "neo.set_selections({{anchor={0,1},head={0,1}}})").unwrap();
+        assert_eq!(f.sel().primary(), Range::new(1, 2));
+        // On a CRLF line end, the cursor covers both chars.
+        lua(&mut f, "neo.set_selections({{anchor={0,2},head={0,2}}})").unwrap();
+        assert_eq!(f.sel().primary(), Range::new(2, 4));
+        // At EOF it stays the empty EOF cell.
+        lua(&mut f, "neo.set_selections({{anchor={1,2},head={1,2}}})").unwrap();
+        assert_eq!(f.sel().primary(), Range::new(6, 6));
     }
 
     #[test]
