@@ -280,7 +280,7 @@ fn find_ctx_fields() {
           assert(r[1] == 1 and r[2] == 1 and r[3] == 1 and r[4] == 2, "reference")
           assert(ctx.window.first_row == 0 and ctx.window.last_row == 2, "window")
           assert(ctx.lines(1, 2)[1] == "cd")
-          assert(#ctx.matches(0, 2) == 0)
+          assert(#ctx.matches(ctx.window.first_row, ctx.window.last_row) == 0)
           return {{a={0,0,1,2}, i={1,0,1,2}}}
         end}}"#,
     )

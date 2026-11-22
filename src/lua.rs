@@ -420,7 +420,8 @@ fn with_host<R>(
                         .pane(win.focus)
                         .ok_or_else(|| rt("no focused pane"))?
                         .buffer;
-                    let rows = first..last.saturating_add(1);
+                    // Rows `[first, last)`, like `neo.lines`.
+                    let rows = first..last.max(first);
                     let found = match s.buffer_matches(buf, &kind, rows).map_err(rt)? {
                         Some(found) => found,
                         None => {
@@ -967,6 +968,30 @@ mod tests {
               if m.captures["list.outer"] then found = m.captures["list.outer"] end
             end
             assert(found and found[1] == 0 and found[2] == 0 and found[3] == 1 and found[4] == 3, "no outer")"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn matches_last_row_is_exclusive() {
+        let Some(mut f) = nt_fx("(a)\n(b)\n(c)") else {
+            return;
+        };
+        lua(
+            &mut f,
+            r#"local function outers(first, last)
+              local rows = {}
+              for _, m in ipairs(neo.treesitter.matches("textobjects", first, last)) do
+                local r = m.captures["list.outer"]
+                if r then rows[#rows + 1] = r[1] end
+              end
+              table.sort(rows)
+              return table.concat(rows, ",")
+            end
+            assert(outers(0, 1) == "0", outers(0, 1))
+            assert(outers(1, 2) == "1", outers(1, 2))
+            assert(outers(0, 3) == "0,1,2", outers(0, 3))
+            assert(outers(1, 1) == "", outers(1, 1))"#,
         )
         .unwrap();
     }
