@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value, Variadic};
 
@@ -59,8 +60,10 @@ pub enum LuaCall {
 const FNS: &str = "neo.fns";
 /// Registry table of one-shot `getkey`/`prompt` callbacks by id.
 const PENDING: &str = "neo.pending";
-/// Registry integer: the last pending id handed out.
-const PENDING_NEXT: &str = "neo.pending_next";
+/// The last pending id handed out. Process-wide, so an id never repeats
+/// across states: a window still waiting on an old state's callback (an
+/// open prompt survives a reload) can't run a new state's.
+static PENDING_NEXT: AtomicU32 = AtomicU32::new(0);
 const INIT: &str = "init.lua";
 const CHUNK: &str = ":lua";
 
@@ -134,8 +137,7 @@ impl Host<'_> {
 
 /// Stores a one-shot callback and returns its id.
 fn add_pending(lua: &Lua, f: Function) -> mlua::Result<u32> {
-    let id = lua.named_registry_value::<u32>(PENDING_NEXT)? + 1;
-    lua.set_named_registry_value(PENDING_NEXT, id)?;
+    let id = PENDING_NEXT.fetch_add(1, Ordering::Relaxed) + 1;
     let pending: Table = lua.named_registry_value(PENDING)?;
     pending.raw_set(id, f)?;
     Ok(id)
@@ -209,7 +211,6 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     g.set("neo", neo)?;
     lua.set_named_registry_value(FNS, lua.create_table()?)?;
     lua.set_named_registry_value(PENDING, lua.create_table()?)?;
-    lua.set_named_registry_value(PENDING_NEXT, 0u32)?;
     lua.set_named_registry_value(PREDICATES, lua.create_table()?)?;
     // The server's stdout is /dev/null; stderr is the session log.
     let print = lua.create_function(|_, args: Variadic<Value>| {
@@ -1788,6 +1789,35 @@ mod tests {
         assert_eq!(text_of(&f), None);
         press(&mut f, &[Key::char('j')]);
         assert_eq!(f.sel().primary(), Range::new(2, 3));
+    }
+
+    #[test]
+    fn pending_ids_not_reused_after_reload() {
+        let mut f = fx(80, 24);
+        f.open_text("a\n");
+        init(
+            &mut f,
+            "neo.keys.normal[\"m x\"] = function() neo.prompt(\"old: \", function() end) end",
+        );
+        // `f.w`'s prompt belongs to the old state.
+        mx(&mut f);
+        f.s.reload_config(f.w);
+        let w2 = f.s.attach(
+            &f._tmp.path().join("proj"),
+            &crate::core::session::SpaceRequest::New,
+            80,
+            24,
+        );
+        f.s.apply(
+            w2,
+            EvalLua("neo.prompt('new: ', function() neo.notify('new state') end)".to_string()),
+        )
+        .unwrap();
+        press(
+            &mut f,
+            &[crate::core::keyparse::parse_keys("enter").unwrap()[0]],
+        );
+        assert_eq!(text_of(&f), None);
     }
 
     #[test]
