@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use mlua::{Function, Lua, Table, Value, Variadic};
+use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value, Variadic};
 
 use crate::config::one_line;
 use crate::core::action::{Action, ActionError, Ctx};
@@ -204,6 +204,7 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     // state (a failed init.lua keeps the previous state's predicates).
     api.set("add_predicate", lua.create_function(add_predicate)?)?;
     neo.set("api", api)?;
+    neo.set("treesitter", lua.create_table()?)?;
     let g = lua.globals();
     g.set("neo", neo)?;
     lua.set_named_registry_value(FNS, lua.create_table()?)?;
@@ -404,6 +405,47 @@ fn with_host<R>(
                 }
                 Ok(out)
             })?,
+        )?;
+        let ts: Table = neo.get("treesitter")?;
+        ts.set(
+            "matches",
+            scope.create_function(
+                move |lua,
+                      (kind, first, last): (String, usize, usize)|
+                      -> mlua::Result<MultiValue> {
+                    let mut h = borrow()?;
+                    let (s, w) = h.run()?;
+                    let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+                    let buf = s
+                        .pane(win.focus)
+                        .ok_or_else(|| rt("no focused pane"))?
+                        .buffer;
+                    let rows = first..last.saturating_add(1);
+                    let found = match s.buffer_matches(buf, &kind, rows).map_err(rt)? {
+                        Some(found) => found,
+                        None => {
+                            return (Value::Nil, "timeout").into_lua_multi(lua);
+                        }
+                    };
+                    let t = &focused_buffer(s, w)?.text;
+                    let pos =
+                        |byte: usize| text::char_to_pos(t, t.byte_to_char(byte.min(t.len_bytes())));
+                    let out = lua.create_table()?;
+                    for m in found {
+                        let caps = lua.create_table()?;
+                        for (name, r) in m.captures {
+                            let (sr, sc) = pos(r.start);
+                            let (er, ec) = pos(r.end);
+                            caps.set(name, lua.create_sequence_from([sr, sc, er, ec])?)?;
+                        }
+                        let e = lua.create_table()?;
+                        e.set("lang", m.lang)?;
+                        e.set("captures", caps)?;
+                        out.push(e)?;
+                    }
+                    out.into_lua_multi(lua)
+                },
+            )?,
         )?;
         neo.set(
             "selections",
@@ -866,6 +908,110 @@ mod tests {
     fn lua(f: &mut Fx, code: &str) -> Result<(), String> {
         f.s.apply(f.w, EvalLua(code.to_string()))
             .map_err(|e| e.to_string())
+    }
+
+    /// An `Fx` mapping `*.nt` to the fixture grammar, with `body` open in
+    /// `f.nt`. `None` without `cc`.
+    fn nt_fx(body: &str) -> Option<Fx> {
+        let rt = crate::test_support::fixture_runtime()?;
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/neotest");
+        let mut f = fx(80, 24);
+        let cfg = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            cfg.join("config.toml"),
+            format!(
+                "runtimepath = [{:?}, {:?}]\n[filetype.extension]\nnt = \"neotest\"\n",
+                rt.display().to_string(),
+                fixture.display().to_string()
+            ),
+        )
+        .unwrap();
+        f.s.load_config(cfg);
+        let p = f._tmp.path().join("f.nt");
+        std::fs::write(&p, body).unwrap();
+        f.s.apply(
+            f.w,
+            OpenFile {
+                path: p,
+                force: false,
+            },
+        )
+        .unwrap();
+        Some(f)
+    }
+
+    #[test]
+    fn matches_without_parser_is_empty() {
+        let mut f = fx(80, 24);
+        f.open_text("(a b)");
+        lua(
+            &mut f,
+            r#"assert(#neo.treesitter.matches("textobjects", 0, 10) == 0)"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn matches_returns_ranges() {
+        let Some(mut f) = nt_fx("(a\n b)") else {
+            return;
+        };
+        lua(
+            &mut f,
+            r#"local ms = neo.treesitter.matches("textobjects", 0, 10)
+            local found
+            for _, m in ipairs(ms) do
+              assert(m.lang == "neotest")
+              if m.captures["list.outer"] then found = m.captures["list.outer"] end
+            end
+            assert(found and found[1] == 0 and found[2] == 0 and found[3] == 1 and found[4] == 3, "no outer")"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn matches_timeout_returns_nil() {
+        let Some(mut f) = nt_fx("(a b)") else { return };
+        f.s.syntax.set_match_budget(std::time::Duration::ZERO);
+        lua(
+            &mut f,
+            r#"local ms, err = neo.treesitter.matches("textobjects", 0, 10)
+            assert(ms == nil and err == "timeout")"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn matches_after_edit_in_same_call() {
+        let Some(mut f) = nt_fx("(a)") else { return };
+        f.set_sel(Range::new(0, 1));
+        lua(
+            &mut f,
+            r#"local function outers()
+              local n = 0
+              for _, m in ipairs(neo.treesitter.matches("textobjects", 0, 10)) do
+                if m.captures["list.outer"] then n = n + 1 end
+              end
+              return n
+            end
+            assert(outers() == 1)
+            neo.action("delete")
+            assert(neo.text() == "a)")
+            assert(outers() == 0)"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn matches_rejects_bad_kind() {
+        let Some(mut f) = nt_fx("(a)") else { return };
+        let buf = f.buffer_of(f.focus());
+        let e = f.s.buffer_matches(buf, "Bad/kind", 0..1).unwrap_err();
+        assert!(e.contains("invalid query kind"), "{e}");
+        let e = lua(&mut f, r#"neo.treesitter.matches("../x", 0, 1)"#).unwrap_err();
+        assert!(e.contains("invalid query kind"), "{e}");
     }
 
     #[test]

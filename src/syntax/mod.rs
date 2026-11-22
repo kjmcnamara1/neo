@@ -49,6 +49,8 @@ pub struct SyntaxLoader {
     dirs: Vec<PathBuf>,
     parser: Parser,
     budget: Duration,
+    /// Wall-clock time one [`Syntax::matches`] call may spend in queries.
+    match_budget: Duration,
     /// Language failures and update errors not yet taken.
     errors: Vec<String>,
     /// What was already queued in `errors`, so each is reported once.
@@ -79,6 +81,7 @@ impl SyntaxLoader {
             dirs: Vec::new(),
             parser: Parser::new(),
             budget: PARSE_BUDGET,
+            match_budget: SPANS_BUDGET,
             errors: Vec::new(),
             reported: HashSet::new(),
             logged: HashSet::new(),
@@ -195,6 +198,13 @@ impl SyntaxLoader {
     #[cfg(test)]
     pub fn set_budget(&mut self, budget: Duration) {
         self.budget = budget;
+    }
+
+    /// Sets the [`Syntax::matches`] budget (the parse budget is
+    /// [`SyntaxLoader::set_budget`]).
+    #[cfg(test)]
+    pub fn set_match_budget(&mut self, budget: Duration) {
+        self.match_budget = budget;
     }
 }
 
@@ -438,6 +448,104 @@ impl Syntax {
             out.extend(spans);
         }
         out
+    }
+}
+
+/// One query match: the layer's language and its captures by name (no
+/// `@`), as byte ranges. All ranges one capture got in the match (several
+/// nodes of a quantified capture) are merged into their spanning range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TsMatch {
+    pub lang: String,
+    pub captures: Vec<(String, std::ops::Range<usize>)>,
+}
+
+impl Syntax {
+    /// The `kind` query's (e.g. `textobjects`) matches in every layer that
+    /// intersects `bytes`, compiling the query on demand. Predicates and
+    /// directives apply as for highlighting. `None` when the queries ran
+    /// past the loader's match budget ([`SPANS_BUDGET`]). A layer without
+    /// the query has no matches.
+    pub fn matches(
+        &self,
+        text: &Rope,
+        bytes: std::ops::Range<usize>,
+        kind: &str,
+        loader: &mut SyntaxLoader,
+        env: &MatchEnv,
+    ) -> Option<Vec<TsMatch>> {
+        let deadline = Instant::now().checked_add(loader.match_budget);
+        let expired = || deadline.is_some_and(|d| Instant::now() >= d);
+        let mut out = Vec::new();
+        for layer in &self.layers {
+            let visible = layer.ranges.is_empty()
+                || layer
+                    .ranges
+                    .iter()
+                    .any(|r| r.start_byte < bytes.end && bytes.start < r.end_byte);
+            if !visible {
+                continue;
+            }
+            let Some(q) = loader.query(&layer.lang, kind) else {
+                continue;
+            };
+            // The progress callback may never run on a small tree.
+            let timed_out = Cell::new(expired());
+            let mut progress = |_: &QueryCursorState| {
+                if expired() {
+                    timed_out.set(true);
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            };
+            let mut cursor = QueryCursor::new();
+            cursor.set_match_limit(QUERY_MATCH_LIMIT);
+            cursor.set_byte_range(bytes.clone());
+            let provider = |node: Node| bytes_of(text, node.byte_range());
+            let mut found = cursor.matches_with_options(
+                &q.query,
+                layer.tree.root_node(),
+                provider,
+                QueryCursorOptions::new().progress_callback(&mut progress),
+            );
+            while !timed_out.get()
+                && let Some(m) = found.next()
+            {
+                let Some(meta) = eval(&q.patterns[m.pattern_index], m, &q.query, env) else {
+                    continue;
+                };
+                let mut merged: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+                for (idx, r) in &meta.ranges {
+                    match merged.iter_mut().find(|(i, _)| i == idx) {
+                        Some((_, span)) => {
+                            span.start = span.start.min(r.start);
+                            span.end = span.end.max(r.end);
+                        }
+                        None => merged.push((*idx, r.clone())),
+                    }
+                }
+                let names = q.query.capture_names();
+                let captures = merged
+                    .into_iter()
+                    .filter_map(|(i, r)| Some((names.get(i as usize)?.to_string(), r)))
+                    .collect();
+                out.push(TsMatch {
+                    lang: layer.lang.clone(),
+                    captures,
+                });
+            }
+            drop(found);
+            if timed_out.get() {
+                loader.log_once(format!(
+                    "treesitter: {}: {kind} query took over {}ms",
+                    layer.lang,
+                    loader.match_budget.as_millis()
+                ));
+                return None;
+            }
+        }
+        Some(out)
     }
 }
 
@@ -1196,6 +1304,109 @@ mod tests {
             span_list(&s, &text, 0..3, &l),
             vec![(0, 1, "@string.neotest".to_string(), 110, 0, 1)]
         );
+    }
+
+    fn match_env<'a>(text: &'a Rope, pl: &'a mlua::Lua) -> MatchEnv<'a> {
+        MatchEnv {
+            text,
+            path: None,
+            patterns_lua: pl,
+            user_lua: None,
+        }
+    }
+
+    /// Every match, captures sorted by name.
+    fn match_texts(s: &Syntax, text: &Rope, l: &mut SyntaxLoader) -> Option<Vec<TsMatch>> {
+        let pl = l.patterns_lua.clone();
+        let ms = s.matches(
+            text,
+            0..text.len_bytes(),
+            "textobjects",
+            l,
+            &match_env(text, &pl),
+        )?;
+        Some(
+            ms.into_iter()
+                .map(|mut m| {
+                    m.captures.sort_by_key(|(n, r)| (n.clone(), r.start, r.end));
+                    m
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn matches_merge_multi_node_capture() {
+        let Some(rt) = fixture_runtime() else { return };
+        let mut l = loader(vec![rt, fixture_dir()]);
+        let text = Rope::from_str("(a b c)");
+        let s = parsed(&text, &mut l);
+        let ms = match_texts(&s, &text, &mut l).unwrap();
+        let m = ms
+            .iter()
+            .find(|m| m.captures.iter().any(|(n, _)| n == "list.inner"))
+            .expect("list.inner match");
+        assert!(
+            m.captures.contains(&("list.inner".to_string(), 1..6)),
+            "{m:?}"
+        );
+        assert!(
+            ms.iter()
+                .any(|m| m.captures.contains(&("list.outer".to_string(), 0..7)))
+        );
+    }
+
+    #[test]
+    fn matches_apply_offset() {
+        let Some(rt) = fixture_runtime() else { return };
+        let mut l = loader(vec![rt, fixture_dir()]);
+        let text = Rope::from_str("; hi");
+        let s = parsed(&text, &mut l);
+        let ms = match_texts(&s, &text, &mut l).unwrap();
+        let c = ms
+            .iter()
+            .flat_map(|m| &m.captures)
+            .find(|(n, _)| n == "comment.inner")
+            .expect("comment.inner");
+        assert_eq!(c.1.start, 1, "{ms:?}");
+        assert!(
+            ms.iter()
+                .flat_map(|m| &m.captures)
+                .any(|(n, r)| n == "comment.outer" && r.start == 0)
+        );
+    }
+
+    #[test]
+    fn matches_in_injection_layer() {
+        let Some(rt) = fixture_runtime() else { return };
+        let mut l = loader(vec![rt, fixture_dir()]);
+        let text = Rope::from_str("(neo \"(x 1)\")");
+        let s = parsed(&text, &mut l);
+        assert_eq!(s.layers.len(), 2);
+        let ms = match_texts(&s, &text, &mut l).unwrap();
+        // The injected layer's list (6..11) is a match of the second layer.
+        assert!(
+            ms.iter()
+                .any(|m| m.captures.contains(&("list.outer".to_string(), 6..11))),
+            "{ms:?}"
+        );
+        // Restricting the bytes to the injected range still reaches it.
+        let pl = l.patterns_lua.clone();
+        let ms = s
+            .matches(&text, 7..8, "textobjects", &mut l, &match_env(&text, &pl))
+            .unwrap();
+        assert!(ms.iter().all(|m| m.lang == "neotest"));
+        assert!(!ms.is_empty());
+    }
+
+    #[test]
+    fn matches_timeout_is_none() {
+        let Some(rt) = fixture_runtime() else { return };
+        let mut l = loader(vec![rt, fixture_dir()]);
+        let text = Rope::from_str("(a b c)");
+        let s = parsed(&text, &mut l);
+        l.set_match_budget(Duration::ZERO);
+        assert!(match_texts(&s, &text, &mut l).is_none());
     }
 
     #[test]

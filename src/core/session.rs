@@ -23,7 +23,8 @@ use crate::highlight::{Groups, Highlights, find_theme};
 use crate::lua::LuaLayer;
 use crate::paths::project_root;
 use crate::syntax::filetype::Filetypes;
-use crate::syntax::{Syntax, SyntaxLoader};
+use crate::syntax::predicates::MatchEnv;
+use crate::syntax::{Syntax, SyntaxLoader, TsMatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Closing {
@@ -768,30 +769,14 @@ impl Session {
         // (buffer, language) pairs that may need an install.
         let mut wants = Vec::new();
         for b in self.buffers.values_mut() {
-            let lang = b.path.as_deref().and_then(|p| filetypes.detect(p));
-            match (&b.syntax, lang) {
-                (Some(s), Some(lang)) if s.lang == lang => {}
-                (_, Some(lang)) => {
-                    // A new buffer of a language being installed waits too.
-                    if self.installing.contains(&lang) {
-                        wants.push((b.id, lang.clone()));
-                    }
-                    b.syntax = Some(Syntax::new(lang));
-                }
-                (_, None) => b.syntax = None,
-            }
-            if let Some(syntax) = b.syntax.as_mut()
-                && let Err(e) = syntax.update(
-                    &b.text,
-                    b.path.as_deref(),
-                    &mut self.syntax,
-                    self.lua.as_ref(),
-                    &filetypes,
-                )
-            {
-                self.syntax.report(e);
-            }
-            wants.extend(self.syntax.take_resolved().into_iter().map(|l| (b.id, l)));
+            Self::refresh_syntax(
+                b,
+                &mut self.syntax,
+                self.lua.as_ref(),
+                &filetypes,
+                &self.installing,
+                &mut wants,
+            );
         }
         if !wants.is_empty() {
             self.queue_installs(wants);
@@ -814,6 +799,86 @@ impl Session {
                 self.push_error(w, e.clone());
             }
         }
+    }
+
+    /// One buffer's step of [`Session::update_syntax`]: re-detects its
+    /// language, then reparses it if dirty. Languages that may need an
+    /// install are added to `wants`.
+    fn refresh_syntax(
+        b: &mut Buffer,
+        loader: &mut SyntaxLoader,
+        lua: Option<&mlua::Lua>,
+        filetypes: &Filetypes,
+        installing: &BTreeSet<String>,
+        wants: &mut Vec<(BufferId, String)>,
+    ) {
+        let lang = b.path.as_deref().and_then(|p| filetypes.detect(p));
+        match (&b.syntax, lang) {
+            (Some(s), Some(lang)) if s.lang == lang => {}
+            (_, Some(lang)) => {
+                // A new buffer of a language being installed waits too.
+                if installing.contains(&lang) {
+                    wants.push((b.id, lang.clone()));
+                }
+                b.syntax = Some(Syntax::new(lang));
+            }
+            (_, None) => b.syntax = None,
+        }
+        if let Some(syntax) = b.syntax.as_mut()
+            && let Err(e) = syntax.update(&b.text, b.path.as_deref(), loader, lua, filetypes)
+        {
+            loader.report(e);
+        }
+        wants.extend(loader.take_resolved().into_iter().map(|l| (b.id, l)));
+    }
+
+    /// The `kind` query's matches (e.g. `textobjects`) over lines `rows`
+    /// (end exclusive) of `buf`, after bringing that buffer's syntax up to
+    /// date. `Ok(Some(vec![]))` without syntax, parser or query; `Ok(None)`
+    /// when the query timed out.
+    pub fn buffer_matches(
+        &mut self,
+        buf: BufferId,
+        kind: &str,
+        rows: std::ops::Range<usize>,
+    ) -> Result<Option<Vec<TsMatch>>, String> {
+        if kind.is_empty() || !kind.bytes().all(|c| c.is_ascii_lowercase() || c == b'_') {
+            return Err(format!("invalid query kind \"{kind}\""));
+        }
+        let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
+        let Some(b) = self.buffers.get_mut(&buf) else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut wants = Vec::new();
+        Self::refresh_syntax(
+            b,
+            &mut self.syntax,
+            self.lua.as_ref(),
+            &filetypes,
+            &self.installing,
+            &mut wants,
+        );
+        if !wants.is_empty() {
+            self.queue_installs(wants);
+        }
+        let Some(b) = self.buffers.get(&buf) else {
+            return Ok(Some(Vec::new()));
+        };
+        let Some(syntax) = &b.syntax else {
+            return Ok(Some(Vec::new()));
+        };
+        let t = &b.text;
+        let first = t.char_to_byte(crate::core::text::line_start(t, rows.start));
+        let last = t.char_to_byte(crate::core::text::line_start(t, rows.end));
+        // `Lua` is a handle: cloning ends the borrow of the loader.
+        let patterns_lua = self.syntax.patterns_lua.clone();
+        let env = MatchEnv {
+            text: t,
+            path: b.path.as_deref(),
+            patterns_lua: &patterns_lua,
+            user_lua: self.lua.as_ref(),
+        };
+        Ok(syntax.matches(t, first..last, kind, &mut self.syntax, &env))
     }
 
     pub fn detach(&mut self, w: WindowId) {
