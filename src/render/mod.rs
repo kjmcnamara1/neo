@@ -107,7 +107,9 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             let prefix = prompt.prefix_text();
             let text = format!("{prefix}{}", prompt.line);
             grid.put_line(0, y, win.width, &text, Style::default(), tab_width);
-            let col = prefix.chars().count() + char_col(&prompt.line, prompt.cursor, tab_width);
+            // Measured on the drawn text: wide label chars and tab stops
+            // after the label count as `put_line` lays them out.
+            let col = char_col(&text, prefix.chars().count() + prompt.cursor, tab_width);
             let col = col.min(win.width.saturating_sub(1) as usize) as u16;
             cursor = (win.width > 0).then_some((col, y));
             cursor_shape = CursorShape::Bar;
@@ -513,6 +515,19 @@ mod tests {
         let fr = frame(&f);
         assert!(fr.grid.lines()[3].starts_with("Left: ("));
         assert_eq!(fr.cursor, Some((7, 3)));
+    }
+
+    #[test]
+    fn lua_prompt_wide_label_places_cursor() {
+        let mut f = fx(20, 4, "abc");
+        let mut p = Prompt::lua(1, "界: ".into());
+        p.line = "\tx".into();
+        p.cursor = 1;
+        f.s.window_mut(f.w).unwrap().prompt = Some(p);
+        let fr = frame(&f);
+        // "界: " is 4 columns; the tab after it runs to column 8.
+        assert_eq!(fr.cursor, Some((8, 3)));
+        assert_eq!(fr.grid.get(8, 3).symbol, "x");
     }
 
     #[test]
