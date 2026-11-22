@@ -37,26 +37,30 @@ function M.each_match(text, pat, fn)
   end
 end
 
-local function query(def, ai, win, out)
+-- The `query` matches of rows `[first, last)` as raw regions
+-- `{ [ai] = RANGE }` (RANGE: `{start_row, start_col, end_row, end_col}`).
+function M.query(def, ai, first, last)
+  local out = {}
   local caps = def.query[ai]
   if caps == nil then
-    return
+    return out
   end
   if type(caps) == "string" then
     caps = { caps }
   end
-  local ms = neo.treesitter.matches("textobjects", win.first, win.last)
+  local ms = neo.treesitter.matches("textobjects", first, last)
   if not ms then
     error(M.TIMEOUT, 0)
   end
   for _, m in ipairs(ms) do
     for _, name in ipairs(caps) do
-      local r = win:region(m.captures[(name:gsub("^@", ""))])
+      local r = m.captures[(name:gsub("^@", ""))]
       if r then
         out[#out + 1] = { [ai] = r }
       end
     end
   end
+  return out
 end
 
 local function pattern(def, win, input, out)
@@ -115,37 +119,57 @@ local function pair(def, win, input, out)
   end
 end
 
-local function find(def, win, ctx, out)
+-- The regions `find` returns for `ctx`, raw (a missing `i` equals `a`).
+function M.find(def, ctx)
   local regions = def.find(ctx)
   if regions == nil then
-    return
+    return {}
   end
   if type(regions) ~= "table" then
     error(string.format('textobject "%s": find must return a list of regions', ctx.id), 0)
   end
+  local out = {}
   for _, r in ipairs(regions) do
-    local a = win:region(r.a)
-    local i = a
+    local i = r.a
     if r.i ~= nil then
-      i = win:region(r.i)
+      i = r.i
     end
-    if a or i then
-      out[#out + 1] = { a = a, i = i }
-    end
+    out[#out + 1] = { a = r.a, i = i }
   end
+  return out
 end
 
--- The candidates of `def` in `win` for type `ai`.
-function M.candidates(def, ai, win, ctx)
+-- Rows `[first, last)` grown to cover every RANGE in `raw`, within
+-- `[0, line_count]`.
+function M.extent(raw, first, last, line_count)
+  for _, c in ipairs(raw) do
+    for _, k in ipairs({ "a", "i" }) do
+      local r = c[k]
+      if type(r) == "table" and type(r[1]) == "number" and type(r[3]) == "number" then
+        first = math.max(0, math.min(first, r[1]))
+        last = math.min(line_count, math.max(last, r[3] + 1))
+      end
+    end
+  end
+  return first, last
+end
+
+-- The candidates in `win` for type `ai`: from `raw` regions (`query` and
+-- `find`, see above) when given, else from `def`'s `pattern`/`pair` over
+-- the window's text.
+function M.candidates(def, ai, win, input, raw)
   local out = {}
-  if def.query then
-    query(def, ai, win, out)
+  if raw then
+    for _, r in ipairs(raw) do
+      local a, i = win:region(r.a), win:region(r.i)
+      if a or i then
+        out[#out + 1] = { a = a, i = i }
+      end
+    end
   elseif def.pattern then
-    pattern(def, win, ctx.input, out)
+    pattern(def, win, input, out)
   elseif def.pair then
-    pair(def, win, ctx.input, out)
-  elseif def.find then
-    find(def, win, ctx, out)
+    pair(def, win, input, out)
   end
   -- A byte-wise match (`.`, `%p`, ...) can start or end inside a multibyte
   -- character: drop such regions, which can't become selections.

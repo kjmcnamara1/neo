@@ -13,15 +13,32 @@ local function indent_of(line)
   return #line:match("^%s*")
 end
 
+-- Per `ctx.window` (shared by the selections searched together): its
+-- lines, and `line`'s regions.
+local lines_cache = setmetatable({}, { __mode = "k" })
+local line_cache = setmetatable({}, { __mode = "k" })
+
+local function window_lines(ctx)
+  local w = ctx.window
+  if not lines_cache[w] then
+    lines_cache[w] = ctx.lines(w.first_row, w.last_row)
+  end
+  return lines_cache[w]
+end
+
 -- `a`: the line text; `i`: without its leading whitespace.
 M.line = {
   find = function(ctx)
+    if line_cache[ctx.window] then
+      return line_cache[ctx.window]
+    end
     local first = ctx.window.first_row
     local out = {}
-    for k, line in ipairs(ctx.lines(first, ctx.window.last_row)) do
+    for k, line in ipairs(window_lines(ctx)) do
       local row = first + k - 1
       out[k] = { a = { row, 0, row, #line }, i = { row, indent_of(line), row, #line } }
     end
+    line_cache[ctx.window] = out
     return out
   end,
 }
@@ -56,7 +73,7 @@ M.number = { pattern = "%-?%d+%.?%d*", inner = "^%-?()%d+()" }
 M.indent = {
   find = function(ctx)
     local first = ctx.window.first_row
-    local lines = ctx.lines(first, ctx.window.last_row)
+    local lines = window_lines(ctx)
     local n = #lines
     local r = ctx.reference[1] - first + 1
     if r < 1 or r > n then

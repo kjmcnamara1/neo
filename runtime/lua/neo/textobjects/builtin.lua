@@ -66,8 +66,15 @@ local function trim(text, s, e)
   return s, e
 end
 
+-- Results of `argument` by `ctx.window`, which the engine shares between
+-- the selections it searches together, so the window is split once.
+local cache = setmetatable({}, { __mode = "k" })
+
 -- Argument: each top-level comma-separated piece of every bracket pair.
 local function argument(ctx)
+  if cache[ctx.window] then
+    return cache[ctx.window]
+  end
   local win = engine.window(ctx.window.first_row, ctx.window.last_row)
   local text, out = win.text, {}
   for open, close in pairs(OPEN) do
@@ -92,6 +99,7 @@ local function argument(ctx)
       end
     end)
   end
+  cache[ctx.window] = out
   return out
 end
 

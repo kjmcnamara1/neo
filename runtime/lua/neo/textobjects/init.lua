@@ -79,9 +79,38 @@ local function before(p, q)
   return p[1] < q[1] or (p[1] == q[1] and p[2] < q[2])
 end
 
+-- Selections whose `n_lines` windows overlap, in groups that share one
+-- search window: `{ first = row, last = row, k1, k2, ... }`.
+local function group(refs)
+  local order = {}
+  for k in ipairs(refs) do
+    order[k] = k
+  end
+  table.sort(order, function(x, y)
+    return refs[x].first < refs[y].first or (refs[x].first == refs[y].first and x < y)
+  end)
+  local groups = {}
+  for _, k in ipairs(order) do
+    local g, r = groups[#groups], refs[k]
+    if g and r.first <= g.last then
+      g.last = math.max(g.last, r.last)
+      g[#g + 1] = k
+    else
+      groups[#groups + 1] = { first = r.first, last = r.last, k }
+    end
+  end
+  return groups
+end
+
 -- Searches object `def` around every selection. `side` is nil to select the
 -- object, or "left"/"right" to move each cursor to that edge (extending in
 -- Extend mode).
+--
+-- Selections with overlapping windows are searched together: the window is
+-- their union, its candidates are computed once (a `find` runs per
+-- selection, with that window), then each selection picks its own. The
+-- window grows to cover every `query`/`find` region, so an object larger
+-- than it is still found.
 local function run(ai, id, def, opts, side)
   local count = math.max(1, math.floor(tonumber(opts.count) or 1))
   local method = opts.search or M.config.search_method
@@ -93,53 +122,96 @@ local function run(ai, id, def, opts, side)
   local line_count = neo.line_count()
   local last_line = neo.lines(line_count - 1, line_count)[1] or ""
   local buffer_range = { 0, 0, line_count - 1, #last_line }
+  local refs = {}
+  for k, sel in ipairs(sels) do
+    local lo, hi = sel.anchor, sel.head
+    local forward = before(lo, hi)
+    if not forward then
+      lo, hi = hi, lo
+    end
+    refs[k] = {
+      lo = lo,
+      hi = hi,
+      forward = forward,
+      first = math.max(0, lo[1] - n_lines),
+      last = math.min(line_count, hi[1] + n_lines + 1),
+    }
+  end
   local out, matched, empty = {}, false, false
-  local ok, err = pcall(function()
-    for k, sel in ipairs(sels) do
-      out[k] = { anchor = sel.anchor, head = sel.head }
-      local lo, hi = sel.anchor, sel.head
-      local forward = before(lo, hi)
-      if not forward then
-        lo, hi = hi, lo
+  local function search(g)
+    local window = { first_row = g.first, last_row = g.last }
+    local first, last = g.first, g.last
+    -- Raw `query` regions (shared) or `find` regions (per selection).
+    local shared, own = nil, {}
+    if def.query then
+      shared = matchers.query(def, ai, first, last)
+      first, last = matchers.extent(shared, first, last, line_count)
+    elseif def.find then
+      for _, k in ipairs(g) do
+        local r = refs[k]
+        own[k] = matchers.find(def, {
+          ai_type = ai,
+          id = id,
+          reference = { r.lo[1], r.lo[2], r.hi[1], r.hi[2] },
+          window = window,
+          buffer_range = buffer_range,
+          lines = function(f, l)
+            return neo.lines(f, l)
+          end,
+          matches = function(f, l)
+            return neo.treesitter.matches("textobjects", f, l)
+          end,
+          input = opts.input,
+        })
+        first, last = matchers.extent(own[k], first, last, line_count)
       end
-      local win = engine.window(math.max(0, lo[1] - n_lines), math.min(line_count, hi[1] + n_lines + 1))
-      local ref = { win:offset(lo[1], lo[2]), win:offset(hi[1], hi[2]) }
+    end
+    local win = engine.window(first, last)
+    local cands
+    if not def.find then
+      cands = matchers.candidates(def, ai, win, opts.input, shared)
+    end
+    -- A `find` returning the same list for several selections (a cached
+    -- one) is converted once.
+    local converted = {}
+    for _, k in ipairs(g) do
+      local sel, r = sels[k], refs[k]
+      local cs = cands
+      if not cs then
+        cs = converted[own[k]] or matchers.candidates(def, ai, win, opts.input, own[k])
+        converted[own[k]] = cs
+      end
+      local ref = { win:offset(r.lo[1], r.lo[2]), win:offset(r.hi[1], r.hi[2]) }
       if side then
         -- Goto searches from the cursor: the char before a forward head.
-        local c = forward and win:prev_char(ref[2]) or win:offset(sel.head[1], sel.head[2])
+        local c = r.forward and win:prev_char(ref[2]) or win:offset(sel.head[1], sel.head[2])
         ref = { c, c }
         if c < #win.text + 1 then
           ref[2] = win:next_char(c)
         end
       end
       local point = ref[1] == ref[2] or ref[2] == win:next_char(ref[1])
-      local ctx = {
-        ai_type = ai,
-        id = id,
-        reference = { lo[1], lo[2], hi[1], hi[2] },
-        window = { first_row = win.first, last_row = win.last },
-        buffer_range = buffer_range,
-        lines = function(first, last)
-          return neo.lines(first, last)
-        end,
-        matches = function(first, last)
-          return neo.treesitter.matches("textobjects", first, last)
-        end,
-        input = opts.input,
-      }
-      local r = engine.pick(matchers.candidates(def, ai, win, ctx), ai, ref, method, count, point)
-      if r and side then
+      local found = engine.pick(cs, ai, ref, method, count, point)
+      if found and side then
         -- The last char is the one before the (exclusive) end.
-        local at = (side == "right" and r[2] > r[1]) and win:prev_char(r[2]) or r[1]
+        local at = (side == "right" and found[2] > found[1]) and win:prev_char(found[2]) or found[1]
         out[k] = { cursor = win:pos(at) }
         matched = true
-      elseif r and r[1] == r[2] then
+      elseif found and found[1] == found[2] then
         empty = true
-      elseif r then
-        local range = win:range(r)
+      elseif found then
+        local range = win:range(found)
         out[k] = { anchor = { range[1], range[2] }, head = { range[3], range[4] } }
         matched = true
       end
+    end
+  end
+  local ok, err = pcall(function()
+    for k, sel in ipairs(sels) do
+      out[k] = { anchor = sel.anchor, head = sel.head }
+    end
+    for _, g in ipairs(group(refs)) do
+      search(g)
     end
   end)
   if not ok then

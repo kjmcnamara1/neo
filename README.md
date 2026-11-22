@@ -475,6 +475,8 @@ to.config.search_method = "cover_or_next"
 | `cover_or_nearest` | `cover`, else the nearest |
 | `next`, `prev`, `nearest` | ignore covering objects |
 
+The search window is `n_lines` rows above and below each selection; selections whose windows overlap are searched together over their union. A `query` or `find` object larger than the window (a long function, `extra.buffer`) is still found; `pattern` and `pair` objects must fit in it.
+
 `n` and `l` after the prefix pass `next` and `prev`. `require("neo.textobjects").select(ai, id, { count, search, input })` does a selection from your own bound function, and `goto(side, ai, id, opts)` a move. Both return whether anything was found. Messages: `no <id> textobject found`, `empty <id> textobject`, `no textobject <id>` and `textobject search timed out` (the tree-sitter query ran over its time budget).
 
 ### Extra objects
@@ -538,7 +540,7 @@ These are known gaps; they are planned for later:
 
 - Configuration covers only three options, key bindings and highlighting.
 - No `s` split-select, macros, marks or jumplist. No surround or dot-repeat.
-- No diagnostic textobject until LSP. Textobject patterns search only the `n_lines` window around each selection.
+- No diagnostic textobject until LSP. Textobject patterns and pairs search only the `n_lines` window around each selection.
 - Highlighting uses only `highlights.scm` and `injections.scm`: no folds, indents, locals or conceal. There is no 256-color fallback for RGB colors (truecolor is assumed), no in-editor install command and no `ensure_installed` list. Parsers stay loaded until the server exits.
 - A custom Lua predicate has no time limit, like `:lua`: an infinite loop in one hangs the server.
 - A file over the parse time limit stays unhighlighted while you edit it. It is retried only after `:reload-config`, or once its size drops below half of what it was when parsing timed out. Injections are re-queried over the whole tree on each update.

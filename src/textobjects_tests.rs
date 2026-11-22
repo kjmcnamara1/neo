@@ -846,3 +846,100 @@ fn broken_init_lua_at_startup_keeps_plugin_keys() {
     let m = f.s.window(w2).unwrap().message.clone().unwrap();
     assert!(m.text.starts_with("init.lua:"), "{}", m.text);
 }
+
+#[test]
+fn objects_larger_than_the_window() {
+    // 10 lines with a 1-line window: `extra.buffer` and a `find` region
+    // reaching past the window are still found.
+    let body: String = (0..10).map(|i| format!("l{i}\n")).collect();
+    let mut f = ex(&body);
+    lua(
+        &mut f,
+        "local to = require('neo.textobjects')
+         to.config.n_lines = 1
+         to.add{W={find=function() return {{a={0,0,9,2}}} end}}",
+    )
+    .unwrap();
+    cursor(&mut f, 15);
+    keys(&mut f, "m a B");
+    assert_eq!(msg(&f), None);
+    assert_eq!(prim(&f), Range::new(0, 30));
+    cursor(&mut f, 15);
+    keys(&mut f, "m a W");
+    assert_eq!(msg(&f), None);
+    assert_eq!(prim(&f), Range::new(0, 29));
+}
+
+#[test]
+fn query_object_larger_than_the_window() {
+    let Some(mut f) = nt_tx("(a\nb\nx\nc\nd)") else {
+        return;
+    };
+    lua(&mut f, "require('neo.textobjects').config.n_lines = 1").unwrap();
+    cursor(&mut f, 5);
+    keys(&mut f, "m a L");
+    assert_eq!(msg(&f), None);
+    assert_eq!(prim(&f), Range::new(0, 11));
+}
+
+/// Runs `select('a', id)` from `:lua`, counting calls of `neo.<name>`
+/// (a dotted path) during it; leaves the count in the message.
+fn count_calls(f: &mut Fx, path: &str, id: &str) -> usize {
+    let (tbl, field) = match path.rsplit_once('.') {
+        Some((t, k)) => (format!("neo.{t}"), k.to_string()),
+        None => ("neo".to_string(), path.to_string()),
+    };
+    lua(
+        f,
+        &format!(
+            "local t, n = {tbl}, 0
+             local real = t.{field}
+             t.{field} = function(...) n = n + 1 return real(...) end
+             local ok, err = pcall(require('neo.textobjects').select, 'a', '{id}')
+             t.{field} = real
+             assert(ok, err)
+             neo.notify(tostring(n))"
+        ),
+    )
+    .unwrap();
+    msg(f).unwrap().parse().unwrap()
+}
+
+#[test]
+fn many_selections_search_once() {
+    let mut f = tx("(a)\n(b)\n(c)\nf(x, y) g(z, w)\n");
+    let p = f.focus();
+    f.s.pane_mut(p).unwrap().selection = Selection::new(
+        vec![Range::new(1, 2), Range::new(5, 6), Range::new(9, 10)],
+        0,
+    );
+    // One window for all three (plus the last line, for `buffer_range`).
+    assert_eq!(count_calls(&mut f, "lines", "("), 2);
+    assert_eq!(
+        f.sel().ranges(),
+        &[Range::new(0, 3), Range::new(4, 7), Range::new(8, 11)]
+    );
+    // The built-in argument object splits the window's pairs once.
+    f.s.pane_mut(p).unwrap().selection =
+        Selection::new(vec![Range::new(14, 15), Range::new(25, 26)], 0);
+    let n = count_calls(&mut f, "lines", "a");
+    assert!(n <= 3, "{n}");
+    assert_eq!(f.sel().ranges(), &[Range::new(14, 17), Range::new(23, 26)]);
+}
+
+#[test]
+fn many_selections_query_once() {
+    let Some(mut f) = nt_tx("(a) (b) (c)") else {
+        return;
+    };
+    let p = f.focus();
+    f.s.pane_mut(p).unwrap().selection = Selection::new(
+        vec![Range::new(1, 2), Range::new(5, 6), Range::new(9, 10)],
+        0,
+    );
+    assert_eq!(count_calls(&mut f, "treesitter.matches", "L"), 1);
+    assert_eq!(
+        f.sel().ranges(),
+        &[Range::new(0, 3), Range::new(4, 7), Range::new(8, 11)]
+    );
+}

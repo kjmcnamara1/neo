@@ -849,6 +849,8 @@ Expected: PASS.
 - No surround, dot-repeat or jumplist.
 - `pair` doesn't skip escaped delimiters, and identical delimiters pair only
   within one line (mini.ai's behaviour).
-- Pattern searches cover only the `n_lines` window around each selection.
+- `pattern` and `pair` searches cover only the search window (`n_lines`
+  around each selection; selections whose windows overlap share their
+  union). `query` and `find` objects larger than it are found.
 - Only the system runtime directory's `plugin/` is sourced, not other
   runtime dirs'.
