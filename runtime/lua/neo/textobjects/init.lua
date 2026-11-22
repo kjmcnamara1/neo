@@ -1,5 +1,6 @@
 -- Textobjects in mini.ai's style: `m a <id>` / `m i <id>` select around /
--- inside the object, searched around each selection.
+-- inside the object, searched around each selection; `g [ <id>` /
+-- `g ] <id>` move to its left / right edge.
 --
 --   local to = require("neo.textobjects")
 --   to.add { x = { pair = { "(", ")" } }, y = false }
@@ -78,7 +79,10 @@ local function before(p, q)
   return p[1] < q[1] or (p[1] == q[1] and p[2] < q[2])
 end
 
-local function run(ai, id, def, opts)
+-- Searches object `def` around every selection. `side` is nil to select the
+-- object, or "left"/"right" to move each cursor to that edge (extending in
+-- Extend mode).
+local function run(ai, id, def, opts, side)
   local count = math.max(1, math.floor(tonumber(opts.count) or 1))
   local method = opts.search or M.config.search_method
   if not engine.methods[method] then
@@ -94,11 +98,21 @@ local function run(ai, id, def, opts)
     for k, sel in ipairs(sels) do
       out[k] = { anchor = sel.anchor, head = sel.head }
       local lo, hi = sel.anchor, sel.head
-      if before(hi, lo) then
+      local forward = before(lo, hi)
+      if not forward then
         lo, hi = hi, lo
       end
       local win = engine.window(math.max(0, lo[1] - n_lines), math.min(line_count, hi[1] + n_lines + 1))
       local ref = { win:offset(lo[1], lo[2]), win:offset(hi[1], hi[2]) }
+      if side then
+        -- Goto searches from the cursor: the char before a forward head.
+        local c = forward and win:prev_char(ref[2]) or win:offset(sel.head[1], sel.head[2])
+        ref = { c, c }
+        if c < #win.text + 1 then
+          ref[2] = win:next_char(c)
+        end
+      end
+      local point = ref[1] == ref[2] or ref[2] == win:next_char(ref[1])
       local ctx = {
         ai_type = ai,
         id = id,
@@ -113,8 +127,13 @@ local function run(ai, id, def, opts)
         end,
         input = opts.input,
       }
-      local r = engine.pick(matchers.candidates(def, ai, win, ctx), ai, ref, method, count)
-      if r and r[1] == r[2] then
+      local r = engine.pick(matchers.candidates(def, ai, win, ctx), ai, ref, method, count, point)
+      if r and side then
+        -- The last char is the one before the (exclusive) end.
+        local at = (side == "right" and r[2] > r[1]) and win:prev_char(r[2]) or r[1]
+        out[k] = { cursor = win:pos(at) }
+        matched = true
+      elseif r and r[1] == r[2] then
         empty = true
       elseif r then
         local range = win:range(r)
@@ -157,28 +176,53 @@ local function ask(labels, done)
   step(1)
 end
 
+-- The definition of `id`. An undefined punctuation or whitespace id is
+-- the text between two of that character, as in mini.ai.
+local function lookup(id)
+  local def = defs[id]
+  if not def and type(id) == "string" and id:match("^[%p%s]$") then
+    def = { pair = { id, id } }
+  end
+  return def
+end
+
+-- Runs `run` for `id`, asking `input` first when the object has it.
+local function dispatch(ai, id, opts, side)
+  opts = opts or {}
+  local def = lookup(id)
+  if not def then
+    neo.notify("no textobject " .. tostring(id), true)
+    return false
+  end
+  if def.input and not opts.input then
+    ask(def.input, function(answers)
+      run(ai, id, def, { count = opts.count, search = opts.search, input = answers }, side)
+    end)
+    return false
+  end
+  return run(ai, id, def, opts, side)
+end
+
 -- Selects object `id` (`ai` is "a" or "i") around every selection.
 -- `opts`: `count`, `search` (a search method), `input` (answers, instead of
 -- prompting). Returns whether anything was found; an object that prompts
 -- returns false and selects once the prompts are answered.
 function M.select(ai, id, opts)
-  opts = opts or {}
-  local def = defs[id]
-  if not def then
-    neo.notify("no textobject " .. id, true)
-    return false
-  end
-  if def.input and not opts.input then
-    ask(def.input, function(answers)
-      M.select(ai, id, { count = opts.count, search = opts.search, input = answers })
-    end)
-    return false
-  end
-  return run(ai, id, def, opts)
+  return dispatch(ai, id, opts, nil)
 end
 
--- Reads `[n|l] <id>` with `neo.getkey`, then selects.
-local function read(ai, count)
+-- Moves each cursor to the `side` ("left" or "right") edge of object `id`,
+-- searched from the cursor; extends in Extend mode. `opts` and the result
+-- are as for `select`.
+function M.goto(side, ai, id, opts)
+  if side ~= "left" and side ~= "right" then
+    error(string.format('textobjects: goto side must be "left" or "right", not "%s"', tostring(side)), 2)
+  end
+  return dispatch(ai, id, opts, side)
+end
+
+-- Reads `[n|l] <id>` with `neo.getkey`, then calls `fn(id, search)`.
+local function read(fn)
   local function on_key(search)
     return function(key)
       if key == "esc" then
@@ -191,24 +235,45 @@ local function read(ai, count)
       if key == "space" then
         key = " "
       end
-      M.select(ai, key, { count = count, search = search })
+      fn(key, search)
     end
   end
   neo.getkey(on_key(nil))
 end
 
 function M.around(count)
-  read("a", count)
+  read(function(id, search)
+    M.select("a", id, { count = count, search = search })
+  end)
 end
 
 function M.inside(count)
-  read("i", count)
+  read(function(id, search)
+    M.select("i", id, { count = count, search = search })
+  end)
+end
+
+-- mini.ai's goto uses the `a` object.
+function M.goto_left(count)
+  read(function(id, search)
+    M.goto("left", "a", id, { count = count, search = search })
+  end)
+end
+
+function M.goto_right(count)
+  read(function(id, search)
+    M.goto("right", "a", id, { count = count, search = search })
+  end)
 end
 
 -- The default keys (`[keys.normal]` binds Extend too).
 function M.setup_keys()
   neo.keys.normal["m a"] = M.around
   neo.keys.normal["m i"] = M.inside
+  neo.keys.normal["g ["] = M.goto_left
+  neo.keys.normal["g ]"] = M.goto_right
 end
+
+M.add(require("neo.textobjects.builtin"))
 
 return M

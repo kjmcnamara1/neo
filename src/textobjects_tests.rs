@@ -24,14 +24,20 @@ fn cfg(f: &Fx) -> PathBuf {
     dir
 }
 
-/// A session with the plugin loaded and `text` open.
-fn tx(text: &str) -> Fx {
+/// A session with the plugin (and its built-ins) loaded and `text` open.
+fn bx(text: &str) -> Fx {
     let mut f = fx(80, 24);
     f.s.set_system_runtime(runtime());
     let dir = cfg(&f);
     f.s.load_config(dir);
     assert!(f.s.runtime_errors.is_empty(), "{:?}", f.s.runtime_errors);
     f.open_text(text);
+    f
+}
+
+/// `bx` with `DEFS` replacing the built-in `(` and `q`.
+fn tx(text: &str) -> Fx {
+    let mut f = bx(text);
     lua(&mut f, DEFS).unwrap();
     f
 }
@@ -475,4 +481,345 @@ fn user_can_unbind_default_keys() {
     assert_eq!(prim(&f), Range::new(2, 3));
     keys(&mut f, "m i (");
     assert_eq!(prim(&f), Range::new(2, 6));
+}
+
+// --- Goto, built-ins and `extra` (no `to.add` unless stated) ---
+
+#[test]
+fn goto_left_right() {
+    let mut f = bx("x (a b) y");
+    cursor(&mut f, 3);
+    keys(&mut f, "g [ (");
+    assert_eq!(prim(&f), Range::new(2, 3));
+    cursor(&mut f, 3);
+    keys(&mut f, "g ] (");
+    assert_eq!(prim(&f), Range::new(6, 7));
+    assert_eq!(msg(&f), None);
+    cursor(&mut f, 3);
+    f.do_(ToggleExtend);
+    keys(&mut f, "g ] (");
+    assert_eq!(prim(&f), Range::new(3, 7));
+    cursor(&mut f, 3);
+    keys(&mut f, "g [ (");
+    assert_eq!(prim(&f), Range::new(4, 2));
+}
+
+#[test]
+fn goto_next() {
+    let mut f = bx("(a) (b) (c)");
+    cursor(&mut f, 1);
+    keys(&mut f, "g ] n (");
+    assert_eq!(prim(&f), Range::new(6, 7));
+    cursor(&mut f, 1);
+    keys(&mut f, "2 g ] n (");
+    assert_eq!(prim(&f), Range::new(10, 11));
+    cursor(&mut f, 5);
+    keys(&mut f, "g [ l (");
+    assert_eq!(prim(&f), Range::new(0, 1));
+    cursor(&mut f, 5);
+    keys(&mut f, "g ] esc (");
+    assert_eq!(prim(&f), Range::new(5, 6));
+    keys(&mut f, "g ] Z");
+    assert_eq!(msg(&f).as_deref(), Some("no textobject Z"));
+    cursor(&mut f, 1);
+    keys(&mut f, "g ] l (");
+    assert_eq!(prim(&f), Range::new(1, 2));
+    assert_eq!(msg(&f).as_deref(), Some("no ( textobject found"));
+}
+
+#[test]
+fn goto_multibyte_and_line_break() {
+    let mut f = bx("(é)\r\nx");
+    cursor(&mut f, 1);
+    keys(&mut f, "g ] (");
+    assert_eq!(prim(&f), Range::new(2, 3));
+    // An `a` region ending at `(row + 1, 0)` ends on the line break, which
+    // on a CRLF line covers both chars.
+    lua(
+        &mut f,
+        "require('neo.textobjects').add{L={find=function() return {{a={0,0,1,0}}} end}}",
+    )
+    .unwrap();
+    cursor(&mut f, 1);
+    keys(&mut f, "g ] L");
+    assert_eq!(prim(&f), Range::new(3, 5));
+    cursor(&mut f, 1);
+    lua(
+        &mut f,
+        "assert(require('neo.textobjects').goto('left', 'a', 'L') == true)",
+    )
+    .unwrap();
+    assert_eq!(prim(&f), Range::new(0, 1));
+}
+
+#[test]
+fn open_bracket_trims_whitespace() {
+    let mut f = bx("( a )");
+    cursor(&mut f, 2);
+    keys(&mut f, "m i (");
+    assert_eq!(prim(&f), Range::new(2, 3));
+    cursor(&mut f, 2);
+    keys(&mut f, "m i )");
+    assert_eq!(prim(&f), Range::new(1, 4));
+    let mut f = bx("[ a ] { b } < c >");
+    cursor(&mut f, 2);
+    keys(&mut f, "m i [");
+    assert_eq!(prim(&f), Range::new(2, 3));
+    cursor(&mut f, 8);
+    keys(&mut f, "m i {");
+    assert_eq!(prim(&f), Range::new(8, 9));
+    cursor(&mut f, 14);
+    keys(&mut f, "m i <");
+    assert_eq!(prim(&f), Range::new(14, 15));
+    cursor(&mut f, 14);
+    keys(&mut f, "m a >");
+    assert_eq!(prim(&f), Range::new(12, 17));
+}
+
+#[test]
+fn b_and_q_aliases() {
+    let mut f = bx("[x (y) {z}]");
+    cursor(&mut f, 4);
+    keys(&mut f, "m a b");
+    assert_eq!(prim(&f), Range::new(3, 6));
+    cursor(&mut f, 1);
+    keys(&mut f, "m a b");
+    assert_eq!(prim(&f), Range::new(0, 11));
+    cursor(&mut f, 8);
+    keys(&mut f, "m i b");
+    assert_eq!(prim(&f), Range::new(8, 9));
+    let mut f = bx(r#"a 'b' "c" `d`"#);
+    cursor(&mut f, 3);
+    keys(&mut f, "m a q");
+    assert_eq!(prim(&f), Range::new(2, 5));
+    cursor(&mut f, 7);
+    keys(&mut f, "m i q");
+    assert_eq!(prim(&f), Range::new(7, 8));
+    cursor(&mut f, 11);
+    keys(&mut f, "m a `");
+    assert_eq!(prim(&f), Range::new(10, 13));
+    cursor(&mut f, 7);
+    keys(&mut f, "m a \"");
+    assert_eq!(prim(&f), Range::new(6, 9));
+    cursor(&mut f, 3);
+    keys(&mut f, "m i '");
+    assert_eq!(prim(&f), Range::new(3, 4));
+}
+
+#[test]
+fn tag_object() {
+    let mut f = bx("<p>hi</p>");
+    cursor(&mut f, 3);
+    keys(&mut f, "m i t");
+    assert_eq!(prim(&f), Range::new(3, 5));
+    cursor(&mut f, 3);
+    keys(&mut f, "m a t");
+    assert_eq!(prim(&f), Range::new(0, 9));
+    // Repeating grows to the enclosing tag (a one-char selection would be
+    // taken as a cursor, so the inner text is two chars).
+    let mut f = bx("<div a=\"1\"><p>éé</p></div>");
+    cursor(&mut f, 14);
+    keys(&mut f, "m i t");
+    assert_eq!(prim(&f), Range::new(14, 16));
+    keys(&mut f, "m i t");
+    assert_eq!(prim(&f), Range::new(11, 20));
+}
+
+#[test]
+fn function_call() {
+    let mut f = bx("x = foo.bar(1, 2)");
+    cursor(&mut f, 8);
+    keys(&mut f, "m a f");
+    assert_eq!(prim(&f), Range::new(4, 17));
+    cursor(&mut f, 8);
+    keys(&mut f, "m i f");
+    assert_eq!(prim(&f), Range::new(12, 16));
+}
+
+#[test]
+fn argument_object() {
+    let mut f = bx("f(a, g(b, c), d)");
+    cursor(&mut f, 7);
+    keys(&mut f, "m i a");
+    assert_eq!(prim(&f), Range::new(7, 8));
+    cursor(&mut f, 7);
+    keys(&mut f, "m a a");
+    assert_eq!(prim(&f), Range::new(7, 10));
+    cursor(&mut f, 14);
+    keys(&mut f, "m a a");
+    assert_eq!(prim(&f), Range::new(12, 15));
+    cursor(&mut f, 5);
+    keys(&mut f, "m a a");
+    assert_eq!(prim(&f), Range::new(5, 14));
+}
+
+#[test]
+fn argument_skips_strings_and_sole() {
+    let mut f = bx(r#"f("a,b", [1, 2])  g( x )"#);
+    cursor(&mut f, 3);
+    keys(&mut f, "m i a");
+    assert_eq!(prim(&f), Range::new(2, 7));
+    cursor(&mut f, 3);
+    keys(&mut f, "m a a");
+    assert_eq!(prim(&f), Range::new(2, 9));
+    cursor(&mut f, 21);
+    keys(&mut f, "m a a");
+    assert_eq!(prim(&f), Range::new(21, 22));
+}
+
+#[test]
+fn punctuation_fallback() {
+    let mut f = bx("x_y_z");
+    cursor(&mut f, 2);
+    keys(&mut f, "m i _");
+    assert_eq!(prim(&f), Range::new(2, 3));
+    cursor(&mut f, 2);
+    keys(&mut f, "m a _");
+    assert_eq!(prim(&f), Range::new(1, 4));
+    let mut f = bx("a b c");
+    cursor(&mut f, 2);
+    keys(&mut f, "m i space");
+    assert_eq!(prim(&f), Range::new(2, 3));
+    keys(&mut f, "m a Z");
+    assert_eq!(msg(&f).as_deref(), Some("no textobject Z"));
+}
+
+#[test]
+fn prompt_object() {
+    let mut f = bx("x <y> z");
+    cursor(&mut f, 3);
+    keys(&mut f, "m a ? < enter > enter");
+    assert_eq!(prim(&f), Range::new(2, 5));
+    assert_eq!(msg(&f), None);
+}
+
+/// A pattern match whose edge falls inside a multibyte char is dropped,
+/// instead of making `set_selections` fail for every selection.
+#[test]
+fn mid_char_candidates_dropped() {
+    let mut f = bx("xé xa");
+    lua(
+        &mut f,
+        r#"require('neo.textobjects').add{k={pattern="x."}}"#,
+    )
+    .unwrap();
+    cursor(&mut f, 0);
+    keys(&mut f, "m a k");
+    assert_eq!(msg(&f), None);
+    assert_eq!(prim(&f), Range::new(3, 5));
+    let mut f = bx("éa xa");
+    lua(
+        &mut f,
+        r#"require('neo.textobjects').add{j={pattern=".a"}}"#,
+    )
+    .unwrap();
+    cursor(&mut f, 1);
+    keys(&mut f, "m a j");
+    assert_eq!(msg(&f), None);
+    assert_eq!(prim(&f), Range::new(3, 5));
+}
+
+const EXTRA: &str = r#"local extra = require('neo.textobjects.extra')
+require('neo.textobjects').add{ i = extra.indent, l = extra.line, N = extra.number, B = extra.buffer, F = extra.call }"#;
+
+fn ex(text: &str) -> Fx {
+    let mut f = bx(text);
+    lua(&mut f, EXTRA).unwrap();
+    f
+}
+
+#[test]
+fn extra_objects() {
+    let mut f = ex("a\n  b\n    c\n\n    d\n  e\nf");
+    cursor(&mut f, 10);
+    keys(&mut f, "m i i");
+    assert_eq!(prim(&f), Range::new(6, 18));
+    cursor(&mut f, 10);
+    keys(&mut f, "m a i");
+    assert_eq!(prim(&f), Range::new(2, 22));
+
+    // `l` after `m i` / `m a` means "last", so an object bound to `l` is
+    // selected from Lua here (or with `m i l l` for the last one).
+    let mut f = ex("  ab");
+    cursor(&mut f, 2);
+    lua(&mut f, "require('neo.textobjects').select('i', 'l')").unwrap();
+    assert_eq!(prim(&f), Range::new(2, 4));
+    cursor(&mut f, 2);
+    lua(&mut f, "require('neo.textobjects').select('a', 'l')").unwrap();
+    assert_eq!(prim(&f), Range::new(0, 4));
+    let mut f = ex("x
+  ab");
+    cursor(&mut f, 4);
+    keys(&mut f, "m i l l");
+    assert_eq!(prim(&f), Range::new(0, 1));
+
+    let mut f = ex("x -12.5 y");
+    cursor(&mut f, 2);
+    keys(&mut f, "m a N");
+    assert_eq!(prim(&f), Range::new(2, 7));
+    cursor(&mut f, 2);
+    keys(&mut f, "m i N");
+    assert_eq!(prim(&f), Range::new(3, 5));
+
+    let mut f = ex("\n a\n\n");
+    cursor(&mut f, 0);
+    keys(&mut f, "m i B");
+    assert_eq!(prim(&f), Range::new(1, 3));
+    cursor(&mut f, 0);
+    keys(&mut f, "m a B");
+    assert_eq!(prim(&f), Range::new(0, 5));
+
+    let mut f = ex("x = foo.bar(1)");
+    cursor(&mut f, 8);
+    keys(&mut f, "m a F");
+    assert_eq!(prim(&f), Range::new(8, 14));
+}
+
+#[test]
+fn extra_indent_edges() {
+    // No less-indented line below: `a` adds only the line above.
+    let mut f = ex("a\n  b\n  c");
+    cursor(&mut f, 4);
+    keys(&mut f, "m a i");
+    assert_eq!(prim(&f), Range::new(0, 9));
+    // A blank reference row takes the next non-blank row's indent.
+    let mut f = ex("a\n  b\n\n  c\nd");
+    cursor(&mut f, 6);
+    keys(&mut f, "m i i");
+    assert_eq!(prim(&f), Range::new(2, 10));
+}
+
+const NVIM_PORT: &str = r#"local to = require("neo.textobjects")
+local extra = require("neo.textobjects.extra")
+to.config.n_lines = 500
+to.add {
+  o = { query = { a = { "@block.outer", "@conditional.outer", "@loop.outer" },
+                  i = { "@block.inner", "@conditional.inner", "@loop.inner" } } },
+  A = { query = { a = "@assignment.outer", i = "@assignment.inner" } },
+  m = { query = { a = "@function.outer",   i = "@function.inner" } },
+  c = { query = { a = "@comment.outer",    i = "@comment.inner" } },
+  C = { query = { a = "@class.outer",      i = "@class.inner" } },
+  Q = { pattern = [[(["'])%1%1.-%1%1%1]], inner = "^...().-()...$" },
+  e = { pattern = { "%u[%l%d]+%f[^%l%d]", "%f[%S][%l%d]+%f[^%l%d]",
+                    "%f[%P][%l%d]+%f[^%l%d]", "^[%l%d]+%f[^%l%d]" } },
+  i = extra.indent, l = extra.line, N = extra.number, B = extra.buffer,
+  f = extra.call,   -- no dots in the name; the built-in f allows dots
+  F = { pattern = "%f[%w_%.][%w_%.]+%b()", inner = "^.-%(().*()%)$" },
+}
+"#;
+
+#[test]
+fn user_nvim_config_ports() {
+    let mut f = fx(80, 24);
+    f.s.set_system_runtime(runtime());
+    let dir = cfg(&f);
+    std::fs::write(dir.join("init.lua"), NVIM_PORT).unwrap();
+    f.s.load_config(dir);
+    f.s.reload_config(f.w);
+    assert_eq!(msg(&f).as_deref(), Some("config reloaded"));
+    f.open_text("fooBar");
+    cursor(&mut f, 3);
+    keys(&mut f, "m a e");
+    assert_eq!(prim(&f), Range::new(3, 6));
+    assert_eq!(msg(&f), None);
 }

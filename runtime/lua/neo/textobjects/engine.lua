@@ -69,6 +69,36 @@ function Window:region(range)
   return { s, e }
 end
 
+-- Whether the byte at `off` continues a UTF-8 character (0x80-0xBF).
+local function continues(text, off)
+  local b = text:byte(off + 1)
+  return b ~= nil and b >= 0x80 and b < 0xC0
+end
+
+-- Whether `off` is on a character boundary.
+function Window:boundary(off)
+  return not continues(self.text, off)
+end
+
+-- The start of the character before `off`.
+function Window:prev_char(off)
+  off = off - 1
+  while off > 0 and continues(self.text, off) do
+    off = off - 1
+  end
+  return off
+end
+
+-- The start of the character after the one at `off`. The line break after
+-- the window's last line counts as one character.
+function Window:next_char(off)
+  off = off + 1
+  while off < #self.text and continues(self.text, off) do
+    off = off + 1
+  end
+  return off
+end
+
 function Window:range(region)
   local s, e = self:pos(region[1]), self:pos(region[2])
   return { s[1], s[2], e[1], e[2] }
@@ -84,15 +114,17 @@ M.methods = {
   nearest = true,
 }
 
--- The best region of type `ai` for one step from `ref = {s, e}`.
-local function pick_one(cands, ai, ref, method)
+-- The best region of type `ai` for one step from `ref = {s, e}`. With
+-- `point`, `ref` is a cursor (mini.ai's Normal mode), which a region equal
+-- to it still covers.
+local function pick_one(cands, ai, ref, method, point)
   local cover, nxt, prv
   for _, c in ipairs(cands) do
     local r = c[ai]
     if r then
       local s, e = r[1], r[2]
       local w = e - s
-      if s <= ref[1] and e >= ref[2] and not (s == ref[1] and e == ref[2]) then
+      if s <= ref[1] and e >= ref[2] and (point or not (s == ref[1] and e == ref[2])) then
         if not cover or w < cover[2] - cover[1] or (w == cover[2] - cover[1] and s < cover[1]) then
           cover = r
         end
@@ -134,11 +166,12 @@ local function pick_one(cands, ai, ref, method)
 end
 
 -- The `count`th region of type `ai` from `ref`: each step searches from the
--- previous result. Nil when a step finds nothing.
-function M.pick(cands, ai, ref, method, count)
+-- previous result. Nil when a step finds nothing. `point` (the reference is
+-- a cursor) applies to the first step only.
+function M.pick(cands, ai, ref, method, count, point)
   local cur = ref
-  for _ = 1, count do
-    cur = pick_one(cands, ai, cur, method)
+  for k = 1, count do
+    cur = pick_one(cands, ai, cur, method, point and k == 1)
     if not cur then
       return nil
     end

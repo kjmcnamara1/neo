@@ -25,7 +25,7 @@ local function subst(s, input, for_pattern)
 end
 
 -- Calls `fn(s, e)` (1-based, inclusive) for a match of `pat` at every start.
-local function each_match(text, pat, fn)
+function M.each_match(text, pat, fn)
   local init = 1
   while init <= #text + 1 do
     local s, e = text:find(pat, init)
@@ -62,7 +62,7 @@ end
 local function pattern(def, win, input, out)
   local pats = type(def.pattern) == "table" and def.pattern or { def.pattern }
   for _, pat in ipairs(pats) do
-    each_match(win.text, subst(pat, input, true), function(s, e)
+    M.each_match(win.text, subst(pat, input, true), function(s, e)
       local c = { a = { s - 1, e } }
       if def.inner then
         local p1, p2 = win.text:sub(s, e):match(def.inner)
@@ -107,7 +107,7 @@ local function pair(def, win, input, out)
       else
         local pat = (#open == 1 and #close == 1) and ("%b" .. open .. close)
           or (escape(open) .. ".-" .. escape(close))
-        each_match(win.text, pat, function(s, e)
+        M.each_match(win.text, pat, function(s, e)
           out[#out + 1] = { a = { s - 1, e }, i = { s - 1 + #open, e - #close } }
         end)
       end
@@ -147,7 +147,21 @@ function M.candidates(def, ai, win, ctx)
   elseif def.find then
     find(def, win, ctx, out)
   end
-  return out
+  -- A byte-wise match (`.`, `%p`, ...) can start or end inside a multibyte
+  -- character: drop such regions, which can't become selections.
+  local kept = {}
+  for _, c in ipairs(out) do
+    for _, k in ipairs({ "a", "i" }) do
+      local r = c[k]
+      if r and not (win:boundary(r[1]) and win:boundary(r[2])) then
+        c[k] = nil
+      end
+    end
+    if c.a or c.i then
+      kept[#kept + 1] = c
+    end
+  end
+  return kept
 end
 
 return M
