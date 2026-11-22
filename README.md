@@ -147,6 +147,10 @@ Type to insert. `Enter` inserts a newline, `Tab` a tab, and `Backspace` / `Delet
 
 Inside the prompt, these keys edit the line: `←`, `→`, `Home`, `End`, `Backspace`, `Delete` and `ctrl-u` (clear). `Enter` runs the command. `Esc` cancels, as does `Backspace` on an empty line.
 
+In the `:` prompt, `Tab` completes the word before the cursor: a command name, or a file path (relative to the space root) after `w`, `e`, `o`, `sp`, `vs` and their long forms. A single match is inserted; several are listed above the prompt, and `Tab` / `shift-Tab` cycle through them. Dotfiles are offered only once you type the leading `.`.
+
+After a prefix key such as `g` or `ctrl-w`, a which-key popup at the bottom right lists the keys that can follow and the action each runs.
+
 ## Configuration
 
 neo's config directory is `$XDG_CONFIG_HOME/neo` (only if that path is absolute), else `$HOME/.config/neo`. It holds `config.toml`, `init.lua` (see [Lua](#lua-initlua)) and a `lua/` directory for your Lua modules. Missing files mean the defaults. The **server** reads both files once at startup. Edits take effect when you run `:reload-config` in any terminal, or when the server restarts (`neo --kill-server`). The config is per session: it applies to every terminal attached to that server.
@@ -349,7 +353,7 @@ Attributes: `fg`, `bg`, `bold`, `italic`, `underline`, `strikethrough`, `reverse
 
 `link = "Other"` starts from `Other`'s fully resolved style, and the group's own keys then override it. **This differs from Neovim**, where `link` ignores the group's other keys. Link cycles are an error.
 
-The UI groups are `Normal` (text and empty areas), `Selection`, `Cursor` (secondary and unfocused cursors), `ErrorMsg` and `WinSeparator`.
+The UI groups are `Normal` (text and empty areas), `Selection`, `Cursor` (secondary and unfocused cursors), `ErrorMsg`, `WinSeparator`, `Pmenu` (the which-key popup and completion list) and `PmenuSel` (the selected completion).
 
 Select a theme by its `name`, and override single groups, in `config.toml`:
 

@@ -9,6 +9,12 @@ fg = "red"
 [Cursor]
 reverse = true
 
+[Pmenu]
+reverse = true
+
+[PmenuSel]
+bold = true
+
 ["@keyword"]
 fg = "magenta"
 

@@ -57,6 +57,104 @@ pub fn check_entry(
     Ok(())
 }
 
+/// Every name `binding_by_name` resolves (besides `:` commands).
+pub const ACTION_NAMES: &[&str] = &[
+    "move_char_left",
+    "move_char_right",
+    "move_line_down",
+    "move_line_up",
+    "move_next_word_start",
+    "move_prev_word_start",
+    "move_next_word_end",
+    "move_next_long_word_start",
+    "move_prev_long_word_start",
+    "move_next_long_word_end",
+    "move_line_start",
+    "move_line_end",
+    "move_file_start",
+    "move_file_end",
+    "move_first_non_whitespace",
+    "find_to_forward",
+    "find_till_forward",
+    "find_to_backward",
+    "find_till_backward",
+    "replace_char",
+    "select_register",
+    "insert_before",
+    "insert_after",
+    "insert_line_start",
+    "insert_line_end",
+    "open_line_below",
+    "open_line_above",
+    "exit_insert",
+    "insert_newline",
+    "insert_tab",
+    "delete_backward",
+    "delete_forward",
+    "delete",
+    "change",
+    "yank",
+    "paste_after",
+    "paste_before",
+    "indent",
+    "unindent",
+    "toggle_extend",
+    "select_line",
+    "select_all",
+    "collapse_selection",
+    "flip_selection",
+    "keep_primary",
+    "remove_primary",
+    "copy_selection_below",
+    "undo",
+    "redo",
+    "earlier",
+    "later",
+    "search_forward",
+    "search_backward",
+    "search_next",
+    "search_prev",
+    "search_selection",
+    "command_prompt",
+    "scroll_half_page_down",
+    "scroll_half_page_up",
+    "split_vertical",
+    "split_horizontal",
+    "focus_left",
+    "focus_down",
+    "focus_up",
+    "focus_right",
+    "close_pane",
+    "close_window",
+    "close_space",
+    "quit_session",
+    "write",
+    "write_quit",
+    "detach",
+    "reload_config",
+];
+
+/// A short description of a binding for which-key: its action name, `+prefix`,
+/// `lua`, or the action itself for one bound as a `:` command.
+pub fn binding_label(b: &Binding) -> String {
+    let same = |n: &str| match (b, binding_by_name(n)) {
+        (Binding::Action(a), Ok(Binding::Action(x))) => *a == x,
+        (Binding::Char(c), Ok(Binding::Char(x))) => *c == x,
+        _ => false,
+    };
+    match b {
+        Binding::Prefix(_) => "+prefix".to_string(),
+        Binding::Action(Action::CallLua(_)) => "lua".to_string(),
+        _ => match ACTION_NAMES.iter().find(|n| same(n)) {
+            Some(n) => n.to_string(),
+            None => match b {
+                Binding::Action(a) => format!("{a:?}"),
+                _ => "?".to_string(),
+            },
+        },
+    }
+}
+
 /// Resolves an action name (or a `:` command that yields one action) to a binding.
 pub fn binding_by_name(name: &str) -> Result<Binding, String> {
     if let Some(cmd) = name.strip_prefix(':') {
@@ -303,6 +401,19 @@ mod tests {
             assert!(parse_keys(keys).is_ok(), "{keys}");
             assert!(binding_by_name(name).is_ok(), "{name}");
         }
+    }
+
+    #[test]
+    fn action_names_resolve_and_label() {
+        for n in ACTION_NAMES {
+            assert_eq!(binding_label(&binding_by_name(n).unwrap()), *n);
+        }
+        let k = Keymaps::defaults();
+        assert_eq!(
+            binding_label(&resolve(k.mode(Mode::Normal), "g")),
+            "+prefix"
+        );
+        assert_eq!(binding_label(&Binding::Action(Action::CallLua(0))), "lua");
     }
 
     #[test]

@@ -4,10 +4,14 @@ pub mod style;
 pub use grid::{Cell, CellUpdate, Grid};
 pub use style::{Color, Style};
 
+use crate::core::bindings::binding_label;
 use crate::core::buffer::Buffer;
 use crate::core::ids::WindowId;
+use crate::core::keymap::{Binding, Keymap};
+use crate::core::keyparse::key_name;
 use crate::core::layout::{Axis, Rect};
 use crate::core::mode::Mode;
+use crate::core::prompt::Completion;
 use crate::core::session::{Pane, Session};
 use crate::core::text::inside_crlf;
 use crate::core::visual::{char_col, layout_line};
@@ -110,6 +114,11 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             let col = col.min(win.width.saturating_sub(1) as usize) as u16;
             cursor = (win.width > 0).then_some((col, y));
             cursor_shape = CursorShape::Bar;
+            if let Some(c) = &prompt.completion
+                && y > 0
+            {
+                render_completion(&mut grid, y - 1, win.width, c, &session.highlights);
+            }
         } else if let Some(msg) = &win.message {
             let style = if msg.error {
                 session.highlights.ui("ErrorMsg")
@@ -120,10 +129,78 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         }
     }
 
+    if win.prompt.is_none()
+        && win.keys.awaiting.is_none()
+        && let Some(Binding::Prefix(map)) = session.keymaps.mode(mode).lookup(&win.keys.pending)
+    {
+        render_which_key(&mut grid, win.width, win.height, map, &session.highlights);
+    }
+
     Frame {
         grid,
         cursor,
         cursor_shape,
+    }
+}
+
+/// One row of candidates above the prompt, the selected one `PmenuSel`,
+/// starting late enough that the selection is visible.
+fn render_completion(grid: &mut Grid, y: u16, width: u16, c: &Completion, hl: &Highlights) {
+    let (menu, sel) = (hl.ui("Pmenu"), hl.ui("PmenuSel"));
+    let width = width as usize;
+    let cells: Vec<String> = c.items.iter().map(|i| format!(" {i} ")).collect();
+    let widths: Vec<usize> = cells
+        .iter()
+        .map(|s| layout_line(s, 1).iter().map(|g| g.width).sum())
+        .collect();
+    let mut first = 0;
+    while first < c.selected && widths[first..=c.selected].iter().sum::<usize>() > width {
+        first += 1;
+    }
+    grid.put_line(0, y, width as u16, "", menu, 1);
+    let mut x = 0;
+    for (i, cell) in cells.iter().enumerate().skip(first) {
+        if x >= width {
+            break;
+        }
+        let style = if i == c.selected { sel } else { menu };
+        grid.put_line(x as u16, y, (width - x) as u16, cell, style, 1);
+        x += widths[i];
+    }
+    if x < width {
+        grid.put_line(x as u16, y, (width - x) as u16, "", menu, 1);
+    }
+}
+
+/// The keys that may follow the pending prefix, boxed at the bottom right
+/// above the message line, sorted by key.
+fn render_which_key(grid: &mut Grid, width: u16, height: u16, map: &Keymap, hl: &Highlights) {
+    let mut rows: Vec<(String, String)> = map
+        .entries()
+        .map(|(k, b)| (key_name(k), binding_label(b)))
+        .collect();
+    rows.sort();
+    let key_w = rows
+        .iter()
+        .map(|(k, _)| k.chars().count())
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|(k, l)| format!(" {k:<key_w$}  {l} "))
+        .collect();
+    let box_w = lines
+        .iter()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(width as usize) as u16;
+    let avail = height.saturating_sub(1);
+    let shown = lines.len().min(avail as usize) as u16;
+    let (x, top) = (width - box_w, avail - shown);
+    let style = hl.ui("Pmenu");
+    for (i, line) in lines.iter().take(shown as usize).enumerate() {
+        grid.put_line(x, top + i as u16, box_w, line, style, 1);
     }
 }
 
@@ -509,11 +586,66 @@ mod tests {
             kind: PromptKind::Command,
             line: "wq".into(),
             cursor: 2,
+            completion: None,
         });
         let fr = frame(&f);
         assert!(fr.grid.lines()[3].starts_with(":wq"));
         assert_eq!(fr.cursor, Some((3, 3)));
         assert_eq!(fr.cursor_shape, CursorShape::Bar);
+    }
+
+    #[test]
+    fn completion_row_above_prompt() {
+        let mut f = fx(20, 4, "abc");
+        f.s.window_mut(f.w).unwrap().prompt = Some(Prompt {
+            kind: PromptKind::Command,
+            line: "write".into(),
+            cursor: 5,
+            completion: Some(Completion {
+                items: vec!["write".into(), "write-quit".into()],
+                selected: 0,
+                start: 0,
+            }),
+        });
+        let fr = frame(&f);
+        assert_eq!(fr.grid.lines()[2], " write  write-quit  ");
+        assert!(fr.grid.get(1, 2).style.bold);
+        assert!(!fr.grid.get(8, 2).style.bold && fr.grid.get(8, 2).style.reverse);
+    }
+
+    #[test]
+    fn completion_row_scrolls_to_selection() {
+        let mut f = fx(8, 4, "abc");
+        f.s.window_mut(f.w).unwrap().prompt = Some(Prompt {
+            kind: PromptKind::Command,
+            line: String::new(),
+            cursor: 0,
+            completion: Some(Completion {
+                items: vec!["aaaa".into(), "bbbb".into()],
+                selected: 1,
+                start: 0,
+            }),
+        });
+        assert_eq!(frame(&f).grid.lines()[2], " bbbb   ");
+    }
+
+    #[test]
+    fn which_key_lists_prefix_bindings() {
+        let mut f = fx(40, 12, "abc");
+        f.s.handle_key(f.w, crate::core::key::Key::char('g'));
+        let lines = frame(&f).grid.lines();
+        assert!(
+            lines.iter().any(|l| l.contains("g  move_file_start")),
+            "{lines:#?}"
+        );
+        f.s.handle_key(f.w, crate::core::key::Key::char('g'));
+        assert!(
+            !frame(&f)
+                .grid
+                .lines()
+                .iter()
+                .any(|l| l.contains("move_file_start"))
+        );
     }
 
     #[test]

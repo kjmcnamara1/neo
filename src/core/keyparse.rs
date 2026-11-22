@@ -94,9 +94,56 @@ fn parse_token(token: &str) -> Result<Key, String> {
     Ok(Key { code, mods })
 }
 
+/// Formats a key the way `parse_keys` reads it ("ctrl-w", "space", "G").
+pub fn key_name(key: &Key) -> String {
+    let base = match key.code {
+        KeyCode::Char(' ') => "space".to_string(),
+        KeyCode::Char(c) => c.to_string(),
+        KeyCode::Enter => "enter".to_string(),
+        KeyCode::Esc => "esc".to_string(),
+        KeyCode::Backspace => "backspace".to_string(),
+        KeyCode::Tab => "tab".to_string(),
+        KeyCode::BackTab => "backtab".to_string(),
+        KeyCode::Delete => "delete".to_string(),
+        KeyCode::Up => "up".to_string(),
+        KeyCode::Down => "down".to_string(),
+        KeyCode::Left => "left".to_string(),
+        KeyCode::Right => "right".to_string(),
+        KeyCode::Home => "home".to_string(),
+        KeyCode::End => "end".to_string(),
+        KeyCode::PageUp => "pageup".to_string(),
+        KeyCode::PageDown => "pagedown".to_string(),
+        KeyCode::F(n) => format!("f{n}"),
+    };
+    let m = key.mods;
+    let mut s = String::new();
+    for (on, p) in [(m.ctrl, "ctrl-"), (m.alt, "alt-"), (m.shift, "shift-")] {
+        if on {
+            s.push_str(p);
+        }
+    }
+    s + &base
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_name_round_trips() {
+        for s in [
+            "ctrl-w",
+            "space",
+            "G",
+            "alt-;",
+            "f5",
+            "shift-up",
+            "backtab",
+            "ctrl-alt-x",
+        ] {
+            assert_eq!(key_name(&one(s)), s);
+        }
+    }
 
     fn one(s: &str) -> Key {
         let v = parse_keys(s).unwrap();

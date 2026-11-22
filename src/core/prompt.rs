@@ -15,6 +15,16 @@ pub struct Prompt {
     pub line: String,
     /// Cursor position, counted in chars.
     pub cursor: usize,
+    /// The candidates being cycled with Tab, cleared by any other key.
+    pub completion: Option<Completion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Completion {
+    pub items: Vec<String>,
+    pub selected: usize,
+    /// Char index where the completed word starts; it ends at the cursor.
+    pub start: usize,
 }
 
 pub enum PromptEvent {
@@ -29,6 +39,7 @@ impl Prompt {
             kind,
             line: String::new(),
             cursor: 0,
+            completion: None,
         }
     }
 
@@ -47,7 +58,57 @@ impl Prompt {
             .map_or(self.line.len(), |(i, _)| i)
     }
 
+    /// Tab completion: the first press asks `candidates` (given the text left
+    /// of the cursor, returning the word's start and its replacements) and
+    /// inserts the first; a lone candidate is accepted outright. Later
+    /// presses cycle, backward when `forward` is false.
+    pub fn complete(
+        &mut self,
+        forward: bool,
+        candidates: impl FnOnce(&str) -> (usize, Vec<String>),
+    ) {
+        let (start, selected) = match &mut self.completion {
+            Some(c) => {
+                let n = c.items.len();
+                c.selected = if forward {
+                    (c.selected + 1) % n
+                } else {
+                    (c.selected + n - 1) % n
+                };
+                (c.start, c.selected)
+            }
+            None => {
+                let before = &self.line[..self.byte_at(self.cursor)];
+                let (start, items) = candidates(before);
+                if items.is_empty() {
+                    return;
+                }
+                let selected = if forward { 0 } else { items.len() - 1 };
+                if items.len() > 1 {
+                    self.completion = Some(Completion {
+                        items,
+                        selected,
+                        start,
+                    });
+                } else {
+                    self.replace_word(start, &items[0]);
+                    return;
+                }
+                (start, selected)
+            }
+        };
+        let item = self.completion.as_ref().expect("completing").items[selected].clone();
+        self.replace_word(start, &item);
+    }
+
+    fn replace_word(&mut self, start: usize, with: &str) {
+        let (a, b) = (self.byte_at(start), self.byte_at(self.cursor));
+        self.line.replace_range(a..b, with);
+        self.cursor = start + with.chars().count();
+    }
+
     pub fn handle(&mut self, key: Key) -> PromptEvent {
+        self.completion = None;
         let len = self.line.chars().count();
         match key.code {
             KeyCode::Char('u') if key.mods.ctrl => {
@@ -137,5 +198,41 @@ mod tests {
         assert!(matches!(p.handle(Key::ctrl('u')), PromptEvent::Pending));
         assert_eq!((p.line.as_str(), p.cursor), ("", 0));
         assert!(matches!(p.handle(key(KeyCode::Esc)), PromptEvent::Cancel));
+    }
+
+    #[test]
+    fn complete_cycles_and_keeps_text_after_cursor() {
+        let mut p = Prompt::new(PromptKind::Command);
+        for c in "e a tail".chars() {
+            p.handle(Key::char(c));
+        }
+        p.cursor = 3;
+        let cands = |before: &str| {
+            assert_eq!(before, "e a");
+            (2, vec!["ab".to_string(), "abc/".to_string()])
+        };
+        p.complete(true, cands);
+        assert_eq!((p.line.as_str(), p.cursor), ("e ab tail", 4));
+        p.complete(true, |_| unreachable!());
+        assert_eq!((p.line.as_str(), p.cursor), ("e abc/ tail", 6));
+        p.complete(true, |_| unreachable!());
+        assert_eq!(p.line, "e ab tail");
+        p.complete(false, |_| unreachable!());
+        assert_eq!(p.line, "e abc/ tail");
+        p.handle(key(KeyCode::End));
+        assert!(p.completion.is_none());
+    }
+
+    #[test]
+    fn complete_single_candidate_is_accepted() {
+        let mut p = Prompt::new(PromptKind::Command);
+        p.handle(Key::char('w'));
+        p.complete(true, |_| (0, vec!["write".to_string()]));
+        assert_eq!(
+            (p.line.as_str(), p.cursor, p.completion.is_none()),
+            ("write", 5, true)
+        );
+        p.complete(true, |_| (0, vec![]));
+        assert_eq!(p.line, "write");
     }
 }

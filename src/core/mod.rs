@@ -2,6 +2,7 @@ pub mod action;
 pub mod bindings;
 pub mod buffer;
 pub mod changeset;
+pub mod complete;
 pub mod edit;
 pub mod history;
 pub mod ids;

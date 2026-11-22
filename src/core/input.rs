@@ -1,4 +1,5 @@
 use crate::core::action::{Action, ActionError, Ctx};
+use crate::core::complete::complete_command_line;
 use crate::core::ids::WindowId;
 use crate::core::key::{Key, KeyCode};
 use crate::core::keymap::{Binding, CharAction, KeyState};
@@ -42,6 +43,19 @@ impl Session {
         let win = self.window_mut(w).expect("window exists");
         let prompt = win.prompt.as_mut().expect("prompt open");
         let kind = prompt.kind;
+        if kind == PromptKind::Command
+            && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+            && key.mods == Default::default()
+        {
+            let space = win.space;
+            let root = self.space(space).expect("space exists").root.clone();
+            let win = self.window_mut(w).expect("window exists");
+            let prompt = win.prompt.as_mut().expect("prompt open");
+            prompt.complete(key.code == KeyCode::Tab, |before| {
+                complete_command_line(before, &root)
+            });
+            return Ok(());
+        }
         match prompt.handle(key) {
             PromptEvent::Pending => Ok(()),
             PromptEvent::Cancel => {
@@ -128,14 +142,7 @@ impl Session {
         win.keys.pending.push(key);
         let pending = win.keys.pending.clone();
         let (count, register) = (win.keys.count, win.keys.register);
-        let mut binding = self.keymaps.mode(mode).get(&pending[0]);
-        for k in &pending[1..] {
-            binding = match binding {
-                Some(Binding::Prefix(inner)) => inner.get(k),
-                _ => None,
-            };
-        }
-        let binding = binding.cloned();
+        let binding = self.keymaps.mode(mode).lookup(&pending).cloned();
         let win = self.window_mut(w).expect("window exists");
         match binding {
             Some(Binding::Prefix(_)) => Ok(()),

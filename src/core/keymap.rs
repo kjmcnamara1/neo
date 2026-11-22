@@ -64,6 +64,19 @@ impl Keymap {
     pub fn get(&self, key: &Key) -> Option<&Binding> {
         self.map.get(key)
     }
+
+    /// Follows `keys` through prefixes; `None` if unbound or empty.
+    pub fn lookup(&self, keys: &[Key]) -> Option<&Binding> {
+        let (first, rest) = keys.split_first()?;
+        rest.iter().try_fold(self.get(first)?, |b, k| match b {
+            Binding::Prefix(inner) => inner.get(k),
+            _ => None,
+        })
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&Key, &Binding)> {
+        self.map.iter()
+    }
 }
 
 #[derive(Clone, Debug, Default)]

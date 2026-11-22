@@ -3,6 +3,44 @@ use std::path::PathBuf;
 use crate::core::action::Action;
 use crate::core::layout::Axis;
 
+/// Every command name `parse` accepts, aliases included, for completion.
+pub const COMMANDS: &[&str] = &[
+    "close-space",
+    "detach",
+    "e",
+    "earlier",
+    "edit",
+    "hsplit",
+    "later",
+    "lua",
+    "o",
+    "open",
+    "q",
+    "qa",
+    "quit",
+    "quit-all",
+    "quit-session",
+    "reload-config",
+    "set",
+    "sp",
+    "split",
+    "vs",
+    "vsplit",
+    "w",
+    "wq",
+    "write",
+    "write-quit",
+    "x",
+];
+
+/// Whether the command's argument is a file path.
+pub fn takes_path(name: &str) -> bool {
+    matches!(
+        name,
+        "w" | "write" | "e" | "edit" | "o" | "open" | "sp" | "split" | "hsplit" | "vs" | "vsplit"
+    )
+}
+
 /// Parses a `:` command line into the actions it runs, in order.
 pub fn parse(line: &str) -> Result<Vec<Action>, String> {
     let line = line.trim();
@@ -87,6 +125,14 @@ mod tests {
         assert_eq!(parse("earlier 3").unwrap(), vec![Earlier(3)]);
         assert_eq!(parse("e").unwrap_err(), "missing path");
         assert_eq!(parse("frob").unwrap_err(), "unknown command: frob");
+    }
+
+    #[test]
+    fn commands_list_is_complete_and_known() {
+        for c in COMMANDS {
+            let err = parse(c).err().unwrap_or_default();
+            assert!(!err.starts_with("unknown command"), "{c}");
+        }
     }
 
     #[test]
