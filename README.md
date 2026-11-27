@@ -644,7 +644,7 @@ These are known gaps; they are planned for later:
 - `; inherits:` names are read only from the files that are used (the base and the `; extends` files). Neovim also reads them from a second base file that it otherwise ignores. An `inherits` modeline without the colon isn't recognized.
 - No buffer list or picker. A file you open replaces the pane's buffer. Closed-over buffers stay in the session, but you can't switch back to them except by `:e` on the path again.
 - No system clipboard. A file changed on disk isn't reloaded by itself: use `:reload` (or `:reload-all`).
-- Motions are char-based rather than grapheme-aware. `j`/`k` don't remember the column.
+- Motions are char-based rather than grapheme-aware.
 - Search doesn't highlight all matches and doesn't search incrementally.
 
 ## Development
