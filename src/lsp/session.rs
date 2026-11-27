@@ -74,7 +74,7 @@ pub(super) fn initialize_params(c: &Client) -> Value {
                         "resolveSupport": { "properties": ["documentation", "detail"] },
                     },
                 },
-                "rename": { "dynamicRegistration": false, "prepareSupport": false },
+                "rename": { "dynamicRegistration": false, "prepareSupport": true },
                 "documentHighlight": { "dynamicRegistration": false },
                 "codeAction": {
                     "dynamicRegistration": false,
@@ -106,7 +106,7 @@ pub(super) fn initialize_params(c: &Client) -> Value {
                 "workspaceEdit": { "documentChanges": true, "resourceOperations": [] },
                 "didChangeConfiguration": { "dynamicRegistration": false },
             },
-            "window": { "workDoneProgress": true, "showMessage": {} },
+            "window": { "workDoneProgress": true, "showMessage": {}, "showDocument": { "support": true } },
         },
         "trace": "off",
     });
@@ -503,6 +503,15 @@ impl Session {
                     self.signature_reply(w, buf, &v);
                 }
             }
+            Pending::PrepareRename {
+                w,
+                buf,
+                version,
+                cursor,
+            } => match result {
+                Ok(v) => self.prepare_rename_reply(id, w, (buf, version, cursor), &v),
+                Err(e) => self.lsp_error(w, &name, "rename", &e),
+            },
             Pending::Rename { w } => match result {
                 Ok(v) => self.rename_reply(id, w, &v),
                 Err(e) => self.lsp_error(w, &name, "rename", &e),
@@ -863,6 +872,7 @@ impl Session {
             "client/registerCapability"
             | "client/unregisterCapability"
             | "window/workDoneProgress/create" => Ok(Value::Null),
+            "window/showDocument" => Ok(json!({ "success": self.show_document(id, params) })),
             "window/showMessageRequest" => {
                 self.lsp_notification(id, "window/showMessage", params.clone());
                 Ok(Value::Null)
@@ -889,6 +899,50 @@ impl Session {
                 message: format!("{method} is not supported"),
             }),
         }
+    }
+
+    /// `window/showDocument`: opens the file in a window of the client
+    /// (recording a jump) and selects `selection`. External documents
+    /// (URLs) aren't opened.
+    fn show_document(&mut self, id: ClientId, params: &Value) -> bool {
+        if params.get("external").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        let Some(path) = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .and_then(uri_to_path)
+        else {
+            return false;
+        };
+        let Some(w) = self.client_windows(id).first().copied() else {
+            return false;
+        };
+        self.push_jump(w);
+        let Ok(buf) = self.open_file(w, &path) else {
+            return false;
+        };
+        let enc = self
+            .lsp
+            .clients
+            .get(&id)
+            .map(|c| c.encoding)
+            .unwrap_or_default();
+        if let Some(r) = params
+            .get("selection")
+            .and_then(|r| serde_json::from_value::<LspRange>(r.clone()).ok())
+        {
+            let text = &self.buffer(buf).expect("just opened").text;
+            let (span, len) = (range_to_chars(text, r, enc), text.len_chars());
+            let r = if span.end > span.start {
+                Range::new(span.start, span.end)
+            } else {
+                Range::point(span.start, len)
+            };
+            self.go_to(w, buf, Selection::single(r));
+        }
+        self.ensure_cursor_visible(w);
+        true
     }
 
     fn lsp_notification(&mut self, id: ClientId, method: &str, params: Value) {

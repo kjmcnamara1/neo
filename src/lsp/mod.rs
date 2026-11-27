@@ -116,6 +116,13 @@ pub enum Pending {
     Rename {
         w: WindowId,
     },
+    /// Opens the rename prompt if the cursor hasn't moved.
+    PrepareRename {
+        w: WindowId,
+        buf: BufferId,
+        version: i32,
+        cursor: usize,
+    },
     /// One server's code actions for request `round` of the window.
     CodeAction {
         w: WindowId,

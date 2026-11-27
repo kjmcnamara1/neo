@@ -574,3 +574,68 @@ fn a_refreshed_list_keeps_the_picked_row() {
     let menu = l.f.win().menu.as_ref().unwrap();
     assert_eq!(menu.items[menu.selected.unwrap()].label, "abd");
 }
+
+#[test]
+fn prepare_rename_refuses_or_suggests() {
+    let mut l = lfx("");
+    let (id, _) = l.running(
+        "a.fk",
+        "let foo_bar = 1;\n",
+        caps(r#"{"textDocumentSync": 2, "renameProvider": {"prepareProvider": true}}"#),
+    );
+    l.f.set_sel(Range::new(6, 7));
+    l.f.do_(Action::RenamePrompt);
+    assert!(l.f.win().prompt.is_none());
+    let o = out(&mut l);
+    reply(
+        &mut l,
+        id,
+        &o,
+        "textDocument/prepareRename",
+        json!({"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 11}}),
+    );
+    assert_eq!(l.f.win().prompt.as_ref().unwrap().line, "foo_bar");
+    key(&mut l, code(KeyCode::Esc));
+    l.f.do_(Action::RenamePrompt);
+    let o = out(&mut l);
+    reply(&mut l, id, &o, "textDocument/prepareRename", Value::Null);
+    assert!(l.f.win().prompt.is_none());
+    assert_eq!(l.msg(), "nothing to rename here");
+}
+
+#[test]
+fn show_document_opens_and_selects() {
+    let mut l = lfx("");
+    let (id, a) = l.running("a.fk", "x\n", caps(r#"{"textDocumentSync": 2}"#));
+    std::fs::write(l.proj.join("b.fk"), "one\ntwo\n").unwrap();
+    let ub = uri_of(&l, "b.fk");
+    l.input(
+        id,
+        Message::Request {
+            id: super::jsonrpc::Id::Num(5),
+            method: "window/showDocument".into(),
+            params: json!({"uri": ub, "selection": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}}}),
+        },
+    );
+    assert_eq!(l.f.sel().primary(), Range::new(4, 7));
+    let o = out(&mut l);
+    assert_eq!(
+        o.last().unwrap().1,
+        Message::reply(super::jsonrpc::Id::Num(5), json!({"success": true}))
+    );
+    l.f.do_(Action::JumpBackward);
+    assert_eq!(l.f.buffer_of(l.f.focus()), a);
+    l.input(
+        id,
+        Message::Request {
+            id: super::jsonrpc::Id::Num(6),
+            method: "window/showDocument".into(),
+            params: json!({"uri": "https://example.com", "external": true}),
+        },
+    );
+    let o = out(&mut l);
+    assert_eq!(
+        o.last().unwrap().1,
+        Message::reply(super::jsonrpc::Id::Num(6), json!({"success": false}))
+    );
+}
