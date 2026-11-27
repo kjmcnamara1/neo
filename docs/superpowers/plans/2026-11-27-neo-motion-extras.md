@@ -44,6 +44,13 @@ Helix's meaning. None of these keys is bound in neo today.
 - [ ] README: the key tables and action names.
 - [ ] Commit `feat: page scrolling, view alignment, window gotos, line bounds, increment, insert deletes`.
 
+## Added during execution
+
+- `Q` / `q` macros, `.` (repeat the last insert), `gn` / `gp` and
+  `:bnext` / `:bprev` (cycle the space's buffers), `(` / `)` (rotate the
+  primary), `alt-d` / `alt-c` (no yank), and `ctrl-z` (suspend; handled by
+  the client, which sends a resize on resume to get a full redraw).
+
 ## Known omissions
 
 - `ctrl-a` handles decimal integers only (no hex, binary, dates or
