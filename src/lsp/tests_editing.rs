@@ -476,3 +476,14 @@ fn requests_follow_the_change_that_triggered_them() {
         ]
     );
 }
+
+#[test]
+fn a_server_exiting_ends_its_code_action_round() {
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "x\n", caps(ACTION_CAPS));
+    l.f.do_(Action::CodeAction);
+    out(&mut l);
+    l.f.s.lsp_input(id, super::LspIn::Exited("1".into()));
+    assert_eq!(l.msg(), "lsp: fake exited (1)");
+    assert!(l.f.s.lsp.actions.is_empty());
+}

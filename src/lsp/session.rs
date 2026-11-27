@@ -330,6 +330,17 @@ impl Session {
     /// Forgets a client whose process is gone, and its diagnostics.
     fn client_gone(&mut self, id: ClientId) {
         self.lsp.clients.remove(&id);
+        // A code action round waiting on it ends without it.
+        let rounds: Vec<(WindowId, u64)> = self
+            .lsp
+            .actions
+            .iter()
+            .filter(|(_, r)| r.waiting.contains(&id))
+            .map(|(w, r)| (*w, r.round))
+            .collect();
+        for (w, round) in rounds {
+            self.code_action_reply(id, w, round, Ok(Value::Null));
+        }
         // A write waiting on its formatting goes ahead.
         let parked: Vec<BufferId> = self
             .lsp

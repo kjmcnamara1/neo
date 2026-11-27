@@ -20,8 +20,8 @@ use crate::core::text::{CharClass, char_class, crlf_safe};
 #[derive(Clone, Debug, Default)]
 pub struct ActionRequest {
     pub round: u64,
-    /// Replies still to come.
-    pub waiting: usize,
+    /// The clients whose replies are still to come.
+    pub waiting: std::collections::BTreeSet<ClientId>,
     pub items: Vec<(ClientId, Value)>,
     /// The menu has been shown (closing it then abandons the rest).
     pub shown: bool,
@@ -289,7 +289,7 @@ impl Session {
             w,
             ActionRequest {
                 round,
-                waiting: ids.len(),
+                waiting: ids.iter().copied().collect(),
                 ..ActionRequest::default()
             },
         );
@@ -315,7 +315,7 @@ impl Session {
         let Some(req) = self.lsp.actions.get_mut(&w).filter(|r| r.round == round) else {
             return;
         };
-        req.waiting = req.waiting.saturating_sub(1);
+        req.waiting.remove(&id);
         let menu_open = matches!(
             self.window(w)
                 .and_then(|win| win.menu.as_ref())
@@ -343,7 +343,7 @@ impl Session {
             }
         }
         let req = self.lsp.actions.get_mut(&w).expect("checked");
-        let (done, empty) = (req.waiting == 0, req.items.is_empty());
+        let (done, empty) = (req.waiting.is_empty(), req.items.is_empty());
         if !empty {
             req.shown = true;
             let mut items = req.items.clone();
@@ -385,7 +385,11 @@ impl Session {
         }
         if done {
             self.lsp.actions.remove(&w);
-            if empty && self.window(w).is_some() {
+            // An error already shown (a server failing) stays.
+            let error_shown = self
+                .window(w)
+                .is_none_or(|win| win.message.as_ref().is_some_and(|m| m.error));
+            if empty && !error_shown {
                 self.set_message(w, "no code actions", false);
             }
         }
