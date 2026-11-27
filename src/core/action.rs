@@ -133,6 +133,8 @@ pub enum Action {
     Hover,
     /// `:format`: a language server formats the buffer.
     Format,
+    /// `=`: a language server formats the selection.
+    FormatSelections,
     /// `ctrl-x` in Insert mode: ask for completions now.
     Complete,
     /// `space r`: prompts for a new name for the symbol under the cursor.
@@ -330,6 +332,7 @@ impl Session {
             }
             Action::Format => self.lsp_format(w).map_err(failed)?,
             Action::Complete => self.lsp_complete(w).map_err(failed)?,
+            Action::FormatSelections => self.lsp_format_selection(w).map_err(failed)?,
             Action::Reload { force } => {
                 let buf = self.focused_buffer(w);
                 let name = self
