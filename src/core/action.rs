@@ -80,6 +80,8 @@ pub enum Action {
     RecordMacro,
     /// `q`: replay a macro (count times).
     ReplayMacro,
+    /// `.`: repeat the last insert session (count times).
+    RepeatInsert,
     /// Insert `ctrl-w`.
     DeleteWordBackward,
     /// Insert `ctrl-u`.
@@ -523,16 +525,20 @@ impl Session {
                     _ => return Err(failed(format!("register @{reg} is empty"))),
                 };
                 let keys = parse_keys(&text).map_err(|e| failed(format!("macro @{reg}: {e}")))?;
-                self.replaying += 1;
-                for _ in 0..count.min(MAX_EDIT_REPEAT) {
-                    for k in &keys {
-                        if self.window(w).is_none() {
-                            break;
-                        }
-                        self.handle_key(w, *k);
-                    }
+                self.replay_keys(w, &keys, count);
+            }
+            Action::RepeatInsert => {
+                if self.replaying > 0 {
+                    return Err(failed("a macro can't repeat an insert"));
                 }
-                self.replaying -= 1;
+                let keys = self
+                    .window(w)
+                    .map(|x| x.last_insert.clone())
+                    .unwrap_or_default();
+                if keys.is_empty() {
+                    return Err(failed("nothing to repeat"));
+                }
+                self.replay_keys(w, &keys, count);
             }
             Action::DeleteWordBackward => {
                 let v = self.view(w);
@@ -872,6 +878,21 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Feeds `keys` to the window `count` times, as a macro does (not
+    /// recorded, and not able to replay more).
+    fn replay_keys(&mut self, w: WindowId, keys: &[crate::core::key::Key], count: usize) {
+        self.replaying += 1;
+        for _ in 0..count.min(MAX_EDIT_REPEAT) {
+            for k in keys {
+                if self.window(w).is_none() {
+                    break;
+                }
+                self.handle_key(w, *k);
+            }
+        }
+        self.replaying -= 1;
     }
 
     /// Moves the focused pane through its jumplist.

@@ -26,13 +26,35 @@ impl Session {
     /// macro records, the key is added to it (unless this key started or
     /// stopped the recording, or a macro is replaying).
     pub fn handle_key(&mut self, w: WindowId, key: Key) {
-        let recording = self.window(w).is_some_and(|x| x.recording.is_some());
+        let Some(win) = self.window(w) else { return };
+        let recording = win.recording.is_some();
+        let was_insert = win.mode == Mode::Insert;
         self.handle_key_inner(w, key);
-        if recording
-            && self.replaying == 0
-            && let Some((_, keys)) = self.window_mut(w).and_then(|x| x.recording.as_mut())
-        {
+        if self.replaying > 0 {
+            return;
+        }
+        let Some(win) = self.window_mut(w) else {
+            return;
+        };
+        if recording && let Some((_, keys)) = win.recording.as_mut() {
             keys.push(key);
+        }
+        // `.` repeats the last insert session: the key that entered Insert
+        // mode and everything up to leaving it.
+        match (was_insert, win.mode == Mode::Insert) {
+            (false, true) => win.insert_keys = Some(vec![key]),
+            (true, true) => {
+                if let Some(keys) = win.insert_keys.as_mut() {
+                    keys.push(key);
+                }
+            }
+            (true, false) => {
+                if let Some(mut keys) = win.insert_keys.take() {
+                    keys.push(key);
+                    win.last_insert = keys;
+                }
+            }
+            (false, false) => {}
         }
     }
 
@@ -529,6 +551,22 @@ mod tests {
         f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-c").unwrap()[0]);
         assert_eq!(f.mode(), Mode::Insert);
         assert_eq!(f.s.registers().get('"').unwrap(), ["a"]);
+    }
+    #[test]
+    fn dot_repeats_the_last_insert() {
+        let mut f = with_text("a\n");
+        k(&mut f.s, f.w, "Ax");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "2.");
+        assert_eq!(f.text(), "axxx\n");
+        k(&mut f.s, f.w, "oy");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, ".");
+        assert_eq!(f.text(), "axxx\ny\ny\n");
+        // A macro with `.` inside is refused there.
+        let mut g = with_text("");
+        k(&mut g.s, g.w, ".");
+        assert_eq!(g.message().unwrap().text, "nothing to repeat");
     }
     #[test]
     fn command_prompt_executes() {

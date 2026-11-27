@@ -88,6 +88,10 @@ pub struct Window {
     pub signature: Option<Popup>,
     /// A macro being recorded: its register and the keys so far.
     pub recording: Option<(char, Vec<crate::core::key::Key>)>,
+    /// The keys of the insert session in progress (from the key that
+    /// entered Insert mode), and of the last finished one, for `.`.
+    pub insert_keys: Option<Vec<crate::core::key::Key>>,
+    pub last_insert: Vec<crate::core::key::Key>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -346,6 +350,8 @@ impl Session {
                 menu: None,
                 signature: None,
                 recording: None,
+                insert_keys: None,
+                last_insert: Vec::new(),
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },
