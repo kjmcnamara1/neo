@@ -111,6 +111,12 @@ pub enum Action {
     SearchPrev,
     SearchSelection,
     OpenPrompt(PromptKind),
+    /// `:lsp-info`
+    LspInfo,
+    /// `:lsp-stop [name]`
+    LspStop(Option<String>),
+    /// `:lsp-restart [name]`
+    LspRestart(Option<String>),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -442,6 +448,9 @@ impl Session {
             Action::OpenPrompt(kind) => {
                 self.window_mut(w).expect("window exists").prompt = Some(Prompt::new(kind));
             }
+            Action::LspInfo => self.lsp_info(w),
+            Action::LspStop(name) => self.lsp_stop_cmd(w, name.as_deref()).map_err(failed)?,
+            Action::LspRestart(name) => self.lsp_restart_cmd(w, name.as_deref()).map_err(failed)?,
             Action::SearchSelection => {
                 let v = self.view(w);
                 let r = v.sel.primary();
@@ -498,7 +507,7 @@ impl Session {
         self.window(w).expect("window exists").focus
     }
 
-    fn focused_buffer(&self, w: WindowId) -> BufferId {
+    pub(crate) fn focused_buffer(&self, w: WindowId) -> BufferId {
         self.pane(self.focused_pane_id(w))
             .expect("focused pane exists")
             .buffer

@@ -12,6 +12,9 @@ pub const COMMANDS: &[&str] = &[
     "edit",
     "hsplit",
     "later",
+    "lsp-info",
+    "lsp-restart",
+    "lsp-stop",
     "lua",
     "o",
     "open",
@@ -58,6 +61,7 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         v.extend(path().map(|path| Action::OpenFile { path, force: false }));
         Ok(v)
     };
+    let name_arg = || (!args.is_empty()).then(|| args.to_string());
     let count = || {
         if args.is_empty() {
             Ok(1)
@@ -97,6 +101,9 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "lua" if args.is_empty() => Err("usage: :lua <code>".to_string()),
         "lua" => Ok(vec![Action::EvalLua(args.to_string())]),
         "earlier" => Ok(vec![Action::Earlier(count()?)]),
+        "lsp-info" => Ok(vec![Action::LspInfo]),
+        "lsp-stop" => Ok(vec![Action::LspStop(name_arg())]),
+        "lsp-restart" => Ok(vec![Action::LspRestart(name_arg())]),
         "later" => Ok(vec![Action::Later(count()?)]),
         _ => Err(format!("unknown command: {name}")),
     }

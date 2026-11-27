@@ -1,0 +1,422 @@
+//! Session-level LSP tests: the model is driven by feeding `LspIn` and
+//! reading the outbox, with no processes.
+
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+
+use super::jsonrpc::{Id, Message, RpcError};
+use super::{ClientId, LspIn, SpawnRequest};
+use crate::core::action::Action;
+use crate::core::action::InsertPos;
+use crate::core::action::tests::{Fx, fx};
+use crate::core::ids::BufferId;
+
+pub(crate) struct L {
+    pub(crate) f: Fx,
+    pub(crate) proj: PathBuf,
+}
+
+/// A session where `*.fk` files are `fakelang`, served by `fake`
+/// (`fake-ls`, root marker `root.marker`). `extra` is appended to
+/// `config.toml`.
+pub(crate) fn lfx(extra: &str) -> L {
+    let mut f = fx(80, 24);
+    let cfg = f._tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("config.toml"),
+        format!(
+            "[filetype.extension]\nfk = \"fakelang\"\n\
+             [lsp.fake]\ncommand = [\"fake-ls\", \"--stdio\"]\nlanguages = [\"fakelang\"]\n\
+             root_markers = [\"root.marker\"]\n{extra}"
+        ),
+    )
+    .unwrap();
+    f.s.load_config(cfg);
+    let proj = f._tmp.path().join("proj");
+    L { f, proj }
+}
+
+impl L {
+    pub(crate) fn open(&mut self, rel: &str, body: &str) -> BufferId {
+        let p = self.proj.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+        self.f.do_(Action::OpenFile {
+            path: p,
+            force: false,
+        });
+        self.f.buffer_of(self.f.focus())
+    }
+
+    /// `update_lsp`, then the outbox.
+    pub(crate) fn tick(&mut self) -> Vec<(ClientId, Message)> {
+        self.f.s.update_lsp();
+        self.f.s.take_lsp_outbox()
+    }
+
+    pub(crate) fn spawns(&mut self) -> Vec<SpawnRequest> {
+        self.f.s.take_lsp_spawns()
+    }
+
+    pub(crate) fn input(&mut self, id: ClientId, m: Message) {
+        self.f.s.lsp_input(id, LspIn::Message(m));
+    }
+
+    /// Answers request 1 (`initialize`) with `caps`.
+    pub(crate) fn initialize(&mut self, id: ClientId, caps: Value) {
+        self.input(
+            id,
+            Message::Response {
+                id: Id::Num(1),
+                result: Ok(json!({ "capabilities": caps })),
+            },
+        );
+    }
+
+    /// Opens `rel`, starts its client and initializes it with `caps`;
+    /// returns the client and drains the outbox.
+    pub(crate) fn running(&mut self, rel: &str, body: &str, caps: Value) -> (ClientId, BufferId) {
+        let b = self.open(rel, body);
+        self.tick();
+        let id = self.spawns()[0].id;
+        self.initialize(id, caps);
+        self.tick();
+        (id, b)
+    }
+
+    pub(crate) fn msg(&self) -> String {
+        self.f.message().map(|m| m.text).unwrap_or_default()
+    }
+}
+
+pub(crate) fn methods(msgs: &[(ClientId, Message)]) -> Vec<String> {
+    msgs.iter()
+        .map(|(_, m)| match m {
+            Message::Request { method, .. } | Message::Notification { method, .. } => {
+                method.clone()
+            }
+            Message::Response { .. } => "<response>".to_string(),
+        })
+        .collect()
+}
+
+pub(crate) fn params<'a>(msgs: &'a [(ClientId, Message)], method: &str) -> &'a Value {
+    msgs.iter()
+        .find_map(|(_, m)| match m {
+            Message::Request {
+                method: x, params, ..
+            }
+            | Message::Notification { method: x, params }
+                if x == method =>
+            {
+                Some(params)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {method} in {:?}", methods(msgs)))
+}
+
+const INCREMENTAL: &str = r#"{"textDocumentSync": {"openClose": true, "change": 2, "save": true}}"#;
+
+fn caps(s: &str) -> Value {
+    serde_json::from_str(s).unwrap()
+}
+
+#[test]
+fn opening_a_file_spawns_one_client_per_root() {
+    let mut l = lfx("");
+    std::fs::write(l.proj.join("root.marker"), "").unwrap();
+    l.open("a.fk", "x");
+    let out = l.tick();
+    let spawns = l.spawns();
+    assert_eq!(spawns.len(), 1);
+    assert_eq!(spawns[0].command, ["fake-ls", "--stdio"]);
+    assert_eq!(spawns[0].root, l.proj);
+    assert_eq!(methods(&out), ["initialize"]);
+    let p = params(&out, "initialize");
+    assert_eq!(p["rootUri"], super::uri::path_to_uri(&l.proj));
+    assert_eq!(
+        p["capabilities"]["general"]["positionEncodings"],
+        json!(["utf-8", "utf-32", "utf-16"])
+    );
+    // Same root: reused.
+    l.open("sub/b.fk", "y");
+    l.tick();
+    assert!(l.spawns().is_empty());
+    // Another root: a second client.
+    std::fs::create_dir_all(l.proj.join("other")).unwrap();
+    std::fs::write(l.proj.join("other/root.marker"), "").unwrap();
+    l.open("other/c.fk", "z");
+    l.tick();
+    let s = l.spawns();
+    assert_eq!(s.len(), 1);
+    assert_eq!(s[0].root, l.proj.join("other"));
+}
+
+#[test]
+fn without_markers_the_space_root_is_used() {
+    let mut l = lfx("");
+    l.open("deep/a.fk", "x");
+    l.tick();
+    assert_eq!(l.spawns()[0].root, l.proj);
+}
+
+#[test]
+fn did_open_waits_for_initialize() {
+    let mut l = lfx("[lsp.fake.settings]\nfake = { level = 2 }\n");
+    l.open("a.fk", "hello");
+    let out = l.tick();
+    assert_eq!(methods(&out), ["initialize"]);
+    let id = l.spawns()[0].id;
+    l.initialize(id, caps(INCREMENTAL));
+    let out = l.tick();
+    assert_eq!(
+        methods(&out),
+        [
+            "initialized",
+            "workspace/didChangeConfiguration",
+            "textDocument/didOpen"
+        ]
+    );
+    let open = params(&out, "textDocument/didOpen");
+    assert_eq!(open["textDocument"]["text"], "hello");
+    assert_eq!(open["textDocument"]["languageId"], "fakelang");
+    assert_eq!(
+        params(&out, "workspace/didChangeConfiguration")["settings"],
+        json!({"fake": {"level": 2}})
+    );
+}
+
+#[test]
+fn typing_sends_incremental_changes() {
+    let mut l = lfx("");
+    l.running("a.fk", "ab\n", caps(INCREMENTAL));
+    l.f.do_(Action::EnterInsert(InsertPos::Before));
+    l.f.do_(Action::InsertChar('X'));
+    l.f.do_(Action::InsertChar('Y'));
+    let out = l.tick();
+    assert_eq!(methods(&out), ["textDocument/didChange"]);
+    let p = params(&out, "textDocument/didChange");
+    assert_eq!(p["textDocument"]["version"], 2);
+    assert_eq!(
+        p["contentChanges"],
+        json!([
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "text": "XY"}
+        ])
+    );
+    // Nothing changed: nothing sent.
+    assert!(l.tick().is_empty());
+}
+
+#[test]
+fn full_sync_servers_get_the_whole_text() {
+    let mut l = lfx("");
+    l.running("a.fk", "ab", caps(r#"{"textDocumentSync": 1}"#));
+    l.f.do_(Action::EnterInsert(InsertPos::Before));
+    l.f.do_(Action::InsertChar('X'));
+    let out = l.tick();
+    assert_eq!(
+        params(&out, "textDocument/didChange")["contentChanges"],
+        json!([{"text": "Xab"}])
+    );
+}
+
+#[test]
+fn undo_is_synced_too() {
+    let mut l = lfx("");
+    l.running("a.fk", "ab", caps(INCREMENTAL));
+    l.f.do_(Action::SelectAll);
+    l.f.do_(Action::Delete);
+    l.tick();
+    l.f.do_(Action::Undo);
+    let out = l.tick();
+    let p = params(&out, "textDocument/didChange");
+    assert_eq!(p["contentChanges"][0]["text"], "ab");
+}
+
+#[test]
+fn write_sends_did_save() {
+    let mut l = lfx("");
+    l.running(
+        "a.fk",
+        "ab",
+        caps(r#"{"textDocumentSync": {"change": 2, "save": {"includeText": true}}}"#),
+    );
+    l.f.do_(Action::Write { path: None });
+    let out = l.tick();
+    assert_eq!(methods(&out), ["textDocument/didSave"]);
+    assert_eq!(params(&out, "textDocument/didSave")["text"], "ab");
+}
+
+#[test]
+fn closing_the_space_closes_documents() {
+    let mut l = lfx("");
+    l.running("a.fk", "ab", caps(INCREMENTAL));
+    l.f.do_(Action::CloseSpace { force: true });
+    let out = l.tick();
+    assert_eq!(methods(&out), ["textDocument/didClose"]);
+}
+
+#[test]
+fn renaming_reopens_under_the_new_uri() {
+    let mut l = lfx("");
+    l.running("a.fk", "ab", caps(INCREMENTAL));
+    l.f.do_(Action::Write {
+        path: Some(l.proj.join("b.fk")),
+    });
+    let out = l.tick();
+    assert_eq!(
+        methods(&out),
+        ["textDocument/didClose", "textDocument/didOpen"]
+    );
+    assert!(
+        params(&out, "textDocument/didOpen")["textDocument"]["uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/b.fk")
+    );
+}
+
+#[test]
+fn server_requests_are_answered() {
+    let mut l = lfx("[lsp.fake.settings]\na = { b = 1 }\n");
+    let (id, _) = l.running("a.fk", "x", caps(INCREMENTAL));
+    l.input(
+        id,
+        Message::Request {
+            id: Id::Num(9),
+            method: "workspace/configuration".into(),
+            params: json!({"items": [{"section": "a"}, {"section": "z"}, {}]}),
+        },
+    );
+    l.input(
+        id,
+        Message::Request {
+            id: Id::Str("s".into()),
+            method: "made/up".into(),
+            params: Value::Null,
+        },
+    );
+    let out = l.f.s.take_lsp_outbox();
+    assert_eq!(
+        out[0].1,
+        Message::reply(Id::Num(9), json!([{"b": 1}, null, {"a": {"b": 1}}]))
+    );
+    match &out[1].1 {
+        Message::Response {
+            id: Id::Str(s),
+            result: Err(RpcError { code, .. }),
+        } => assert_eq!((s.as_str(), *code), ("s", -32601)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn requests_before_initialize_are_answered_at_once() {
+    let mut l = lfx("");
+    l.open("a.fk", "x");
+    l.tick();
+    let id = l.spawns()[0].id;
+    l.input(
+        id,
+        Message::Request {
+            id: Id::Num(1),
+            method: "window/workDoneProgress/create".into(),
+            params: json!({"token": "t"}),
+        },
+    );
+    let out = l.f.s.take_lsp_outbox();
+    assert_eq!(out[0].1, Message::reply(Id::Num(1), Value::Null));
+}
+
+#[test]
+fn show_message_errors_reach_the_window() {
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "x", caps(INCREMENTAL));
+    l.input(
+        id,
+        Message::notification(
+            "window/showMessage",
+            json!({"type": 1, "message": "boom\nmore"}),
+        ),
+    );
+    assert_eq!(l.msg(), "lsp: fake: boom");
+    assert!(l.f.message().unwrap().error);
+}
+
+#[test]
+fn an_exited_server_is_not_restarted_until_asked() {
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "x", caps(INCREMENTAL));
+    l.f.s.lsp_input(id, LspIn::Exited("signal 9".into()));
+    assert_eq!(l.msg(), "lsp: fake exited (signal 9)");
+    l.tick();
+    assert!(l.spawns().is_empty());
+    l.f.do_(Action::LspInfo);
+    assert!(l.msg().starts_with("fake: failed ("), "{}", l.msg());
+    l.f.do_(Action::LspRestart(None));
+    l.tick();
+    assert_eq!(l.spawns().len(), 1);
+}
+
+#[test]
+fn stop_sends_shutdown_and_exit_and_stays_stopped() {
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "x", caps(INCREMENTAL));
+    l.f.do_(Action::LspStop(None));
+    let out = l.f.s.take_lsp_outbox();
+    assert_eq!(methods(&out), ["shutdown", "exit"]);
+    assert_eq!(l.f.s.take_lsp_stops(), [id]);
+    // Its exit is quiet, and it isn't started again.
+    l.f.s.lsp_input(id, LspIn::Exited("0".into()));
+    assert!(!l.msg().contains("exited"));
+    l.tick();
+    assert!(l.spawns().is_empty());
+    l.f.do_(Action::LspRestart(Some("fake".into())));
+    l.tick();
+    assert_eq!(l.spawns().len(), 1);
+}
+
+#[test]
+fn spawn_failures_show_only_for_user_servers() {
+    let mut l = lfx("");
+    l.open("a.fk", "x");
+    l.tick();
+    let id = l.spawns()[0].id;
+    l.f.s
+        .lsp_input(id, LspIn::SpawnFailed("No such file or directory".into()));
+    assert_eq!(l.msg(), "lsp: fake: No such file or directory");
+
+    // A built-in default (rust-analyzer for `.rs`) fails quietly.
+    let mut l = lfx("");
+    l.open("a.rs", "fn main() {}");
+    l.tick();
+    let s = l.spawns();
+    assert_eq!(s[0].name, "rust-analyzer");
+    l.f.s
+        .lsp_input(s[0].id, LspIn::SpawnFailed("not found".into()));
+    assert_eq!(l.msg(), "");
+    l.tick();
+    assert!(l.spawns().is_empty());
+}
+
+#[test]
+fn shutdown_all_stops_every_client() {
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "x", caps(INCREMENTAL));
+    l.f.s.lsp_shutdown_all();
+    assert_eq!(methods(&l.f.s.take_lsp_outbox()), ["shutdown", "exit"]);
+    assert_eq!(l.f.s.take_lsp_stops(), [id]);
+}
+
+#[test]
+fn reload_config_forgets_failures() {
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "x", caps(INCREMENTAL));
+    l.f.s.lsp_input(id, LspIn::Exited("1".into()));
+    l.f.do_(Action::ReloadConfig);
+    l.tick();
+    assert_eq!(l.spawns().len(), 1);
+}

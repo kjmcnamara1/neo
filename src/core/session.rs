@@ -170,6 +170,8 @@ pub struct Session {
     /// Set by `note_missing_runtime`; shown with the config errors.
     runtime_missing: bool,
     system_runtime: Option<PathBuf>,
+    /// Language server clients and what they wait to send.
+    pub(crate) lsp: crate::lsp::Lsp,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -206,6 +208,7 @@ impl Session {
             runtime_errors: Vec::new(),
             runtime_missing: false,
             system_runtime: None,
+            lsp: crate::lsp::Lsp::default(),
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -741,6 +744,7 @@ impl Session {
         self.install_failed.clear();
         self.installed.clear();
         self.install_tool_missing = false;
+        self.lsp.reset();
         if let Some(lua) = &self.lua {
             self.syntax
                 .queries

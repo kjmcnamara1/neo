@@ -1,0 +1,552 @@
+//! The session's side of LSP: starting clients and syncing documents
+//! before each render, and acting on what servers send.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use ropey::Rope;
+use serde_json::{Value, json};
+
+use super::client::{Client, Doc, State};
+use super::jsonrpc::{Id, METHOD_NOT_FOUND, Message, RpcError};
+use super::position::{ContentChange, content_changes};
+use super::uri::path_to_uri;
+use super::{ClientId, LspIn, Pending};
+use crate::core::changeset::ChangeSet;
+use crate::core::ids::{BufferId, WindowId};
+use crate::core::session::Session;
+use crate::syntax::filetype::Filetypes;
+
+/// The LSP `languageId` for a neo filetype.
+pub fn language_id(lang: &str) -> &str {
+    match lang {
+        "tsx" => "typescriptreact",
+        "bash" => "shellscript",
+        other => other,
+    }
+}
+
+/// `initialize` params, advertising only what neo handles.
+pub(super) fn initialize_params(c: &Client) -> Value {
+    let uri = path_to_uri(&c.root);
+    let name = c.root.file_name().map_or_else(
+        || c.root.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let link = json!({ "linkSupport": true, "dynamicRegistration": false });
+    let mut params = json!({
+        "processId": std::process::id(),
+        "clientInfo": { "name": "neo", "version": env!("CARGO_PKG_VERSION") },
+        "rootUri": uri,
+        "rootPath": c.root.display().to_string(),
+        "workspaceFolders": [{ "uri": uri, "name": name }],
+        "capabilities": {
+            "general": { "positionEncodings": ["utf-8", "utf-32", "utf-16"] },
+            "textDocument": {
+                "synchronization": {
+                    "dynamicRegistration": false,
+                    "didSave": true,
+                    "willSave": false,
+                    "willSaveWaitUntil": false,
+                },
+                "publishDiagnostics": { "versionSupport": true, "relatedInformation": false },
+                "hover": { "dynamicRegistration": false, "contentFormat": ["markdown", "plaintext"] },
+                "definition": link,
+                "declaration": link,
+                "typeDefinition": link,
+                "implementation": link,
+                "formatting": { "dynamicRegistration": false },
+            },
+            "workspace": {
+                "configuration": true,
+                "workspaceFolders": true,
+                "applyEdit": false,
+                "didChangeConfiguration": { "dynamicRegistration": false },
+            },
+            "window": { "workDoneProgress": true, "showMessage": {} },
+        },
+        "trace": "off",
+    });
+    if let Some(opts) = &c.config.init_options {
+        params["initializationOptions"] = opts.clone();
+    }
+    params
+}
+
+/// What `update_lsp` needs of one buffer.
+struct Snap {
+    id: BufferId,
+    path: PathBuf,
+    lang: String,
+    version: i32,
+    save_count: u32,
+    text: Rope,
+    sync: Option<(Rope, ChangeSet)>,
+}
+
+impl Session {
+    /// Starts the clients open buffers need and brings every open
+    /// document up to date (open, change, save, close). Called before
+    /// rendering, after `update_syntax`.
+    pub fn update_lsp(&mut self) {
+        let servers = self.lsp_servers();
+        let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
+        let ids: Vec<BufferId> = self.buffers_iter().map(|b| b.id).collect();
+        let mut snaps = Vec::new();
+        for id in ids {
+            let Some(b) = self.buffer_mut(id) else {
+                continue;
+            };
+            // Taken from every buffer, so the next change starts afresh.
+            let sync = b.lsp_sync.take();
+            let Some(path) = b.path.clone() else { continue };
+            let Some(lang) = filetypes.detect(&path) else {
+                continue;
+            };
+            snaps.push(Snap {
+                id,
+                path,
+                lang,
+                version: b.version,
+                save_count: b.save_count,
+                text: b.text.clone(),
+                sync,
+            });
+        }
+
+        let mut wanted: BTreeSet<(ClientId, BufferId)> = BTreeSet::new();
+        for s in &snaps {
+            let fallback = self.fallback_root(s.id, &s.path);
+            for server in servers.values().filter(|c| c.languages.contains(&s.lang)) {
+                let root = self.lsp.root_for(&s.path, server, &fallback);
+                if self.lsp.blocked(&server.name, &root) {
+                    continue;
+                }
+                let id = match self.lsp.find(&server.name, &root) {
+                    Some(id) => id,
+                    None => self.lsp.start(server, root),
+                };
+                wanted.insert((id, s.id));
+            }
+        }
+
+        let by_id: HashMap<BufferId, &Snap> = snaps.iter().map(|s| (s.id, s)).collect();
+        for c in self.lsp.clients.values_mut() {
+            if c.state == State::Stopping {
+                continue;
+            }
+            let id = c.id;
+            let stale: Vec<BufferId> = c
+                .docs
+                .iter()
+                .filter(|(b, d)| {
+                    !wanted.contains(&(id, **b))
+                        || by_id
+                            .get(b)
+                            .is_none_or(|s| s.path != d.path || s.lang != d.lang)
+                })
+                .map(|(b, _)| *b)
+                .collect();
+            for b in stale {
+                let d = c.docs.remove(&b).expect("listed above");
+                c.notify(
+                    "textDocument/didClose",
+                    json!({ "textDocument": { "uri": d.uri } }),
+                );
+            }
+        }
+
+        for (id, buf) in &wanted {
+            let Some(c) = self.lsp.clients.get_mut(id) else {
+                continue;
+            };
+            let s = by_id[buf];
+            sync_doc(c, s);
+        }
+    }
+
+    /// The root of a space holding `buf`, else the file's directory.
+    fn fallback_root(&self, buf: BufferId, path: &Path) -> PathBuf {
+        self.spaces()
+            .find(|sp| sp.buffers.contains(&buf))
+            .map(|sp| sp.root.clone())
+            .unwrap_or_else(|| path.parent().unwrap_or(Path::new("/")).to_path_buf())
+    }
+
+    /// Attached windows showing a buffer open on `id`; all attached
+    /// windows if none does.
+    fn client_windows(&self, id: ClientId) -> Vec<WindowId> {
+        let bufs: BTreeSet<BufferId> = self
+            .lsp
+            .clients
+            .get(&id)
+            .map(|c| c.docs.keys().copied().collect())
+            .unwrap_or_default();
+        let attached: Vec<WindowId> = self
+            .spaces()
+            .flat_map(|sp| sp.windows.iter().copied())
+            .filter(|w| self.window(*w).is_some_and(|x| x.is_attached()))
+            .collect();
+        let showing: Vec<WindowId> = attached
+            .iter()
+            .copied()
+            .filter(|w| {
+                self.window(*w).is_some_and(|win| {
+                    win.layout
+                        .panes()
+                        .iter()
+                        .any(|p| self.pane(*p).is_some_and(|p| bufs.contains(&p.buffer)))
+                })
+            })
+            .collect();
+        if showing.is_empty() {
+            attached
+        } else {
+            showing
+        }
+    }
+
+    /// Shows `text` on the windows of client `id`.
+    pub(crate) fn lsp_message(&mut self, id: ClientId, text: &str, error: bool) {
+        for w in self.client_windows(id) {
+            if error {
+                self.push_error(w, text);
+            } else {
+                self.set_message(w, text, false);
+            }
+        }
+    }
+
+    /// Acts on what server `id` sent.
+    pub fn lsp_input(&mut self, id: ClientId, input: LspIn) {
+        let Some(c) = self.lsp.clients.get(&id) else {
+            return;
+        };
+        let (name, root, user, stopping) = (
+            c.name.clone(),
+            c.root.clone(),
+            c.config.user,
+            c.state == State::Stopping,
+        );
+        match input {
+            LspIn::SpawnFailed(e) => {
+                eprintln!("lsp: {name}: {e}");
+                if user {
+                    self.lsp_message(id, &format!("lsp: {name}: {e}"), true);
+                }
+                self.lsp.failed.insert((name, root));
+                self.client_gone(id);
+            }
+            LspIn::Exited(status) => {
+                eprintln!("lsp: {name} exited ({status})");
+                if !stopping {
+                    self.lsp_message(id, &format!("lsp: {name} exited ({status})"), true);
+                    self.lsp.failed.insert((name, root));
+                }
+                self.client_gone(id);
+            }
+            LspIn::Message(m) => self.lsp_handle(id, m),
+        }
+    }
+
+    /// Forgets a client whose process is gone.
+    fn client_gone(&mut self, id: ClientId) {
+        self.lsp.clients.remove(&id);
+    }
+
+    fn lsp_handle(&mut self, id: ClientId, m: Message) {
+        match m {
+            Message::Response {
+                id: Id::Num(n),
+                result,
+            } => {
+                let Some(c) = self.lsp.clients.get_mut(&id) else {
+                    return;
+                };
+                if let Some(p) = c.pending.remove(&n) {
+                    self.lsp_reply(id, p, result);
+                }
+            }
+            Message::Response { .. } => {}
+            Message::Request {
+                id: rid,
+                method,
+                params,
+            } => {
+                let result = self.lsp_server_request(id, &method, &params);
+                if let Some(c) = self.lsp.clients.get_mut(&id) {
+                    c.reply(rid, result);
+                }
+            }
+            Message::Notification { method, params } => self.lsp_notification(id, &method, params),
+        }
+    }
+
+    fn lsp_reply(&mut self, id: ClientId, pending: Pending, result: Result<Value, RpcError>) {
+        let name = self
+            .lsp
+            .clients
+            .get(&id)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        match pending {
+            Pending::Initialize => match result {
+                Ok(v) => {
+                    if let Some(c) = self.lsp.clients.get_mut(&id) {
+                        c.initialized(&v);
+                    }
+                }
+                Err(e) => {
+                    self.lsp_message(id, &format!("lsp: {name}: initialize: {}", e.message), true);
+                    if let Some(c) = self.lsp.clients.get(&id) {
+                        self.lsp.failed.insert((c.name.clone(), c.root.clone()));
+                    }
+                    self.lsp.stop(id);
+                }
+            },
+            Pending::Shutdown => {}
+        }
+    }
+
+    fn lsp_server_request(
+        &mut self,
+        id: ClientId,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, RpcError> {
+        match method {
+            "workspace/configuration" => {
+                let c = self.lsp.clients.get(&id).expect("client exists");
+                let items = params.get("items").and_then(Value::as_array);
+                Ok(Value::Array(
+                    items
+                        .into_iter()
+                        .flatten()
+                        .map(|item| c.configuration(item.get("section").and_then(Value::as_str)))
+                        .collect(),
+                ))
+            }
+            "client/registerCapability"
+            | "client/unregisterCapability"
+            | "window/workDoneProgress/create" => Ok(Value::Null),
+            "window/showMessageRequest" => {
+                self.lsp_notification(id, "window/showMessage", params.clone());
+                Ok(Value::Null)
+            }
+            "workspace/workspaceFolders" => {
+                let c = self.lsp.clients.get(&id).expect("client exists");
+                Ok(json!([{ "uri": path_to_uri(&c.root), "name": c.name }]))
+            }
+            _ => Err(RpcError {
+                code: METHOD_NOT_FOUND,
+                message: format!("{method} is not supported"),
+            }),
+        }
+    }
+
+    fn lsp_notification(&mut self, id: ClientId, method: &str, params: Value) {
+        let name = self
+            .lsp
+            .clients
+            .get(&id)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        match method {
+            "window/showMessage" => {
+                let kind = params.get("type").and_then(Value::as_i64).unwrap_or(4);
+                let text = params.get("message").and_then(Value::as_str).unwrap_or("");
+                let line = text.lines().next().unwrap_or("");
+                eprintln!("lsp {name}: {text}");
+                match kind {
+                    1 => self.lsp_message(id, &format!("lsp: {name}: {line}"), true),
+                    2 => self.lsp_message(id, &format!("lsp: {name}: {line}"), false),
+                    _ => {}
+                }
+            }
+            "window/logMessage" => {
+                let text = params.get("message").and_then(Value::as_str).unwrap_or("");
+                eprintln!("lsp {name}: {text}");
+            }
+            _ => {}
+        }
+    }
+
+    /// The (server, root) pairs serving `buf`, whether running or not.
+    fn lsp_pairs(&mut self, buf: BufferId) -> Vec<(String, PathBuf)> {
+        let Some(path) = self.buffer(buf).and_then(|b| b.path.clone()) else {
+            return Vec::new();
+        };
+        let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
+        let Some(lang) = filetypes.detect(&path) else {
+            return Vec::new();
+        };
+        let fallback = self.fallback_root(buf, &path);
+        self.lsp_servers()
+            .values()
+            .filter(|c| c.languages.contains(&lang))
+            .map(|server| {
+                let root = self.lsp.root_for(&path, server, &fallback);
+                (server.name.clone(), root)
+            })
+            .collect()
+    }
+
+    /// `:lsp-info`: each server of the focused buffer with its state.
+    pub(crate) fn lsp_info(&mut self, w: WindowId) {
+        let buf = self.focused_buffer(w);
+        let pairs = self.lsp_pairs(buf);
+        if pairs.is_empty() {
+            self.set_message(w, "no language server for this buffer", false);
+            return;
+        }
+        let parts: Vec<String> = pairs
+            .into_iter()
+            .map(|(name, root)| {
+                let state = match self
+                    .lsp
+                    .find(&name, &root)
+                    .and_then(|id| self.lsp.clients.get(&id))
+                {
+                    Some(c) if c.state == State::Initializing => "starting",
+                    Some(_) => "running",
+                    None if self.lsp.failed.contains(&(name.clone(), root.clone())) => "failed",
+                    None if self.lsp.stopped.contains(&(name.clone(), root.clone())) => "stopped",
+                    None => "not started",
+                };
+                format!("{name}: {state} ({})", root.display())
+            })
+            .collect();
+        self.set_message(w, parts.join("; "), false);
+    }
+
+    /// The (server, root) pairs `:lsp-stop`/`:lsp-restart` act on: those
+    /// of the focused buffer, or every one named `name`.
+    fn lsp_targets(&mut self, w: WindowId, name: Option<&str>) -> Vec<(String, PathBuf)> {
+        match name {
+            None => {
+                let buf = self.focused_buffer(w);
+                self.lsp_pairs(buf)
+            }
+            Some(name) => {
+                let mut out: BTreeSet<(String, PathBuf)> = self
+                    .lsp
+                    .clients
+                    .values()
+                    .filter(|c| c.name == name && c.state != State::Stopping)
+                    .map(|c| (c.name.clone(), c.root.clone()))
+                    .collect();
+                out.extend(
+                    self.lsp
+                        .failed
+                        .iter()
+                        .chain(&self.lsp.stopped)
+                        .filter(|(n, _)| n == name)
+                        .cloned(),
+                );
+                out.into_iter().collect()
+            }
+        }
+    }
+
+    /// `:lsp-stop [name]`.
+    pub(crate) fn lsp_stop_cmd(&mut self, w: WindowId, name: Option<&str>) -> Result<(), String> {
+        let targets = self.lsp_targets(w, name);
+        let mut n = 0;
+        for (name, root) in targets {
+            if let Some(id) = self.lsp.find(&name, &root) {
+                self.lsp.stop(id);
+                n += 1;
+            }
+            self.lsp.stopped.insert((name, root));
+        }
+        if n == 0 {
+            return Err("no language server running".to_string());
+        }
+        self.set_message(w, format!("stopped {n} language server(s)"), false);
+        Ok(())
+    }
+
+    /// `:lsp-restart [name]`: stops what runs, and lets `update_lsp`
+    /// start fresh clients, failed or stopped ones included.
+    pub(crate) fn lsp_restart_cmd(
+        &mut self,
+        w: WindowId,
+        name: Option<&str>,
+    ) -> Result<(), String> {
+        let targets = self.lsp_targets(w, name);
+        if targets.is_empty() {
+            return Err("no language server for this buffer".to_string());
+        }
+        for (name, root) in &targets {
+            if let Some(id) = self.lsp.find(name, root) {
+                self.lsp.stop(id);
+            }
+            let key = (name.clone(), root.clone());
+            self.lsp.failed.remove(&key);
+            self.lsp.stopped.remove(&key);
+        }
+        self.set_message(
+            w,
+            format!("restarting {} language server(s)", targets.len()),
+            false,
+        );
+        Ok(())
+    }
+}
+
+/// Opens, changes or saves `s` on `c` as needed.
+fn sync_doc(c: &mut Client, s: &Snap) {
+    let enc = c.encoding;
+    let (sync_kind, save) = (c.sync_kind(), c.save_wanted());
+    let Some(d) = c.docs.get_mut(&s.id) else {
+        let uri = path_to_uri(&s.path);
+        c.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": {
+                "uri": uri,
+                "languageId": language_id(&s.lang),
+                "version": s.version,
+                "text": s.text.to_string(),
+            }}),
+        );
+        c.docs.insert(
+            s.id,
+            Doc {
+                uri,
+                path: s.path.clone(),
+                lang: s.lang.clone(),
+                version: s.version,
+                save_count: s.save_count,
+            },
+        );
+        return;
+    };
+    let uri = d.uri.clone();
+    let changed = d.version != s.version;
+    let saved = d.save_count != s.save_count;
+    d.version = s.version;
+    d.save_count = s.save_count;
+    if changed && sync_kind != 0 {
+        let changes: Vec<ContentChange> = match (&s.sync, sync_kind) {
+            (Some((old, cs)), 2) => content_changes(old, cs, enc),
+            _ => vec![ContentChange {
+                range: None,
+                text: s.text.to_string(),
+            }],
+        };
+        c.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": uri, "version": s.version },
+                "contentChanges": changes,
+            }),
+        );
+    }
+    if saved && let Some(include_text) = save {
+        let mut params = json!({ "textDocument": { "uri": uri } });
+        if include_text {
+            params["text"] = Value::String(s.text.to_string());
+        }
+        c.notify("textDocument/didSave", params);
+    }
+}
