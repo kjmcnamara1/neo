@@ -172,7 +172,11 @@ impl Session {
             return Ok(());
         };
         let action = match ca {
-            CharAction::Find { kind, forward } => Action::Move(Motion::Find { ch, kind, forward }),
+            CharAction::Find { kind, forward } => {
+                let m = Motion::Find { ch, kind, forward };
+                self.window_mut(w).expect("window exists").last_find = Some(m);
+                Action::Move(m)
+            }
             CharAction::Replace => Action::Replace(ch),
             CharAction::SelectRegister | CharAction::Lua(_) => unreachable!("handled above"),
         };
@@ -567,6 +571,39 @@ mod tests {
         let mut g = with_text("");
         k(&mut g.s, g.w, ".");
         assert_eq!(g.message().unwrap().text, "nothing to repeat");
+    }
+    #[test]
+    fn repeat_find_previous_buffer_and_forward() {
+        let mut f = with_text("a,b,c,d,e\n");
+        k(&mut f.s, f.w, "f,");
+        assert_eq!(f.sel().primary().cursor(), 1);
+        let alt = |s: &str| crate::core::keyparse::parse_keys(s).unwrap()[0];
+        f.s.handle_key(f.w, alt("alt-."));
+        assert_eq!(f.sel().primary().cursor(), 3);
+        k(&mut f.s, f.w, "2");
+        f.s.handle_key(f.w, alt("alt-."));
+        assert_eq!(f.sel().primary().cursor(), 7);
+        // Backward selections face forward again.
+        f.s.handle_key(f.w, alt("alt-;"));
+        assert!(f.sel().primary().head < f.sel().primary().anchor);
+        f.s.handle_key(f.w, alt("alt-:"));
+        assert!(f.sel().primary().head > f.sel().primary().anchor);
+        // ga: back to the buffer shown before.
+        let other = f._tmp.path().join("o.txt");
+        std::fs::write(&other, "o").unwrap();
+        let first = f.buffer_of(f.focus());
+        f.s.apply(
+            f.w,
+            crate::core::action::Action::OpenFile {
+                path: other,
+                force: false,
+            },
+        )
+        .unwrap();
+        k(&mut f.s, f.w, "ga");
+        assert_eq!(f.buffer_of(f.focus()), first);
+        k(&mut f.s, f.w, "ga");
+        assert_eq!(f.text(), "o");
     }
     #[test]
     fn command_prompt_executes() {

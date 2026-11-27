@@ -67,6 +67,7 @@ Any motion can take a count prefix, e.g. `3w`.
 | `gs` | first non-whitespace character on the line |
 | `f<c>` `t<c>` | find / till char forward |
 | `F<c>` `T<c>` | find / till char backward |
+| `alt-.` | repeat the last find / till |
 | `ctrl-d` / `ctrl-u` | half page down / up |
 | `ctrl-f` / `ctrl-b` (`PageDown` / `PageUp`) | page down / up |
 | `zz` / `zt` / `zb` | scroll so the cursor's line is centred / at the top / at the bottom |
@@ -74,6 +75,7 @@ Any motion can take a count prefix, e.g. `3w`.
 | `gt` / `gc` / `gb` | go to the top / middle / bottom line of the view |
 | `ctrl-s` | save the position in the jumplist |
 | `gn` / `gp` | show the space's next / previous buffer in this pane |
+| `ga` | show the buffer this pane showed before |
 | `ctrl-z` | suspend neo to the shell (`fg` resumes; the window stays in the server) |
 
 **Selection**
@@ -86,6 +88,7 @@ Any motion can take a count prefix, e.g. `3w`.
 | `%` | select the whole file |
 | `;` | collapse the selection to the cursor |
 | `alt-;` | flip the selection's direction |
+| `alt-:` | make every selection face forward |
 | `C` | copy the selection to the next line (adds a cursor) |
 | `,` | keep only the primary selection |
 | `alt-,` | remove the primary selection |
@@ -254,13 +257,13 @@ A key string is a whitespace-separated sequence, e.g. `"g g"` or `"ctrl-w v"`. E
 
 Action names:
 
-**Motion:** `move_char_left` `move_char_right` `move_line_down` `move_line_up` `move_next_word_start` `move_prev_word_start` `move_next_word_end` `move_next_long_word_start` `move_prev_long_word_start` `move_next_long_word_end` `move_line_start` `move_line_end` `move_file_start` `move_file_end` `move_first_non_whitespace` `scroll_half_page_down` `scroll_half_page_up` `page_down` `page_up` `scroll_down` `scroll_up` `align_view_center` `align_view_top` `align_view_bottom` `goto_window_top` `goto_window_center` `goto_window_bottom` `save_selection` `goto_next_buffer` `goto_previous_buffer` `record_macro` `replay_macro` `repeat_last_insert`
+**Motion:** `move_char_left` `move_char_right` `move_line_down` `move_line_up` `move_next_word_start` `move_prev_word_start` `move_next_word_end` `move_next_long_word_start` `move_prev_long_word_start` `move_next_long_word_end` `move_line_start` `move_line_end` `move_file_start` `move_file_end` `move_first_non_whitespace` `scroll_half_page_down` `scroll_half_page_up` `page_down` `page_up` `scroll_down` `scroll_up` `align_view_center` `align_view_top` `align_view_bottom` `goto_window_top` `goto_window_center` `goto_window_bottom` `save_selection` `goto_next_buffer` `goto_previous_buffer` `goto_last_accessed_file` `repeat_last_motion` `record_macro` `replay_macro` `repeat_last_insert`
 
 **Find and replace (wait for one more key):** `find_to_forward` `find_till_forward` `find_to_backward` `find_till_backward` `replace_char` `select_register`
 
 **Insert and edit:** `insert_before` `insert_after` `insert_line_start` `insert_line_end` `open_line_below` `open_line_above` `exit_insert` `insert_newline` `insert_tab` `delete_backward` `delete_forward` `delete` `change` `yank` `delete_selection_noyank` `change_selection_noyank` `paste_after` `paste_before` `indent` `unindent` `replace_with_yanked` `join_selections` `switch_case` `switch_to_lowercase` `switch_to_uppercase` `increment` `decrement` `delete_word_backward` `delete_to_line_start` `delete_to_line_end`
 
-**Selection:** `toggle_extend` `select_line` `select_all` `collapse_selection` `flip_selection` `keep_primary` `remove_primary` `copy_selection_below` `rotate_selections_forward` `rotate_selections_backward` `extend_to_line_bounds` `shrink_to_line_bounds` `select_regex` `split_selection` `keep_selections` `remove_selections` `split_selection_on_newline` `trim_selections`
+**Selection:** `toggle_extend` `select_line` `select_all` `collapse_selection` `flip_selection` `keep_primary` `remove_primary` `copy_selection_below` `rotate_selections_forward` `rotate_selections_backward` `ensure_selections_forward` `extend_to_line_bounds` `shrink_to_line_bounds` `select_regex` `split_selection` `keep_selections` `remove_selections` `split_selection_on_newline` `trim_selections`
 
 **History:** `undo` `redo` `earlier` `later` (each steps by one)
 

@@ -71,6 +71,12 @@ pub enum Action {
     RotatePrimary {
         forward: bool,
     },
+    /// `alt-.`: the last `f`/`t`/`F`/`T` again.
+    RepeatFind,
+    /// `ga`: the pane's previously shown buffer.
+    GotoPreviousBuffer,
+    /// `alt-:`: every selection faces forward.
+    EnsureForward,
     /// `alt-d`: delete without yanking.
     DeleteNoYank,
     /// `alt-c`: change without yanking.
@@ -469,6 +475,26 @@ impl Session {
                     (i + n - k) % n
                 };
                 self.set_selection(w, Selection::new(sel.ranges().to_vec(), j));
+            }
+            Action::RepeatFind => {
+                let m = self
+                    .window(w)
+                    .and_then(|x| x.last_find)
+                    .ok_or_else(|| failed("no find to repeat"))?;
+                self.do_move(w, m, count);
+            }
+            Action::GotoPreviousBuffer => {
+                let prev = self
+                    .pane(focus)
+                    .and_then(|p| p.previous)
+                    .filter(|b| self.buffer(*b).is_some())
+                    .ok_or_else(|| failed("no previous buffer"))?;
+                self.push_jump(w);
+                self.show_buffer(w, prev);
+            }
+            Action::EnsureForward => {
+                let sel = self.view(w).sel.transform(|r| Range::new(r.from(), r.to()));
+                self.set_selection(w, sel);
             }
             Action::DeleteNoYank => {
                 return self.dispatch(
