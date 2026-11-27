@@ -282,8 +282,8 @@ impl Buffer {
             None => self.path.clone().ok_or(WriteError::NoPath)?,
         };
 
-        // Write through symlinks: resolve to the real file when it exists.
-        let target = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        // Write through symlinks, even to a dangling one's target.
+        let target = write_target(&candidate);
         let name = target
             .file_name()
             .ok_or(WriteError::NoPath)?
@@ -321,6 +321,9 @@ impl Buffer {
             for chunk in self.text.chunks() {
                 f.write_all(chunk.as_bytes())?;
             }
+            if let Some(m) = &meta {
+                keep_owner_and_xattrs(&f, target, m);
+            }
             f.sync_all()?;
             if let Some(m) = &meta {
                 std::fs::set_permissions(tmp, m.permissions())?;
@@ -329,8 +332,70 @@ impl Buffer {
         })();
         if res.is_err() {
             let _ = std::fs::remove_file(tmp);
+            return res;
+        }
+        // Make the rename itself durable; a failure here loses nothing.
+        if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty())
+            && let Ok(d) = std::fs::File::open(dir)
+        {
+            let _ = d.sync_all();
         }
         res
+    }
+}
+
+/// The file a write to `path` replaces: the canonical path when it
+/// exists, else `path` with its symlinks followed by hand, so a dangling
+/// link's target is created rather than the link replaced.
+fn write_target(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let Ok(t) = std::fs::read_link(&p) else { break };
+                p = if t.is_absolute() {
+                    t
+                } else {
+                    p.parent().unwrap_or(Path::new("/")).join(t)
+                };
+            }
+            _ => break,
+        }
+    }
+    p
+}
+
+/// Gives the new file `f` the replaced file's owner, group and extended
+/// attributes, as far as allowed (a file we can't chown becomes ours).
+fn keep_owner_and_xattrs(f: &std::fs::File, original: &Path, meta: &std::fs::Metadata) {
+    use rustix::fs::{Gid, Uid, XattrFlags};
+    use std::os::unix::fs::MetadataExt;
+    let _ = rustix::fs::fchown(
+        f,
+        Some(Uid::from_raw(meta.uid())),
+        Some(Gid::from_raw(meta.gid())),
+    );
+    let Ok(n) = rustix::fs::listxattr_query(original) else {
+        return;
+    };
+    let mut names = vec![0u8; n];
+    let Ok(n) = rustix::fs::listxattr(original, &mut names[..]) else {
+        return;
+    };
+    for name in names[..n].split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let Ok(name) = std::ffi::CString::new(name) else {
+            continue;
+        };
+        let Ok(len) = rustix::fs::getxattr_query(original, name.as_c_str()) else {
+            continue;
+        };
+        let mut value = vec![0u8; len];
+        if let Ok(len) = rustix::fs::getxattr(original, name.as_c_str(), &mut value[..]) {
+            let _ = rustix::fs::fsetxattr(f, name.as_c_str(), &value[..len], XattrFlags::empty());
+        }
     }
 }
 
@@ -464,6 +529,46 @@ mod tests {
         b.commit_pending();
         b.undo();
         assert_eq!(b.text.to_string(), "");
+    }
+
+    #[test]
+    fn write_through_dangling_symlink_creates_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink("sub/real.txt", &link).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let mut b = Buffer::open(BufferId(1), &link).unwrap();
+        b.edit(ins(0, 0, "hi"), &sel0(), &sel0(), None);
+        b.write(None).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sub/real.txt")).unwrap(),
+            "hi"
+        );
+    }
+
+    #[test]
+    fn write_keeps_owner_and_xattrs() {
+        use std::os::unix::fs::MetadataExt;
+        let (_d, p, mut b) = open_with("x");
+        let xattr = rustix::fs::setxattr(&p, "user.neo", b"kept", rustix::fs::XattrFlags::empty());
+        let before = std::fs::metadata(&p).unwrap();
+        b.edit(ins(1, 1, "y"), &sel0(), &sel0(), None);
+        b.write(None).unwrap();
+        let after = std::fs::metadata(&p).unwrap();
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        if xattr.is_ok() {
+            let mut v = [0u8; 8];
+            let n = rustix::fs::getxattr(&p, "user.neo", &mut v[..]).unwrap();
+            assert_eq!(&v[..n], b"kept");
+        } else {
+            eprintln!("note: filesystem refuses user xattrs; xattr copy not checked");
+        }
     }
 
     #[test]
