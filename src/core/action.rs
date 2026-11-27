@@ -124,6 +124,16 @@ pub enum Action {
     Hover,
     /// `:format`: a language server formats the buffer.
     Format,
+    /// `ctrl-x` in Insert mode: ask for completions now.
+    Complete,
+    /// `space r`: prompts for a new name for the symbol under the cursor.
+    RenamePrompt,
+    /// Renames the symbol under the cursor everywhere (`:rename <name>`).
+    LspRename(String),
+    /// `space a`: the language servers' code actions for the selection.
+    CodeAction,
+    /// `space h`: selects every reference to the symbol in the buffer.
+    SelectReferences,
     /// Selects a diagnostic (next, previous, first, last).
     GotoDiagnostic(crate::core::diagnostic::DiagJump),
     /// `:lsp-info`
@@ -310,6 +320,11 @@ impl Session {
                 }
             }
             Action::Format => self.lsp_format(w).map_err(failed)?,
+            Action::Complete => self.lsp_complete(w).map_err(failed)?,
+            Action::RenamePrompt => self.rename_prompt(w).map_err(failed)?,
+            Action::LspRename(name) => self.lsp_rename(w, &name).map_err(failed)?,
+            Action::CodeAction => self.lsp_code_action(w).map_err(failed)?,
+            Action::SelectReferences => self.lsp_select_references(w).map_err(failed)?,
             Action::WriteAll => {
                 let bufs: Vec<(BufferId, String)> = self
                     .buffers_iter()

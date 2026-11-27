@@ -61,6 +61,39 @@ pub(super) fn initialize_params(c: &Client) -> Value {
                 "typeDefinition": link,
                 "implementation": link,
                 "formatting": { "dynamicRegistration": false },
+                "completion": {
+                    "dynamicRegistration": false,
+                    "contextSupport": true,
+                    "completionItem": {
+                        "snippetSupport": false,
+                        "insertReplaceSupport": true,
+                        "labelDetailsSupport": true,
+                    },
+                },
+                "rename": { "dynamicRegistration": false, "prepareSupport": false },
+                "documentHighlight": { "dynamicRegistration": false },
+                "codeAction": {
+                    "dynamicRegistration": false,
+                    "isPreferredSupport": true,
+                    "disabledSupport": true,
+                    "dataSupport": true,
+                    "resolveSupport": { "properties": ["edit"] },
+                    "codeActionLiteralSupport": {
+                        "codeActionKind": { "valueSet": [
+                            "", "quickfix", "refactor", "refactor.extract", "refactor.inline",
+                            "refactor.rewrite", "source", "source.organizeImports", "source.fixAll",
+                        ]},
+                    },
+                },
+                "signatureHelp": {
+                    "dynamicRegistration": false,
+                    "contextSupport": true,
+                    "signatureInformation": {
+                        "documentationFormat": ["markdown", "plaintext"],
+                        "parameterInformation": { "labelOffsetSupport": true },
+                        "activeParameterSupport": true,
+                    },
+                },
             },
             "workspace": {
                 "configuration": true,
@@ -431,6 +464,43 @@ impl Session {
                 Ok(v) => self.hover_reply(w, buf, version, cursor, &v),
                 Err(e) => self.lsp_error(w, &name, "hover", &e),
             },
+            Pending::Completion {
+                w,
+                buf,
+                start,
+                cursor,
+            } => match result {
+                Ok(v) => self.completion_reply(id, w, buf, start, cursor, &v),
+                Err(e) => self.lsp_error(w, &name, "completion", &e),
+            },
+            Pending::Signature { w, buf } => {
+                if let Ok(v) = result {
+                    self.signature_reply(w, buf, &v);
+                }
+            }
+            Pending::Rename { w } => match result {
+                Ok(v) => self.rename_reply(id, w, &v),
+                Err(e) => self.lsp_error(w, &name, "rename", &e),
+            },
+            Pending::CodeAction { w, round } => self.code_action_reply(id, w, round, result),
+            Pending::ResolveAction { w } => match result {
+                Ok(v) => self.apply_code_action(w, id, &v),
+                Err(e) => self.lsp_error(w, &name, "code action", &e),
+            },
+            Pending::ExecuteCommand { w } => {
+                if let Err(e) = result {
+                    self.lsp_error(w, &name, "command", &e);
+                }
+            }
+            Pending::Highlight {
+                w,
+                buf,
+                version,
+                cursor,
+            } => match result {
+                Ok(v) => self.highlight_reply(id, w, (buf, version, cursor), &v),
+                Err(e) => self.lsp_error(w, &name, "references", &e),
+            },
             Pending::Format { w, buf, version } => {
                 let error = match result {
                     Ok(v) => self.format_reply(id, buf, version, &v),
@@ -513,7 +583,7 @@ impl Session {
         let buf = self.focused_buffer(w);
         let id = self.lsp_client_for(buf, "hoverProvider", "hover")?;
         let params = self.lsp_position_params(w, id);
-        let (version, cursor) = self.hover_state(w);
+        let (version, cursor) = self.cursor_state(w);
         let c = self.lsp.clients.get_mut(&id).expect("client exists");
         c.request(
             "textDocument/hover",
@@ -529,7 +599,7 @@ impl Session {
     }
 
     /// The focused buffer's version and the primary cursor of `w`.
-    fn hover_state(&self, w: WindowId) -> (i32, usize) {
+    pub(crate) fn cursor_state(&self, w: WindowId) -> (i32, usize) {
         let buf = self.focused_buffer(w);
         let version = self.buffer(buf).map_or(0, |b| b.version);
         let pane = self
@@ -541,7 +611,7 @@ impl Session {
     fn hover_reply(&mut self, w: WindowId, buf: BufferId, version: i32, cursor: usize, v: &Value) {
         if self.window(w).is_none()
             || self.focused_buffer(w) != buf
-            || self.hover_state(w) != (version, cursor)
+            || self.cursor_state(w) != (version, cursor)
         {
             return;
         }
@@ -552,7 +622,7 @@ impl Session {
             return;
         }
         if let Some(win) = self.window_mut(w) {
-            win.popup = Some(Popup { lines });
+            win.popup = Some(Popup::new(lines));
         }
     }
 

@@ -1,7 +1,9 @@
 //! Language Server Protocol client. The model here does no I/O: it
 //! queues messages and process spawns, which the server carries out.
 
+mod actions;
 pub mod client;
+pub mod completion;
 pub mod config;
 mod edit;
 pub mod jsonrpc;
@@ -9,6 +11,8 @@ pub mod position;
 mod session;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tests_editing;
 pub mod uri;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -17,6 +21,7 @@ use std::path::{Path, PathBuf};
 use client::{Client, State};
 use config::ServerConfig;
 use jsonrpc::Message;
+pub use position::LspRange;
 
 use crate::core::ids::{BufferId, WindowId};
 use crate::core::session::Session;
@@ -91,6 +96,40 @@ pub enum Pending {
         w: WindowId,
         kind: GotoKind,
     },
+    /// Shown if the window still completes the word starting at `start`.
+    Completion {
+        w: WindowId,
+        buf: BufferId,
+        start: usize,
+        cursor: usize,
+    },
+    /// Shown if the window is still in Insert mode on `buf`.
+    Signature {
+        w: WindowId,
+        buf: BufferId,
+    },
+    Rename {
+        w: WindowId,
+    },
+    /// One server's code actions for request `round` of the window.
+    CodeAction {
+        w: WindowId,
+        round: u64,
+    },
+    ResolveAction {
+        w: WindowId,
+    },
+    ExecuteCommand {
+        w: WindowId,
+    },
+    /// Selected if the window still has `buf` focused at `version` with
+    /// the primary cursor at `cursor`.
+    Highlight {
+        w: WindowId,
+        buf: BufferId,
+        version: i32,
+        cursor: usize,
+    },
     /// Applied only if `buf` is still at `version`.
     Format {
         w: WindowId,
@@ -120,6 +159,9 @@ pub struct ParkedWrite {
 
 #[derive(Default)]
 pub struct Lsp {
+    /// Code action replies being collected, by window.
+    pub(crate) actions: BTreeMap<WindowId, actions::ActionRequest>,
+    pub(crate) next_round: u64,
     /// Writes waiting for format on save, by buffer.
     pub(crate) parked: BTreeMap<BufferId, ParkedWrite>,
     pub(crate) clients: BTreeMap<ClientId, Client>,

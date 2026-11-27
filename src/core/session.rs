@@ -12,6 +12,7 @@ use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
 use crate::core::jumplist::Jumplist;
 use crate::core::keymap::KeyState;
 use crate::core::layout::Layout;
+use crate::core::menu::Menu;
 use crate::core::mode::Mode;
 use crate::core::options::{Options, OptionsLayer};
 use crate::core::popup::Popup;
@@ -81,6 +82,10 @@ pub struct Window {
     pub prompt: Option<Prompt>,
     /// Hover docs near the cursor; the next key closes it.
     pub popup: Option<Popup>,
+    /// Completion items or code actions to pick from.
+    pub menu: Option<Menu>,
+    /// Signature help; stays while typing, closes with Insert mode.
+    pub signature: Option<Popup>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -328,6 +333,8 @@ impl Session {
                 keys: KeyState::default(),
                 prompt: None,
                 popup: None,
+                menu: None,
+                signature: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },

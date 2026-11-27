@@ -6,12 +6,12 @@ use crate::core::selection::{Range, Selection};
 use crate::core::text::{last_line, line_end, line_start};
 
 /// One replacement of `from..to` by `ins`.
-type Edit = (usize, usize, String);
+pub(crate) type Edit = (usize, usize, String);
 
 /// Build a changeset from edits in any order. Overlapping edits (and
 /// identical insertions) are merged. Returns the changeset and, for each
 /// input edit, its `(start, end)` of inserted text in post-edit coordinates.
-fn build(len: usize, edits: &[Edit]) -> (ChangeSet, Vec<(usize, usize)>) {
+pub(crate) fn build(len: usize, edits: &[Edit]) -> (ChangeSet, Vec<(usize, usize)>) {
     let mut order: Vec<usize> = (0..edits.len()).collect();
     order.sort_by_key(|&i| (edits[i].0, edits[i].1));
     let mut merged: Vec<Edit> = Vec::new();

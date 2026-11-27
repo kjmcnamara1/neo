@@ -170,7 +170,7 @@ below follow Helix, translated to neo's existing keys and model.
     selection's range. Its context holds the buffer's diagnostics from
     that client that overlap the range (rebuilt as LSP diagnostics),
     plus `triggerKind 1`.
-  - Replies collect per window under a generation number.
+  - Replies collect per window under a round number.
     - The menu opens, or grows, as non-empty replies arrive.
     - When every reply is empty: `no code actions`.
     - A new `space a`, or closing the menu, abandons older replies.

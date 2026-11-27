@@ -11,6 +11,8 @@ pub enum PromptKind {
     },
     /// A Lua function (id in `neo.pending`) gets the submitted text.
     Lua(u32),
+    /// The new name for the symbol under the cursor.
+    Rename,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,14 +62,14 @@ impl Prompt {
     /// What the prompt line starts with on screen.
     pub fn prefix_text(&self) -> String {
         match self.kind {
-            PromptKind::Lua(_) => self.label.clone(),
+            PromptKind::Lua(_) | PromptKind::Rename => self.label.clone(),
             _ => self.prefix().to_string(),
         }
     }
 
     pub fn prefix(&self) -> char {
         match self.kind {
-            PromptKind::Lua(_) => ':',
+            PromptKind::Lua(_) | PromptKind::Rename => ':',
             PromptKind::Command => ':',
             PromptKind::Search { forward: true } => '/',
             PromptKind::Search { forward: false } => '?',

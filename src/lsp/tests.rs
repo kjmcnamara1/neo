@@ -118,9 +118,10 @@ pub(crate) fn params<'a>(msgs: &'a [(ClientId, Message)], method: &str) -> &'a V
         .unwrap_or_else(|| panic!("no {method} in {:?}", methods(msgs)))
 }
 
-const INCREMENTAL: &str = r#"{"textDocumentSync": {"openClose": true, "change": 2, "save": true}}"#;
+pub(crate) const INCREMENTAL: &str =
+    r#"{"textDocumentSync": {"openClose": true, "change": 2, "save": true}}"#;
 
-fn caps(s: &str) -> Value {
+pub(crate) fn caps(s: &str) -> Value {
     serde_json::from_str(s).unwrap()
 }
 
@@ -496,7 +497,7 @@ const GOTO_CAPS: &str =
     r#"{"textDocumentSync": 2, "definitionProvider": true, "typeDefinitionProvider": {}}"#;
 
 /// The id of the last request `method` in `out`.
-fn request_id(out: &[(ClientId, Message)], method: &str) -> Id {
+pub(crate) fn request_id(out: &[(ClientId, Message)], method: &str) -> Id {
     out.iter()
         .rev()
         .find_map(|(_, m)| match m {
@@ -660,11 +661,11 @@ fn stale_or_empty_hover_shows_nothing() {
 const FMT_CAPS: &str = r#"{"textDocumentSync": 2, "documentFormattingProvider": true}"#;
 
 /// An edit replacing line 0's chars `c0..c1` with `text`.
-fn edit(c0: u32, c1: u32, text: &str) -> Value {
+pub(crate) fn edit(c0: u32, c1: u32, text: &str) -> Value {
     json!({"range": {"start": {"line": 0, "character": c0}, "end": {"line": 0, "character": c1}}, "newText": text})
 }
 
-fn on_disk(l: &L, rel: &str) -> String {
+pub(crate) fn on_disk(l: &L, rel: &str) -> String {
     std::fs::read_to_string(l.proj.join(rel)).unwrap()
 }
 
@@ -799,7 +800,7 @@ fn without_format_on_save_writes_happen_at_once() {
     );
 }
 
-fn uri_of(l: &L, rel: &str) -> String {
+pub(crate) fn uri_of(l: &L, rel: &str) -> String {
     super::uri::path_to_uri(&l.proj.join(rel))
 }
 
