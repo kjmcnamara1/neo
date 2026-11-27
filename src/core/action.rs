@@ -43,6 +43,30 @@ pub enum Action {
     ScrollHalfPage {
         down: bool,
     },
+    /// A full page, the cursor moving with it.
+    ScrollPage {
+        down: bool,
+    },
+    /// `zz`/`zt`/`zb`: scroll so the cursor's line is centred, at the top
+    /// or at the bottom.
+    AlignView(Align),
+    /// `gt`/`gc`/`gb`: the cursor to the top, middle or bottom visible line.
+    GotoWindow(Align),
+    /// `X`: selections grown to whole lines.
+    ExtendToLineBounds,
+    /// `alt-x`: selections shrunk to the whole lines inside them.
+    ShrinkToLineBounds,
+    /// `ctrl-a`/`ctrl-x`: the number at or after each cursor, plus this
+    /// (times the count).
+    Increment(i64),
+    /// `ctrl-s`: record the position in the jumplist.
+    SaveSelection,
+    /// Insert `ctrl-w`.
+    DeleteWordBackward,
+    /// Insert `ctrl-u`.
+    DeleteToLineStart,
+    /// Insert `ctrl-k`.
+    DeleteToLineEnd,
     OpenFile {
         path: PathBuf,
         force: bool,
@@ -174,6 +198,14 @@ pub enum Action {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum Align {
+    Top,
+    Center,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Case {
     Switch,
     Lower,
@@ -245,7 +277,10 @@ impl Session {
         // into it, so they must not be undone by cursor-follows-scroll.
         let follow = !matches!(
             action,
-            Action::ScrollLines(_) | Action::ScrollHalfPage { .. }
+            Action::ScrollLines(_)
+                | Action::ScrollHalfPage { .. }
+                | Action::ScrollPage { .. }
+                | Action::AlignView(_)
         );
         let result = self.dispatch(w, action, ctx);
         if follow && self.window(w).is_some() {
@@ -316,6 +351,84 @@ impl Session {
                     Motion::LineUp
                 };
                 self.do_move(w, motion, n);
+            }
+            Action::ScrollPage { down } => {
+                let n = self.focused_height(w).max(1) * count;
+                self.scroll_by(w, if down { n as isize } else { -(n as isize) });
+                let motion = if down {
+                    Motion::LineDown
+                } else {
+                    Motion::LineUp
+                };
+                self.do_move(w, motion, n);
+                self.ensure_cursor_visible(w);
+            }
+            Action::AlignView(align) => {
+                let h = self.focused_height(w);
+                let v = self.view(w);
+                let so = self
+                    .window_options(w)
+                    .scrolloff
+                    .min(h.saturating_sub(1) / 2);
+                let line = v
+                    .text
+                    .char_to_line(v.sel.primary().cursor().min(v.text.len_chars()));
+                let scroll = match align {
+                    Align::Top => line.saturating_sub(so),
+                    Align::Center => line.saturating_sub(h / 2),
+                    Align::Bottom => (line + 1 + so).saturating_sub(h),
+                };
+                let last = last_line(&v.text);
+                self.pane_mut(focus).expect("focused pane exists").scroll = scroll.min(last);
+            }
+            Action::GotoWindow(align) => {
+                let h = self.focused_height(w).max(1);
+                let v = self.view(w);
+                let so = self.window_options(w).scrolloff.min((h - 1) / 2);
+                let scroll = self.pane(focus).expect("focused pane exists").scroll;
+                let last = last_line(&v.text);
+                let bottom = (scroll + h - 1).min(last);
+                let line = match align {
+                    Align::Top => (scroll + so).min(bottom),
+                    Align::Center => (scroll + (bottom - scroll) / 2).min(last),
+                    Align::Bottom => bottom.saturating_sub(so).max(scroll.min(last)),
+                };
+                let target = first_non_ws(&v.text, line);
+                let len = v.text.len_chars();
+                let extend = v.mode == Mode::Extend;
+                let sel = v.sel.transform(|r| r.put_cursor(target, len, extend));
+                self.set_selection(w, sel);
+            }
+            Action::ExtendToLineBounds => {
+                let v = self.view(w);
+                self.set_selection(w, edit::extend_to_line_bounds(&v.text, &v.sel));
+            }
+            Action::ShrinkToLineBounds => {
+                let v = self.view(w);
+                self.set_selection(w, edit::shrink_to_line_bounds(&v.text, &v.sel));
+            }
+            Action::Increment(n) => {
+                let v = self.view(w);
+                let delta = n.saturating_mul(count as i64);
+                let (cs, after) = edit::increment(&v.text, &v.sel, delta)
+                    .ok_or_else(|| failed("no number to change"))?;
+                self.edit(w, cs, after, None);
+            }
+            Action::SaveSelection => self.push_jump(w),
+            Action::DeleteWordBackward => {
+                let v = self.view(w);
+                let (cs, after) = edit::delete_word_backward(&v.text, &v.sel);
+                self.edit(w, cs, after, Some(w));
+            }
+            Action::DeleteToLineStart => {
+                let v = self.view(w);
+                let (cs, after) = edit::delete_to_line_start(&v.text, &v.sel);
+                self.edit(w, cs, after, Some(w));
+            }
+            Action::DeleteToLineEnd => {
+                let v = self.view(w);
+                let (cs, after) = edit::delete_to_line_end(&v.text, &v.sel);
+                self.edit(w, cs, after, Some(w));
             }
             Action::OpenFile { path, force } => {
                 if !force {

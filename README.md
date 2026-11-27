@@ -68,6 +68,11 @@ Any motion can take a count prefix, e.g. `3w`.
 | `f<c>` `t<c>` | find / till char forward |
 | `F<c>` `T<c>` | find / till char backward |
 | `ctrl-d` / `ctrl-u` | half page down / up |
+| `ctrl-f` / `ctrl-b` (`PageDown` / `PageUp`) | page down / up |
+| `zz` / `zt` / `zb` | scroll so the cursor's line is centred / at the top / at the bottom |
+| `zj` / `zk` | scroll down / up a line |
+| `gt` / `gc` / `gb` | go to the top / middle / bottom line of the view |
+| `ctrl-s` | save the position in the jumplist |
 
 **Selection**
 
@@ -75,6 +80,7 @@ Any motion can take a count prefix, e.g. `3w`.
 |---|---|
 | `v` | toggle Extend mode, where motions extend the selection (`Esc` leaves it) |
 | `x` | select the whole line (count: that many lines) |
+| `X` / `alt-x` | extend the selections to whole lines / shrink them to the whole lines inside |
 | `%` | select the whole file |
 | `;` | collapse the selection to the cursor |
 | `alt-;` | flip the selection's direction |
@@ -102,6 +108,7 @@ Any motion can take a count prefix, e.g. `3w`.
 | `R` | replace the selections with the register's contents (one value per selection, the last one reused) |
 | `J` | join the selected lines (at least the cursor's and the next) with single spaces |
 | `~` / `` ` `` / `` alt-` `` | switch case / lowercase / uppercase |
+| `ctrl-a` / `ctrl-x` | add / subtract the count (default 1) to the number at or after the cursor |
 | `>` / `<` | indent / unindent the selected lines (`indent_width` spaces) |
 | `"<r>` | use register `<r>` for the next `y`/`d`/`c`/`p` |
 
@@ -152,7 +159,7 @@ Each buffer has its own undo tree. One insert session, or one normal-mode comman
 
 ### Insert mode
 
-Type to insert. `Enter` inserts a newline, `Tab` a tab, and `Backspace` / `Delete` delete. The arrows, `Home` and `End` move. `Esc` returns to Normal mode.
+Type to insert. `Enter` inserts a newline, `Tab` a tab, and `Backspace` / `Delete` delete. `ctrl-w` deletes the word before the cursor, `ctrl-u` back to the line start and `ctrl-k` to the line end. The arrows, `Home` and `End` move. `Esc` returns to Normal mode.
 
 With a language server, completions pop up as you type (see [Language servers](#language-servers)); `ctrl-x` asks for them at once. While the menu is open, `Tab` / `shift-Tab`, `ctrl-n` / `ctrl-p` or the arrows pick an item, `Enter` or `ctrl-y` inserts it, and `ctrl-e` closes the menu. Nothing is picked at first, so `Enter` still inserts a newline until you pick one.
 
@@ -239,13 +246,13 @@ A key string is a whitespace-separated sequence, e.g. `"g g"` or `"ctrl-w v"`. E
 
 Action names:
 
-**Motion:** `move_char_left` `move_char_right` `move_line_down` `move_line_up` `move_next_word_start` `move_prev_word_start` `move_next_word_end` `move_next_long_word_start` `move_prev_long_word_start` `move_next_long_word_end` `move_line_start` `move_line_end` `move_file_start` `move_file_end` `move_first_non_whitespace` `scroll_half_page_down` `scroll_half_page_up`
+**Motion:** `move_char_left` `move_char_right` `move_line_down` `move_line_up` `move_next_word_start` `move_prev_word_start` `move_next_word_end` `move_next_long_word_start` `move_prev_long_word_start` `move_next_long_word_end` `move_line_start` `move_line_end` `move_file_start` `move_file_end` `move_first_non_whitespace` `scroll_half_page_down` `scroll_half_page_up` `page_down` `page_up` `scroll_down` `scroll_up` `align_view_center` `align_view_top` `align_view_bottom` `goto_window_top` `goto_window_center` `goto_window_bottom` `save_selection`
 
 **Find and replace (wait for one more key):** `find_to_forward` `find_till_forward` `find_to_backward` `find_till_backward` `replace_char` `select_register`
 
-**Insert and edit:** `insert_before` `insert_after` `insert_line_start` `insert_line_end` `open_line_below` `open_line_above` `exit_insert` `insert_newline` `insert_tab` `delete_backward` `delete_forward` `delete` `change` `yank` `paste_after` `paste_before` `indent` `unindent` `replace_with_yanked` `join_selections` `switch_case` `switch_to_lowercase` `switch_to_uppercase`
+**Insert and edit:** `insert_before` `insert_after` `insert_line_start` `insert_line_end` `open_line_below` `open_line_above` `exit_insert` `insert_newline` `insert_tab` `delete_backward` `delete_forward` `delete` `change` `yank` `paste_after` `paste_before` `indent` `unindent` `replace_with_yanked` `join_selections` `switch_case` `switch_to_lowercase` `switch_to_uppercase` `increment` `decrement` `delete_word_backward` `delete_to_line_start` `delete_to_line_end`
 
-**Selection:** `toggle_extend` `select_line` `select_all` `collapse_selection` `flip_selection` `keep_primary` `remove_primary` `copy_selection_below` `select_regex` `split_selection` `keep_selections` `remove_selections` `split_selection_on_newline` `trim_selections`
+**Selection:** `toggle_extend` `select_line` `select_all` `collapse_selection` `flip_selection` `keep_primary` `remove_primary` `copy_selection_below` `extend_to_line_bounds` `shrink_to_line_bounds` `select_regex` `split_selection` `keep_selections` `remove_selections` `split_selection_on_newline` `trim_selections`
 
 **History:** `undo` `redo` `earlier` `later` (each steps by one)
 

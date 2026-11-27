@@ -417,6 +417,40 @@ mod tests {
         assert_eq!(f.text(), "one\n  one\n  one\n");
     }
     #[test]
+    fn view_and_window_motions() {
+        let mut f = fx(80, 12);
+        f.open_lines(100);
+        // Line 50, then centre it in the 12-row pane.
+        k(&mut f.s, f.w, "50ggzz");
+        assert_eq!(cursor_line(&f), 49);
+        assert_eq!(f.scroll(), 49 - 6);
+        k(&mut f.s, f.w, "zt");
+        assert_eq!(f.scroll(), 49 - 5); // scrolloff 5 keeps lines above
+        k(&mut f.s, f.w, "gb");
+        assert_eq!(cursor_line(&f), f.scroll() + 12 - 1 - 5);
+        let before = f.scroll();
+        press_key(&mut f.s, f.w, Key::ctrl('f'));
+        assert_eq!(f.scroll(), before + 12);
+        k(&mut f.s, f.w, "zk");
+        assert_eq!(f.scroll(), before + 11);
+    }
+    #[test]
+    fn increment_line_bounds_and_insert_deletes_by_key() {
+        let mut f = with_text("n = 41\nfoo bar\n");
+        k(&mut f.s, f.w, "2");
+        press_key(&mut f.s, f.w, Key::ctrl('a'));
+        assert_eq!(f.text(), "n = 43\nfoo bar\n");
+        press_key(&mut f.s, f.w, Key::ctrl('x'));
+        assert_eq!(f.text(), "n = 42\nfoo bar\n");
+        k(&mut f.s, f.w, "jX");
+        assert_eq!(texts(&f), ["foo bar\n"]);
+        k(&mut f.s, f.w, "A");
+        press_key(&mut f.s, f.w, Key::ctrl('w'));
+        assert_eq!(f.text(), "n = 42\nfoo \n");
+        press_key(&mut f.s, f.w, Key::ctrl('u'));
+        assert_eq!(f.text(), "n = 42\n\n");
+    }
+    #[test]
     fn command_prompt_executes() {
         let mut f = with_text("x");
         k(&mut f.s, f.w, ":vs");
