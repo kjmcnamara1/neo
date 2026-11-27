@@ -91,6 +91,15 @@ reuses 6a's formatting path. Hover cleanup is in `core/popup.rs`.
   - render places the box beside the menu
 - [ ] Commit `feat: completion items show their documentation`.
 
+### Added during execution
+- [x] Completions from every server, merged (`feat: completions from every
+      server of the buffer, merged`).
+- [x] A refreshed list keeps the picked row.
+- [x] `prepareRename` and `window/showDocument`.
+- [x] `j`/`k` keep their display column (Plan 2's "sticky column").
+- [x] Randomized sync tests, which found and fixed the CRLF-edge and
+      edit-ordering bugs.
+
 ### Task 5: Docs
 - [ ] README: commands, keys, action names, limitations. Commit.
 
