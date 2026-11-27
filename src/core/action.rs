@@ -767,7 +767,8 @@ impl Session {
             Hist::Undo | Hist::Redo => n.max(1),
             Hist::Earlier | Hist::Later => 1,
         };
-        let mut moved = false;
+        let insert = self.window(w).is_some_and(|win| win.mode == Mode::Insert);
+        let mut done = 0;
         for _ in 0..steps {
             let Some(b) = self.buffer_mut(buf) else {
                 return;
@@ -779,10 +780,16 @@ impl Session {
                 Hist::Later => b.later(n),
             };
             let Some((cs, sel)) = step else { break };
+            // Insert mode works on gaps, not one-char selections.
+            let sel = if insert {
+                edit::gaps_at(&sel, |r| r.cursor())
+            } else {
+                sel
+            };
             self.sync_panes(Some(focus), buf, &cs, sel);
-            moved = true;
+            done += 1;
         }
-        if !moved {
+        if done < steps {
             let msg = match kind {
                 Hist::Undo | Hist::Earlier => "already at oldest change",
                 Hist::Redo | Hist::Later => "already at newest change",
@@ -1142,6 +1149,35 @@ pub(crate) mod tests {
         f.do_(InsertChar('Y'));
         assert_eq!(f.text(), "XYhello world");
         assert_eq!(f.selection_of(b).primary(), Range::new(8, 13));
+    }
+
+    #[test]
+    fn counted_undo_running_out_says_so() {
+        let mut f = fx(80, 24);
+        f.open_text("");
+        for c in ['a', 'b'] {
+            f.do_(EnterInsert(InsertPos::Before));
+            f.do_(InsertChar(c));
+            f.do_(ExitInsert);
+        }
+        f.with(Undo, 5, '"').unwrap();
+        assert_eq!(f.text(), "");
+        assert_eq!(f.message().unwrap().text, "already at oldest change");
+    }
+
+    #[test]
+    fn undo_in_insert_mode_keeps_gaps() {
+        let mut f = fx(80, 24);
+        f.open_text("xy");
+        f.do_(Delete);
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(Undo);
+        assert_eq!(f.text(), "xy");
+        assert!(
+            f.sel().ranges().iter().all(|r| r.is_empty()),
+            "{:?}",
+            f.sel()
+        );
     }
 
     #[test]
