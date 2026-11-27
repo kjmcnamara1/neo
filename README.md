@@ -657,7 +657,7 @@ To end everything: `:qa` (or `:qa!` to discard changes). To stop a server from a
 These are known gaps; they are planned for later:
 
 - Configuration covers only three options, key bindings and highlighting.
-- No marks. Only language server gotos and `ctrl-s` record jumps. No surround or dot-repeat.
+- No marks or surround. Only language server gotos, buffer cycling and `ctrl-s` record jumps.
 - Textobject patterns and pairs search only the `n_lines` window around each selection.
 - Language servers: no list of references, all diagnostics or all goto locations (that waits for the picker). Completion flattens snippets (no tab stops). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. Diagnostics have no sign column, and are plain-underlined (no undercurl). A server that never answers a request isn't timed out.
 - Highlighting uses only `highlights.scm` and `injections.scm`: no folds, indents, locals or conceal. There is no 256-color fallback for RGB colors (truecolor is assumed), no in-editor install command and no `ensure_installed` list. Parsers stay loaded until the server exits.
