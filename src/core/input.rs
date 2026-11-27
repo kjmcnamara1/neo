@@ -319,6 +319,34 @@ mod tests {
         assert_eq!(f.mode(), Mode::Normal);
     }
     #[test]
+    fn insert_enter_keeps_indent_and_arrows_home_end_move() {
+        let mut f = with_text("    ab\n");
+        k(&mut f.s, f.w, "A");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        k(&mut f.s, f.w, "x");
+        assert_eq!(f.text(), "    ab\n    x\n");
+        press(&mut f.s, f.w, KeyCode::Home);
+        k(&mut f.s, f.w, "<");
+        assert_eq!(f.text(), "    ab\n<    x\n");
+        press(&mut f.s, f.w, KeyCode::Up);
+        k(&mut f.s, f.w, "^");
+        let text = f.text();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].contains('^') && lines[0].len() == 7, "{text:?}");
+        assert_eq!(lines[1], "<    x");
+    }
+    #[test]
+    fn insert_backspace_and_delete_at_every_cursor() {
+        let mut f = with_text("abc\nabc\n");
+        k(&mut f.s, f.w, "lC");
+        k(&mut f.s, f.w, "i");
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        assert_eq!(f.text(), "bc\nbc\n");
+        press(&mut f.s, f.w, KeyCode::Delete);
+        assert_eq!(f.text(), "c\nc\n");
+        assert_eq!(f.sel().ranges().len(), 2);
+    }
+    #[test]
     fn command_prompt_executes() {
         let mut f = with_text("x");
         k(&mut f.s, f.w, ":vs");

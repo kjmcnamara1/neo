@@ -463,6 +463,28 @@ mod tests {
     }
 
     #[test]
+    fn paint_resets_attributes_between_styles() {
+        let mut out = Vec::new();
+        let bold = Style {
+            bold: true,
+            ..Default::default()
+        };
+        let cells = [
+            cell(0, 0, "a", bold),
+            cell(1, 0, "b", bold),
+            cell(2, 0, "c", Style::default()),
+        ];
+        paint(&mut out, &cells, false, None, CursorShape::Block).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        // One style for "ab", then a reset before "c".
+        let (a, c) = (s.find('a').unwrap(), s.find('c').unwrap());
+        assert_eq!(s[..a].matches("\x1b[1m").count(), 1);
+        assert!(s[a..].starts_with("ab"));
+        assert!(s[a..c].contains("\x1b[0m"));
+        assert!(!s[a..c].contains("\x1b[1m"));
+    }
+
+    #[test]
     fn paint_block_and_underline_shapes() {
         assert!(painted(CursorShape::Block).contains("\x1b[2 q"));
         assert!(painted(CursorShape::Underline).contains("\x1b[4 q"));

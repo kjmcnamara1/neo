@@ -1654,6 +1654,53 @@ mod tests {
         assert!(s.is_finished());
     }
 
+    fn type_char(s: &mut Session, w: WindowId, c: char) {
+        use crate::core::action::{Action, InsertPos};
+        s.apply(w, Action::EnterInsert(InsertPos::Before)).unwrap();
+        s.apply(w, Action::InsertChar(c)).unwrap();
+        s.apply(w, Action::ExitInsert).unwrap();
+    }
+
+    #[test]
+    fn a_buffer_another_space_holds_is_not_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (project(&tmp, "a"), project(&tmp, "b"));
+        let p = file(tmp.path(), "f.txt");
+        let mut s = Session::new("t");
+        let wa = s.attach(&a, &Auto, 80, 24);
+        let wb = s.attach(&b, &Auto, 80, 24);
+        let buf = s.open_file(wa, &p).unwrap();
+        s.open_file(wb, &p).unwrap();
+        type_char(&mut s, wa, 'x');
+        assert!(
+            s.unsaved_lost_by(Closing::Space(space_of(&s, wa)))
+                .is_empty()
+        );
+        assert!(s.unsaved_lost_by(Closing::Window(wa)).is_empty());
+        assert_eq!(s.unsaved_lost_by(Closing::Session), [buf]);
+        // Once only one space holds it, closing that space loses it.
+        s.close_space(space_of(&s, wb));
+        assert_eq!(s.unsaved_lost_by(Closing::Space(space_of(&s, wa))), [buf]);
+    }
+
+    #[test]
+    fn a_shared_scratch_is_lost_only_with_its_last_pane() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "p");
+        let mut s = Session::new("t");
+        let w1 = s.attach(&root, &Auto, 80, 24);
+        let w2 = s.attach(&root, &New, 80, 24);
+        let scratch = focused_buffer(&s, w1);
+        type_char(&mut s, w1, 'x');
+        // Show the scratch in a pane of the other window too.
+        let p2 = s.window(w2).unwrap().focus;
+        s.panes.get_mut(&p2).unwrap().buffer = scratch;
+        let p1 = s.window(w1).unwrap().focus;
+        assert!(s.unsaved_lost_by(Closing::Replace(p1)).is_empty());
+        s.panes.get_mut(&p2).unwrap().buffer = BufferId(u64::MAX);
+        assert_eq!(s.unsaved_lost_by(Closing::Replace(p1)), [scratch]);
+    }
+
     #[test]
     fn shutdown_refuses_unsaved_unless_forced() {
         let tmp = tempfile::tempdir().unwrap();

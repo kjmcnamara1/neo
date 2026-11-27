@@ -1152,6 +1152,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn earlier_and_later_cross_undo_branches() {
+        let mut f = fx(80, 24);
+        f.open_text("");
+        let typed = |f: &mut Fx, c| {
+            f.do_(EnterInsert(InsertPos::Before));
+            f.do_(InsertChar(c));
+            f.do_(ExitInsert);
+        };
+        typed(&mut f, 'a');
+        let t1 = f.text();
+        typed(&mut f, 'b');
+        let t2 = f.text();
+        f.do_(Undo);
+        typed(&mut f, 'c'); // a branch: "b" is now off the main line
+        let t3 = f.text();
+        assert_ne!(t3, t2);
+        f.do_(Earlier(1));
+        assert_eq!(f.text(), t2);
+        f.do_(Earlier(1));
+        assert_eq!(f.text(), t1);
+        f.do_(Later(2));
+        assert_eq!(f.text(), t3);
+        f.do_(Later(1));
+        assert_eq!(f.message().unwrap().text, "already at newest change");
+    }
+
+    #[test]
     fn counted_undo_running_out_says_so() {
         let mut f = fx(80, 24);
         f.open_text("");
