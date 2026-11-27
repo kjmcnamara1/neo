@@ -8,6 +8,7 @@ pub mod edit;
 pub mod history;
 pub mod ids;
 pub mod input;
+pub mod jumplist;
 pub mod key;
 pub mod keymap;
 pub mod keyparse;

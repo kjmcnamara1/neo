@@ -8,6 +8,7 @@ use crate::core::mode::Mode;
 use crate::core::motion::{FindKind, Motion};
 use crate::core::prompt::PromptKind;
 use crate::core::typed;
+use crate::lsp::GotoKind;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scope {
@@ -133,6 +134,12 @@ pub const ACTION_NAMES: &[&str] = &[
     "write_quit",
     "detach",
     "reload_config",
+    "goto_definition",
+    "goto_declaration",
+    "goto_type_definition",
+    "goto_implementation",
+    "jump_backward",
+    "jump_forward",
     "goto_next_diagnostic",
     "goto_prev_diagnostic",
     "goto_first_diagnostic",
@@ -247,6 +254,12 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "write_quit" => act(Action::WriteQuit { force: false }),
         "detach" => act(Action::Detach),
         "reload_config" => act(Action::ReloadConfig),
+        "goto_definition" => act(Action::LspGoto(GotoKind::Definition)),
+        "goto_declaration" => act(Action::LspGoto(GotoKind::Declaration)),
+        "goto_type_definition" => act(Action::LspGoto(GotoKind::TypeDefinition)),
+        "goto_implementation" => act(Action::LspGoto(GotoKind::Implementation)),
+        "jump_backward" => act(Action::JumpBackward),
+        "jump_forward" => act(Action::JumpForward),
         "goto_next_diagnostic" => act(Action::GotoDiagnostic(DiagJump::Next)),
         "goto_prev_diagnostic" => act(Action::GotoDiagnostic(DiagJump::Prev)),
         "goto_first_diagnostic" => act(Action::GotoDiagnostic(DiagJump::First)),
@@ -327,6 +340,13 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Normal, "ctrl-w Q", "close_window"),
     (Scope::Normal, "ctrl-w X", "close_space"),
     (Scope::Normal, "ctrl-w Z", "quit_session"),
+    (Scope::Normal, "g d", "goto_definition"),
+    (Scope::Normal, "g D", "goto_declaration"),
+    (Scope::Normal, "g y", "goto_type_definition"),
+    (Scope::Normal, "g i", "goto_implementation"),
+    (Scope::Normal, "ctrl-o", "jump_backward"),
+    (Scope::Normal, "ctrl-i", "jump_forward"),
+    (Scope::Normal, "tab", "jump_forward"),
     (Scope::Normal, "] d", "goto_next_diagnostic"),
     (Scope::Normal, "[ d", "goto_prev_diagnostic"),
     (Scope::Normal, "] D", "goto_last_diagnostic"),

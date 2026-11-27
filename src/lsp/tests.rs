@@ -491,3 +491,111 @@ fn diagnostic_jumps_select_and_wrap() {
     l.f.do_(Action::GotoDiagnostic(DiagJump::Last));
     assert_eq!(l.msg(), "error: two (fk)");
 }
+
+const GOTO_CAPS: &str =
+    r#"{"textDocumentSync": 2, "definitionProvider": true, "typeDefinitionProvider": {}}"#;
+
+/// The id of the last request `method` in `out`.
+fn request_id(out: &[(ClientId, Message)], method: &str) -> Id {
+    out.iter()
+        .rev()
+        .find_map(|(_, m)| match m {
+            Message::Request { id, method: x, .. } if x == method => Some(id.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no {method} in {:?}", methods(out)))
+}
+
+fn loc(uri: &str, line: u32, c0: u32, c1: u32) -> Value {
+    json!({"uri": uri, "range": {"start": {"line": line, "character": c0}, "end": {"line": line, "character": c1}}})
+}
+
+#[test]
+fn goto_in_the_same_file_selects_and_records_a_jump() {
+    use crate::core::selection::Range;
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "fn foo\nfoo()\n", caps(GOTO_CAPS));
+    l.f.set_sel(Range::new(7, 8));
+    l.f.do_(Action::LspGoto(super::GotoKind::Definition));
+    let out = l.f.s.take_lsp_outbox();
+    let p = params(&out, "textDocument/definition");
+    assert_eq!(p["position"], json!({"line": 1, "character": 0}));
+    let rid = request_id(&out, "textDocument/definition");
+    let uri = super::uri::path_to_uri(&l.proj.join("a.fk"));
+    l.input(id, Message::reply(rid, json!([loc(&uri, 0, 3, 6)])));
+    assert_eq!(l.f.sel().primary(), Range::new(3, 6));
+    l.f.do_(Action::JumpBackward);
+    assert_eq!(l.f.sel().primary(), Range::new(7, 8));
+    l.f.do_(Action::JumpForward);
+    assert_eq!(l.f.sel().primary(), Range::new(3, 6));
+}
+
+#[test]
+fn goto_another_file_opens_it_and_ctrl_o_returns() {
+    use crate::core::selection::Range;
+    let mut l = lfx("");
+    let (id, a) = l.running("a.fk", "use b\n", caps(GOTO_CAPS));
+    std::fs::write(l.proj.join("b.fk"), "x\ny\n").unwrap();
+    l.f.do_(Action::LspGoto(super::GotoKind::TypeDefinition));
+    let out = l.f.s.take_lsp_outbox();
+    let rid = request_id(&out, "textDocument/typeDefinition");
+    let uri = super::uri::path_to_uri(&l.proj.join("b.fk"));
+    // A LocationLink: the selection range wins over the full range.
+    l.input(
+        id,
+        Message::reply(
+            rid,
+            json!([{
+                "targetUri": uri,
+                "targetRange": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 1}},
+                "targetSelectionRange": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 1}},
+            }, loc(&uri, 0, 0, 1)]),
+        ),
+    );
+    let b = l.f.buffer_of(l.f.focus());
+    assert_ne!(b, a);
+    assert_eq!(l.f.sel().primary(), Range::new(2, 3));
+    assert_eq!(l.msg(), "1 of 2 locations (a list comes with the picker)");
+    l.f.do_(Action::JumpBackward);
+    assert_eq!(l.f.buffer_of(l.f.focus()), a);
+}
+
+#[test]
+fn goto_without_result_or_support() {
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "x\n", caps(GOTO_CAPS));
+    l.f.do_(Action::LspGoto(super::GotoKind::Definition));
+    let rid = request_id(&l.f.s.take_lsp_outbox(), "textDocument/definition");
+    l.input(id, Message::reply(rid, Value::Null));
+    assert_eq!(l.msg(), "no definition found");
+    let e = l.f.do_err(Action::LspGoto(super::GotoKind::Implementation));
+    assert_eq!(e.to_string(), "no language server supports implementation");
+    let e = l.f.do_err(Action::JumpBackward);
+    assert_eq!(e.to_string(), "no older jump");
+}
+
+#[test]
+fn goto_while_starting_says_so() {
+    let mut l = lfx("");
+    l.open("a.fk", "x");
+    l.tick();
+    let e = l.f.do_err(Action::LspGoto(super::GotoKind::Definition));
+    assert_eq!(e.to_string(), "the language server is still starting");
+}
+
+#[test]
+fn jumplists_follow_edits_and_splits() {
+    use crate::core::layout::Axis;
+    use crate::core::selection::Range;
+    let mut l = lfx("");
+    l.open("a.fk", "abcdef\n");
+    l.f.set_sel(Range::new(4, 5));
+    l.f.s.push_jump(l.f.w);
+    l.f.set_sel(Range::new(0, 1));
+    l.f.do_(Action::EnterInsert(InsertPos::Before));
+    l.f.do_(Action::InsertChar('_'));
+    l.f.do_(Action::ExitInsert);
+    l.f.do_(Action::SplitPane(Axis::Row));
+    l.f.do_(Action::JumpBackward);
+    assert_eq!(l.f.sel().primary(), Range::new(5, 6));
+}

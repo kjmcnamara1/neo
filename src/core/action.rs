@@ -111,6 +111,13 @@ pub enum Action {
     SearchPrev,
     SearchSelection,
     OpenPrompt(PromptKind),
+    /// `ctrl-o`: back to where the last long jump left.
+    JumpBackward,
+    /// `ctrl-i`: forward again after `JumpBackward`.
+    JumpForward,
+    /// Asks a language server where the symbol at the cursor is defined
+    /// (declared, typed, implemented) and goes there.
+    LspGoto(crate::lsp::GotoKind),
     /// Selects a diagnostic (next, previous, first, last).
     GotoDiagnostic(crate::core::diagnostic::DiagJump),
     /// `:lsp-info`
@@ -202,17 +209,19 @@ impl Session {
         match action {
             Action::SplitPane(axis) => {
                 let pane = self.pane(focus).expect("focused pane exists");
-                let (buffer, scroll, hscroll, selection) = (
+                let (buffer, scroll, hscroll, selection, jumps) = (
                     pane.buffer,
                     pane.scroll,
                     pane.hscroll,
                     pane.selection.clone(),
+                    pane.jumps.clone(),
                 );
                 let new = self.new_pane(buffer);
                 let p = self.pane_mut(new).expect("new pane exists");
                 p.scroll = scroll;
                 p.hscroll = hscroll;
                 p.selection = selection;
+                p.jumps = jumps;
                 let win = self.window_mut(w).expect("window exists");
                 win.layout.split(focus, new, axis);
                 win.focus = new;
@@ -451,6 +460,9 @@ impl Session {
                 self.window_mut(w).expect("window exists").prompt = Some(Prompt::new(kind));
             }
             Action::GotoDiagnostic(j) => self.goto_diagnostic(w, j)?,
+            Action::JumpBackward => self.jump(w, true)?,
+            Action::JumpForward => self.jump(w, false)?,
+            Action::LspGoto(kind) => self.lsp_goto(w, kind).map_err(failed)?,
             Action::LspInfo => self.lsp_info(w),
             Action::LspStop(name) => self.lsp_stop_cmd(w, name.as_deref()).map_err(failed)?,
             Action::LspRestart(name) => self.lsp_restart_cmd(w, name.as_deref()).map_err(failed)?,
@@ -464,6 +476,49 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Moves the focused pane through its jumplist.
+    fn jump(&mut self, w: WindowId, back: bool) -> Result<(), ActionError> {
+        let focus = self.focused_pane_id(w);
+        let exists: std::collections::BTreeSet<BufferId> =
+            self.buffers_iter().map(|b| b.id).collect();
+        let pane = self.pane_mut(focus).expect("focused pane exists");
+        pane.jumps.retain(|b| exists.contains(&b));
+        let current = (pane.buffer, pane.selection.clone());
+        let target = if back {
+            pane.jumps.back(current)
+        } else {
+            pane.jumps.forward()
+        };
+        let Some((buf, sel)) = target else {
+            return Err(failed(if back {
+                "no older jump"
+            } else {
+                "no newer jump"
+            }));
+        };
+        self.go_to(w, buf, sel);
+        Ok(())
+    }
+
+    /// Shows `buf` in the focused pane with `sel` (clamped).
+    pub(crate) fn go_to(&mut self, w: WindowId, buf: BufferId, sel: Selection) {
+        let focus = self.focused_pane_id(w);
+        if self.pane(focus).is_some_and(|p| p.buffer != buf) {
+            self.show_buffer(w, buf);
+        }
+        let Some(b) = self.buffer(buf) else { return };
+        let sel = crlf_safe(&b.text, sel.clamp(b.text.len_chars()));
+        self.pane_mut(focus).expect("focused pane exists").selection = sel;
+    }
+
+    /// Records the focused pane's position in its jumplist.
+    pub(crate) fn push_jump(&mut self, w: WindowId) {
+        let focus = self.focused_pane_id(w);
+        let pane = self.pane_mut(focus).expect("focused pane exists");
+        let here = (pane.buffer, pane.selection.clone());
+        pane.jumps.push(here);
     }
 
     fn check_unsaved(&self, closing: Closing) -> Result<(), ActionError> {
@@ -506,7 +561,7 @@ impl Session {
         Ok(())
     }
 
-    fn focused_pane_id(&self, w: WindowId) -> PaneId {
+    pub(crate) fn focused_pane_id(&self, w: WindowId) -> PaneId {
         self.window(w).expect("window exists").focus
     }
 

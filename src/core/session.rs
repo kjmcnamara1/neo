@@ -9,6 +9,7 @@ use crate::core::bindings::Keymaps;
 use crate::core::buffer::{Buffer, OpenError};
 use crate::core::changeset::ChangeSet;
 use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
+use crate::core::jumplist::Jumplist;
 use crate::core::keymap::KeyState;
 use crate::core::layout::Layout;
 use crate::core::mode::Mode;
@@ -95,6 +96,7 @@ pub struct Pane {
     pub selection: Selection,
     /// Highlight namespace for this pane's styles (0 is global).
     pub hl_ns: u32,
+    pub jumps: Jumplist,
 }
 
 /// A grammar the server should install in the background. It carries every
@@ -233,6 +235,7 @@ impl Session {
                 hscroll: 0,
                 selection: Selection::single(Range::point(0, len)),
                 hl_ns: 0,
+                jumps: Jumplist::default(),
             },
         );
         id
@@ -904,10 +907,7 @@ impl Session {
     }
 
     pub fn open_file(&mut self, w: WindowId, path: &Path) -> Result<BufferId, OpenError> {
-        let (space, focus) = {
-            let win = self.windows.get(&w).expect("open_file: unknown window");
-            (win.space, win.focus)
-        };
+        assert!(self.windows.contains_key(&w), "open_file: unknown window");
         let buf = match self
             .buffers
             .values()
@@ -922,7 +922,19 @@ impl Session {
                 id
             }
         };
-        let len = self.buffers[&buf].text.len_chars();
+        self.show_buffer(w, buf);
+        Ok(buf)
+    }
+
+    /// Shows `buf` in the window's focused pane with the cursor at the
+    /// start, and adds it to the window's space. A scratch buffer it
+    /// replaces is dropped if no other pane shows it.
+    pub(crate) fn show_buffer(&mut self, w: WindowId, buf: BufferId) {
+        let Some(win) = self.windows.get(&w) else {
+            return;
+        };
+        let (space, focus) = (win.space, win.focus);
+        let len = self.buffers.get(&buf).map_or(0, |b| b.text.len_chars());
         let pane = self.panes.get_mut(&focus).expect("focused pane exists");
         let old = pane.buffer;
         pane.buffer = buf;
@@ -942,7 +954,6 @@ impl Session {
                 }
             }
         }
-        Ok(buf)
     }
 
     pub fn close_window(&mut self, w: WindowId) {
@@ -1218,6 +1229,9 @@ impl Session {
             return;
         };
         let (len, last) = (b.text.len_chars(), last_line(&b.text));
+        for pane in self.panes.values_mut() {
+            pane.jumps.map(buf, changes);
+        }
         for pane in self.panes.values_mut().filter(|p| p.buffer == buf) {
             if pane.id == focus {
                 pane.selection = crlf_safe(&b.text, after.clone().clamp(len));

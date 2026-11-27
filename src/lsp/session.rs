@@ -9,12 +9,13 @@ use serde_json::{Value, json};
 
 use super::client::{Client, Doc, State};
 use super::jsonrpc::{Id, METHOD_NOT_FOUND, Message, RpcError};
-use super::position::{ContentChange, LspRange, content_changes, range_to_chars};
+use super::position::{ContentChange, LspRange, char_to_position, content_changes, range_to_chars};
 use super::uri::{path_to_uri, uri_to_path};
-use super::{ClientId, LspIn, Pending};
+use super::{ClientId, GotoKind, LspIn, Pending};
 use crate::core::changeset::ChangeSet;
 use crate::core::diagnostic::{Diagnostic, Severity};
 use crate::core::ids::{BufferId, WindowId};
+use crate::core::selection::{Range, Selection};
 use crate::core::session::Session;
 use crate::syntax::filetype::Filetypes;
 
@@ -72,6 +73,30 @@ pub(super) fn initialize_params(c: &Client) -> Value {
         params["initializationOptions"] = opts.clone();
     }
     params
+}
+
+/// `(uri, range)` of each location in a `Location | Location[] |
+/// LocationLink[]` reply; a link's `targetSelectionRange` is preferred.
+fn locations(v: &Value) -> Vec<(String, LspRange)> {
+    let one = |l: &Value| -> Option<(String, LspRange)> {
+        let (uri, range) = match l.get("targetUri") {
+            Some(uri) => (
+                uri,
+                l.get("targetSelectionRange")
+                    .or_else(|| l.get("targetRange"))?,
+            ),
+            None => (l.get("uri")?, l.get("range")?),
+        };
+        Some((
+            uri.as_str()?.to_string(),
+            serde_json::from_value(range.clone()).ok()?,
+        ))
+    };
+    match v {
+        Value::Array(list) => list.iter().filter_map(one).collect(),
+        Value::Object(_) => one(v).into_iter().collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// What `update_lsp` needs of one buffer.
@@ -367,6 +392,117 @@ impl Session {
                 }
             },
             Pending::Shutdown => {}
+            Pending::Goto { w, kind } => match result {
+                Ok(v) => self.goto_reply(id, w, kind, &v),
+                Err(e) => self.lsp_error(w, &name, kind.label(), &e),
+            },
+        }
+    }
+
+    fn lsp_error(&mut self, w: WindowId, name: &str, what: &str, e: &RpcError) {
+        if self.window(w).is_some() {
+            self.push_error(w, format!("lsp: {name}: {what}: {}", e.message));
+        }
+    }
+
+    /// The first client with `buf` open that supports `provider`; the
+    /// error names the feature as `label`.
+    pub(crate) fn lsp_client_for(
+        &self,
+        buf: BufferId,
+        provider: &str,
+        label: &str,
+    ) -> Result<ClientId, String> {
+        let mut starting = false;
+        for c in self.lsp.clients.values() {
+            if !c.docs.contains_key(&buf) {
+                continue;
+            }
+            match c.state {
+                State::Running if c.supports(provider) => return Ok(c.id),
+                State::Initializing => starting = true,
+                _ => {}
+            }
+        }
+        Err(if starting {
+            "the language server is still starting".to_string()
+        } else {
+            format!("no language server supports {label}")
+        })
+    }
+
+    /// `{textDocument, position}` for the primary cursor of `w` on `id`.
+    pub(crate) fn lsp_position_params(&self, w: WindowId, id: ClientId) -> Value {
+        let buf = self.focused_buffer(w);
+        let c = &self.lsp.clients[&id];
+        let b = self.buffer(buf).expect("pane buffer exists");
+        let pane = self
+            .pane(self.focused_pane_id(w))
+            .expect("focused pane exists");
+        let pos = char_to_position(&b.text, pane.selection.primary().cursor(), c.encoding);
+        json!({
+            "textDocument": { "uri": c.docs[&buf].uri },
+            "position": pos,
+        })
+    }
+
+    /// `g d` and friends.
+    pub(crate) fn lsp_goto(&mut self, w: WindowId, kind: GotoKind) -> Result<(), String> {
+        let buf = self.focused_buffer(w);
+        let id = self.lsp_client_for(buf, kind.provider(), kind.label())?;
+        let params = self.lsp_position_params(w, id);
+        let c = self.lsp.clients.get_mut(&id).expect("client exists");
+        c.request(kind.method(), params, Pending::Goto { w, kind });
+        Ok(())
+    }
+
+    /// Goes to the first location of a goto reply.
+    fn goto_reply(&mut self, id: ClientId, w: WindowId, kind: GotoKind, v: &Value) {
+        if self.window(w).is_none() {
+            return;
+        }
+        let enc = self
+            .lsp
+            .clients
+            .get(&id)
+            .map(|c| c.encoding)
+            .unwrap_or_default();
+        let locations = locations(v);
+        let Some((uri, range)) = locations.first() else {
+            self.set_message(w, format!("no {} found", kind.label()), false);
+            return;
+        };
+        let Some(path) = uri_to_path(uri) else {
+            self.push_error(w, format!("lsp: can't open {uri}"));
+            return;
+        };
+        self.push_jump(w);
+        let buf = match self.open_file(w, &path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.push_error(w, format!("open {}: {e}", path.display()));
+                return;
+            }
+        };
+        let b = self.buffer(buf).expect("just opened");
+        let span = range_to_chars(&b.text, *range, enc);
+        let len = b.text.len_chars();
+        let r = if span.end > span.start {
+            Range::new(span.start, span.end)
+        } else {
+            Range::point(span.start, len)
+        };
+        self.go_to(w, buf, Selection::single(r));
+        self.ensure_cursor_visible(w);
+        if locations.len() > 1 {
+            self.set_message(
+                w,
+                format!(
+                    "1 of {} locations (a list comes with the picker)",
+                    locations.len()
+                ),
+                false,
+            );
         }
     }
 

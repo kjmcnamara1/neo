@@ -17,6 +17,7 @@ use client::{Client, State};
 use config::ServerConfig;
 use jsonrpc::Message;
 
+use crate::core::ids::WindowId;
 use crate::core::session::Session;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -41,11 +42,51 @@ pub struct SpawnRequest {
     pub root: PathBuf,
 }
 
+/// The location requests behind `g d`, `g D`, `g y` and `g i`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GotoKind {
+    Definition,
+    Declaration,
+    TypeDefinition,
+    Implementation,
+}
+
+impl GotoKind {
+    pub fn method(self) -> &'static str {
+        match self {
+            GotoKind::Definition => "textDocument/definition",
+            GotoKind::Declaration => "textDocument/declaration",
+            GotoKind::TypeDefinition => "textDocument/typeDefinition",
+            GotoKind::Implementation => "textDocument/implementation",
+        }
+    }
+
+    pub fn provider(self) -> &'static str {
+        match self {
+            GotoKind::Definition => "definitionProvider",
+            GotoKind::Declaration => "declarationProvider",
+            GotoKind::TypeDefinition => "typeDefinitionProvider",
+            GotoKind::Implementation => "implementationProvider",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GotoKind::Definition => "definition",
+            GotoKind::Declaration => "declaration",
+            GotoKind::TypeDefinition => "type definition",
+            GotoKind::Implementation => "implementation",
+        }
+    }
+}
+
 /// What to do with a request's reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pending {
     Initialize,
     Shutdown,
+    Goto { w: WindowId, kind: GotoKind },
 }
 
 #[derive(Default)]
