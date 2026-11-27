@@ -501,7 +501,7 @@ neo.api.lsp_config("rust-analyzer", { settings = { ["rust-analyzer"] = { cargo =
 
 **Formatting:** `:format` asks the server to format the buffer, as one undo step, and `=` formats just the selection. With `format_on_save = true`, `:w` and `:wq` format first and write when the server answers (or fails, or exits). If a server never answers, `:w` again writes at once.
 
-`:lsp-info` shows the focused buffer's servers. A server that exits or fails to start shows `lsp: <name> …` and is not restarted until `:lsp-restart` or `:reload-config`. `:reload-config` doesn't restart running servers, so their new config applies after `:lsp-restart`. Errors and warnings a server reports show on the message line as `lsp: <name>: <message>`. Everything else a server says, including its stderr, goes to the server log. Servers are stopped when the session ends.
+`:lsp-info` shows the focused buffer's servers, and what each is busy with (such as indexing). A server that exits or fails to start shows `lsp: <name> …` and is not restarted until `:lsp-restart` or `:reload-config`. `:reload-config` doesn't restart running servers, so their new config applies after `:lsp-restart`. Errors and warnings a server reports show on the message line as `lsp: <name>: <message>`. Everything else a server says, including its stderr, goes to the server log. Servers are stopped when the session ends.
 
 ## Textobjects
 

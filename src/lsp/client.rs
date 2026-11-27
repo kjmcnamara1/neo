@@ -20,6 +20,28 @@ pub enum State {
     Stopping,
 }
 
+/// One piece of work a server reports.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub title: String,
+    pub message: String,
+    pub percentage: Option<u64>,
+}
+
+impl std::fmt::Display for Progress {
+    /// `title: message (n%)`, leaving out what is missing.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.title)?;
+        if !self.message.is_empty() {
+            write!(f, ": {}", self.message)?;
+        }
+        if let Some(n) = self.percentage {
+            write!(f, " ({n}%)")?;
+        }
+        Ok(())
+    }
+}
+
 /// A document open on the server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Doc {
@@ -47,6 +69,8 @@ pub struct Client {
     queue: Vec<Message>,
     /// Messages ready to send.
     pub(crate) out: Vec<Message>,
+    /// Work in progress (`$/progress`) by token.
+    pub progress: std::collections::BTreeMap<String, Progress>,
 }
 
 impl Client {
@@ -64,6 +88,7 @@ impl Client {
             docs: BTreeMap::new(),
             queue: Vec::new(),
             out: Vec::new(),
+            progress: Default::default(),
         }
     }
 
@@ -135,6 +160,39 @@ impl Client {
         }
         self.queue.clear();
         self.state = State::Stopping;
+    }
+
+    /// `$/progress`: `begin` records the title, `begin`/`report` the
+    /// message and percentage, and `end` forgets the token.
+    pub fn on_progress(&mut self, params: &Value) {
+        let token = match params.get("token") {
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+            None => return,
+        };
+        let v = &params["value"];
+        match v.get("kind").and_then(Value::as_str) {
+            Some("end") => {
+                self.progress.remove(&token);
+            }
+            Some(kind @ ("begin" | "report")) => {
+                let p = self.progress.entry(token).or_default();
+                if kind == "begin" {
+                    p.title = v
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                }
+                if let Some(m) = v.get("message").and_then(Value::as_str) {
+                    p.message = m.to_string();
+                }
+                if let Some(n) = v.get("percentage").and_then(Value::as_u64) {
+                    p.percentage = Some(n);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// `textDocumentSync.change`: 0 none, 1 full, 2 incremental.
@@ -235,6 +293,26 @@ mod tests {
         assert!(!c.supports("renameProvider") && !c.supports("formattingProvider"));
         c.caps = json!({"textDocumentSync": 1});
         assert_eq!((c.sync_kind(), c.save_wanted()), (1, None));
+    }
+
+    #[test]
+    fn progress_follows_begin_report_end() {
+        let mut c = client(json!({}));
+        let p = |kind: &str, extra: Value| {
+            let mut v = json!({"kind": kind});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            json!({"token": "t", "value": v})
+        };
+        c.on_progress(&p(
+            "begin",
+            json!({"title": "Indexing: crates", "percentage": 0}),
+        ));
+        c.on_progress(&p("report", json!({"message": "3/10", "percentage": 30})));
+        assert_eq!(c.progress["t"].to_string(), "Indexing: crates: 3/10 (30%)");
+        c.on_progress(&p("end", json!({})));
+        assert!(c.progress.is_empty());
     }
 
     #[test]

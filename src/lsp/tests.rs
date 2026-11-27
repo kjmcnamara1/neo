@@ -942,3 +942,22 @@ fn equals_formats_the_selection() {
     let e = l.f.do_err(Action::Format);
     assert_eq!(e.to_string(), "no language server supports formatting");
 }
+
+#[test]
+fn lsp_info_shows_work_in_progress() {
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "x", caps(INCREMENTAL));
+    l.input(
+        id,
+        Message::notification(
+            "$/progress",
+            json!({"token": 1, "value": {"kind": "begin", "title": "Indexing", "percentage": 40}}),
+        ),
+    );
+    l.f.do_(Action::LspInfo);
+    assert!(
+        l.msg().starts_with("fake: running, Indexing (40%) ("),
+        "{}",
+        l.msg()
+    );
+}

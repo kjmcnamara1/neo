@@ -965,6 +965,11 @@ impl Session {
                 }
             }
             "textDocument/publishDiagnostics" => self.publish_diagnostics(id, &params),
+            "$/progress" => {
+                if let Some(c) = self.lsp.clients.get_mut(&id) {
+                    c.on_progress(&params);
+                }
+            }
             "window/logMessage" => {
                 let text = params.get("message").and_then(Value::as_str).unwrap_or("");
                 eprintln!("lsp {name}: {text}");
@@ -1004,16 +1009,25 @@ impl Session {
         let parts: Vec<String> = pairs
             .into_iter()
             .map(|(name, root)| {
-                let state = match self
+                let client = self
                     .lsp
                     .find(&name, &root)
-                    .and_then(|id| self.lsp.clients.get(&id))
-                {
-                    Some(c) if c.state == State::Initializing => "starting",
-                    Some(_) => "running",
-                    None if self.lsp.failed.contains(&(name.clone(), root.clone())) => "failed",
-                    None if self.lsp.stopped.contains(&(name.clone(), root.clone())) => "stopped",
-                    None => "not started",
+                    .and_then(|id| self.lsp.clients.get(&id));
+                let state = match client {
+                    Some(c) if c.state == State::Initializing => "starting".to_string(),
+                    Some(c) if !c.progress.is_empty() => {
+                        let work: Vec<String> =
+                            c.progress.values().map(|p| p.to_string()).collect();
+                        format!("running, {}", work.join(", "))
+                    }
+                    Some(_) => "running".to_string(),
+                    None if self.lsp.failed.contains(&(name.clone(), root.clone())) => {
+                        "failed".to_string()
+                    }
+                    None if self.lsp.stopped.contains(&(name.clone(), root.clone())) => {
+                        "stopped".to_string()
+                    }
+                    None => "not started".to_string(),
                 };
                 format!("{name}: {state} ({})", root.display())
             })
