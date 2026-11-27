@@ -105,6 +105,9 @@ pub struct Pane {
     /// Highlight namespace for this pane's styles (0 is global).
     pub hl_ns: u32,
     pub jumps: Jumplist,
+    /// The display columns the last vertical move aimed for, valid while
+    /// the selection is still the one it left.
+    pub sticky: Option<(Selection, Vec<usize>)>,
 }
 
 /// A grammar the server should install in the background. It carries every
@@ -244,6 +247,7 @@ impl Session {
                 selection: Selection::single(Range::point(0, len)),
                 hl_ns: 0,
                 jumps: Jumplist::default(),
+                sticky: None,
             },
         );
         id

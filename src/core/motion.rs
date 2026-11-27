@@ -5,6 +5,7 @@ use crate::core::selection::{Range, Selection};
 use crate::core::text::{
     CharClass, char_class, first_non_ws, inside_crlf, last_line, line_end, line_start, long_class,
 };
+use crate::core::visual::{char_col, layout_line};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +76,68 @@ pub fn apply_motion(
             r
         }
     })
+}
+
+/// The display column of each range's cursor, the columns vertical
+/// moves aim for.
+pub fn cursor_cols(text: &Rope, sel: &Selection, tab_width: usize) -> Vec<usize> {
+    let len = text.len_chars();
+    sel.ranges()
+        .iter()
+        .map(|r| {
+            let mut c = r.cursor().min(len);
+            if inside_crlf(text, c) {
+                c -= 1;
+            }
+            let line = text.char_to_line(c);
+            let (ls, le) = (line_start(text, line), line_end(text, line));
+            char_col(&text.slice(ls..le).to_string(), c - ls, tab_width)
+        })
+        .collect()
+}
+
+/// Moves every range `count` lines up or down, onto the char under
+/// display column `cols[i]` (the line's end when it is shorter), so a
+/// column survives short lines in between.
+pub fn apply_vertical(
+    text: &Rope,
+    sel: &Selection,
+    up: bool,
+    count: usize,
+    extend: bool,
+    cols: &[usize],
+    tab_width: usize,
+) -> Selection {
+    if text.len_chars() == 0 {
+        return sel.clone();
+    }
+    let len = text.len_chars();
+    let count = count.max(1);
+    let ranges = sel
+        .ranges()
+        .iter()
+        .enumerate()
+        .map(|(i, &range)| {
+            let mut c = range.cursor().min(len);
+            if inside_crlf(text, c) {
+                c -= 1;
+            }
+            let line = text.char_to_line(c);
+            let target = if up {
+                line.saturating_sub(count)
+            } else {
+                (line + count).min(last_line(text))
+            };
+            let (ts, te) = (line_start(text, target), line_end(text, target));
+            let col = cols.get(i).copied().unwrap_or(0);
+            let pos = layout_line(&text.slice(ts..te).to_string(), tab_width)
+                .iter()
+                .find(|g| g.col + g.width > col)
+                .map_or(te, |g| ts + g.char_start);
+            goto(text, range, pos, extend)
+        })
+        .collect();
+    Selection::new(ranges, sel.primary_index())
 }
 
 fn goto(text: &Rope, range: Range, target: usize, extend: bool) -> Range {

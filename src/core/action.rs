@@ -9,7 +9,7 @@ use crate::core::edit;
 use crate::core::ids::{BufferId, PaneId, WindowId};
 use crate::core::layout::{Axis, Direction, Rect};
 use crate::core::mode::Mode;
-use crate::core::motion::{Motion, apply_motion};
+use crate::core::motion::{Motion, apply_motion, apply_vertical, cursor_cols};
 use crate::core::options::Options;
 use crate::core::prompt::{Prompt, PromptKind};
 use crate::core::search::find;
@@ -749,17 +749,50 @@ impl Session {
     fn do_move(&mut self, w: WindowId, m: Motion, count: usize) {
         let v = self.view(w);
         let len = v.text.len_chars();
-        let sel = match v.mode {
-            Mode::Insert => {
-                let points = v.sel.transform(|r| Range::point(r.head, len));
-                apply_motion(&v.text, &points, m, count, false).transform(|r| {
-                    let c = r.cursor();
-                    Range::new(c, c)
-                })
-            }
-            mode => apply_motion(&v.text, &v.sel, m, count, mode == Mode::Extend),
+        let insert = v.mode == Mode::Insert;
+        let extend = v.mode == Mode::Extend;
+        // Insert mode moves gaps as one-char points.
+        let base = if insert {
+            v.sel.clone().transform(|r| Range::point(r.head, len))
+        } else {
+            v.sel.clone()
+        };
+        let focus = self.focused_pane_id(w);
+        let vertical = matches!(m, Motion::LineUp | Motion::LineDown);
+        let mut cols = None;
+        let sel = if vertical {
+            let tab_width = self.window_options(w).tab_width;
+            let sticky = self.pane(focus).and_then(|p| match &p.sticky {
+                Some((s, c)) if *s == v.sel && c.len() == base.ranges().len() => Some(c.clone()),
+                _ => None,
+            });
+            let c = sticky.unwrap_or_else(|| cursor_cols(&v.text, &base, tab_width));
+            let moved = apply_vertical(
+                &v.text,
+                &base,
+                m == Motion::LineUp,
+                count,
+                extend,
+                &c,
+                tab_width,
+            );
+            cols = Some(c);
+            moved
+        } else {
+            apply_motion(&v.text, &base, m, count, extend)
+        };
+        let sel = if insert {
+            sel.transform(|r| {
+                let c = r.cursor();
+                Range::new(c, c)
+            })
+        } else {
+            sel
         };
         self.set_selection(w, sel);
+        if let Some(pane) = self.pane_mut(focus) {
+            pane.sticky = cols.map(|c| (pane.selection.clone(), c));
+        }
     }
 
     fn window_options(&self, w: WindowId) -> Options {
@@ -1218,6 +1251,31 @@ pub(crate) mod tests {
         f.do_(InsertChar('Y'));
         assert_eq!(f.text(), "XYhello world");
         assert_eq!(f.selection_of(b).primary(), Range::new(8, 13));
+    }
+
+    #[test]
+    fn vertical_moves_keep_their_column_across_short_lines() {
+        let mut f = fx(80, 24);
+        f.open_text("abcdef\nab\nabcdef\n");
+        f.set_sel(Range::new(4, 5));
+        f.do_(Move(Motion::LineDown));
+        assert_eq!(f.sel().primary().cursor(), 9); // the end of "ab"
+        f.do_(Move(Motion::LineDown));
+        assert_eq!(f.sel().primary().cursor(), 14); // column 4 again
+        // Any other selection change forgets the column.
+        f.do_(Move(Motion::LineUp));
+        f.do_(Move(Motion::CharLeft));
+        f.do_(Move(Motion::LineDown));
+        assert_eq!(f.sel().primary().cursor(), 11); // "b" of line 1 is column 1
+    }
+
+    #[test]
+    fn vertical_moves_use_display_columns() {
+        let mut f = fx(80, 24);
+        f.open_text("\tx\n    y\n");
+        f.set_sel(Range::new(1, 2)); // "x", at display column 4
+        f.do_(Move(Motion::LineDown));
+        assert_eq!(f.sel().primary().cursor(), 7); // "y"
     }
 
     #[test]
