@@ -286,6 +286,13 @@ impl Session {
             ),
             _ => (Vec::new(), false),
         };
+        // A refreshed list keeps the row the user picked, by label.
+        let picked: Option<String> = self
+            .window(w)
+            .and_then(|win| win.menu.as_ref())
+            .filter(|m| matches!(m.source, MenuSource::Completion(_)))
+            .and_then(|m| m.items.get(m.selected?))
+            .map(|row| row.label.clone());
         let st = CompletionState {
             client: id,
             buf,
@@ -303,6 +310,13 @@ impl Session {
             doc: None,
         });
         self.refilter_completion(w);
+        if let Some(label) = picked
+            && let Some(menu) = self.window_mut(w).and_then(|win| win.menu.as_mut())
+            && let Some(row) = menu.items.iter().position(|i| i.label == label)
+        {
+            menu.selected = Some(row);
+            self.completion_selected(w);
+        }
     }
 
     /// Re-filters an open completion menu by the word typed so far; closes

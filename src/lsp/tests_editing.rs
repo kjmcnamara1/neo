@@ -547,3 +547,30 @@ fn selected_completions_show_their_documentation() {
     // Already resolved: not asked again.
     assert!(!methods(&out(&mut l)).contains(&"completionItem/resolve".to_string()));
 }
+
+#[test]
+fn a_refreshed_list_keeps_the_picked_row() {
+    let (mut l, id) = completing("\n");
+    typed(&mut l, "ab");
+    let o = out(&mut l);
+    reply(
+        &mut l,
+        id,
+        &o,
+        "textDocument/completion",
+        json!({"isIncomplete": true, "items": [{"label": "abc"}, {"label": "abd"}]}),
+    );
+    key(&mut l, Key::ctrl('x'));
+    let o = out(&mut l);
+    key(&mut l, code(KeyCode::Tab));
+    key(&mut l, code(KeyCode::Tab));
+    reply(
+        &mut l,
+        id,
+        &o,
+        "textDocument/completion",
+        json!({"isIncomplete": true, "items": [{"label": "abz"}, {"label": "abd"}, {"label": "abc"}]}),
+    );
+    let menu = l.f.win().menu.as_ref().unwrap();
+    assert_eq!(menu.items[menu.selected.unwrap()].label, "abd");
+}
