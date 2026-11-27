@@ -3,6 +3,7 @@ pub mod config;
 pub mod core;
 pub mod highlight;
 pub mod install;
+pub mod lsp;
 pub mod lua;
 pub mod paths;
 pub mod protocol;

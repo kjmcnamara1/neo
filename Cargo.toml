@@ -14,6 +14,7 @@ regex = "1.13.2"
 ropey = { version = "1.6.1", default-features = false, features = ["simd", "cr_lines"] }
 rustix = { version = "1.1.6", features = ["process", "fs"] }
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 streaming-iterator = "0.1.9"
 thiserror = "2.0.21"
 toml = "1.2.1"
