@@ -284,6 +284,19 @@ fn signature_help_follows_typing() {
     );
     reply(&mut l, id, &o, "textDocument/signatureHelp", Value::Null);
     assert!(l.f.win().signature.is_none());
+    // Moving re-asks while it is open.
+    typed(&mut l, "(");
+    let o = out(&mut l);
+    reply(
+        &mut l,
+        id,
+        &o,
+        "textDocument/signatureHelp",
+        json!({"signatures": [{"label": "h()"}]}),
+    );
+    key(&mut l, code(KeyCode::Left));
+    let o = out(&mut l);
+    assert_eq!(methods(&o), ["textDocument/signatureHelp"]);
     // Esc closes it too.
     typed(&mut l, "(");
     let o = out(&mut l);
