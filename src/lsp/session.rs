@@ -19,7 +19,7 @@ use crate::core::diagnostic::{Diagnostic, Severity};
 use crate::core::ids::{BufferId, WindowId};
 use crate::core::popup::{Popup, markdown_to_lines};
 use crate::core::selection::{Range, Selection};
-use crate::core::session::Session;
+use crate::core::session::{Session, same_file};
 use crate::syntax::filetype::Filetypes;
 
 /// The LSP `languageId` for a neo filetype.
@@ -373,7 +373,12 @@ impl Session {
         else {
             return;
         };
-        let Some((&buf, doc)) = c.docs.iter().find(|(_, d)| d.path == path) else {
+        let Some((&buf, doc)) = c
+            .docs
+            .iter()
+            .find(|(_, d)| d.path == path)
+            .or_else(|| c.docs.iter().find(|(_, d)| same_file(&d.path, &path)))
+        else {
             return;
         };
         if let Some(v) = params.get("version").and_then(Value::as_i64)

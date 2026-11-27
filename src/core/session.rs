@@ -931,12 +931,8 @@ impl Session {
         path: &Path,
         space: Option<SpaceId>,
     ) -> Result<BufferId, OpenError> {
-        let buf = match self
-            .buffers
-            .values()
-            .find(|b| b.path.as_deref() == Some(path))
-        {
-            Some(b) => b.id,
+        let buf = match self.buffer_for_file(path) {
+            Some(b) => b,
             None => {
                 let id = BufferId(self.next_id);
                 let buffer = Buffer::open(id, path)?;
@@ -1017,6 +1013,22 @@ impl Session {
                 s.buffers.retain(|x| *x != b);
             }
         }
+    }
+
+    /// The buffer of the file at `path`: the same normalized path, or else
+    /// the same file reached through symlinks.
+    pub(crate) fn buffer_for_file(&self, path: &Path) -> Option<BufferId> {
+        let exact = self
+            .buffers
+            .values()
+            .find(|b| b.path.as_deref() == Some(path));
+        exact
+            .or_else(|| {
+                self.buffers
+                    .values()
+                    .find(|b| b.path.as_deref().is_some_and(|p| same_file(p, path)))
+            })
+            .map(|b| b.id)
     }
 
     /// Whether any pane shows `buf`.
@@ -1377,6 +1389,16 @@ impl Session {
             }
         }
     }
+}
+
+/// Whether `a` and `b` name the same file: equal paths, or equal
+/// canonical paths when both exist.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
 }
 
 #[cfg(test)]

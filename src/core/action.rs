@@ -604,10 +604,12 @@ impl Session {
     ) -> Result<Option<PathBuf>, ActionError> {
         let Some(p) = p else { return Ok(None) };
         let full = self.resolve_path(w, &p);
-        if self
-            .buffers_iter()
-            .any(|b| b.id != buf && b.path.as_deref() == Some(&full))
-        {
+        if self.buffers_iter().any(|b| {
+            b.id != buf
+                && b.path
+                    .as_deref()
+                    .is_some_and(|p| crate::core::session::same_file(p, &full))
+        }) {
             return Err(failed(format!("buffer already open: {}", full.display())));
         }
         Ok(Some(full))
@@ -1140,6 +1142,29 @@ pub(crate) mod tests {
         f.do_(InsertChar('Y'));
         assert_eq!(f.text(), "XYhello world");
         assert_eq!(f.selection_of(b).primary(), Range::new(8, 13));
+    }
+
+    #[test]
+    fn a_symlinked_path_is_the_same_buffer() {
+        let mut f = fx(80, 24);
+        let real = f._tmp.path().join("real.txt");
+        std::fs::write(&real, "x").unwrap();
+        let link = f._tmp.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        f.do_(OpenFile {
+            path: real.clone(),
+            force: false,
+        });
+        let b = f.buffer_of(f.focus());
+        f.do_(OpenFile {
+            path: link.clone(),
+            force: false,
+        });
+        assert_eq!(f.buffer_of(f.focus()), b);
+        // `:w link` from another buffer is refused.
+        f.open_text("other");
+        let e = f.do_err(Write { path: Some(link) });
+        assert!(e.to_string().starts_with("buffer already open"), "{e}");
     }
 
     #[test]
