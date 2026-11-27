@@ -6,6 +6,7 @@ pub use style::{Color, Style};
 
 use crate::core::bindings::binding_label;
 use crate::core::buffer::Buffer;
+use crate::core::diagnostic::{Diagnostic, Severity};
 use crate::core::ids::WindowId;
 use crate::core::keymap::{Binding, Keymap};
 use crate::core::keyparse::key_name;
@@ -237,6 +238,12 @@ fn render_pane(
         loader,
         user_lua,
     );
+    let diags = diagnostic_marks(buffer, first..last, visible.clone());
+    let underline: [Style; 4] =
+        SEVERITIES.map(|s| hl.resolve(pane.hl_ns, &format!("DiagnosticUnderline{}", s.group())));
+    let virtual_text: [Style; 4] = SEVERITIES.map(|s| {
+        normal.overlaid(hl.resolve(pane.hl_ns, &format!("DiagnosticVirtualText{}", s.group())))
+    });
     let selection = hl.resolve(pane.hl_ns, "Selection");
     let cursor_style = hl.resolve(pane.hl_ns, "Cursor");
     let ranges = pane.selection.ranges();
@@ -266,11 +273,11 @@ fn render_pane(
             let selected = ranges
                 .iter()
                 .any(|r| !r.is_empty() && r.from() < abs_end && abs_start < r.to());
-            let base = abs_start
-                .checked_sub(visible.start)
-                .and_then(|i| syntax.get(i))
-                .copied()
-                .unwrap_or(normal);
+            let rel = abs_start.checked_sub(visible.start);
+            let mut base = rel.and_then(|i| syntax.get(i)).copied().unwrap_or(normal);
+            if let Some(sev) = rel.and_then(|i| diags.under.get(i)).copied().flatten() {
+                base = base.overlaid(underline[sev as usize - 1]);
+            }
             let style = if selected {
                 base.overlaid(selection)
             } else {
@@ -297,6 +304,23 @@ fn render_pane(
                     ""
                 };
                 grid.put(rect.x + (off + c) as u16, y, sym, style);
+            }
+        }
+
+        if let Some(d) = diags.eol.get(&idx) {
+            // One cell after the line's last cell.
+            let col = glyphs.last().map_or(0, |g| g.col + g.width) + 1;
+            if col >= hscroll && col - hscroll < width {
+                let off = col - hscroll;
+                let first = d.message.lines().next().unwrap_or("");
+                grid.put_line(
+                    rect.x + off as u16,
+                    y,
+                    (width - off) as u16,
+                    &format!("■ {first}"),
+                    virtual_text[d.severity as usize - 1],
+                    tab_width,
+                );
             }
         }
 
@@ -339,6 +363,58 @@ fn render_pane(
         }
     }
     terminal_cursor
+}
+
+const SEVERITIES: [Severity; 4] = [
+    Severity::Error,
+    Severity::Warn,
+    Severity::Info,
+    Severity::Hint,
+];
+
+/// What the diagnostics of the visible lines draw.
+struct DiagMarks<'a> {
+    /// The most severe diagnostic under each char of the visible range.
+    under: Vec<Option<Severity>>,
+    /// Per line, the most severe diagnostic starting on it.
+    eol: HashMap<usize, &'a Diagnostic>,
+}
+
+/// `lines` and `visible` (chars) cover the same text. An empty
+/// diagnostic underlines the char it sits on.
+fn diagnostic_marks(
+    buffer: &Buffer,
+    lines: std::ops::Range<usize>,
+    visible: std::ops::Range<usize>,
+) -> DiagMarks<'_> {
+    let mut under = vec![None; visible.len()];
+    let mut eol: HashMap<usize, &Diagnostic> = HashMap::new();
+    let len = buffer.text.len_chars();
+    for d in &buffer.diagnostics {
+        let start = d.range.start.min(len);
+        let end = d.range.end.min(len).max(start + 1);
+        if start >= visible.end {
+            break;
+        }
+        if end <= visible.start {
+            continue;
+        }
+        let line = buffer.text.char_to_line(start);
+        if lines.contains(&line) {
+            let e = eol.entry(line).or_insert(d);
+            if d.severity < e.severity {
+                *e = d;
+            }
+        }
+        for slot in &mut under
+            [start.max(visible.start) - visible.start..end.min(visible.end) - visible.start]
+        {
+            if slot.is_none_or(|s: Severity| d.severity < s) {
+                *slot = Some(d.severity);
+            }
+        }
+    }
+    DiagMarks { under, eol }
 }
 
 /// The style of each char in `visible`: Normal, then every covering span's
@@ -435,6 +511,44 @@ mod tests {
 
     fn frame(f: &Fx) -> Frame {
         render_window(&f.s, f.w)
+    }
+
+    fn diag(start: usize, end: usize, severity: Severity, message: &str) -> Diagnostic {
+        Diagnostic {
+            range: start..end,
+            severity,
+            message: message.into(),
+            source: None,
+            code: None,
+            client: crate::lsp::ClientId(1),
+        }
+    }
+
+    #[test]
+    fn diagnostics_underline_and_show_at_line_end() {
+        let mut f = fx(14, 3, "let x\nok\n");
+        let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        f.s.buffer_mut(b).unwrap().diagnostics = vec![
+            diag(4, 5, Severity::Warn, "unused"),
+            diag(4, 5, Severity::Error, "bad thing\nmore"),
+        ];
+        let fr = frame(&f);
+        assert!(fr.grid.get(4, 0).style.underline);
+        assert!(!fr.grid.get(3, 0).style.underline);
+        // "let x" is 5 cells; one blank, then the most severe one, clipped.
+        assert_eq!(fr.grid.lines()[0], "let x ■ bad th");
+        assert_eq!(fr.grid.get(6, 0).style.fg, Color::Indexed(1));
+        assert_eq!(fr.grid.lines()[1].trim_end(), "ok");
+    }
+
+    #[test]
+    fn empty_diagnostic_underlines_its_char() {
+        let mut f = fx(10, 3, "abc");
+        let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        f.s.buffer_mut(b).unwrap().diagnostics = vec![diag(1, 1, Severity::Hint, "h")];
+        let fr = frame(&f);
+        assert!(fr.grid.get(1, 0).style.underline);
+        assert!(!fr.grid.get(2, 0).style.underline);
     }
 
     #[test]

@@ -9,10 +9,11 @@ use serde_json::{Value, json};
 
 use super::client::{Client, Doc, State};
 use super::jsonrpc::{Id, METHOD_NOT_FOUND, Message, RpcError};
-use super::position::{ContentChange, content_changes};
-use super::uri::path_to_uri;
+use super::position::{ContentChange, LspRange, content_changes, range_to_chars};
+use super::uri::{path_to_uri, uri_to_path};
 use super::{ClientId, LspIn, Pending};
 use crate::core::changeset::ChangeSet;
+use crate::core::diagnostic::{Diagnostic, Severity};
 use crate::core::ids::{BufferId, WindowId};
 use crate::core::session::Session;
 use crate::syntax::filetype::Filetypes;
@@ -249,9 +250,70 @@ impl Session {
         }
     }
 
-    /// Forgets a client whose process is gone.
+    /// Forgets a client whose process is gone, and its diagnostics.
     fn client_gone(&mut self, id: ClientId) {
         self.lsp.clients.remove(&id);
+        let ids: Vec<BufferId> = self.buffers_iter().map(|b| b.id).collect();
+        for b in ids {
+            if let Some(b) = self.buffer_mut(b) {
+                b.diagnostics.retain(|d| d.client != id);
+            }
+        }
+    }
+
+    /// `textDocument/publishDiagnostics`: replaces the client's set for
+    /// that document, unless it is for an older version than was sent.
+    fn publish_diagnostics(&mut self, id: ClientId, params: &Value) {
+        let Some(c) = self.lsp.clients.get(&id) else {
+            return;
+        };
+        let Some(path) = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .and_then(uri_to_path)
+        else {
+            return;
+        };
+        let Some((&buf, doc)) = c.docs.iter().find(|(_, d)| d.path == path) else {
+            return;
+        };
+        if let Some(v) = params.get("version").and_then(Value::as_i64)
+            && v != i64::from(doc.version)
+        {
+            return;
+        }
+        let enc = c.encoding;
+        let Some(b) = self.buffer_mut(buf) else {
+            return;
+        };
+        let list = params.get("diagnostics").and_then(Value::as_array);
+        let mut new: Vec<Diagnostic> = list
+            .into_iter()
+            .flatten()
+            .filter_map(|d| {
+                let range: LspRange = serde_json::from_value(d.get("range")?.clone()).ok()?;
+                let code = match d.get("code") {
+                    Some(Value::String(s)) => Some(s.clone()),
+                    Some(Value::Number(n)) => Some(n.to_string()),
+                    _ => None,
+                };
+                Some(Diagnostic {
+                    range: range_to_chars(&b.text, range, enc),
+                    severity: Severity::from_lsp(d.get("severity").and_then(Value::as_i64)),
+                    message: d
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    source: d.get("source").and_then(Value::as_str).map(str::to_string),
+                    code,
+                    client: id,
+                })
+            })
+            .collect();
+        b.diagnostics.retain(|d| d.client != id);
+        b.diagnostics.append(&mut new);
+        b.diagnostics.sort_by_key(|d| d.range.start);
     }
 
     fn lsp_handle(&mut self, id: ClientId, m: Message) {
@@ -363,6 +425,7 @@ impl Session {
                     _ => {}
                 }
             }
+            "textDocument/publishDiagnostics" => self.publish_diagnostics(id, &params),
             "window/logMessage" => {
                 let text = params.get("message").and_then(Value::as_str).unwrap_or("");
                 eprintln!("lsp {name}: {text}");

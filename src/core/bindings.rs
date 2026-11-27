@@ -1,4 +1,5 @@
 use crate::core::action::{Action, InsertPos};
+use crate::core::diagnostic::DiagJump;
 use crate::core::key::{Key, KeyCode};
 use crate::core::keymap::{Binding, CharAction, Keymap};
 use crate::core::keyparse::parse_keys;
@@ -132,6 +133,10 @@ pub const ACTION_NAMES: &[&str] = &[
     "write_quit",
     "detach",
     "reload_config",
+    "goto_next_diagnostic",
+    "goto_prev_diagnostic",
+    "goto_first_diagnostic",
+    "goto_last_diagnostic",
 ];
 
 /// A short description of a binding for which-key: its action name, `+prefix`,
@@ -242,6 +247,10 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "write_quit" => act(Action::WriteQuit { force: false }),
         "detach" => act(Action::Detach),
         "reload_config" => act(Action::ReloadConfig),
+        "goto_next_diagnostic" => act(Action::GotoDiagnostic(DiagJump::Next)),
+        "goto_prev_diagnostic" => act(Action::GotoDiagnostic(DiagJump::Prev)),
+        "goto_first_diagnostic" => act(Action::GotoDiagnostic(DiagJump::First)),
+        "goto_last_diagnostic" => act(Action::GotoDiagnostic(DiagJump::Last)),
         _ => return Err(format!("unknown action: {name}")),
     })
 }
@@ -318,6 +327,10 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Normal, "ctrl-w Q", "close_window"),
     (Scope::Normal, "ctrl-w X", "close_space"),
     (Scope::Normal, "ctrl-w Z", "quit_session"),
+    (Scope::Normal, "] d", "goto_next_diagnostic"),
+    (Scope::Normal, "[ d", "goto_prev_diagnostic"),
+    (Scope::Normal, "] D", "goto_last_diagnostic"),
+    (Scope::Normal, "[ D", "goto_first_diagnostic"),
     (Scope::Insert, "esc", "exit_insert"),
     (Scope::Insert, "enter", "insert_newline"),
     (Scope::Insert, "tab", "insert_tab"),

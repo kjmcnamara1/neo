@@ -111,6 +111,8 @@ pub enum Action {
     SearchPrev,
     SearchSelection,
     OpenPrompt(PromptKind),
+    /// Selects a diagnostic (next, previous, first, last).
+    GotoDiagnostic(crate::core::diagnostic::DiagJump),
     /// `:lsp-info`
     LspInfo,
     /// `:lsp-stop [name]`
@@ -448,6 +450,7 @@ impl Session {
             Action::OpenPrompt(kind) => {
                 self.window_mut(w).expect("window exists").prompt = Some(Prompt::new(kind));
             }
+            Action::GotoDiagnostic(j) => self.goto_diagnostic(w, j)?,
             Action::LspInfo => self.lsp_info(w),
             Action::LspStop(name) => self.lsp_stop_cmd(w, name.as_deref()).map_err(failed)?,
             Action::LspRestart(name) => self.lsp_restart_cmd(w, name.as_deref()).map_err(failed)?,

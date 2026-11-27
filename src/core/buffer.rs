@@ -2,6 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::changeset::ChangeSet;
+use super::diagnostic::{self, Diagnostic};
 use super::history::History;
 use super::ids::{BufferId, WindowId};
 use super::selection::Selection;
@@ -68,6 +69,8 @@ pub struct Buffer {
     /// The text at the last LSP sync and the change made since, composed;
     /// taken by `Session::update_lsp`.
     pub lsp_sync: Option<(ropey::Rope, ChangeSet)>,
+    /// From language servers, sorted by start; mapped through edits.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 impl Buffer {
@@ -84,6 +87,7 @@ impl Buffer {
             version: 0,
             save_count: 0,
             lsp_sync: None,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -114,6 +118,7 @@ impl Buffer {
             version: 0,
             save_count: 0,
             lsp_sync: None,
+            diagnostics: Vec::new(),
         })
     }
 
@@ -194,6 +199,7 @@ impl Buffer {
         if let Some(syntax) = self.syntax.as_mut() {
             syntax.edit(&self.text, cs);
         }
+        diagnostic::map(&mut self.diagnostics, cs);
         self.version = self.version.wrapping_add(1);
         self.lsp_sync = Some(match self.lsp_sync.take() {
             Some((old, prev)) => (old, prev.compose(cs.clone())),

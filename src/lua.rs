@@ -410,6 +410,31 @@ fn with_host<R>(
                 Ok(out)
             })?,
         )?;
+        neo.set(
+            "diagnostics",
+            scope.create_function(move |lua, (first, last): (usize, usize)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let b = focused_buffer(s, w)?;
+                let t = &b.text;
+                let out = lua.create_table()?;
+                // Those touching rows `[first, last)`, like `neo.lines`.
+                for d in &b.diagnostics {
+                    let (sr, sc) = text::char_to_pos(t, d.range.start);
+                    let (er, ec) = text::char_to_pos(t, d.range.end);
+                    if sr >= last || er < first {
+                        continue;
+                    }
+                    let e = lua.create_table()?;
+                    e.set("range", lua.create_sequence_from([sr, sc, er, ec])?)?;
+                    e.set("severity", d.severity.name())?;
+                    e.set("message", d.message.as_str())?;
+                    e.set("source", d.source.as_deref())?;
+                    out.push(e)?;
+                }
+                Ok(out)
+            })?,
+        )?;
         let ts: Table = neo.get("treesitter")?;
         ts.set(
             "matches",

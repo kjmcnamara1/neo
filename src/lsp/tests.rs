@@ -420,3 +420,74 @@ fn reload_config_forgets_failures() {
     l.tick();
     assert_eq!(l.spawns().len(), 1);
 }
+
+fn publish(l: &mut L, id: ClientId, version: Option<i32>, diags: Value) {
+    let uri = super::uri::path_to_uri(&l.proj.join("a.fk"));
+    let mut p = json!({"uri": uri, "diagnostics": diags});
+    if let Some(v) = version {
+        p["version"] = json!(v);
+    }
+    l.input(
+        id,
+        Message::notification("textDocument/publishDiagnostics", p),
+    );
+}
+
+fn diag(line: u32, c0: u32, c1: u32, msg: &str) -> Value {
+    json!({
+        "range": {"start": {"line": line, "character": c0}, "end": {"line": line, "character": c1}},
+        "severity": 1, "message": msg, "source": "fk", "code": 42,
+    })
+}
+
+#[test]
+fn published_diagnostics_are_stored_in_chars() {
+    let mut l = lfx("");
+    // UTF-16: the emoji is two units, so "x" starts at character 2.
+    let (id, b) = l.running("a.fk", "😀x\n", caps(INCREMENTAL));
+    publish(&mut l, id, Some(0), json!([diag(0, 2, 3, "bad")]));
+    let d = &l.f.s.buffer(b).unwrap().diagnostics;
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].range, 1..2);
+    assert_eq!(d[0].code.as_deref(), Some("42"));
+    // A new publish replaces the set; a stale version is dropped.
+    publish(&mut l, id, Some(7), json!([]));
+    assert_eq!(l.f.s.buffer(b).unwrap().diagnostics.len(), 1);
+    publish(&mut l, id, None, json!([]));
+    assert!(l.f.s.buffer(b).unwrap().diagnostics.is_empty());
+}
+
+#[test]
+fn diagnostics_follow_edits_and_go_with_their_client() {
+    let mut l = lfx("");
+    let (id, b) = l.running("a.fk", "abc def\n", caps(INCREMENTAL));
+    publish(&mut l, id, None, json!([diag(0, 4, 7, "x")]));
+    l.f.do_(Action::EnterInsert(InsertPos::Before));
+    l.f.do_(Action::InsertChar('_'));
+    assert_eq!(l.f.s.buffer(b).unwrap().diagnostics[0].range, 5..8);
+    l.f.s.lsp_input(id, LspIn::Exited("1".into()));
+    assert!(l.f.s.buffer(b).unwrap().diagnostics.is_empty());
+}
+
+#[test]
+fn diagnostic_jumps_select_and_wrap() {
+    use crate::core::diagnostic::DiagJump;
+    use crate::core::selection::Range;
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "ab\ncd\nef\n", caps(INCREMENTAL));
+    publish(
+        &mut l,
+        id,
+        None,
+        json!([diag(1, 0, 2, "one"), diag(2, 1, 2, "two")]),
+    );
+    l.f.do_(Action::GotoDiagnostic(DiagJump::Next));
+    assert_eq!(l.f.sel().primary(), Range::new(3, 5));
+    assert_eq!(l.msg(), "error: one (fk)");
+    l.f.do_(Action::GotoDiagnostic(DiagJump::Next));
+    assert_eq!(l.f.sel().primary(), Range::new(7, 8));
+    l.f.do_(Action::GotoDiagnostic(DiagJump::Next));
+    assert_eq!(l.f.sel().primary(), Range::new(3, 5));
+    l.f.do_(Action::GotoDiagnostic(DiagJump::Last));
+    assert_eq!(l.msg(), "error: two (fk)");
+}

@@ -943,3 +943,29 @@ fn many_selections_query_once() {
         &[Range::new(0, 3), Range::new(4, 7), Range::new(8, 11)]
     );
 }
+
+#[test]
+fn diagnostic_object_and_lua_api() {
+    use crate::core::diagnostic::{Diagnostic, Severity};
+    let mut f = bx("let x = 1;\nfoo(bar)\n");
+    let b = f.buffer_of(f.focus());
+    f.s.buffer_mut(b).unwrap().diagnostics = vec![Diagnostic {
+        range: 15..18,
+        severity: Severity::Warn,
+        message: "w".into(),
+        source: Some("src".into()),
+        code: None,
+        client: crate::lsp::ClientId(1),
+    }];
+    lua(
+        &mut f,
+        "local d = neo.diagnostics(1, 2)[1]\n\
+         assert(#neo.diagnostics(0, 1) == 0)\n\
+         assert(d.range[1] == 1 and d.range[2] == 4 and d.range[3] == 1 and d.range[4] == 7)\n\
+         assert(d.severity == 'warn' and d.message == 'w' and d.source == 'src')",
+    )
+    .unwrap();
+    cursor(&mut f, 0);
+    keys(&mut f, "m a d");
+    assert_eq!(prim(&f), Range::new(15, 18), "{:?}", msg(&f));
+}

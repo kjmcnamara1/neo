@@ -3,6 +3,7 @@ pub mod bindings;
 pub mod buffer;
 pub mod changeset;
 pub mod complete;
+pub mod diagnostic;
 pub mod edit;
 pub mod history;
 pub mod ids;
