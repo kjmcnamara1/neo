@@ -2,7 +2,7 @@
 
 A modal terminal text editor modeled on [Helix](https://helix-editor.com), built like tmux: a background **session server** owns every buffer, layout and undo history, and each `neo` you run in a terminal is a thin client attached to it over a Unix socket. Close a terminal, or detach, and nothing is lost. Run `neo` again to pick up where you left off, or open a second terminal that edits the same buffers live.
 
-> Status: early. It has core Helix-style editing, splits, multiple terminals and sessions. It has a `config.toml` and an `init.lua` for options and keymaps, tree-sitter syntax highlighting with nvim-style queries and themes, and language servers for diagnostics, goto, hover and formatting. It has no clipboard, completion or buffer picker yet (see [Limitations](#limitations)).
+> Status: early. It has core Helix-style editing, splits, multiple terminals and sessions. It has a `config.toml` and an `init.lua` for options and keymaps, tree-sitter syntax highlighting with nvim-style queries and themes, and language servers for diagnostics, completion, goto, hover, rename, code actions and formatting. It has no clipboard or buffer picker yet (see [Limitations](#limitations)).
 
 ## Build and run
 
@@ -123,6 +123,9 @@ Each buffer has its own undo tree. One insert session, or one normal-mode comman
 | `gd` / `gD` | go to the definition / declaration of the symbol under the cursor |
 | `gy` / `gi` | go to its type definition / implementation |
 | `space k` | show its documentation (hover) in a popup; any key closes it |
+| `space r` | rename the symbol everywhere (prompts for the new name) |
+| `space a` | pick a code action (quick fix, refactor…) for the selection |
+| `space h` | select every reference to the symbol in this buffer |
 | `]d` / `[d` | select the next / previous diagnostic (wrapping), showing its message |
 | `]D` / `[D` | select the last / first diagnostic |
 | `ctrl-o` / `ctrl-i` (`Tab`) | jump back / forward through the pane's jumplist |
@@ -142,6 +145,8 @@ Each buffer has its own undo tree. One insert session, or one normal-mode comman
 
 Type to insert. `Enter` inserts a newline, `Tab` a tab, and `Backspace` / `Delete` delete. The arrows, `Home` and `End` move. `Esc` returns to Normal mode.
 
+With a language server, completions pop up as you type (see [Language servers](#language-servers)); `ctrl-x` asks for them at once. While the menu is open, `Tab` / `shift-Tab`, `ctrl-n` / `ctrl-p` or the arrows pick an item, `Enter` or `ctrl-y` inserts it, and `ctrl-e` closes the menu. Nothing is picked at first, so `Enter` still inserts a newline until you pick one.
+
 ### Commands (`:`)
 
 | Command | Action |
@@ -157,6 +162,8 @@ Type to insert. `Enter` inserts a newline, `Tab` a tab, and `Backspace` / `Delet
 | `:detach` | detach this terminal, keeping everything |
 | `:earlier [n]` / `:later [n]` | step through history by time |
 | `:format` / `:fmt` | have the language server format the buffer |
+| `:rename <name>` | rename the symbol under the cursor everywhere |
+| `:wa` / `:write-all` | save every modified buffer that has a file |
 | `:lsp-info` | show the buffer's language servers, their state and root |
 | `:lsp-stop [name]` / `:lsp-restart [name]` | stop / restart the buffer's language servers, or every one called `name` |
 | `:set <option> <value>` (or `:set <option>=<value>`) | set an [option](#options) for this terminal only; an invalid value changes nothing |
@@ -233,9 +240,9 @@ Action names:
 
 **Search and prompt:** `search_forward` `search_backward` `search_next` `search_prev` `search_selection` `command_prompt`
 
-**Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `close_window` `close_space` `quit_session` `write` `write_quit` `detach`
+**Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `close_window` `close_space` `quit_session` `write` `write_quit` `write_all` `detach`
 
-**Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
+**Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `completion` `rename_symbol` `code_action` `select_references` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
 
 **Config:** `reload_config`
 
@@ -380,7 +387,7 @@ Attributes: `fg`, `bg`, `bold`, `italic`, `underline`, `strikethrough`, `reverse
 
 `link = "Other"` starts from `Other`'s fully resolved style, and the group's own keys then override it. **This differs from Neovim**, where `link` ignores the group's other keys. Link cycles are an error.
 
-The UI groups are `Normal` (text and empty areas), `Selection`, `Cursor` (secondary and unfocused cursors), `ErrorMsg`, `WinSeparator`, `Pmenu` (the which-key popup and completion list), `PmenuSel` (the selected completion) and `NormalFloat` (the hover popup; linked to `Pmenu` by default). Diagnostics use `DiagnosticUnderline{Error,Warn,Info,Hint}` for the underlined text and `DiagnosticVirtualText{…}` (linked to `Diagnostic{…}`) for the message at the end of the line.
+The UI groups are `Normal` (text and empty areas), `Selection`, `Cursor` (secondary and unfocused cursors), `ErrorMsg`, `WinSeparator`, `Pmenu` (the which-key popup, the `:` prompt's completions and the completion and code action menus), `PmenuSel` (the selected item, and the current parameter in signature help) and `NormalFloat` (the hover popup; linked to `Pmenu` by default). Diagnostics use `DiagnosticUnderline{Error,Warn,Info,Hint}` for the underlined text and `DiagnosticVirtualText{…}` (linked to `Diagnostic{…}`) for the message at the end of the line.
 
 Select a theme by its `name`, and override single groups, in `config.toml`:
 
@@ -435,7 +442,7 @@ These read and change the focused buffer and need a window, like `neo.cmd`, so c
 
 ## Language servers
 
-neo starts [language servers](https://microsoft.github.io/language-server-protocol/) for the files you open, and uses them for diagnostics, goto, hover and formatting. Each server runs once per **project root**: the nearest directory above the file that holds one of the server's `root_markers`, or else the space root. Every buffer whose filetype the server lists is opened on it and kept in sync as you type, undo and save.
+neo starts [language servers](https://microsoft.github.io/language-server-protocol/) for the files you open, and uses them for diagnostics, completion, signature help, goto, hover, rename, code actions, references and formatting. Each server runs once per **project root**: the nearest directory above the file that holds one of the server's `root_markers`, or else the space root. Every buffer whose filetype the server lists is opened on it and kept in sync as you type, undo and save.
 
 These servers are configured out of the box. Each starts only if its command is on your `PATH`; a missing one is noted in the server log and nothing else:
 
@@ -478,6 +485,16 @@ neo.api.lsp_config("rust-analyzer", { settings = { ["rust-analyzer"] = { cargo =
 **Goto** (`gd`, `gD`, `gy`, `gi`) opens the first location the server returns, in the focused pane, and selects the symbol. When there are several, the message says so; listing them all waits for the picker. Each goto records where you were in the pane's **jumplist**: `ctrl-o` goes back and `ctrl-i` (or `Tab`) forward. The jumplist holds 50 positions per pane, and they follow edits.
 
 **Hover** (`space k`) shows the server's documentation for the symbol under the cursor in a popup next to it, as plain text. Any key closes it.
+
+**Completion** asks the server as you type: after a character the server lists as a trigger (such as `.`), and after two characters of a word. The menu below the cursor narrows as you keep typing (items starting with what you typed first, then items containing its letters in order) and closes on a space or punctuation. `ctrl-x` asks right away. Picking an item replaces the word at every cursor, and edits the server attaches (such as an import) go into the same undo step. Snippet items are inserted as plain text, with the cursor where the snippet's final position (`$0`) is.
+
+**Signature help** shows the signature of the call you are typing above the cursor, with the current parameter highlighted, once you type `(` (or what the server lists). It follows your typing and closes when you leave Insert mode or the call.
+
+**Rename** (`space r`, or `:rename <name>`) renames the symbol under the cursor across the project. Files that weren't open are opened as buffers and left modified: the message says `; :wa to save` when some aren't shown. `:wa` saves them all.
+
+**Code actions** (`space a`) lists what every server offers for the selection and the diagnostics under it, preferred fixes first. `Enter` applies one (`Tab` / arrows move, `Esc` closes).
+
+**Select references** (`space h`) selects every occurrence of the symbol in the buffer, as multiple selections.
 
 **Formatting:** `:format` asks the server to format the buffer, as one undo step. With `format_on_save = true`, `:w` and `:wq` format first and write when the server answers (or fails, or exits). If a server never answers, `:w` again writes at once.
 
@@ -616,7 +633,7 @@ These are known gaps; they are planned for later:
 - Configuration covers only three options, key bindings and highlighting.
 - No `s` split-select, macros or marks. Only language server gotos record jumps. No surround or dot-repeat.
 - Textobject patterns and pairs search only the `n_lines` window around each selection.
-- Language servers: no completion, signature help, rename, code actions or reference lists yet, and no list of all diagnostics or goto locations (that waits for the picker). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. Diagnostics have no sign column, and are plain-underlined (no undercurl). A server that never answers a request isn't timed out.
+- Language servers: no list of references, all diagnostics or all goto locations (that waits for the picker). Completion asks only the first server that offers it, shows no documentation, and flattens snippets (no tab stops). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. Diagnostics have no sign column, and are plain-underlined (no undercurl). A server that never answers a request isn't timed out.
 - Highlighting uses only `highlights.scm` and `injections.scm`: no folds, indents, locals or conceal. There is no 256-color fallback for RGB colors (truecolor is assumed), no in-editor install command and no `ensure_installed` list. Parsers stay loaded until the server exits.
 - A custom Lua predicate has no time limit, like `:lua`: an infinite loop in one hangs the server.
 - A file over the parse time limit stays unhighlighted while you edit it. It is retried only after `:reload-config`, or once its size drops below half of what it was when parsing timed out. Injections are re-queried over the whole tree on each update.
