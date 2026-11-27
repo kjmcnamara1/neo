@@ -11,8 +11,9 @@ use crate::core::layout::{Axis, Direction, Rect};
 use crate::core::mode::Mode;
 use crate::core::motion::{Motion, apply_motion, apply_vertical, cursor_cols};
 use crate::core::options::Options;
-use crate::core::prompt::{Prompt, PromptKind};
+use crate::core::prompt::{Prompt, PromptKind, RegexOp};
 use crate::core::search::find;
+use crate::core::select;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Closing, Session, Window};
 use crate::core::text::{crlf_safe, first_non_ws, last_line, line_end};
@@ -133,6 +134,22 @@ pub enum Action {
     Hover,
     /// `:format`: a language server formats the buffer.
     Format,
+    /// `s`/`S`/`K`/`alt-K` once the regex is entered (empty: the `/`
+    /// register).
+    SelectRegex {
+        op: RegexOp,
+        pattern: String,
+    },
+    /// `alt-s`: each selection split into its lines.
+    SplitLines,
+    /// `J`: join the lines of each selection.
+    JoinLines,
+    /// `~`, `` ` ``, `` alt-` ``.
+    ChangeCase(Case),
+    /// `_`: selections without surrounding whitespace.
+    TrimSelections,
+    /// `R`: selections replaced by the register's values.
+    ReplaceWithYanked,
     /// `=`: a language server formats the selection.
     FormatSelections,
     /// `ctrl-x` in Insert mode: ask for completions now.
@@ -153,6 +170,14 @@ pub enum Action {
     LspStop(Option<String>),
     /// `:lsp-restart [name]`
     LspRestart(Option<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Case {
+    Switch,
+    Lower,
+    Upper,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -333,6 +358,54 @@ impl Session {
             Action::Format => self.lsp_format(w).map_err(failed)?,
             Action::Complete => self.lsp_complete(w).map_err(failed)?,
             Action::FormatSelections => self.lsp_format_selection(w).map_err(failed)?,
+            Action::SelectRegex { op, pattern } => {
+                let pattern = if pattern.is_empty() {
+                    self.search_pattern()?
+                } else {
+                    pattern
+                };
+                let v = self.view(w);
+                let sel = match op {
+                    RegexOp::Select => select::select_matches(&v.text, &v.sel, &pattern),
+                    RegexOp::Split => select::split_on_matches(&v.text, &v.sel, &pattern),
+                    RegexOp::Keep => select::keep_matching(&v.text, &v.sel, &pattern, true),
+                    RegexOp::Remove => select::keep_matching(&v.text, &v.sel, &pattern, false),
+                }
+                .map_err(failed)?;
+                self.set_selection(w, sel);
+            }
+            Action::SplitLines => {
+                let v = self.view(w);
+                self.set_selection(w, select::split_lines(&v.text, &v.sel));
+            }
+            Action::JoinLines => {
+                let v = self.view(w);
+                let (cs, after) = select::join_lines(&v.text, &v.sel);
+                self.edit(w, cs, after, None);
+            }
+            Action::ChangeCase(case) => {
+                let f = match case {
+                    Case::Switch => select::switch_case,
+                    Case::Lower => select::lower,
+                    Case::Upper => select::upper,
+                };
+                let v = self.view(w);
+                let (cs, after) = select::change_case(&v.text, &v.sel, f);
+                self.edit(w, cs, after, None);
+            }
+            Action::TrimSelections => {
+                let v = self.view(w);
+                self.set_selection(w, select::trim(&v.text, &v.sel));
+            }
+            Action::ReplaceWithYanked => {
+                let values = match self.registers().get(ctx.register) {
+                    Some(v) if !v.is_empty() => v.to_vec(),
+                    _ => return Err(failed("register is empty")),
+                };
+                let v = self.view(w);
+                let (cs, after) = select::replace_with(&v.text, &v.sel, &values);
+                self.edit(w, cs, after, None);
+            }
             Action::Reload { force } => {
                 let buf = self.focused_buffer(w);
                 let name = self

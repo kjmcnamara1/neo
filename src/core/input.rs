@@ -96,6 +96,7 @@ impl Session {
                     }
                     PromptKind::Lua(id) => self.run_lua(w, LuaCall::Prompt(id, s)),
                     PromptKind::Rename => self.apply(w, Action::LspRename(s)),
+                    PromptKind::Regex(op) => self.apply(w, Action::SelectRegex { op, pattern: s }),
                     PromptKind::Search { forward } => {
                         let a = if s.is_empty() {
                             if forward {
@@ -351,6 +352,69 @@ mod tests {
         press(&mut f.s, f.w, KeyCode::Delete);
         assert_eq!(f.text(), "c\nc\n");
         assert_eq!(f.sel().ranges().len(), 2);
+    }
+    fn texts(f: &Fx) -> Vec<String> {
+        let t = f.text();
+        let chars: Vec<char> = t.chars().collect();
+        f.sel()
+            .ranges()
+            .iter()
+            .map(|r| chars[r.from()..r.to()].iter().collect())
+            .collect()
+    }
+    #[test]
+    fn regex_select_split_keep_remove() {
+        let mut f = with_text("foo bar baz\n");
+        k(&mut f.s, f.w, "%s");
+        assert_eq!(f.win().prompt.as_ref().unwrap().prefix_text(), "select: ");
+        k(&mut f.s, f.w, "ba.");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(texts(&f), ["bar", "baz"]);
+        k(&mut f.s, f.w, "Kz");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(texts(&f), ["baz"]);
+        k(&mut f.s, f.w, "%S ");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(texts(&f), ["foo", "bar", "baz\n"]);
+        f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-K").unwrap()[0]);
+        k(&mut f.s, f.w, "o");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(texts(&f), ["bar", "baz\n"]);
+        // No match: an error, and the selection stays.
+        k(&mut f.s, f.w, "sq");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(f.message().unwrap().text, "no matches");
+        assert_eq!(texts(&f), ["bar", "baz\n"]);
+    }
+    #[test]
+    fn empty_regex_reuses_the_search() {
+        let mut f = with_text("ab cb ab\n");
+        k(&mut f.s, f.w, "/b");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        k(&mut f.s, f.w, "%s");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(texts(&f), ["b", "b", "b"]);
+    }
+    #[test]
+    fn join_case_trim_and_replace() {
+        let mut f = with_text("one\n  two\n  three\n");
+        k(&mut f.s, f.w, "xxxJ");
+        assert_eq!(f.text(), "one two three\n");
+        k(&mut f.s, f.w, "u");
+        assert_eq!(f.text(), "one\n  two\n  three\n");
+        k(&mut f.s, f.w, "%~");
+        assert_eq!(f.text(), "ONE\n  TWO\n  THREE\n");
+        k(&mut f.s, f.w, "%`");
+        assert_eq!(f.text(), "one\n  two\n  three\n");
+        k(&mut f.s, f.w, "%");
+        f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-s").unwrap()[0]);
+        k(&mut f.s, f.w, "_");
+        assert_eq!(texts(&f), ["one", "two", "three"]);
+        // Yank "one" to register a, then replace every line with it.
+        k(&mut f.s, f.w, ",\"ay%");
+        f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-s").unwrap()[0]);
+        k(&mut f.s, f.w, "_\"aR");
+        assert_eq!(f.text(), "one\n  one\n  one\n");
     }
     #[test]
     fn command_prompt_executes() {

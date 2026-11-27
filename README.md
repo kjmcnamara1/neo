@@ -81,6 +81,11 @@ Any motion can take a count prefix, e.g. `3w`.
 | `C` | copy the selection to the next line (adds a cursor) |
 | `,` | keep only the primary selection |
 | `alt-,` | remove the primary selection |
+| `s` | select the regex matches inside the selections (an empty regex reuses the last search) |
+| `S` | split the selections on a regex |
+| `K` / `alt-K` | keep / remove the selections that match a regex |
+| `alt-s` | split the selections into lines |
+| `_` | trim whitespace from the ends of the selections |
 
 **Editing**
 
@@ -94,6 +99,9 @@ Any motion can take a count prefix, e.g. `3w`.
 | `y` | yank the selection |
 | `p` / `P` | paste after / before |
 | `r<c>` | replace every selected char with `<c>` |
+| `R` | replace the selections with the register's contents (one value per selection, the last one reused) |
+| `J` | join the selected lines (at least the cursor's and the next) with single spaces |
+| `~` / `` ` `` / `` alt-` `` | switch case / lowercase / uppercase |
 | `>` / `<` | indent / unindent the selected lines (`indent_width` spaces) |
 | `"<r>` | use register `<r>` for the next `y`/`d`/`c`/`p` |
 
@@ -235,9 +243,9 @@ Action names:
 
 **Find and replace (wait for one more key):** `find_to_forward` `find_till_forward` `find_to_backward` `find_till_backward` `replace_char` `select_register`
 
-**Insert and edit:** `insert_before` `insert_after` `insert_line_start` `insert_line_end` `open_line_below` `open_line_above` `exit_insert` `insert_newline` `insert_tab` `delete_backward` `delete_forward` `delete` `change` `yank` `paste_after` `paste_before` `indent` `unindent`
+**Insert and edit:** `insert_before` `insert_after` `insert_line_start` `insert_line_end` `open_line_below` `open_line_above` `exit_insert` `insert_newline` `insert_tab` `delete_backward` `delete_forward` `delete` `change` `yank` `paste_after` `paste_before` `indent` `unindent` `replace_with_yanked` `join_selections` `switch_case` `switch_to_lowercase` `switch_to_uppercase`
 
-**Selection:** `toggle_extend` `select_line` `select_all` `collapse_selection` `flip_selection` `keep_primary` `remove_primary` `copy_selection_below`
+**Selection:** `toggle_extend` `select_line` `select_all` `collapse_selection` `flip_selection` `keep_primary` `remove_primary` `copy_selection_below` `select_regex` `split_selection` `keep_selections` `remove_selections` `split_selection_on_newline` `trim_selections`
 
 **History:** `undo` `redo` `earlier` `later` (each steps by one)
 
@@ -634,7 +642,7 @@ To end everything: `:qa` (or `:qa!` to discard changes). To stop a server from a
 These are known gaps; they are planned for later:
 
 - Configuration covers only three options, key bindings and highlighting.
-- No `s` split-select, macros or marks. Only language server gotos record jumps. No surround or dot-repeat.
+- No macros or marks. Only language server gotos record jumps. No surround or dot-repeat.
 - Textobject patterns and pairs search only the `n_lines` window around each selection.
 - Language servers: no list of references, all diagnostics or all goto locations (that waits for the picker). Completion flattens snippets (no tab stops). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. Diagnostics have no sign column, and are plain-underlined (no undercurl). A server that never answers a request isn't timed out.
 - Highlighting uses only `highlights.scm` and `injections.scm`: no folds, indents, locals or conceal. There is no 256-color fallback for RGB colors (truecolor is assumed), no in-editor install command and no `ensure_installed` list. Parsers stay loaded until the server exits.

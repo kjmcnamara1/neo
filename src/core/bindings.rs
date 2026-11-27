@@ -1,4 +1,4 @@
-use crate::core::action::{Action, InsertPos};
+use crate::core::action::{Action, Case, InsertPos};
 use crate::core::diagnostic::DiagJump;
 use crate::core::key::{Key, KeyCode};
 use crate::core::keymap::{Binding, CharAction, Keymap};
@@ -6,7 +6,7 @@ use crate::core::keyparse::parse_keys;
 use crate::core::layout::{Axis, Direction};
 use crate::core::mode::Mode;
 use crate::core::motion::{FindKind, Motion};
-use crate::core::prompt::PromptKind;
+use crate::core::prompt::{PromptKind, RegexOp};
 use crate::core::typed;
 use crate::lsp::GotoKind;
 
@@ -108,6 +108,17 @@ pub const ACTION_NAMES: &[&str] = &[
     "keep_primary",
     "remove_primary",
     "copy_selection_below",
+    "select_regex",
+    "split_selection",
+    "keep_selections",
+    "remove_selections",
+    "split_selection_on_newline",
+    "join_selections",
+    "switch_case",
+    "switch_to_lowercase",
+    "switch_to_uppercase",
+    "trim_selections",
+    "replace_with_yanked",
     "undo",
     "redo",
     "earlier",
@@ -236,6 +247,17 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "keep_primary" => act(Action::KeepPrimary),
         "remove_primary" => act(Action::RemovePrimary),
         "copy_selection_below" => act(Action::CopySelectionBelow),
+        "select_regex" => act(Action::OpenPrompt(PromptKind::Regex(RegexOp::Select))),
+        "split_selection" => act(Action::OpenPrompt(PromptKind::Regex(RegexOp::Split))),
+        "keep_selections" => act(Action::OpenPrompt(PromptKind::Regex(RegexOp::Keep))),
+        "remove_selections" => act(Action::OpenPrompt(PromptKind::Regex(RegexOp::Remove))),
+        "split_selection_on_newline" => act(Action::SplitLines),
+        "join_selections" => act(Action::JoinLines),
+        "switch_case" => act(Action::ChangeCase(Case::Switch)),
+        "switch_to_lowercase" => act(Action::ChangeCase(Case::Lower)),
+        "switch_to_uppercase" => act(Action::ChangeCase(Case::Upper)),
+        "trim_selections" => act(Action::TrimSelections),
+        "replace_with_yanked" => act(Action::ReplaceWithYanked),
         "undo" => act(Action::Undo),
         "redo" => act(Action::Redo),
         "earlier" => act(Action::Earlier(1)),
@@ -327,6 +349,17 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Normal, ",", "keep_primary"),
     (Scope::Normal, "alt-,", "remove_primary"),
     (Scope::Normal, "C", "copy_selection_below"),
+    (Scope::Normal, "s", "select_regex"),
+    (Scope::Normal, "S", "split_selection"),
+    (Scope::Normal, "K", "keep_selections"),
+    (Scope::Normal, "alt-K", "remove_selections"),
+    (Scope::Normal, "alt-s", "split_selection_on_newline"),
+    (Scope::Normal, "J", "join_selections"),
+    (Scope::Normal, "~", "switch_case"),
+    (Scope::Normal, "`", "switch_to_lowercase"),
+    (Scope::Normal, "alt-`", "switch_to_uppercase"),
+    (Scope::Normal, "_", "trim_selections"),
+    (Scope::Normal, "R", "replace_with_yanked"),
     (Scope::Normal, "d", "delete"),
     (Scope::Normal, "c", "change"),
     (Scope::Normal, "y", "yank"),
