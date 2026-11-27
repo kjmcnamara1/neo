@@ -23,18 +23,18 @@ const MIN_PREFIX: usize = 2;
 /// A completion menu's data (`MenuSource::Completion`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompletionState {
-    pub client: ClientId,
     pub buf: BufferId,
     /// Where the word being completed starts (at the primary cursor).
     pub start: usize,
     /// The primary cursor when the items were requested.
     pub cursor: usize,
-    /// The server's items.
+    /// The servers' items, and which client sent each.
     pub items: Vec<Value>,
+    pub owners: Vec<ClientId>,
     /// Indices into `items` of the rows, in order.
     pub shown: Vec<usize>,
-    /// The server said the list is incomplete: typing asks again.
-    pub incomplete: bool,
+    /// Clients whose lists are incomplete: typing asks them again.
+    pub incomplete: std::collections::BTreeSet<ClientId>,
     /// Items already resolved (`completionItem/resolve`), by index.
     pub resolved: std::collections::BTreeSet<usize>,
 }
@@ -194,19 +194,45 @@ impl Session {
         }
     }
 
-    fn completion_on_char(&mut self, w: WindowId, c: char) {
+    /// Every running client of the focused buffer that completes, in
+    /// start order (`lsp_client_for` syncs first and names the error).
+    fn completion_clients(&mut self, w: WindowId) -> Result<Vec<ClientId>, String> {
         let buf = self.focused_buffer(w);
-        let Ok(id) = self.lsp_client_for(buf, "completionProvider", "completion") else {
+        self.lsp_client_for(buf, "completionProvider", "completion")?;
+        Ok(self
+            .lsp
+            .clients
+            .values()
+            .filter(|c| {
+                c.state == super::client::State::Running
+                    && c.docs.contains_key(&buf)
+                    && c.supports("completionProvider")
+            })
+            .map(|c| c.id)
+            .collect())
+    }
+
+    fn completion_on_char(&mut self, w: WindowId, c: char) {
+        let Ok(ids) = self.completion_clients(w) else {
             self.close_completion(w);
             return;
         };
-        let triggers = &self.lsp.clients[&id].caps["completionProvider"]["triggerCharacters"];
-        let is_trigger = triggers.as_array().is_some_and(|t| {
-            t.iter()
-                .any(|t| t.as_str() == Some(c.encode_utf8(&mut [0; 4])))
-        });
-        if is_trigger {
-            self.request_completion(w, id, Some(c));
+        let triggered: Vec<ClientId> = ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                let triggers =
+                    &self.lsp.clients[id].caps["completionProvider"]["triggerCharacters"];
+                triggers.as_array().is_some_and(|t| {
+                    t.iter()
+                        .any(|t| t.as_str() == Some(c.encode_utf8(&mut [0; 4])))
+                })
+            })
+            .collect();
+        if !triggered.is_empty() {
+            for id in triggered {
+                self.request_completion(w, id, Some(c));
+            }
             return;
         }
         if char_class(c) != CharClass::Word {
@@ -214,30 +240,38 @@ impl Session {
             return;
         }
         if self.completion_menu(w).is_some() {
-            let incomplete = self.refilter_completion(w);
-            if incomplete {
+            self.refilter_completion(w);
+            let again: Vec<ClientId> = self
+                .completion_menu(w)
+                .map(|st| st.incomplete.iter().copied().collect())
+                .unwrap_or_default();
+            for id in again {
                 self.request_completion(w, id, None);
             }
             return;
         }
         let (start, head) = self.word_before_cursor(w);
         if head - start >= MIN_PREFIX {
-            self.request_completion(w, id, None);
+            for id in ids {
+                self.request_completion(w, id, None);
+            }
         }
     }
 
     /// `ctrl-x`.
     pub(crate) fn lsp_complete(&mut self, w: WindowId) -> Result<(), String> {
-        let buf = self.focused_buffer(w);
-        let id = self.lsp_client_for(buf, "completionProvider", "completion")?;
-        self.request_completion(w, id, None);
+        for id in self.completion_clients(w)? {
+            self.request_completion(w, id, None);
+        }
         Ok(())
     }
 
     fn request_completion(&mut self, w: WindowId, id: ClientId, trigger: Option<char>) {
         let buf = self.focused_buffer(w);
         let (start, cursor) = self.word_before_cursor(w);
-        let incomplete = self.completion_menu(w).is_some_and(|st| st.incomplete);
+        let incomplete = self
+            .completion_menu(w)
+            .is_some_and(|st| st.incomplete.contains(&id));
         let mut params = self.lsp_position_params(w, id);
         params["context"] = match trigger {
             Some(c) => json!({ "triggerKind": 2, "triggerCharacter": c.to_string() }),
@@ -293,16 +327,37 @@ impl Session {
             .filter(|m| matches!(m.source, MenuSource::Completion(_)))
             .and_then(|m| m.items.get(m.selected?))
             .map(|row| row.label.clone());
-        let st = CompletionState {
-            client: id,
-            buf,
-            start,
-            cursor,
-            items,
-            shown: Vec::new(),
-            incomplete,
-            resolved: Default::default(),
+        // Another server's items for the same word stay; this server's
+        // earlier items are replaced.
+        let mut st = match self.completion_menu(w) {
+            Some(st) if st.buf == buf && st.start == start => {
+                let mut st = st.clone();
+                let keep: Vec<bool> = st.owners.iter().map(|o| *o != id).collect();
+                let mut k = keep.iter();
+                st.items.retain(|_| *k.next().expect("parallel"));
+                st.owners.retain(|o| *o != id);
+                st.resolved.clear();
+                st
+            }
+            _ => CompletionState {
+                buf,
+                start,
+                cursor,
+                items: Vec::new(),
+                owners: Vec::new(),
+                shown: Vec::new(),
+                incomplete: Default::default(),
+                resolved: Default::default(),
+            },
         };
+        st.cursor = cursor;
+        st.owners.extend(std::iter::repeat_n(id, items.len()));
+        st.items.extend(items);
+        if incomplete {
+            st.incomplete.insert(id);
+        } else {
+            st.incomplete.remove(&id);
+        }
         self.window_mut(w).expect("window exists").menu = Some(Menu {
             items: Vec::new(),
             selected: None,
@@ -339,7 +394,7 @@ impl Session {
         st.shown = filter(&st.items, &prefix);
         let (rows, incomplete): (Vec<MenuItem>, bool) = (
             st.shown.iter().map(|&i| row(&st.items[i])).collect(),
-            st.incomplete,
+            !st.incomplete.is_empty(),
         );
         let win = self.window_mut(w).expect("window exists");
         if rows.is_empty() && !incomplete {
@@ -369,7 +424,7 @@ impl Session {
         let item = &st.items[idx];
         let lines = item_doc(item);
         let want_resolve = lines.is_empty() && !st.resolved.contains(&idx);
-        let (client, item) = (st.client, item.clone());
+        let (client, item) = (st.owners[idx], item.clone());
         menu.doc = (!lines.is_empty()).then(|| Popup::new(lines));
         let resolvable = self.lsp.clients.get(&client).is_some_and(|c| {
             c.caps["completionProvider"]["resolveProvider"].as_bool() == Some(true)
@@ -422,7 +477,7 @@ impl Session {
         let enc = self
             .lsp
             .clients
-            .get(&st.client)
+            .get(&st.owners[st.shown[row]])
             .map(|c| c.encoding)
             .unwrap_or_default();
         let buf = self.focused_buffer(w);

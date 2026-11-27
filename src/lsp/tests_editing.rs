@@ -639,3 +639,63 @@ fn show_document_opens_and_selects() {
         Message::reply(super::jsonrpc::Id::Num(6), json!({"success": false}))
     );
 }
+
+#[test]
+fn completions_from_two_servers_merge() {
+    let mut l = lfx(
+        "[lsp.other]\ncommand = [\"other-ls\"]\nlanguages = [\"fakelang\"]\nroot_markers = [\"root.marker\"]\n",
+    );
+    l.open("a.fk", "\n");
+    l.tick();
+    let ids: Vec<ClientId> = l.spawns().iter().map(|s| s.id).collect();
+    for id in &ids {
+        l.initialize(
+            *id,
+            caps(r#"{"textDocumentSync": 2, "completionProvider": {}}"#),
+        );
+    }
+    l.tick();
+    typed(&mut l, "Aab");
+    let o = out(&mut l);
+    let asked: Vec<ClientId> = o
+        .iter()
+        .filter(|(_, m)| matches!(m, Message::Request { method, .. } if method == "textDocument/completion"))
+        .map(|(c, _)| *c)
+        .collect();
+    assert_eq!(asked, ids);
+    let one: Vec<_> = o.iter().filter(|(c, _)| *c == ids[0]).cloned().collect();
+    let two: Vec<_> = o.iter().filter(|(c, _)| *c == ids[1]).cloned().collect();
+    reply(
+        &mut l,
+        ids[0],
+        &one,
+        "textDocument/completion",
+        items(&["abc"]),
+    );
+    reply(
+        &mut l,
+        ids[1],
+        &two,
+        "textDocument/completion",
+        json!({"isIncomplete": true, "items": [{"label": "abd"}]}),
+    );
+    assert_eq!(labels(&l), ["abc", "abd"]);
+    // Only the incomplete server is asked again; its new items replace
+    // its old ones.
+    typed(&mut l, "d");
+    let o = out(&mut l);
+    let again: Vec<ClientId> = o
+        .iter()
+        .filter(|(_, m)| matches!(m, Message::Request { method, .. } if method == "textDocument/completion"))
+        .map(|(c, _)| *c)
+        .collect();
+    assert_eq!(again, [ids[1]]);
+    reply(
+        &mut l,
+        ids[1],
+        &o,
+        "textDocument/completion",
+        items(&["abdx"]),
+    );
+    assert_eq!(labels(&l), ["abdx"]);
+}
