@@ -7,6 +7,7 @@ use crate::core::buffer::{LineEnding, OpenError, ReloadChange};
 use crate::core::changeset::ChangeSet;
 use crate::core::edit;
 use crate::core::ids::{BufferId, PaneId, WindowId};
+use crate::core::keyparse::{key_name, parse_keys};
 use crate::core::layout::{Axis, Direction, Rect};
 use crate::core::mode::Mode;
 use crate::core::motion::{Motion, apply_motion, apply_vertical, cursor_cols};
@@ -61,6 +62,11 @@ pub enum Action {
     Increment(i64),
     /// `ctrl-s`: record the position in the jumplist.
     SaveSelection,
+    /// `Q`: start recording a macro (into the register, `@` by default),
+    /// or stop.
+    RecordMacro,
+    /// `q`: replay a macro (count times).
+    ReplayMacro,
     /// Insert `ctrl-w`.
     DeleteWordBackward,
     /// Insert `ctrl-u`.
@@ -415,6 +421,52 @@ impl Session {
                 self.edit(w, cs, after, None);
             }
             Action::SaveSelection => self.push_jump(w),
+            Action::RecordMacro => {
+                let reg = if ctx.register == '"' {
+                    '@'
+                } else {
+                    ctx.register
+                };
+                let win = self.window_mut(w).expect("window exists");
+                match win.recording.take() {
+                    Some((reg, keys)) => {
+                        let text = keys.iter().map(key_name).collect::<Vec<_>>().join(" ");
+                        self.registers_mut()
+                            .set(reg, vec![text])
+                            .map_err(|c| failed(format!("invalid register: {c}")))?;
+                        self.set_message(w, format!("recorded @{reg}"), false);
+                    }
+                    None => {
+                        win.recording = Some((reg, Vec::new()));
+                        self.set_message(w, format!("recording @{reg}"), false);
+                    }
+                }
+            }
+            Action::ReplayMacro => {
+                if self.replaying > 0 {
+                    return Err(failed("a macro can't replay a macro"));
+                }
+                let reg = if ctx.register == '"' {
+                    '@'
+                } else {
+                    ctx.register
+                };
+                let text = match self.registers().get(reg) {
+                    Some([text, ..]) => text.clone(),
+                    _ => return Err(failed(format!("register @{reg} is empty"))),
+                };
+                let keys = parse_keys(&text).map_err(|e| failed(format!("macro @{reg}: {e}")))?;
+                self.replaying += 1;
+                for _ in 0..count.min(MAX_EDIT_REPEAT) {
+                    for k in &keys {
+                        if self.window(w).is_none() {
+                            break;
+                        }
+                        self.handle_key(w, *k);
+                    }
+                }
+                self.replaying -= 1;
+            }
             Action::DeleteWordBackward => {
                 let v = self.view(w);
                 let (cs, after) = edit::delete_word_backward(&v.text, &v.sel);

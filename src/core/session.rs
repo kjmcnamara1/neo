@@ -86,6 +86,8 @@ pub struct Window {
     pub menu: Option<Menu>,
     /// Signature help; stays while typing, closes with Insert mode.
     pub signature: Option<Popup>,
+    /// A macro being recorded: its register and the keys so far.
+    pub recording: Option<(char, Vec<crate::core::key::Key>)>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -185,6 +187,9 @@ pub struct Session {
     system_runtime: Option<PathBuf>,
     /// Language server clients and what they wait to send.
     pub(crate) lsp: crate::lsp::Lsp,
+    /// Nonzero while a macro replays (keys aren't recorded then, and a
+    /// macro can't replay another).
+    pub(crate) replaying: usize,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -222,6 +227,7 @@ impl Session {
             runtime_missing: false,
             system_runtime: None,
             lsp: crate::lsp::Lsp::default(),
+            replaying: 0,
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -339,6 +345,7 @@ impl Session {
                 popup: None,
                 menu: None,
                 signature: None,
+                recording: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },

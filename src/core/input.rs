@@ -22,8 +22,21 @@ fn plain_char(key: &Key) -> Option<char> {
 }
 
 impl Session {
-    /// Feeds one key to the window's modal input state machine.
+    /// Feeds one key to the window's modal input state machine. While a
+    /// macro records, the key is added to it (unless this key started or
+    /// stopped the recording, or a macro is replaying).
     pub fn handle_key(&mut self, w: WindowId, key: Key) {
+        let recording = self.window(w).is_some_and(|x| x.recording.is_some());
+        self.handle_key_inner(w, key);
+        if recording
+            && self.replaying == 0
+            && let Some((_, keys)) = self.window_mut(w).and_then(|x| x.recording.as_mut())
+        {
+            keys.push(key);
+        }
+    }
+
+    fn handle_key_inner(&mut self, w: WindowId, key: Key) {
         let Some(win) = self.window_mut(w) else {
             return;
         };
@@ -449,6 +462,31 @@ mod tests {
         assert_eq!(f.text(), "n = 42\nfoo \n");
         press_key(&mut f.s, f.w, Key::ctrl('u'));
         assert_eq!(f.text(), "n = 42\n\n");
+    }
+    #[test]
+    fn macros_record_and_replay() {
+        let mut f = with_text("x\n");
+        k(&mut f.s, f.w, "Q");
+        assert_eq!(f.message().unwrap().text, "recording @@");
+        k(&mut f.s, f.w, "Ia- +\"");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "Q");
+        assert_eq!(f.message().unwrap().text, "recorded @@");
+        assert_eq!(f.text(), "a- +\"x\n");
+        assert_eq!(f.s.registers().get('@').unwrap(), ["I a - space + \" esc"]);
+        k(&mut f.s, f.w, "2q");
+        assert_eq!(f.text(), "a- +\"a- +\"a- +\"x\n");
+        // Into a named register, and the default stays.
+        k(&mut f.s, f.w, "\"bQxdQ");
+        k(&mut f.s, f.w, "u\"bq");
+        assert_eq!(f.text(), "");
+        assert_eq!(f.s.registers().get('@').unwrap(), ["I a - space + \" esc"]);
+    }
+    #[test]
+    fn replaying_an_empty_macro_is_an_error() {
+        let mut f = with_text("x");
+        k(&mut f.s, f.w, "q");
+        assert_eq!(f.message().unwrap().text, "register @@ is empty");
     }
     #[test]
     fn command_prompt_executes() {

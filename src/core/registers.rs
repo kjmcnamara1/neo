@@ -6,11 +6,11 @@ pub struct Registers {
 }
 
 impl Registers {
-    /// Valid names: `"`, `a`-`z`, `_` (black hole) and `/`.
+    /// Valid names: `"`, `a`-`z`, `_` (black hole), `/` and `@` (macros).
     pub fn set(&mut self, name: char, values: Vec<String>) -> Result<(), char> {
         match name {
             '_' => Ok(()),
-            '"' | '/' | 'a'..='z' => {
+            '"' | '/' | '@' | 'a'..='z' => {
                 self.map.insert(name, values);
                 Ok(())
             }

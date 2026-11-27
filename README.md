@@ -112,7 +112,7 @@ Any motion can take a count prefix, e.g. `3w`.
 | `>` / `<` | indent / unindent the selected lines (`indent_width` spaces) |
 | `"<r>` | use register `<r>` for the next `y`/`d`/`c`/`p` |
 
-The registers are `"` (default), `a`–`z`, `_` (black hole) and `/` (last search). They are shared across every terminal in the session. There is no system clipboard yet.
+The registers are `"` (default), `a`–`z`, `_` (black hole), `/` (last search) and `@` (the last macro, as key names such as `i h i esc`). They are shared across every terminal in the session. There is no system clipboard yet.
 
 **History**
 
@@ -120,6 +120,8 @@ The registers are `"` (default), `a`–`z`, `_` (black hole) and `/` (last searc
 |---|---|
 | `u` / `U` | undo / redo |
 | `alt-u` / `alt-U` | step backward / forward in time, across undo branches |
+| `Q` | start / stop recording a macro (into register `@`, or `"<r>Q`) |
+| `q` | replay the macro (count times; `"<r>q` for another register) |
 
 Each buffer has its own undo tree. One insert session, or one normal-mode command, counts as one step. Undo is per buffer, not per terminal: if two terminals edit the same file, `u` undoes the most recent change to that file, whoever made it.
 
@@ -246,7 +248,7 @@ A key string is a whitespace-separated sequence, e.g. `"g g"` or `"ctrl-w v"`. E
 
 Action names:
 
-**Motion:** `move_char_left` `move_char_right` `move_line_down` `move_line_up` `move_next_word_start` `move_prev_word_start` `move_next_word_end` `move_next_long_word_start` `move_prev_long_word_start` `move_next_long_word_end` `move_line_start` `move_line_end` `move_file_start` `move_file_end` `move_first_non_whitespace` `scroll_half_page_down` `scroll_half_page_up` `page_down` `page_up` `scroll_down` `scroll_up` `align_view_center` `align_view_top` `align_view_bottom` `goto_window_top` `goto_window_center` `goto_window_bottom` `save_selection`
+**Motion:** `move_char_left` `move_char_right` `move_line_down` `move_line_up` `move_next_word_start` `move_prev_word_start` `move_next_word_end` `move_next_long_word_start` `move_prev_long_word_start` `move_next_long_word_end` `move_line_start` `move_line_end` `move_file_start` `move_file_end` `move_first_non_whitespace` `scroll_half_page_down` `scroll_half_page_up` `page_down` `page_up` `scroll_down` `scroll_up` `align_view_center` `align_view_top` `align_view_bottom` `goto_window_top` `goto_window_center` `goto_window_bottom` `save_selection` `record_macro` `replay_macro`
 
 **Find and replace (wait for one more key):** `find_to_forward` `find_till_forward` `find_to_backward` `find_till_backward` `replace_char` `select_register`
 
@@ -649,7 +651,7 @@ To end everything: `:qa` (or `:qa!` to discard changes). To stop a server from a
 These are known gaps; they are planned for later:
 
 - Configuration covers only three options, key bindings and highlighting.
-- No macros or marks. Only language server gotos record jumps. No surround or dot-repeat.
+- No marks. Only language server gotos and `ctrl-s` record jumps. No surround or dot-repeat.
 - Textobject patterns and pairs search only the `n_lines` window around each selection.
 - Language servers: no list of references, all diagnostics or all goto locations (that waits for the picker). Completion flattens snippets (no tab stops). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. Diagnostics have no sign column, and are plain-underlined (no undercurl). A server that never answers a request isn't timed out.
 - Highlighting uses only `highlights.scm` and `injections.scm`: no folds, indents, locals or conceal. There is no 256-color fallback for RGB colors (truecolor is assumed), no in-editor install command and no `ensure_installed` list. Parsers stay loaded until the server exits.
