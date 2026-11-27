@@ -912,6 +912,18 @@ impl Session {
 
     pub fn open_file(&mut self, w: WindowId, path: &Path) -> Result<BufferId, OpenError> {
         assert!(self.windows.contains_key(&w), "open_file: unknown window");
+        let buf = self.load_buffer(path, None)?;
+        self.show_buffer(w, buf);
+        Ok(buf)
+    }
+
+    /// The buffer of `path` (normalized), opened without a pane if it
+    /// isn't loaded, and recorded in `space` when given.
+    pub(crate) fn load_buffer(
+        &mut self,
+        path: &Path,
+        space: Option<SpaceId>,
+    ) -> Result<BufferId, OpenError> {
         let buf = match self
             .buffers
             .values()
@@ -926,7 +938,11 @@ impl Session {
                 id
             }
         };
-        self.show_buffer(w, buf);
+        if let Some(sp) = space.and_then(|s| self.spaces.get_mut(&s))
+            && !sp.buffers.contains(&buf)
+        {
+            sp.buffers.push(buf);
+        }
         Ok(buf)
     }
 
@@ -994,6 +1010,11 @@ impl Session {
                 s.buffers.retain(|x| *x != b);
             }
         }
+    }
+
+    /// Whether any pane shows `buf`.
+    pub(crate) fn buffer_shown(&self, buf: BufferId) -> bool {
+        self.panes.values().any(|p| p.buffer == buf)
     }
 
     pub(crate) fn buffers_iter(&self) -> impl Iterator<Item = &Buffer> {

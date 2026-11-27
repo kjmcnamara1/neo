@@ -32,8 +32,10 @@ pub const COMMANDS: &[&str] = &[
     "vs",
     "vsplit",
     "w",
+    "wa",
     "wq",
     "write",
+    "write-all",
     "write-quit",
     "x",
 ];
@@ -74,6 +76,7 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
     };
     match name {
         "w" | "write" => Ok(vec![Action::Write { path: path() }]),
+        "wa" | "write-all" => Ok(vec![Action::WriteAll]),
         "wq" | "x" | "write-quit" => Ok(vec![Action::WriteQuit { force }]),
         "q" | "quit" => Ok(vec![Action::ClosePane { force }]),
         "qa" | "quit-all" | "quit-session" => Ok(vec![Action::QuitSession { force }]),

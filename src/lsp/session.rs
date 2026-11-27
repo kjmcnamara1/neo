@@ -65,7 +65,8 @@ pub(super) fn initialize_params(c: &Client) -> Value {
             "workspace": {
                 "configuration": true,
                 "workspaceFolders": true,
-                "applyEdit": false,
+                "applyEdit": true,
+                "workspaceEdit": { "documentChanges": true, "resourceOperations": [] },
                 "didChangeConfiguration": { "dynamicRegistration": false },
             },
             "window": { "workDoneProgress": true, "showMessage": {} },
@@ -735,6 +736,19 @@ impl Session {
             "window/showMessageRequest" => {
                 self.lsp_notification(id, "window/showMessage", params.clone());
                 Ok(Value::Null)
+            }
+            "workspace/applyEdit" => {
+                let w = self.client_windows(id).first().copied();
+                let edit = params.get("edit").unwrap_or(&Value::Null);
+                Ok(match self.apply_workspace_edit(w, id, edit) {
+                    Ok(_) => json!({ "applied": true }),
+                    Err(e) => {
+                        if let Some(w) = w {
+                            self.push_error(w, format!("lsp: edit: {e}"));
+                        }
+                        json!({ "applied": false, "failureReason": e })
+                    }
+                })
             }
             "workspace/workspaceFolders" => {
                 let c = self.lsp.clients.get(&id).expect("client exists");

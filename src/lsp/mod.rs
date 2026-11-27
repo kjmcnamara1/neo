@@ -3,6 +3,7 @@
 
 pub mod client;
 pub mod config;
+mod edit;
 pub mod jsonrpc;
 pub mod position;
 mod session;

@@ -71,6 +71,8 @@ pub enum Action {
     WriteQuit {
         force: bool,
     },
+    /// `:write-all`: every modified buffer with a path.
+    WriteAll,
     Move(Motion),
     EnterInsert(InsertPos),
     OpenLine {
@@ -308,6 +310,18 @@ impl Session {
                 }
             }
             Action::Format => self.lsp_format(w).map_err(failed)?,
+            Action::WriteAll => {
+                let bufs: Vec<(BufferId, String)> = self
+                    .buffers_iter()
+                    .filter(|b| b.modified() && b.path.is_some())
+                    .map(|b| (b.id, b.display_name()))
+                    .collect();
+                for (b, name) in &bufs {
+                    self.write_buffer(None, *b, None)
+                        .map_err(|e| failed(format!("{name}: {e}")))?;
+                }
+                self.set_message(w, format!("wrote {} buffer(s)", bufs.len()), false);
+            }
 
             Action::Move(m) => self.do_move(w, m, count),
             Action::EnterInsert(pos) => {
