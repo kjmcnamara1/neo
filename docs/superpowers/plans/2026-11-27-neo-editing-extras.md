@@ -36,9 +36,10 @@ Plan 2 deferred to "a later editing plan":
 - **`s`:** every non-empty match inside each selection becomes a
   selection. The primary is the first match inside the old primary (else
   the first).
-- **`S`:** each selection is split on the matches; the pieces between
-  them, empty ones included, become selections. The matched separators
-  are not selected.
+- **`S`:** each selection is split on the matches; the **non-empty**
+  pieces between them become selections. The matched separators aren't
+  selected. (Helix keeps empty pieces, but neo has no empty range in
+  Normal mode.)
 - **`K` / `alt-K`:** keep / drop whole selections whose text matches
   (anywhere). Removing every selection is refused (`no selections
   left`).
