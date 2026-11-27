@@ -90,5 +90,6 @@ Plan 2 deferred to "a later editing plan":
 
 ## Known omissions
 
-- Macros, marks, `alt-J` (join and select the spaces), `&` (align),
-  `alt-(`/`alt-)` (rotate contents), and `.` repeat.
+- ~~Macros~~ (added afterwards: `Q` records into `@` or `"<r>`, `q`
+  replays). Still missing: marks, `alt-J` (join and select the spaces),
+  `&` (align), `alt-(`/`alt-)` (rotate contents), and `.` repeat.
