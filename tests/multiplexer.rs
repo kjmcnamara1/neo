@@ -559,3 +559,27 @@ fn language_server_traffic_flows_through_the_server() {
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["x.fk"]);
     c1.expect_draw_until(|g| g.lines()[23].starts_with("lsp: echo: initialize:"));
 }
+
+/// A client that never reads (a suspended terminal) is neither cut off
+/// by a write timeout nor able to hold up shutdown past its grace period.
+#[test]
+fn stalled_client_does_not_block_shutdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, h) = start(tmp.path());
+    let a = proj(tmp.path(), "a");
+    // Big enough that its first full draw can't fit the socket buffer.
+    let _stalled = TestClient::connect_sized(&sock, &a, SpaceRequest::Auto, &[], 1024, 512);
+    let mut c = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
+    c.expect_draw();
+    let start = Instant::now();
+    c.send_keys(":qa!\r");
+    c.recv_until_exit().unwrap();
+    while !h.is_finished() {
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "server still running"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    h.join().unwrap().unwrap();
+}
