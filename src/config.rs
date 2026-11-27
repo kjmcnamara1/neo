@@ -10,6 +10,7 @@ use crate::core::bindings::{KeyEntry, SCOPES, binding_by_name, check_entry};
 use crate::core::keyparse::parse_keys;
 use crate::core::options::OptionsLayer;
 use crate::highlight::{Groups, HlAttrs};
+use crate::lsp::config::ServerLayer;
 use crate::syntax::filetype::Filetypes;
 
 #[derive(Clone, Debug, Default)]
@@ -22,6 +23,8 @@ pub struct Config {
     pub filetype: Filetypes,
     pub grammar: BTreeMap<String, GrammarSpec>,
     pub auto_install: Option<bool>,
+    /// `[lsp.<name>]` server layers.
+    pub lsp: BTreeMap<String, ServerLayer>,
 }
 
 /// A user grammar source (`[grammar.<lang>]` or `neo.api.add_grammar`).
@@ -75,6 +78,8 @@ struct Raw {
     grammar: BTreeMap<String, GrammarSpec>,
     #[serde(default)]
     auto_install: Option<bool>,
+    #[serde(default)]
+    lsp: BTreeMap<String, ServerLayer>,
 }
 
 #[derive(Deserialize, Default)]
@@ -173,6 +178,12 @@ impl Config {
         for (lang, spec) in &raw.grammar {
             spec.validate(lang).map_err(|e| format!("grammar.{e}"))?;
         }
+        for (name, layer) in &raw.lsp {
+            layer.validate(name).map_err(|e| format!("lsp.{e}"))?;
+            if layer.command.is_none() && !crate::lsp::config::defaults().contains_key(name) {
+                return Err(format!("lsp.{name}: command is required"));
+            }
+        }
         Ok(Config {
             options: raw.options,
             keys,
@@ -182,6 +193,7 @@ impl Config {
             filetype,
             grammar: raw.grammar,
             auto_install: raw.auto_install,
+            lsp: raw.lsp,
         })
     }
 
@@ -248,6 +260,29 @@ tab_width = 2
         assert!(err("[theme]\nname = 1").contains("expected a string"));
         let syntax = err("[options\ntab_width = ");
         assert!(!syntax.is_empty() && !syntax.contains('\n'));
+    }
+
+    #[test]
+    fn lsp_tables_parse_and_validate() {
+        let c = Config::parse(
+            "[lsp.rust-analyzer]\nformat_on_save = true\nsettings = { a = { b = 1 } }\n[lsp.mine]\ncommand = [\"mine\", \"--stdio\"]\nlanguages = [\"x\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.lsp["rust-analyzer"].format_on_save, Some(true));
+        assert_eq!(
+            c.lsp["rust-analyzer"].settings,
+            Some(serde_json::json!({"a": {"b": 1}}))
+        );
+        assert_eq!(c.lsp["mine"].command.as_ref().unwrap()[1], "--stdio");
+        assert_eq!(
+            err("[lsp.mine]\nlanguages = [\"x\"]"),
+            "lsp.mine: command is required"
+        );
+        assert_eq!(
+            err("[lsp.x]\ncommand = []"),
+            "lsp.x: command must not be empty"
+        );
+        assert!(err("[lsp.x]\ncommand = [\"x\"]\nbogus = 1").contains("bogus"));
     }
 
     #[test]

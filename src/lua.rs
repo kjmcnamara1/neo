@@ -43,6 +43,9 @@ pub struct LuaLayer {
     /// Grammars added from Lua; win over `config.toml`'s by name.
     pub grammar: std::collections::BTreeMap<String, crate::config::GrammarSpec>,
     pub auto_install: Option<bool>,
+    /// Language servers configured from Lua; win over `config.toml`'s per
+    /// field.
+    pub lsp: std::collections::BTreeMap<String, crate::lsp::config::ServerLayer>,
 }
 
 pub enum LuaCall {
@@ -612,6 +615,21 @@ fn with_host<R>(
                 spec.validate(&name)
                     .map_err(|e| rt(format!("add_grammar: {e}")))?;
                 h.layer().grammar.insert(name, spec);
+                Ok(())
+            })?,
+        )?;
+        api.set(
+            "lsp_config",
+            scope.create_function(move |_, (name, spec): (String, Table)| {
+                let mut h = borrow()?;
+                let json = crate::lsp::config::lua_to_json(&Value::Table(spec))
+                    .map_err(|e| rt(format!("lsp_config: {e}")))?;
+                let layer: crate::lsp::config::ServerLayer = serde_json::from_value(json)
+                    .map_err(|e| rt(format!("lsp_config: {name}: {e}")))?;
+                layer
+                    .validate(&name)
+                    .map_err(|e| rt(format!("lsp_config: {e}")))?;
+                h.layer().lsp.entry(name).or_default().overlay(&layer);
                 Ok(())
             })?,
         )?;
@@ -1405,6 +1423,33 @@ mod tests {
         assert!(f.s.auto_install());
         lua(&mut f, "neo.api.set_auto_install(false)").unwrap();
         assert!(!f.s.auto_install());
+    }
+
+    #[test]
+    fn lsp_config_merges_over_toml() {
+        let mut f = fx(80, 24);
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[lsp.rust-analyzer]\ncommand = [\"ra\"]\nsettings = { a = 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("init.lua"),
+            "neo.api.lsp_config('rust-analyzer', { settings = { b = { 'x' } } })\n\
+             neo.api.lsp_config('rust-analyzer', { format_on_save = true })",
+        )
+        .unwrap();
+        f.s.load_config(dir);
+        let ra = &f.s.lsp_servers()["rust-analyzer"];
+        assert_eq!(ra.command, ["ra"]);
+        assert!(ra.format_on_save);
+        assert_eq!(ra.settings, serde_json::json!({"a": 1, "b": ["x"]}));
+        let e = lua(&mut f, "neo.api.lsp_config('x', { bogus = 1 })").unwrap_err();
+        assert!(e.contains("lsp_config: x: unknown field `bogus`"), "{e}");
+        let e = lua(&mut f, "neo.api.lsp_config('a b', {})").unwrap_err();
+        assert!(e.contains("invalid server name"), "{e}");
     }
 
     #[test]
