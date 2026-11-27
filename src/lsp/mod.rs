@@ -90,6 +90,12 @@ pub enum Pending {
         w: WindowId,
         kind: GotoKind,
     },
+    /// Applied only if `buf` is still at `version`.
+    Format {
+        w: WindowId,
+        buf: BufferId,
+        version: i32,
+    },
     /// Shown only if the window still has `buf` focused at `version` with
     /// the primary cursor at `cursor`.
     Hover {
@@ -100,8 +106,21 @@ pub enum Pending {
     },
 }
 
+/// A write waiting for format on save.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParkedWrite {
+    pub w: WindowId,
+    /// Already resolved; `None` writes to the buffer's own path.
+    pub path: Option<PathBuf>,
+    /// Close the pane afterwards (`:wq`), with this force.
+    pub close: Option<bool>,
+    pub client: ClientId,
+}
+
 #[derive(Default)]
 pub struct Lsp {
+    /// Writes waiting for format on save, by buffer.
+    pub(crate) parked: BTreeMap<BufferId, ParkedWrite>,
     pub(crate) clients: BTreeMap<ClientId, Client>,
     /// (server, root) pairs that failed to start or exited: not started
     /// again until `:lsp-restart` or a config reload.

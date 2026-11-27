@@ -1217,14 +1217,35 @@ impl Session {
         {
             b.edit(changes.clone(), &before, &after, group);
         }
-        self.sync_panes(focus, buf, &changes, after);
+        self.sync_panes(Some(focus), buf, &changes, after);
+    }
+
+    /// Applies `changes` to `buf` outside any window (a server's edits):
+    /// every pane on it maps its selection, and history records the first
+    /// such pane's selection (or the start) around the change.
+    pub(crate) fn edit_buffer(&mut self, buf: BufferId, changes: ChangeSet) {
+        if changes.is_identity() {
+            return;
+        }
+        let Some(b) = self.buffers.get(&buf) else {
+            return;
+        };
+        let before = self.panes.values().find(|p| p.buffer == buf).map_or_else(
+            || Selection::single(Range::point(0, b.text.len_chars())),
+            |p| p.selection.clone(),
+        );
+        let after = changes.map_selection(&before);
+        if let Some(b) = self.buffers.get_mut(&buf) {
+            b.edit(changes.clone(), &before, &after, None);
+        }
+        self.sync_panes(None, buf, &changes, after);
     }
 
     /// After `changes` landed in `buf`: the pane `focus` takes `after`; other
     /// panes on the buffer map their selection and clamp their scroll.
     pub(crate) fn sync_panes(
         &mut self,
-        focus: PaneId,
+        focus: Option<PaneId>,
         buf: BufferId,
         changes: &ChangeSet,
         after: Selection,
@@ -1237,7 +1258,7 @@ impl Session {
             pane.jumps.map(buf, changes);
         }
         for pane in self.panes.values_mut().filter(|p| p.buffer == buf) {
-            if pane.id == focus {
+            if Some(pane.id) == focus {
                 pane.selection = crlf_safe(&b.text, after.clone().clamp(len));
             } else {
                 pane.selection =

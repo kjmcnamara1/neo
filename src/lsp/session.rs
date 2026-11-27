@@ -9,9 +9,11 @@ use serde_json::{Value, json};
 
 use super::client::{Client, Doc, State};
 use super::jsonrpc::{Id, METHOD_NOT_FOUND, Message, RpcError};
-use super::position::{ContentChange, LspRange, char_to_position, content_changes, range_to_chars};
+use super::position::{
+    ContentChange, LspRange, char_to_position, content_changes, range_to_chars, text_edits,
+};
 use super::uri::{path_to_uri, uri_to_path};
-use super::{ClientId, GotoKind, LspIn, Pending};
+use super::{ClientId, GotoKind, LspIn, ParkedWrite, Pending};
 use crate::core::changeset::ChangeSet;
 use crate::core::diagnostic::{Diagnostic, Severity};
 use crate::core::ids::{BufferId, WindowId};
@@ -294,6 +296,17 @@ impl Session {
     /// Forgets a client whose process is gone, and its diagnostics.
     fn client_gone(&mut self, id: ClientId) {
         self.lsp.clients.remove(&id);
+        // A write waiting on its formatting goes ahead.
+        let parked: Vec<BufferId> = self
+            .lsp
+            .parked
+            .iter()
+            .filter(|(_, p)| p.client == id)
+            .map(|(b, _)| *b)
+            .collect();
+        for b in parked {
+            self.finish_parked(b);
+        }
         let ids: Vec<BufferId> = self.buffers_iter().map(|b| b.id).collect();
         for b in ids {
             if let Some(b) = self.buffer_mut(b) {
@@ -417,6 +430,19 @@ impl Session {
                 Ok(v) => self.hover_reply(w, buf, version, cursor, &v),
                 Err(e) => self.lsp_error(w, &name, "hover", &e),
             },
+            Pending::Format { w, buf, version } => {
+                let error = match result {
+                    Ok(v) => self.format_reply(id, buf, version, &v),
+                    Err(e) => Some(format!("lsp: {name}: format: {}", e.message)),
+                };
+                // The write's message must not hide why it is unformatted.
+                self.finish_parked(buf);
+                if let Some(e) = error
+                    && self.window(w).is_some()
+                {
+                    self.push_error(w, e);
+                }
+            }
             Pending::Goto { w, kind } => match result {
                 Ok(v) => self.goto_reply(id, w, kind, &v),
                 Err(e) => self.lsp_error(w, &name, kind.label(), &e),
@@ -526,6 +552,112 @@ impl Session {
         }
         if let Some(win) = self.window_mut(w) {
             win.popup = Some(Popup { lines });
+        }
+    }
+
+    /// `:format`.
+    pub(crate) fn lsp_format(&mut self, w: WindowId) -> Result<(), String> {
+        let buf = self.focused_buffer(w);
+        let id = self.lsp_client_for(buf, "documentFormattingProvider", "formatting")?;
+        self.request_format(w, buf, id);
+        Ok(())
+    }
+
+    fn request_format(&mut self, w: WindowId, buf: BufferId, id: ClientId) {
+        let indent = self.window(w).map_or(4, |win| win.options.indent_width);
+        let version = self.buffer(buf).map_or(0, |b| b.version);
+        let c = self.lsp.clients.get_mut(&id).expect("client exists");
+        let params = json!({
+            "textDocument": { "uri": c.docs[&buf].uri },
+            "options": { "tabSize": indent, "insertSpaces": true },
+        });
+        c.request(
+            "textDocument/formatting",
+            params,
+            Pending::Format { w, buf, version },
+        );
+    }
+
+    /// Format on save: if a client of `buf` formats on save, asks it to
+    /// format and parks the write until the reply. A write already parked
+    /// is released instead (written unformatted by the caller).
+    pub(crate) fn park_write(
+        &mut self,
+        w: WindowId,
+        buf: BufferId,
+        path: Option<PathBuf>,
+        close: Option<bool>,
+    ) -> bool {
+        if self.lsp.parked.remove(&buf).is_some() {
+            return false;
+        }
+        let client = self.lsp.clients.values().find(|c| {
+            c.state == State::Running
+                && c.config.format_on_save
+                && c.docs.contains_key(&buf)
+                && c.supports("documentFormattingProvider")
+        });
+        let Some(client) = client.map(|c| c.id) else {
+            return false;
+        };
+        self.request_format(w, buf, client);
+        self.lsp.parked.insert(
+            buf,
+            ParkedWrite {
+                w,
+                path,
+                close,
+                client,
+            },
+        );
+        self.set_message(w, "formatting…", false);
+        true
+    }
+
+    /// Applies a formatting reply to `buf`; the error to show, if any.
+    fn format_reply(
+        &mut self,
+        id: ClientId,
+        buf: BufferId,
+        version: i32,
+        v: &Value,
+    ) -> Option<String> {
+        let enc = self
+            .lsp
+            .clients
+            .get(&id)
+            .map(|c| c.encoding)
+            .unwrap_or_default();
+        let b = self.buffer(buf)?;
+        if b.version != version {
+            return Some("format: buffer changed, not applied".to_string());
+        }
+        match text_edits(&b.text, v, enc) {
+            Ok(cs) => {
+                self.edit_buffer(buf, cs);
+                None
+            }
+            Err(e) => Some(format!("format: {e}")),
+        }
+    }
+
+    /// Runs the write parked for `buf`, if any, then its close.
+    fn finish_parked(&mut self, buf: BufferId) {
+        let Some(p) = self.lsp.parked.remove(&buf) else {
+            return;
+        };
+        let w = self.window(p.w).map(|_| p.w);
+        if let Err(e) = self.write_buffer(w, buf, p.path) {
+            if let Some(w) = w {
+                self.push_error(w, e.to_string());
+            }
+            return;
+        }
+        if let (Some(w), Some(force)) = (w, p.close)
+            && self.focused_buffer(w) == buf
+            && let Err(e) = self.apply(w, crate::core::action::Action::ClosePane { force })
+        {
+            self.push_error(w, e.to_string());
         }
     }
 

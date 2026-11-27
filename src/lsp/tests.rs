@@ -656,3 +656,145 @@ fn stale_or_empty_hover_shows_nothing() {
     l.input(id, Message::reply(rid, Value::Null));
     assert_eq!(l.msg(), "no hover information");
 }
+
+const FMT_CAPS: &str = r#"{"textDocumentSync": 2, "documentFormattingProvider": true}"#;
+
+/// An edit replacing line 0's chars `c0..c1` with `text`.
+fn edit(c0: u32, c1: u32, text: &str) -> Value {
+    json!({"range": {"start": {"line": 0, "character": c0}, "end": {"line": 0, "character": c1}}, "newText": text})
+}
+
+fn on_disk(l: &L, rel: &str) -> String {
+    std::fs::read_to_string(l.proj.join(rel)).unwrap()
+}
+
+#[test]
+fn format_applies_edits_as_one_undo_step() {
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "a  =  1\n", caps(FMT_CAPS));
+    l.f.do_(Action::Format);
+    let out = l.f.s.take_lsp_outbox();
+    assert_eq!(
+        params(&out, "textDocument/formatting")["options"],
+        json!({"tabSize": 4, "insertSpaces": true})
+    );
+    let rid = request_id(&out, "textDocument/formatting");
+    l.input(
+        id,
+        Message::reply(rid, json!([edit(1, 3, " "), edit(4, 6, " ")])),
+    );
+    assert_eq!(l.f.text(), "a = 1\n");
+    l.f.do_(Action::Undo);
+    assert_eq!(l.f.text(), "a  =  1\n");
+}
+
+#[test]
+fn format_of_a_changed_buffer_is_discarded() {
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "a  b\n", caps(FMT_CAPS));
+    l.f.do_(Action::Format);
+    let rid = request_id(&l.f.s.take_lsp_outbox(), "textDocument/formatting");
+    l.f.do_(Action::EnterInsert(InsertPos::Before));
+    l.f.do_(Action::InsertChar('x'));
+    l.input(id, Message::reply(rid, json!([edit(1, 3, " ")])));
+    assert_eq!(l.f.text(), "xa  b\n");
+    assert_eq!(l.msg(), "format: buffer changed, not applied");
+}
+
+#[test]
+fn format_on_save_writes_the_formatted_text() {
+    let mut l = lfx("format_on_save = true\n");
+    let (id, _) = l.running("a.fk", "a  b\n", caps(FMT_CAPS));
+    l.f.do_(Action::EnterInsert(InsertPos::Before));
+    l.f.do_(Action::InsertChar('x'));
+    l.f.do_(Action::ExitInsert);
+    l.tick();
+    l.f.do_(Action::Write { path: None });
+    assert_eq!(on_disk(&l, "a.fk"), "a  b\n");
+    assert_eq!(l.msg(), "formatting…");
+    let rid = request_id(&l.f.s.take_lsp_outbox(), "textDocument/formatting");
+    l.input(id, Message::reply(rid, json!([edit(2, 4, " ")])));
+    assert_eq!(on_disk(&l, "a.fk"), "xa b\n");
+    assert!(l.msg().starts_with("written"), "{}", l.msg());
+}
+
+#[test]
+fn format_on_save_then_close_for_wq() {
+    use crate::core::layout::Axis;
+    let mut l = lfx("format_on_save = true\n");
+    let (id, _) = l.running("a.fk", "a  b\n", caps(FMT_CAPS));
+    l.f.do_(Action::SplitPane(Axis::Row));
+    let panes = l.f.win().layout.panes().len();
+    l.f.do_(Action::WriteQuit { force: false });
+    assert_eq!(l.f.win().layout.panes().len(), panes);
+    let rid = request_id(&l.f.s.take_lsp_outbox(), "textDocument/formatting");
+    l.input(id, Message::reply(rid, json!([edit(1, 3, " ")])));
+    assert_eq!(on_disk(&l, "a.fk"), "a b\n");
+    assert_eq!(l.f.win().layout.panes().len(), panes - 1);
+}
+
+#[test]
+fn a_second_save_writes_at_once() {
+    let mut l = lfx("format_on_save = true\n");
+    let (id, _) = l.running("a.fk", "a  b\n", caps(FMT_CAPS));
+    l.f.do_(Action::SelectAll);
+    l.f.do_(Action::Delete);
+    l.f.do_(Action::Write { path: None });
+    assert_eq!(on_disk(&l, "a.fk"), "a  b\n");
+    l.f.do_(Action::Write { path: None });
+    assert_eq!(on_disk(&l, "a.fk"), "");
+    // The late reply no longer writes (or applies: the text is stale).
+    let rid = request_id(&l.f.s.take_lsp_outbox(), "textDocument/formatting");
+    l.input(id, Message::reply(rid, json!([])));
+    assert_eq!(on_disk(&l, "a.fk"), "");
+}
+
+#[test]
+fn format_errors_and_exits_still_write() {
+    let mut l = lfx("format_on_save = true\n");
+    let (id, _) = l.running("a.fk", "ab\n", caps(FMT_CAPS));
+    l.f.do_(Action::SelectAll);
+    l.f.do_(Action::Delete);
+    l.tick();
+    l.f.do_(Action::Write { path: None });
+    let rid = request_id(&l.f.s.take_lsp_outbox(), "textDocument/formatting");
+    l.input(
+        id,
+        Message::Response {
+            id: rid,
+            result: Err(RpcError {
+                code: -32603,
+                message: "no formatter".into(),
+            }),
+        },
+    );
+    assert_eq!(on_disk(&l, "a.fk"), "");
+    assert!(
+        l.msg().contains("lsp: fake: format: no formatter"),
+        "{}",
+        l.msg()
+    );
+
+    l.f.do_(Action::Paste { before: false });
+    l.tick();
+    l.f.do_(Action::Write { path: None });
+    assert_eq!(on_disk(&l, "a.fk"), "");
+    l.f.s.lsp_input(id, LspIn::Exited("9".into()));
+    assert_eq!(on_disk(&l, "a.fk"), "ab\n");
+}
+
+#[test]
+fn without_format_on_save_writes_happen_at_once() {
+    let mut l = lfx("");
+    l.running("a.fk", "a  b\n", caps(FMT_CAPS));
+    l.f.do_(Action::SelectAll);
+    l.f.do_(Action::Delete);
+    l.f.do_(Action::Write { path: None });
+    assert_eq!(on_disk(&l, "a.fk"), "");
+    assert!(
+        l.f.s
+            .take_lsp_outbox()
+            .iter()
+            .all(|(_, m)| !matches!(m, Message::Request { .. }))
+    );
+}

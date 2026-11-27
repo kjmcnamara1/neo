@@ -144,6 +144,43 @@ pub fn content_changes(old: &Rope, cs: &ChangeSet, enc: Encoding) -> Vec<Content
     out
 }
 
+/// A server's `TextEdit[]` as one change to `text`. Edits are applied
+/// in start order (equal starts keep the server's order); overlapping
+/// edits are an error.
+pub fn text_edits(
+    text: &Rope,
+    edits: &serde_json::Value,
+    enc: Encoding,
+) -> Result<ChangeSet, String> {
+    let list = match edits {
+        serde_json::Value::Null => return Ok(ChangeSet::new(text.len_chars())),
+        serde_json::Value::Array(list) => list,
+        _ => return Err("edits are not a list".to_string()),
+    };
+    let mut changes: Vec<(usize, usize, String)> = Vec::with_capacity(list.len());
+    for e in list {
+        let range: LspRange = e
+            .get("range")
+            .cloned()
+            .and_then(|r| serde_json::from_value(r).ok())
+            .ok_or("edit without a range")?;
+        let new = e
+            .get("newText")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("edit without newText")?;
+        let r = range_to_chars(text, range, enc);
+        changes.push((r.start, r.end, new.to_string()));
+    }
+    changes.sort_by_key(|c| c.0);
+    if changes.windows(2).any(|w| w[0].1 > w[1].0) {
+        return Err("overlapping edits".to_string());
+    }
+    Ok(ChangeSet::from_changes(
+        text.len_chars(),
+        changes.into_iter().map(|(a, b, t)| (a, b, Some(t))),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +251,28 @@ mod tests {
         // The first is one replacement, not an insert plus a delete.
         assert_eq!(changes[0].text, "pub fn");
         assert_eq!(changes[0].range.unwrap().end, p(0, 2));
+    }
+
+    #[test]
+    fn text_edits_apply_in_order() {
+        let t = Rope::from("fn  a(){\n}\n");
+        let edits = serde_json::json!([
+            {"range": {"start": {"line": 0, "character": 8}, "end": {"line": 1, "character": 0}}, "newText": "\n    x\n"},
+            {"range": {"start": {"line": 0, "character": 2}, "end": {"line": 0, "character": 4}}, "newText": " "},
+        ]);
+        let cs = text_edits(&t, &edits, Encoding::Utf16).unwrap();
+        let mut new = t.clone();
+        cs.apply(&mut new);
+        assert_eq!(new.to_string(), "fn a(){\n    x\n}\n");
+        let overlap = serde_json::json!([
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": ""},
+            {"range": {"start": {"line": 0, "character": 2}, "end": {"line": 0, "character": 4}}, "newText": ""},
+        ]);
+        assert!(text_edits(&t, &overlap, Encoding::Utf16).is_err());
+        assert!(
+            text_edits(&t, &serde_json::Value::Null, Encoding::Utf16)
+                .unwrap()
+                .is_identity()
+        );
     }
 }
