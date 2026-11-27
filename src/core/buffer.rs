@@ -51,6 +51,14 @@ pub enum OpenError {
     Io(#[from] std::io::Error),
 }
 
+/// What `Buffer::reload_change` found.
+pub enum ReloadChange {
+    Unchanged,
+    Changed(ChangeSet),
+    /// No path, or the file is gone.
+    Missing,
+}
+
 pub struct Buffer {
     pub id: BufferId,
     pub path: Option<PathBuf>,
@@ -102,17 +110,9 @@ impl Buffer {
     /// `path` must already be normalized. A missing file yields an empty
     /// buffer carrying that path.
     pub fn open(id: BufferId, path: &Path) -> Result<Buffer, OpenError> {
-        let text = match std::fs::metadata(path) {
-            Ok(meta) if meta.is_dir() => return Err(OpenError::IsDirectory),
-            Ok(meta) if !meta.is_file() => return Err(OpenError::NotRegular),
-            Ok(_) => {
-                let bytes = std::fs::read(path)?;
-                let s = String::from_utf8(bytes).map_err(|_| OpenError::InvalidUtf8)?;
-                ropey::Rope::from_str(&s)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ropey::Rope::new(),
-            Err(e) => return Err(e.into()),
-        };
+        let text = read_file(path)?
+            .map(|s| ropey::Rope::from_str(&s))
+            .unwrap_or_default();
         let line_ending = detect_line_ending(&text);
         Ok(Buffer {
             id,
@@ -275,6 +275,49 @@ impl Buffer {
         Some(step)
     }
 
+    /// What reloading from disk would change: the one span between the
+    /// common prefix and suffix of the text and the file.
+    pub fn reload_change(&self) -> Result<ReloadChange, OpenError> {
+        let Some(new) = self.path.as_deref().map(read_file).transpose()?.flatten() else {
+            return Ok(ReloadChange::Missing);
+        };
+        let new: Vec<char> = new.chars().collect();
+        let len = self.text.len_chars();
+        let prefix = self
+            .text
+            .chars()
+            .zip(&new)
+            .take_while(|(a, b)| a == *b)
+            .count();
+        let room = len.min(new.len()) - prefix;
+        let suffix = self
+            .text
+            .chars_at(len)
+            .reversed()
+            .zip(new.iter().rev())
+            .take(room)
+            .take_while(|(a, b)| a == *b)
+            .count();
+        if prefix == len && prefix == new.len() {
+            return Ok(ReloadChange::Unchanged);
+        }
+        let middle: String = new[prefix..new.len() - suffix].iter().collect();
+        Ok(ReloadChange::Changed(ChangeSet::from_changes(
+            len,
+            [(prefix, len - suffix, Some(middle))],
+        )))
+    }
+
+    /// The text now matches the file: the current revision is the saved
+    /// one, and the line ending is detected again.
+    pub fn mark_saved(&mut self) {
+        self.commit_pending();
+        self.saved = self.history.current();
+        self.saved_version = self.version;
+        self.saved_in_pending = false;
+        self.line_ending = detect_line_ending(&self.text);
+    }
+
     /// Atomically write the buffer; returns `(lines, bytes)`.
     pub fn write(&mut self, path: Option<&Path>) -> Result<(usize, usize), WriteError> {
         let candidate = match path {
@@ -341,6 +384,22 @@ impl Buffer {
             let _ = d.sync_all();
         }
         res
+    }
+}
+
+/// The file's text; `None` when it doesn't exist.
+fn read_file(path: &Path) -> Result<Option<String>, OpenError> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Err(OpenError::IsDirectory),
+        Ok(meta) if !meta.is_file() => Err(OpenError::NotRegular),
+        Ok(_) => {
+            let bytes = std::fs::read(path)?;
+            String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| OpenError::InvalidUtf8)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
