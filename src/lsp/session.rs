@@ -528,13 +528,16 @@ impl Session {
     }
 
     /// The first client with `buf` open that supports `provider`; the
-    /// error names the feature as `label`.
+    /// error names the feature as `label`. Documents are synced first, so
+    /// a request that follows sees the text as it is now (the key that
+    /// triggered it included), not as of the last render.
     pub(crate) fn lsp_client_for(
-        &self,
+        &mut self,
         buf: BufferId,
         provider: &str,
         label: &str,
     ) -> Result<ClientId, String> {
+        self.update_lsp();
         let mut starting = false;
         for c in self.lsp.clients.values() {
             if !c.docs.contains_key(&buf) {
@@ -635,6 +638,7 @@ impl Session {
     }
 
     fn request_format(&mut self, w: WindowId, buf: BufferId, id: ClientId) {
+        self.update_lsp();
         let indent = self.window(w).map_or(4, |win| win.options.indent_width);
         let version = self.buffer(buf).map_or(0, |b| b.version);
         let c = self.lsp.clients.get_mut(&id).expect("client exists");

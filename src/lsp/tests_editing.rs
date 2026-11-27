@@ -458,3 +458,21 @@ fn select_references_selects_every_range() {
     reply(&mut l, id, &o, "textDocument/documentHighlight", json!([]));
     assert_eq!(l.msg(), "no references found");
 }
+
+#[test]
+fn requests_follow_the_change_that_triggered_them() {
+    let (mut l, _) = completing("\n");
+    typed(&mut l, "a");
+    l.tick();
+    typed(&mut l, "b(");
+    let o = out(&mut l);
+    assert_eq!(
+        methods(&o),
+        [
+            "textDocument/didChange",
+            "textDocument/completion",
+            "textDocument/didChange",
+            "textDocument/signatureHelp"
+        ]
+    );
+}
