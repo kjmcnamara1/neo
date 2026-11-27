@@ -11,6 +11,7 @@ use crate::core::edit::{Edit, build};
 use crate::core::ids::{BufferId, WindowId};
 use crate::core::menu::{Menu, MenuItem, MenuSource};
 use crate::core::mode::Mode;
+use crate::core::popup::{Popup, markdown_to_lines};
 use crate::core::selection::{Range, Selection};
 use crate::core::session::Session;
 use crate::core::snippet;
@@ -34,6 +35,8 @@ pub struct CompletionState {
     pub shown: Vec<usize>,
     /// The server said the list is incomplete: typing asks again.
     pub incomplete: bool,
+    /// Items already resolved (`completionItem/resolve`), by index.
+    pub resolved: std::collections::BTreeSet<usize>,
 }
 
 /// LSP `CompletionItemKind` short names, from 1.
@@ -105,6 +108,27 @@ fn row(item: &Value) -> MenuItem {
             .to_string(),
     };
     MenuItem { label, detail }
+}
+
+/// A completion item's `detail` and `documentation` as lines.
+fn item_doc(item: &Value) -> Vec<String> {
+    let mut lines: Vec<String> = str_of(item, "detail")
+        .map(|d| d.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    let doc = match item.get("documentation") {
+        Some(Value::String(s)) => markdown_to_lines(s),
+        Some(Value::Object(o)) => {
+            markdown_to_lines(o.get("value").and_then(Value::as_str).unwrap_or(""))
+        }
+        _ => Vec::new(),
+    };
+    if !doc.is_empty() {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.extend(doc);
+    }
+    lines
 }
 
 impl Session {
@@ -270,11 +294,13 @@ impl Session {
             items,
             shown: Vec::new(),
             incomplete,
+            resolved: Default::default(),
         };
         self.window_mut(w).expect("window exists").menu = Some(Menu {
             items: Vec::new(),
             selected: None,
             source: MenuSource::Completion(Box::new(st)),
+            doc: None,
         });
         self.refilter_completion(w);
     }
@@ -309,7 +335,63 @@ impl Session {
         let menu = win.menu.as_mut().expect("menu open");
         menu.items = rows;
         menu.selected = None;
+        menu.doc = None;
         incomplete
+    }
+
+    /// The selected completion row changed: show its documentation, or
+    /// ask the server to resolve it first.
+    pub(crate) fn completion_selected(&mut self, w: WindowId) {
+        let Some(menu) = self.window_mut(w).and_then(|win| win.menu.as_mut()) else {
+            return;
+        };
+        let MenuSource::Completion(st) = &menu.source else {
+            return;
+        };
+        let Some(idx) = menu.selected.and_then(|r| st.shown.get(r)).copied() else {
+            menu.doc = None;
+            return;
+        };
+        let item = &st.items[idx];
+        let lines = item_doc(item);
+        let want_resolve = lines.is_empty() && !st.resolved.contains(&idx);
+        let (client, item) = (st.client, item.clone());
+        menu.doc = (!lines.is_empty()).then(|| Popup::new(lines));
+        let resolvable = self.lsp.clients.get(&client).is_some_and(|c| {
+            c.caps["completionProvider"]["resolveProvider"].as_bool() == Some(true)
+        });
+        if want_resolve && resolvable {
+            let c = self.lsp.clients.get_mut(&client).expect("checked");
+            c.request(
+                "completionItem/resolve",
+                item,
+                Pending::CompletionResolve { w, idx },
+            );
+        }
+    }
+
+    /// A resolved item replaces the original (so accepting uses it), and
+    /// shows its documentation if it is still the selected row.
+    pub(crate) fn completion_resolved(&mut self, w: WindowId, idx: usize, v: Value) {
+        let Some(menu) = self.window_mut(w).and_then(|win| win.menu.as_mut()) else {
+            return;
+        };
+        let MenuSource::Completion(st) = &mut menu.source else {
+            return;
+        };
+        let same = st
+            .items
+            .get(idx)
+            .is_some_and(|old| old.get("label") == v.get("label"));
+        if !same {
+            return;
+        }
+        st.resolved.insert(idx);
+        let lines = item_doc(&v);
+        st.items[idx] = v;
+        if menu.selected.and_then(|r| st.shown.get(r)) == Some(&idx) {
+            menu.doc = (!lines.is_empty()).then(|| Popup::new(lines));
+        }
     }
 
     /// Inserts row `row` of a completion menu at every cursor, with its

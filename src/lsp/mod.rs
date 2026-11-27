@@ -103,6 +103,11 @@ pub enum Pending {
         start: usize,
         cursor: usize,
     },
+    /// Replaces item `idx` of the window's completion menu.
+    CompletionResolve {
+        w: WindowId,
+        idx: usize,
+    },
     /// Shown if the window is still in Insert mode on `buf`.
     Signature {
         w: WindowId,

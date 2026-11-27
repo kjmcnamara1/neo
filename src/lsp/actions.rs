@@ -380,6 +380,7 @@ impl Session {
                     items: rows,
                     selected,
                     source: MenuSource::CodeActions(items),
+                    doc: None,
                 });
             }
         }

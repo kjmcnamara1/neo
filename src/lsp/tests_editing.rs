@@ -500,3 +500,50 @@ fn a_server_exiting_ends_its_code_action_round() {
     assert_eq!(l.msg(), "lsp: fake exited (1)");
     assert!(l.f.s.lsp.actions.is_empty());
 }
+
+#[test]
+fn selected_completions_show_their_documentation() {
+    let mut l = lfx("");
+    let (id, _) = l.running(
+        "a.fk",
+        "\n",
+        caps(r#"{"textDocumentSync": 2, "completionProvider": {"resolveProvider": true}}"#),
+    );
+    typed(&mut l, "Aab");
+    let o = out(&mut l);
+    reply(
+        &mut l,
+        id,
+        &o,
+        "textDocument/completion",
+        json!([{"label": "abc", "detail": "fn abc()", "documentation": "Eager."},
+               {"label": "abd", "data": 1}]),
+    );
+    key(&mut l, code(KeyCode::Tab));
+    let doc = l.f.win().menu.as_ref().unwrap().doc.clone().unwrap();
+    assert_eq!(doc.lines, ["fn abc()", "", "Eager."]);
+    // The second has no docs: resolved, then shown.
+    key(&mut l, code(KeyCode::Tab));
+    assert!(l.f.win().menu.as_ref().unwrap().doc.is_none());
+    let o = out(&mut l);
+    assert_eq!(params(&o, "completionItem/resolve")["data"], 1);
+    let rid = request_id(&o, "completionItem/resolve");
+    // Moved on before the reply: stored, not shown.
+    key(&mut l, code(KeyCode::Tab));
+    l.input(
+        id,
+        Message::reply(
+            rid,
+            json!({"label": "abd", "documentation": {"kind": "markdown", "value": "Lazy."}}),
+        ),
+    );
+    let menu = l.f.win().menu.as_ref().unwrap();
+    assert_eq!(menu.doc.as_ref().unwrap().lines, ["fn abc()", "", "Eager."]);
+    key(&mut l, code(KeyCode::Tab));
+    assert_eq!(
+        l.f.win().menu.as_ref().unwrap().doc.as_ref().unwrap().lines,
+        ["Lazy."]
+    );
+    // Already resolved: not asked again.
+    assert!(!methods(&out(&mut l)).contains(&"completionItem/resolve".to_string()));
+}

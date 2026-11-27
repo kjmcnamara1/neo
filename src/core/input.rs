@@ -151,8 +151,14 @@ impl Session {
             return Ok(false);
         };
         match MenuKey::of(&key) {
-            MenuKey::Next => menu.next(),
-            MenuKey::Prev => menu.prev(),
+            MenuKey::Next | MenuKey::Prev => {
+                if MenuKey::of(&key) == MenuKey::Next {
+                    menu.next();
+                } else {
+                    menu.prev();
+                }
+                self.completion_selected(w);
+            }
             MenuKey::Accept => {
                 let Some(row) = menu.selected else {
                     win.menu = None;

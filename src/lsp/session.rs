@@ -70,6 +70,8 @@ pub(super) fn initialize_params(c: &Client) -> Value {
                         "snippetSupport": false,
                         "insertReplaceSupport": true,
                         "labelDetailsSupport": true,
+                        "documentationFormat": ["markdown", "plaintext"],
+                        "resolveSupport": { "properties": ["documentation", "detail"] },
                     },
                 },
                 "rename": { "dynamicRegistration": false, "prepareSupport": false },
@@ -491,6 +493,11 @@ impl Session {
                 Ok(v) => self.completion_reply(id, w, buf, start, cursor, &v),
                 Err(e) => self.lsp_error(w, &name, "completion", &e),
             },
+            Pending::CompletionResolve { w, idx } => {
+                if let Ok(v) = result {
+                    self.completion_resolved(w, idx, v);
+                }
+            }
             Pending::Signature { w, buf } => {
                 if let Ok(v) = result {
                     self.signature_reply(w, buf, &v);

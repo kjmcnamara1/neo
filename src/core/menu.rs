@@ -4,6 +4,7 @@
 use serde_json::Value;
 
 use crate::core::key::{Key, KeyCode};
+use crate::core::popup::Popup;
 use crate::lsp::ClientId;
 use crate::lsp::completion::CompletionState;
 
@@ -29,6 +30,8 @@ pub struct Menu {
     pub items: Vec<MenuItem>,
     pub selected: Option<usize>,
     pub source: MenuSource,
+    /// Documentation of the selected row, shown beside the menu.
+    pub doc: Option<Popup>,
 }
 
 /// What a key does to an open menu.
@@ -95,6 +98,7 @@ mod tests {
                 .collect(),
             selected: None,
             source: MenuSource::CodeActions(Vec::new()),
+            doc: None,
         }
     }
 

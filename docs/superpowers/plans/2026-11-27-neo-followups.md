@@ -75,7 +75,23 @@ reuses 6a's formatting path. Hover cleanup is in `core/popup.rs`.
 - [ ] `markdown_to_lines` as decided, with tests.
 - [ ] Commit `feat: hover drops markdown heading and rule markers`.
 
-### Task 4: Docs
+### Task 4: Completion documentation (added during execution)
+- [ ] When a completion row is selected, its `detail` and `documentation`
+      show in a box to the right of the menu (left when there's no room;
+      hidden when neither side has 20 columns).
+- [ ] Items without docs are resolved (`completionItem/resolve`) when the
+      server offers it. The resolved item replaces the original, so
+      accept uses it too.
+- [ ] A reply for a row that is no longer selected is kept but not
+      shown. `resolveSupport.properties = ["documentation", "detail"]`.
+- [ ] **Tests:**
+  - eager docs show on selection
+  - lazy docs resolve, then show
+  - a stale resolve doesn't show
+  - render places the box beside the menu
+- [ ] Commit `feat: completion items show their documentation`.
+
+### Task 5: Docs
 - [ ] README: commands, keys, action names, limitations. Commit.
 
 ## Known omissions
