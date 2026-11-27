@@ -536,3 +536,26 @@ fn shutdown_refused_with_unsaved_edit_keeps_serving() {
     assert!(c1.recv_until_exit().is_ok());
     h.join().unwrap().unwrap();
 }
+
+/// A `cat` "language server" echoes neo's `initialize` back as a request,
+/// which neo refuses (-32601); the echoed refusal then answers neo's own
+/// `initialize`, so the failure shows. This runs the whole loop: spawn,
+/// both framings, routing, and the message reaching the window.
+#[test]
+fn language_server_traffic_flows_through_the_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("s.sock");
+    let mut server = Server::bind(&sock, "t").unwrap();
+    std::fs::write(
+        tmp.path().join("config.toml"),
+        "[filetype.extension]\nfk = \"fakelang\"\n\
+         [lsp.echo]\ncommand = [\"cat\"]\nlanguages = [\"fakelang\"]\n",
+    )
+    .unwrap();
+    server.session_mut().load_config(tmp.path().to_path_buf());
+    let _h = std::thread::spawn(move || server.run());
+    let a = proj(tmp.path(), "a");
+    std::fs::write(a.join("x.fk"), "hi\n").unwrap();
+    let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["x.fk"]);
+    c1.expect_draw_until(|g| g.lines()[23].starts_with("lsp: echo: initialize:"));
+}
