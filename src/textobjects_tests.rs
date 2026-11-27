@@ -969,3 +969,14 @@ fn diagnostic_object_and_lua_api() {
     keys(&mut f, "m a d");
     assert_eq!(prim(&f), Range::new(15, 18), "{:?}", msg(&f));
 }
+
+#[test]
+fn match_brackets_shares_the_m_prefix() {
+    let mut f = tx("f(a, b)");
+    cursor(&mut f, 1);
+    keys(&mut f, "m m");
+    assert_eq!(prim(&f).cursor(), 6);
+    cursor(&mut f, 2);
+    keys(&mut f, "m a (");
+    assert_eq!(prim(&f), Range::new(1, 7));
+}

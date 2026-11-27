@@ -78,6 +78,43 @@ pub fn apply_motion(
     })
 }
 
+/// The bracket matching the one at `pos` (`()`, `[]`, `{}`, `<>`),
+/// counting nesting of that kind only.
+pub fn matching_bracket(text: &Rope, pos: usize) -> Option<usize> {
+    const PAIRS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
+    let c = text.get_char(pos)?;
+    if let Some(&(open, close)) = PAIRS.iter().find(|(o, _)| *o == c) {
+        let mut depth = 0usize;
+        for (i, ch) in text.chars_at(pos).enumerate() {
+            if ch == open {
+                depth += 1;
+            } else if ch == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(pos + i);
+                }
+            }
+        }
+        return None;
+    }
+    let &(open, close) = PAIRS.iter().find(|(_, cl)| *cl == c)?;
+    let mut depth = 0usize;
+    let mut chars = text.chars_at(pos + 1);
+    let mut i = pos + 1;
+    while let Some(ch) = chars.prev() {
+        i -= 1;
+        if ch == close {
+            depth += 1;
+        } else if ch == open {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
 /// The display column of each range's cursor, the columns vertical
 /// moves aim for.
 pub fn cursor_cols(text: &Rope, sel: &Selection, tab_width: usize) -> Vec<usize> {
@@ -452,5 +489,16 @@ mod tests {
         assert_eq!(m(&t, &s(2, 2), CharLeft).primary(), Range::new(1, 2));
         assert_eq!(m(&t, &s(1, 2), CharRight).primary(), Range::new(2, 2));
         assert_eq!(m(&t, &s(1, 2), NextWordStart).primary(), Range::new(1, 2));
+    }
+
+    #[test]
+    fn matching_brackets_nest() {
+        let t = Rope::from("f(a[1], (b)) <x>");
+        assert_eq!(matching_bracket(&t, 1), Some(11));
+        assert_eq!(matching_bracket(&t, 11), Some(1));
+        assert_eq!(matching_bracket(&t, 3), Some(5));
+        assert_eq!(matching_bracket(&t, 13), Some(15));
+        assert_eq!(matching_bracket(&t, 0), None);
+        assert_eq!(matching_bracket(&Rope::from("(("), 0), None);
     }
 }

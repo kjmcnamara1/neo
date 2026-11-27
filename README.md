@@ -68,6 +68,7 @@ Any motion can take a count prefix, e.g. `3w`.
 | `f<c>` `t<c>` | find / till char forward |
 | `F<c>` `T<c>` | find / till char backward |
 | `alt-.` | repeat the last find / till |
+| `mm` | go to the bracket matching the one under the cursor (`()`, `[]`, `{}`, `<>`) |
 | `ctrl-d` / `ctrl-u` | half page down / up |
 | `ctrl-f` / `ctrl-b` (`PageDown` / `PageUp`) | page down / up |
 | `zz` / `zt` / `zb` | scroll so the cursor's line is centred / at the top / at the bottom |
@@ -257,7 +258,7 @@ A key string is a whitespace-separated sequence, e.g. `"g g"` or `"ctrl-w v"`. E
 
 Action names:
 
-**Motion:** `move_char_left` `move_char_right` `move_line_down` `move_line_up` `move_next_word_start` `move_prev_word_start` `move_next_word_end` `move_next_long_word_start` `move_prev_long_word_start` `move_next_long_word_end` `move_line_start` `move_line_end` `move_file_start` `move_file_end` `move_first_non_whitespace` `scroll_half_page_down` `scroll_half_page_up` `page_down` `page_up` `scroll_down` `scroll_up` `align_view_center` `align_view_top` `align_view_bottom` `goto_window_top` `goto_window_center` `goto_window_bottom` `save_selection` `goto_next_buffer` `goto_previous_buffer` `goto_last_accessed_file` `repeat_last_motion` `record_macro` `replay_macro` `repeat_last_insert`
+**Motion:** `move_char_left` `move_char_right` `move_line_down` `move_line_up` `move_next_word_start` `move_prev_word_start` `move_next_word_end` `move_next_long_word_start` `move_prev_long_word_start` `move_next_long_word_end` `move_line_start` `move_line_end` `move_file_start` `move_file_end` `move_first_non_whitespace` `scroll_half_page_down` `scroll_half_page_up` `page_down` `page_up` `scroll_down` `scroll_up` `align_view_center` `align_view_top` `align_view_bottom` `goto_window_top` `goto_window_center` `goto_window_bottom` `save_selection` `goto_next_buffer` `goto_previous_buffer` `goto_last_accessed_file` `repeat_last_motion` `match_brackets` `record_macro` `replay_macro` `repeat_last_insert`
 
 **Find and replace (wait for one more key):** `find_to_forward` `find_till_forward` `find_to_backward` `find_till_backward` `replace_char` `select_register`
 

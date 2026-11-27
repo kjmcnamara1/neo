@@ -10,7 +10,7 @@ use crate::core::ids::{BufferId, PaneId, WindowId};
 use crate::core::keyparse::{key_name, parse_keys};
 use crate::core::layout::{Axis, Direction, Rect};
 use crate::core::mode::Mode;
-use crate::core::motion::{Motion, apply_motion, apply_vertical, cursor_cols};
+use crate::core::motion::{Motion, apply_motion, apply_vertical, cursor_cols, matching_bracket};
 use crate::core::options::Options;
 use crate::core::prompt::{Prompt, PromptKind, RegexOp};
 use crate::core::search::find;
@@ -71,6 +71,8 @@ pub enum Action {
     RotatePrimary {
         forward: bool,
     },
+    /// `mm`: each cursor to the bracket matching the one under it.
+    MatchBracket,
     /// `alt-.`: the last `f`/`t`/`F`/`T` again.
     RepeatFind,
     /// `ga`: the pane's previously shown buffer.
@@ -475,6 +477,25 @@ impl Session {
                     (i + n - k) % n
                 };
                 self.set_selection(w, Selection::new(sel.ranges().to_vec(), j));
+            }
+            Action::MatchBracket => {
+                let v = self.view(w);
+                let len = v.text.len_chars();
+                let extend = v.mode == Mode::Extend;
+                let mut any = false;
+                let sel = v
+                    .sel
+                    .transform(|r| match matching_bracket(&v.text, r.cursor()) {
+                        Some(m) => {
+                            any = true;
+                            r.put_cursor(m, len, extend)
+                        }
+                        None => r,
+                    });
+                if !any {
+                    return Err(failed("no bracket pair under the cursor"));
+                }
+                self.set_selection(w, sel);
             }
             Action::RepeatFind => {
                 let m = self
