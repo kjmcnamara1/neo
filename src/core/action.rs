@@ -1143,6 +1143,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn another_windows_write_keeps_my_insert_session_whole() {
+        let mut f = fx(80, 24);
+        f.open_text("");
+        let root = f._tmp.path().join("proj");
+        let w2 = f.s.attach(&root, &SpaceRequest::Auto, 80, 24);
+        let p = f._tmp.path().join("f.txt");
+        f.s.apply(
+            w2,
+            OpenFile {
+                path: p,
+                force: false,
+            },
+        )
+        .unwrap();
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('a'));
+        f.s.apply(w2, Write { path: None }).unwrap();
+        f.do_(InsertChar('b'));
+        f.do_(ExitInsert);
+        assert_eq!(f.text(), "ab");
+        f.do_(Undo);
+        assert_eq!(f.text(), "");
+    }
+
+    #[test]
     fn concurrent_insert_groups_stay_separate() {
         let mut f = fx(80, 24);
         f.open_text("xyz");

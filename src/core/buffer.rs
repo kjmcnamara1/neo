@@ -57,8 +57,14 @@ pub struct Buffer {
     pub text: ropey::Rope,
     pub line_ending: LineEnding,
     history: History,
-    /// History revision at the last load or write.
+    /// History revision at the last load or write (`usize::MAX`: none,
+    /// when the write happened mid insert session and it went on).
     saved: usize,
+    /// `version` at the last load or write.
+    saved_version: i32,
+    /// The last write happened while an insert session was pending, so
+    /// the saved text has no revision until that session commits.
+    saved_in_pending: bool,
     pending: Option<Pending>,
     /// Syntax trees, when the buffer's language is known.
     pub syntax: Option<Syntax>,
@@ -82,6 +88,8 @@ impl Buffer {
             line_ending: LineEnding::Lf,
             history: History::new(),
             saved: 0,
+            saved_version: 0,
+            saved_in_pending: false,
             pending: None,
             syntax: None,
             version: 0,
@@ -113,6 +121,8 @@ impl Buffer {
             line_ending,
             history: History::new(),
             saved: 0,
+            saved_version: 0,
+            saved_in_pending: false,
             pending: None,
             syntax: None,
             version: 0,
@@ -142,7 +152,11 @@ impl Buffer {
     }
 
     pub fn modified(&self) -> bool {
-        self.pending.is_some() || self.history.current() != self.saved
+        match &self.pending {
+            Some(_) if self.saved_in_pending => self.version != self.saved_version,
+            Some(_) => true,
+            None => self.history.current() != self.saved,
+        }
     }
 
     pub fn display_name(&self) -> String {
@@ -216,6 +230,16 @@ impl Buffer {
         if let Some(p) = self.pending.take() {
             self.history
                 .commit(p.changes, p.inversion, p.before, p.after);
+            if self.saved_in_pending {
+                // The saved text is this revision only if nothing was
+                // typed after the write.
+                self.saved = if self.version == self.saved_version {
+                    self.history.current()
+                } else {
+                    usize::MAX
+                };
+                self.saved_in_pending = false;
+            }
         }
     }
 
@@ -257,7 +281,6 @@ impl Buffer {
             Some(p) => p.to_path_buf(),
             None => self.path.clone().ok_or(WriteError::NoPath)?,
         };
-        self.commit_pending();
 
         // Write through symlinks: resolve to the real file when it exists.
         let target = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
@@ -269,7 +292,12 @@ impl Buffer {
         let tmp = target.with_file_name(format!(".{name}.neo-{}.tmp", std::process::id()));
         self.write_atomic(&target, &tmp)?;
         self.path = Some(candidate);
-        self.saved = self.history.current();
+        // A pending insert session (maybe another window's) stays whole.
+        self.saved_version = self.version;
+        self.saved_in_pending = self.pending.is_some();
+        if !self.saved_in_pending {
+            self.saved = self.history.current();
+        }
         self.save_count = self.save_count.wrapping_add(1);
 
         let ends_nl =
@@ -436,6 +464,41 @@ mod tests {
         b.commit_pending();
         b.undo();
         assert_eq!(b.text.to_string(), "");
+    }
+
+    #[test]
+    fn write_keeps_a_pending_group_whole() {
+        let (_d, p, mut b) = open_with("");
+        let s = sel0();
+        let w1 = Some(WindowId(1));
+        b.edit(ins(0, 0, "a"), &s, &s, w1);
+        b.write(None).unwrap();
+        assert_eq!(b.pending_owner(), Some(WindowId(1)));
+        assert!(!b.modified());
+        b.edit(ins(1, 1, "b"), &s, &s, w1);
+        assert!(b.modified());
+        b.commit_pending();
+        assert!(b.modified());
+        // One revision: one undo removes both chars, and the disk ("a")
+        // matches no revision, so it stays modified.
+        b.undo();
+        assert_eq!(b.text.to_string(), "");
+        assert!(b.modified());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a");
+    }
+
+    #[test]
+    fn write_at_the_end_of_a_group_is_clean_after_commit() {
+        let (_d, _p, mut b) = open_with("");
+        let s = sel0();
+        b.edit(ins(0, 0, "a"), &s, &s, Some(WindowId(1)));
+        b.write(None).unwrap();
+        b.commit_pending();
+        assert!(!b.modified());
+        b.undo();
+        assert!(b.modified());
+        b.redo();
+        assert!(!b.modified());
     }
 
     #[test]
