@@ -118,6 +118,8 @@ pub enum Action {
     /// Asks a language server where the symbol at the cursor is defined
     /// (declared, typed, implemented) and goes there.
     LspGoto(crate::lsp::GotoKind),
+    /// Shows a language server's hover docs for the cursor.
+    Hover,
     /// Selects a diagnostic (next, previous, first, last).
     GotoDiagnostic(crate::core::diagnostic::DiagJump),
     /// `:lsp-info`
@@ -463,6 +465,7 @@ impl Session {
             Action::JumpBackward => self.jump(w, true)?,
             Action::JumpForward => self.jump(w, false)?,
             Action::LspGoto(kind) => self.lsp_goto(w, kind).map_err(failed)?,
+            Action::Hover => self.lsp_hover(w).map_err(failed)?,
             Action::LspInfo => self.lsp_info(w),
             Action::LspStop(name) => self.lsp_stop_cmd(w, name.as_deref()).map_err(failed)?,
             Action::LspRestart(name) => self.lsp_restart_cmd(w, name.as_deref()).map_err(failed)?,

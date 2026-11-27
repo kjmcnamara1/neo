@@ -17,7 +17,7 @@ use client::{Client, State};
 use config::ServerConfig;
 use jsonrpc::Message;
 
-use crate::core::ids::WindowId;
+use crate::core::ids::{BufferId, WindowId};
 use crate::core::session::Session;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -86,7 +86,18 @@ impl GotoKind {
 pub enum Pending {
     Initialize,
     Shutdown,
-    Goto { w: WindowId, kind: GotoKind },
+    Goto {
+        w: WindowId,
+        kind: GotoKind,
+    },
+    /// Shown only if the window still has `buf` focused at `version` with
+    /// the primary cursor at `cursor`.
+    Hover {
+        w: WindowId,
+        buf: BufferId,
+        version: i32,
+        cursor: usize,
+    },
 }
 
 #[derive(Default)]

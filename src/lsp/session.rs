@@ -15,6 +15,7 @@ use super::{ClientId, GotoKind, LspIn, Pending};
 use crate::core::changeset::ChangeSet;
 use crate::core::diagnostic::{Diagnostic, Severity};
 use crate::core::ids::{BufferId, WindowId};
+use crate::core::popup::{Popup, markdown_to_lines};
 use crate::core::selection::{Range, Selection};
 use crate::core::session::Session;
 use crate::syntax::filetype::Filetypes;
@@ -96,6 +97,21 @@ fn locations(v: &Value) -> Vec<(String, LspRange)> {
         Value::Array(list) => list.iter().filter_map(one).collect(),
         Value::Object(_) => one(v).into_iter().collect(),
         _ => Vec::new(),
+    }
+}
+
+/// The text of hover `contents`: `MarkupContent`, a `MarkedString` or a
+/// list of them (separated by blank lines).
+fn hover_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Object(o) => o
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        Value::Array(list) => list.iter().map(hover_text).collect::<Vec<_>>().join("\n\n"),
+        _ => String::new(),
     }
 }
 
@@ -392,6 +408,15 @@ impl Session {
                 }
             },
             Pending::Shutdown => {}
+            Pending::Hover {
+                w,
+                buf,
+                version,
+                cursor,
+            } => match result {
+                Ok(v) => self.hover_reply(w, buf, version, cursor, &v),
+                Err(e) => self.lsp_error(w, &name, "hover", &e),
+            },
             Pending::Goto { w, kind } => match result {
                 Ok(v) => self.goto_reply(id, w, kind, &v),
                 Err(e) => self.lsp_error(w, &name, kind.label(), &e),
@@ -454,6 +479,54 @@ impl Session {
         let c = self.lsp.clients.get_mut(&id).expect("client exists");
         c.request(kind.method(), params, Pending::Goto { w, kind });
         Ok(())
+    }
+
+    /// `space k`.
+    pub(crate) fn lsp_hover(&mut self, w: WindowId) -> Result<(), String> {
+        let buf = self.focused_buffer(w);
+        let id = self.lsp_client_for(buf, "hoverProvider", "hover")?;
+        let params = self.lsp_position_params(w, id);
+        let (version, cursor) = self.hover_state(w);
+        let c = self.lsp.clients.get_mut(&id).expect("client exists");
+        c.request(
+            "textDocument/hover",
+            params,
+            Pending::Hover {
+                w,
+                buf,
+                version,
+                cursor,
+            },
+        );
+        Ok(())
+    }
+
+    /// The focused buffer's version and the primary cursor of `w`.
+    fn hover_state(&self, w: WindowId) -> (i32, usize) {
+        let buf = self.focused_buffer(w);
+        let version = self.buffer(buf).map_or(0, |b| b.version);
+        let pane = self
+            .pane(self.focused_pane_id(w))
+            .expect("focused pane exists");
+        (version, pane.selection.primary().cursor())
+    }
+
+    fn hover_reply(&mut self, w: WindowId, buf: BufferId, version: i32, cursor: usize, v: &Value) {
+        if self.window(w).is_none()
+            || self.focused_buffer(w) != buf
+            || self.hover_state(w) != (version, cursor)
+        {
+            return;
+        }
+        let text = hover_text(v.get("contents").unwrap_or(&Value::Null));
+        let lines = markdown_to_lines(&text);
+        if lines.is_empty() {
+            self.set_message(w, "no hover information", false);
+            return;
+        }
+        if let Some(win) = self.window_mut(w) {
+            win.popup = Some(Popup { lines });
+        }
     }
 
     /// Goes to the first location of a goto reply.

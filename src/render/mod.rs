@@ -12,6 +12,7 @@ use crate::core::keymap::{Binding, Keymap};
 use crate::core::keyparse::key_name;
 use crate::core::layout::{Axis, Rect};
 use crate::core::mode::Mode;
+use crate::core::popup::{Popup, wrap};
 use crate::core::prompt::Completion;
 use crate::core::session::{Pane, Session};
 use crate::core::text::inside_crlf;
@@ -100,6 +101,16 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         }
     }
 
+    if let (Some(popup), Some((cx, cy))) = (&win.popup, cursor) {
+        render_popup(
+            &mut grid,
+            (win.width, win.height),
+            (cx, cy),
+            popup,
+            session.highlights.ui("NormalFloat"),
+        );
+    }
+
     let mut cursor_shape = match mode {
         Mode::Normal => CursorShape::Block,
         Mode::Insert => CursorShape::Bar,
@@ -173,6 +184,71 @@ fn render_completion(grid: &mut Grid, y: u16, width: u16, c: &Completion, hl: &H
     }
     if x < width {
         grid.put_line(x as u16, y, (width - x) as u16, "", menu, 1);
+    }
+}
+
+/// Widest popup text, in cells.
+const POPUP_MAX_WIDTH: usize = 80;
+
+/// The popup boxed next to the cursor at `(cx, cy)`: above it when the
+/// lines fit there, else below, at most half the window high and never
+/// over the message line. Cut text ends in `…`.
+fn render_popup(
+    grid: &mut Grid,
+    (width, height): (u16, u16),
+    (cx, cy): (u16, u16),
+    popup: &Popup,
+    style: Style,
+) {
+    let rows_avail = height.saturating_sub(1) as usize;
+    if rows_avail == 0 || width < 3 {
+        return;
+    }
+    let cell_width = |l: &str| layout_line(l, 1).iter().map(|g| g.width).sum::<usize>();
+    let inner = (width as usize - 2).min(POPUP_MAX_WIDTH);
+    let content_w = popup
+        .lines
+        .iter()
+        .map(|l| cell_width(l))
+        .max()
+        .unwrap_or(0)
+        .clamp(1, inner);
+    let mut rows: Vec<String> = popup
+        .lines
+        .iter()
+        .flat_map(|l| wrap(l, content_w))
+        .collect();
+    let max_h = (height as usize / 2).max(1);
+    let (cy, n) = (cy as usize, rows.len());
+    let above = cy.min(max_h);
+    let below = rows_avail.saturating_sub(cy + 1).min(max_h);
+    let (top, h) = if n <= above {
+        (cy - n, n)
+    } else if n <= below {
+        (cy + 1, n)
+    } else if above >= below {
+        (cy - above, above)
+    } else {
+        (cy + 1, below)
+    };
+    if h == 0 {
+        return;
+    }
+    if rows.len() > h {
+        rows.truncate(h);
+        rows[h - 1] = "…".to_string();
+    }
+    let box_w = content_w + 2;
+    let x = (cx as usize).min(width as usize - box_w);
+    for (i, r) in rows.iter().enumerate() {
+        grid.put_line(
+            x as u16,
+            (top + i) as u16,
+            box_w as u16,
+            &format!(" {r} "),
+            style,
+            1,
+        );
     }
 }
 
@@ -549,6 +625,47 @@ mod tests {
         let fr = frame(&f);
         assert!(fr.grid.get(1, 0).style.underline);
         assert!(!fr.grid.get(2, 0).style.underline);
+    }
+
+    fn popup(f: &mut Fx, lines: &[&str]) {
+        f.s.window_mut(f.w).unwrap().popup = Some(crate::core::popup::Popup {
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+        });
+    }
+
+    #[test]
+    fn popup_sits_above_the_cursor_when_it_fits() {
+        let mut f = fx(20, 8, "a\nb\nc\nd\ne\n");
+        set_sel(&mut f, vec![Range::new(6, 7)], 0); // line 3
+        popup(&mut f, &["hello", "world!"]);
+        let fr = frame(&f);
+        assert_eq!(fr.grid.lines()[1].trim_end(), " hello");
+        assert!(fr.grid.lines()[2].starts_with(" world! "));
+        assert!(fr.grid.get(0, 1).style.reverse);
+        assert_eq!(fr.cursor, Some((0, 3)));
+    }
+
+    #[test]
+    fn popup_goes_below_and_is_cut_when_tall() {
+        let mut f = fx(20, 8, "a\nb\n");
+        popup(&mut f, &["1", "2", "3", "4", "5", "6"]);
+        let fr = frame(&f);
+        // Cursor on row 0: below, at most half the window (4 rows).
+        let rows: Vec<String> = fr.grid.lines()[1..5]
+            .iter()
+            .map(|l| l.chars().take(3).collect())
+            .collect();
+        assert_eq!(rows, [" 1 ", " 2 ", " 3 ", " … "]);
+        assert!(!fr.grid.lines()[5].starts_with(" 5"));
+    }
+
+    #[test]
+    fn popup_wraps_long_lines_to_the_window() {
+        let mut f = fx(8, 8, "x\n");
+        popup(&mut f, &["abcdefghij"]);
+        let fr = frame(&f);
+        assert_eq!(fr.grid.lines()[1], " abcdef ");
+        assert_eq!(fr.grid.lines()[2], " ghij   ");
     }
 
     #[test]

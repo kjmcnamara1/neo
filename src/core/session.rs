@@ -14,6 +14,7 @@ use crate::core::keymap::KeyState;
 use crate::core::layout::Layout;
 use crate::core::mode::Mode;
 use crate::core::options::{Options, OptionsLayer};
+use crate::core::popup::Popup;
 use crate::core::prompt::Prompt;
 use crate::core::registers::Registers;
 use crate::core::selection::{Range, Selection};
@@ -78,6 +79,8 @@ pub struct Window {
     pub message: Option<Message>,
     pub keys: KeyState,
     pub prompt: Option<Prompt>,
+    /// Hover docs near the cursor; the next key closes it.
+    pub popup: Option<Popup>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -324,6 +327,7 @@ impl Session {
                 message: None,
                 keys: KeyState::default(),
                 prompt: None,
+                popup: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },

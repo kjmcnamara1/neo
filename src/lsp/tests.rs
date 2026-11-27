@@ -599,3 +599,60 @@ fn jumplists_follow_edits_and_splits() {
     l.f.do_(Action::JumpBackward);
     assert_eq!(l.f.sel().primary(), Range::new(5, 6));
 }
+
+fn hover(l: &mut L, id: ClientId, contents: Value) {
+    l.f.do_(Action::Hover);
+    let rid = request_id(&l.f.s.take_lsp_outbox(), "textDocument/hover");
+    l.input(id, Message::reply(rid, json!({ "contents": contents })));
+}
+
+#[test]
+fn hover_shows_a_popup_that_any_key_closes() {
+    use crate::core::key::{Key, KeyCode, Modifiers};
+    use crate::core::selection::Range;
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "abc\n", caps(r#"{"hoverProvider": true}"#));
+    hover(
+        &mut l,
+        id,
+        json!({"kind": "markdown", "value": "```fk\nfn abc()\n```\n\nDocs."}),
+    );
+    let popup = l.f.win().popup.clone().expect("popup");
+    assert_eq!(popup.lines, ["fn abc()", "", "Docs."]);
+    // Esc only closes it.
+    let esc = Key {
+        code: KeyCode::Esc,
+        mods: Modifiers::default(),
+    };
+    l.f.s.handle_key(l.f.w, esc);
+    assert!(l.f.win().popup.is_none());
+    // Another key closes it and still acts.
+    hover(
+        &mut l,
+        id,
+        json!(["one", {"language": "fk", "value": "two"}]),
+    );
+    assert_eq!(l.f.win().popup.as_ref().unwrap().lines, ["one", "", "two"]);
+    l.f.s.handle_key(l.f.w, Key::char('l'));
+    assert!(l.f.win().popup.is_none());
+    assert_eq!(l.f.sel().primary(), Range::new(1, 2));
+}
+
+#[test]
+fn stale_or_empty_hover_shows_nothing() {
+    use crate::core::selection::Range;
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "abc\n", caps(r#"{"hoverProvider": true}"#));
+    l.f.do_(Action::Hover);
+    let rid = request_id(&l.f.s.take_lsp_outbox(), "textDocument/hover");
+    l.f.set_sel(Range::new(2, 3));
+    l.input(id, Message::reply(rid, json!({"contents": "late"})));
+    assert!(l.f.win().popup.is_none());
+    hover(&mut l, id, json!({"kind": "plaintext", "value": ""}));
+    assert!(l.f.win().popup.is_none());
+    assert_eq!(l.msg(), "no hover information");
+    l.f.do_(Action::Hover);
+    let rid = request_id(&l.f.s.take_lsp_outbox(), "textDocument/hover");
+    l.input(id, Message::reply(rid, Value::Null));
+    assert_eq!(l.msg(), "no hover information");
+}
