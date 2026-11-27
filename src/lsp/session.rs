@@ -653,13 +653,16 @@ impl Session {
         Ok(())
     }
 
+    /// Asks client `id` (already synced, with `buf` open) to format.
     fn request_format(&mut self, w: WindowId, buf: BufferId, id: ClientId) {
-        self.update_lsp();
         let indent = self.window(w).map_or(4, |win| win.options.indent_width);
         let version = self.buffer(buf).map_or(0, |b| b.version);
-        let c = self.lsp.clients.get_mut(&id).expect("client exists");
+        let Some(c) = self.lsp.clients.get_mut(&id) else {
+            return;
+        };
+        let Some(doc) = c.docs.get(&buf) else { return };
         let params = json!({
-            "textDocument": { "uri": c.docs[&buf].uri },
+            "textDocument": { "uri": doc.uri },
             "options": { "tabSize": indent, "insertSpaces": true },
         });
         c.request(
@@ -682,6 +685,8 @@ impl Session {
         if self.lsp.parked.remove(&buf).is_some() {
             return false;
         }
+        // Synced first, so the document is open under its current path.
+        self.update_lsp();
         let client = self.lsp.clients.values().find(|c| {
             c.state == State::Running
                 && c.config.format_on_save
