@@ -489,6 +489,48 @@ mod tests {
         assert_eq!(f.message().unwrap().text, "register @@ is empty");
     }
     #[test]
+    fn buffers_cycle_and_selections_rotate() {
+        let mut f = fx(80, 24);
+        let dir = f._tmp.path().to_path_buf();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.join(name), name).unwrap();
+            f.s.apply(
+                f.w,
+                crate::core::action::Action::OpenFile {
+                    path: dir.join(name),
+                    force: false,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(f.text(), "b.txt");
+        k(&mut f.s, f.w, "gn");
+        assert_eq!(f.text(), "a.txt");
+        k(&mut f.s, f.w, "gp");
+        assert_eq!(f.text(), "b.txt");
+        press_key(&mut f.s, f.w, Key::ctrl('o'));
+        assert_eq!(f.text(), "a.txt");
+        // Three cursors; ")" moves the primary on, "(" back.
+        k(&mut f.s, f.w, "%s\\w");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        let first = f.sel().primary_index();
+        k(&mut f.s, f.w, ")");
+        assert_eq!(f.sel().primary_index(), first + 1);
+        k(&mut f.s, f.w, "((");
+        assert_eq!(f.sel().primary_index(), (first + 3) % 4);
+    }
+    #[test]
+    fn delete_and_change_without_yank() {
+        let mut f = with_text("ab\n");
+        k(&mut f.s, f.w, "yl");
+        f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-d").unwrap()[0]);
+        assert_eq!(f.text(), "a\n");
+        assert_eq!(f.s.registers().get('"').unwrap(), ["a"]);
+        f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-c").unwrap()[0]);
+        assert_eq!(f.mode(), Mode::Insert);
+        assert_eq!(f.s.registers().get('"').unwrap(), ["a"]);
+    }
+    #[test]
     fn command_prompt_executes() {
         let mut f = with_text("x");
         k(&mut f.s, f.w, ":vs");

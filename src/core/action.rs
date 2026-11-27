@@ -62,6 +62,19 @@ pub enum Action {
     Increment(i64),
     /// `ctrl-s`: record the position in the jumplist.
     SaveSelection,
+    /// `gn`/`gp`, `:bnext`/`:bprev`: the next/previous buffer of the
+    /// space in the focused pane.
+    CycleBuffer {
+        forward: bool,
+    },
+    /// `)`/`(`: the next/previous selection becomes primary.
+    RotatePrimary {
+        forward: bool,
+    },
+    /// `alt-d`: delete without yanking.
+    DeleteNoYank,
+    /// `alt-c`: change without yanking.
+    ChangeNoYank,
     /// `Q`: start recording a macro (into the register, `@` by default),
     /// or stop.
     RecordMacro,
@@ -421,6 +434,60 @@ impl Session {
                 self.edit(w, cs, after, None);
             }
             Action::SaveSelection => self.push_jump(w),
+            Action::CycleBuffer { forward } => {
+                let buf = self.focused_buffer(w);
+                let list = self
+                    .space(space)
+                    .map(|sp| sp.buffers.clone())
+                    .unwrap_or_default();
+                let list: Vec<BufferId> = list
+                    .into_iter()
+                    .filter(|b| self.buffer(*b).is_some())
+                    .collect();
+                if list.len() < 2 {
+                    return Err(failed("no other buffer"));
+                }
+                let n = list.len();
+                let next = match list.iter().position(|b| *b == buf) {
+                    Some(i) if forward => list[(i + count) % n],
+                    Some(i) => list[(i + n - count % n) % n],
+                    None => list[0],
+                };
+                self.push_jump(w);
+                self.show_buffer(w, next);
+            }
+            Action::RotatePrimary { forward } => {
+                let sel = self.view(w).sel;
+                let n = sel.ranges().len();
+                let i = sel.primary_index();
+                let k = count % n;
+                let j = if forward {
+                    (i + k) % n
+                } else {
+                    (i + n - k) % n
+                };
+                self.set_selection(w, Selection::new(sel.ranges().to_vec(), j));
+            }
+            Action::DeleteNoYank => {
+                return self.dispatch(
+                    w,
+                    Action::Delete,
+                    Ctx {
+                        register: '_',
+                        ..ctx
+                    },
+                );
+            }
+            Action::ChangeNoYank => {
+                return self.dispatch(
+                    w,
+                    Action::Change,
+                    Ctx {
+                        register: '_',
+                        ..ctx
+                    },
+                );
+            }
             Action::RecordMacro => {
                 let reg = if ctx.register == '"' {
                     '@'
