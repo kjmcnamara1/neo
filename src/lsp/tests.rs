@@ -961,3 +961,18 @@ fn lsp_info_shows_work_in_progress() {
         l.msg()
     );
 }
+
+#[test]
+fn transient_buffers_get_no_language_server() {
+    let mut l = lfx("");
+    let p = l.proj.join("t.fk");
+    std::fs::create_dir_all(&l.proj).unwrap();
+    std::fs::write(&p, "x").unwrap();
+    let b = l.f.s.load_buffer(&p, None).unwrap();
+    l.f.s.buffer_mut(b).unwrap().transient = true;
+    assert!(l.tick().is_empty());
+    assert!(l.spawns().is_empty());
+    // Shown for real, it opens with a server.
+    l.f.s.show_buffer(l.f.w, b);
+    assert_eq!(methods(&l.tick()), ["initialize"]);
+}

@@ -311,6 +311,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         }
         _ => true,
     });
+    session.update_items();
     session.update_syntax();
     session.update_lsp();
     for client in clients.values_mut() {

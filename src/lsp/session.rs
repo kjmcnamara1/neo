@@ -181,6 +181,9 @@ impl Session {
             };
             // Taken from every buffer, so the next change starts afresh.
             let sync = b.lsp_sync.take();
+            if b.transient {
+                continue;
+            }
             let Some(path) = b.path.clone() else { continue };
             let Some(lang) = filetypes.detect(&path) else {
                 continue;
