@@ -13,6 +13,33 @@ pub enum PromptKind {
     Lua(u32),
     /// The new name for the symbol under the cursor.
     Rename,
+    /// A regex for `s`, `S`, `K` or `alt-K`.
+    Regex(RegexOp),
+}
+
+/// What a regex prompt does with the selections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegexOp {
+    /// `s`: select the matches inside them.
+    Select,
+    /// `S`: split them on the matches.
+    Split,
+    /// `K`: keep those that match.
+    Keep,
+    /// `alt-K`: drop those that match.
+    Remove,
+}
+
+impl RegexOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            RegexOp::Select => "select: ",
+            RegexOp::Split => "split: ",
+            RegexOp::Keep => "keep: ",
+            RegexOp::Remove => "remove: ",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,13 +90,14 @@ impl Prompt {
     pub fn prefix_text(&self) -> String {
         match self.kind {
             PromptKind::Lua(_) | PromptKind::Rename => self.label.clone(),
+            PromptKind::Regex(op) => op.label().to_string(),
             _ => self.prefix().to_string(),
         }
     }
 
     pub fn prefix(&self) -> char {
         match self.kind {
-            PromptKind::Lua(_) | PromptKind::Rename => ':',
+            PromptKind::Lua(_) | PromptKind::Rename | PromptKind::Regex(_) => ':',
             PromptKind::Command => ':',
             PromptKind::Search { forward: true } => '/',
             PromptKind::Search { forward: false } => '?',

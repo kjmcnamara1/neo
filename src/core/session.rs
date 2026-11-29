@@ -86,6 +86,14 @@ pub struct Window {
     pub menu: Option<Menu>,
     /// Signature help; stays while typing, closes with Insert mode.
     pub signature: Option<Popup>,
+    /// A macro being recorded: its register and the keys so far.
+    pub recording: Option<(char, Vec<crate::core::key::Key>)>,
+    /// The keys of the insert session in progress (from the key that
+    /// entered Insert mode), and of the last finished one, for `.`.
+    pub insert_keys: Option<Vec<crate::core::key::Key>>,
+    pub last_insert: Vec<crate::core::key::Key>,
+    /// The last `f`/`t`/`F`/`T`, for `alt-.`.
+    pub last_find: Option<crate::core::motion::Motion>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -105,6 +113,8 @@ pub struct Pane {
     /// Highlight namespace for this pane's styles (0 is global).
     pub hl_ns: u32,
     pub jumps: Jumplist,
+    /// The buffer shown before the current one (`ga`).
+    pub previous: Option<BufferId>,
     /// The display columns the last vertical move aimed for, valid while
     /// the selection is still the one it left.
     pub sticky: Option<(Selection, Vec<usize>)>,
@@ -185,6 +195,9 @@ pub struct Session {
     system_runtime: Option<PathBuf>,
     /// Language server clients and what they wait to send.
     pub(crate) lsp: crate::lsp::Lsp,
+    /// Nonzero while a macro replays (keys aren't recorded then, and a
+    /// macro can't replay another).
+    pub(crate) replaying: usize,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -222,6 +235,7 @@ impl Session {
             runtime_missing: false,
             system_runtime: None,
             lsp: crate::lsp::Lsp::default(),
+            replaying: 0,
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -247,6 +261,7 @@ impl Session {
                 selection: Selection::single(Range::point(0, len)),
                 hl_ns: 0,
                 jumps: Jumplist::default(),
+                previous: None,
                 sticky: None,
             },
         );
@@ -339,6 +354,10 @@ impl Session {
                 popup: None,
                 menu: None,
                 signature: None,
+                recording: None,
+                insert_keys: None,
+                last_insert: Vec::new(),
+                last_find: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },
@@ -964,6 +983,9 @@ impl Session {
         let len = self.buffers.get(&buf).map_or(0, |b| b.text.len_chars());
         let pane = self.panes.get_mut(&focus).expect("focused pane exists");
         let old = pane.buffer;
+        if old != buf {
+            pane.previous = Some(old);
+        }
         pane.buffer = buf;
         pane.scroll = 0;
         pane.hscroll = 0;

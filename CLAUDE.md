@@ -48,6 +48,7 @@ client (crossterm keys) ──ClientMsg──▶ server thread ──▶ Session
 
 - **Buffer** (text, optional path; session-global, one per normalized path) · **Pane** (shows one buffer) · **Layout** (pane tree in a window) · **Window** (one terminal client) · **Space** (project: root = nearest ancestor containing `.git`, else cwd) · **Session** (one server).
 - `Axis::Row` = children laid out left→right (vsplit). `Axis::Column` = top→bottom (hsplit).
+- Macros and `.`: `Session::handle_key` wraps `handle_key_inner`, records keys into `Window.recording` (`Q`) and `Window.insert_keys` → `last_insert` (`.`), and does neither while `Session.replaying > 0`; replays feed keys back through `handle_key`. `ctrl-z` is the client's own key (suspend), not a binding.
 - Vertical moves keep a display column per range in `Pane.sticky`, valid only while the pane's selection equals the one the move left.
 - Saving never commits a pending insert group: `Buffer` tracks `saved_version`/`saved_in_pending` so `modified()` stays right mid-session. Path identity (`Session::buffer_for_file`, `same_file`) falls back to canonical paths, so symlinks reach the same buffer.
 - Positions are **char indices** into the rope. `Range` end bounds are exclusive. A cursor on a CRLF line end covers both chars of `\r\n`, so its `len()` is 2.

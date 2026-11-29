@@ -7,12 +7,14 @@ use crate::core::buffer::{LineEnding, OpenError, ReloadChange};
 use crate::core::changeset::ChangeSet;
 use crate::core::edit;
 use crate::core::ids::{BufferId, PaneId, WindowId};
+use crate::core::keyparse::{key_name, parse_keys};
 use crate::core::layout::{Axis, Direction, Rect};
 use crate::core::mode::Mode;
-use crate::core::motion::{Motion, apply_motion, apply_vertical, cursor_cols};
+use crate::core::motion::{Motion, apply_motion, apply_vertical, cursor_cols, matching_bracket};
 use crate::core::options::Options;
-use crate::core::prompt::{Prompt, PromptKind};
+use crate::core::prompt::{Prompt, PromptKind, RegexOp};
 use crate::core::search::find;
+use crate::core::select;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Closing, Session, Window};
 use crate::core::text::{crlf_safe, first_non_ws, last_line, line_end};
@@ -42,6 +44,58 @@ pub enum Action {
     ScrollHalfPage {
         down: bool,
     },
+    /// A full page, the cursor moving with it.
+    ScrollPage {
+        down: bool,
+    },
+    /// `zz`/`zt`/`zb`: scroll so the cursor's line is centred, at the top
+    /// or at the bottom.
+    AlignView(Align),
+    /// `gt`/`gc`/`gb`: the cursor to the top, middle or bottom visible line.
+    GotoWindow(Align),
+    /// `X`: selections grown to whole lines.
+    ExtendToLineBounds,
+    /// `alt-x`: selections shrunk to the whole lines inside them.
+    ShrinkToLineBounds,
+    /// `ctrl-a`/`ctrl-x`: the number at or after each cursor, plus this
+    /// (times the count).
+    Increment(i64),
+    /// `ctrl-s`: record the position in the jumplist.
+    SaveSelection,
+    /// `gn`/`gp`, `:bnext`/`:bprev`: the next/previous buffer of the
+    /// space in the focused pane.
+    CycleBuffer {
+        forward: bool,
+    },
+    /// `)`/`(`: the next/previous selection becomes primary.
+    RotatePrimary {
+        forward: bool,
+    },
+    /// `mm`: each cursor to the bracket matching the one under it.
+    MatchBracket,
+    /// `alt-.`: the last `f`/`t`/`F`/`T` again.
+    RepeatFind,
+    /// `ga`: the pane's previously shown buffer.
+    GotoPreviousBuffer,
+    /// `alt-:`: every selection faces forward.
+    EnsureForward,
+    /// `alt-d`: delete without yanking.
+    DeleteNoYank,
+    /// `alt-c`: change without yanking.
+    ChangeNoYank,
+    /// `Q`: start recording a macro (into the register, `@` by default),
+    /// or stop.
+    RecordMacro,
+    /// `q`: replay a macro (count times).
+    ReplayMacro,
+    /// `.`: repeat the last insert session (count times).
+    RepeatInsert,
+    /// Insert `ctrl-w`.
+    DeleteWordBackward,
+    /// Insert `ctrl-u`.
+    DeleteToLineStart,
+    /// Insert `ctrl-k`.
+    DeleteToLineEnd,
     OpenFile {
         path: PathBuf,
         force: bool,
@@ -133,6 +187,22 @@ pub enum Action {
     Hover,
     /// `:format`: a language server formats the buffer.
     Format,
+    /// `s`/`S`/`K`/`alt-K` once the regex is entered (empty: the `/`
+    /// register).
+    SelectRegex {
+        op: RegexOp,
+        pattern: String,
+    },
+    /// `alt-s`: each selection split into its lines.
+    SplitLines,
+    /// `J`: join the lines of each selection.
+    JoinLines,
+    /// `~`, `` ` ``, `` alt-` ``.
+    ChangeCase(Case),
+    /// `_`: selections without surrounding whitespace.
+    TrimSelections,
+    /// `R`: selections replaced by the register's values.
+    ReplaceWithYanked,
     /// `=`: a language server formats the selection.
     FormatSelections,
     /// `ctrl-x` in Insert mode: ask for completions now.
@@ -153,6 +223,22 @@ pub enum Action {
     LspStop(Option<String>),
     /// `:lsp-restart [name]`
     LspRestart(Option<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    Top,
+    Center,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Case {
+    Switch,
+    Lower,
+    Upper,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -220,7 +306,10 @@ impl Session {
         // into it, so they must not be undone by cursor-follows-scroll.
         let follow = !matches!(
             action,
-            Action::ScrollLines(_) | Action::ScrollHalfPage { .. }
+            Action::ScrollLines(_)
+                | Action::ScrollHalfPage { .. }
+                | Action::ScrollPage { .. }
+                | Action::AlignView(_)
         );
         let result = self.dispatch(w, action, ctx);
         if follow && self.window(w).is_some() {
@@ -292,6 +381,227 @@ impl Session {
                 };
                 self.do_move(w, motion, n);
             }
+            Action::ScrollPage { down } => {
+                let n = self.focused_height(w).max(1) * count;
+                self.scroll_by(w, if down { n as isize } else { -(n as isize) });
+                let motion = if down {
+                    Motion::LineDown
+                } else {
+                    Motion::LineUp
+                };
+                self.do_move(w, motion, n);
+                self.ensure_cursor_visible(w);
+            }
+            Action::AlignView(align) => {
+                let h = self.focused_height(w);
+                let v = self.view(w);
+                let so = self
+                    .window_options(w)
+                    .scrolloff
+                    .min(h.saturating_sub(1) / 2);
+                let line = v
+                    .text
+                    .char_to_line(v.sel.primary().cursor().min(v.text.len_chars()));
+                let scroll = match align {
+                    Align::Top => line.saturating_sub(so),
+                    Align::Center => line.saturating_sub(h / 2),
+                    Align::Bottom => (line + 1 + so).saturating_sub(h),
+                };
+                let last = last_line(&v.text);
+                self.pane_mut(focus).expect("focused pane exists").scroll = scroll.min(last);
+            }
+            Action::GotoWindow(align) => {
+                let h = self.focused_height(w).max(1);
+                let v = self.view(w);
+                let so = self.window_options(w).scrolloff.min((h - 1) / 2);
+                let scroll = self.pane(focus).expect("focused pane exists").scroll;
+                let last = last_line(&v.text);
+                let bottom = (scroll + h - 1).min(last);
+                let line = match align {
+                    Align::Top => (scroll + so).min(bottom),
+                    Align::Center => (scroll + (bottom - scroll) / 2).min(last),
+                    Align::Bottom => bottom.saturating_sub(so).max(scroll.min(last)),
+                };
+                let target = first_non_ws(&v.text, line);
+                let len = v.text.len_chars();
+                let extend = v.mode == Mode::Extend;
+                let sel = v.sel.transform(|r| r.put_cursor(target, len, extend));
+                self.set_selection(w, sel);
+            }
+            Action::ExtendToLineBounds => {
+                let v = self.view(w);
+                self.set_selection(w, edit::extend_to_line_bounds(&v.text, &v.sel));
+            }
+            Action::ShrinkToLineBounds => {
+                let v = self.view(w);
+                self.set_selection(w, edit::shrink_to_line_bounds(&v.text, &v.sel));
+            }
+            Action::Increment(n) => {
+                let v = self.view(w);
+                let delta = n.saturating_mul(count as i64);
+                let (cs, after) = edit::increment(&v.text, &v.sel, delta)
+                    .ok_or_else(|| failed("no number to change"))?;
+                self.edit(w, cs, after, None);
+            }
+            Action::SaveSelection => self.push_jump(w),
+            Action::CycleBuffer { forward } => {
+                let buf = self.focused_buffer(w);
+                let list = self
+                    .space(space)
+                    .map(|sp| sp.buffers.clone())
+                    .unwrap_or_default();
+                let list: Vec<BufferId> = list
+                    .into_iter()
+                    .filter(|b| self.buffer(*b).is_some())
+                    .collect();
+                if list.len() < 2 {
+                    return Err(failed("no other buffer"));
+                }
+                let n = list.len();
+                let next = match list.iter().position(|b| *b == buf) {
+                    Some(i) if forward => list[(i + count) % n],
+                    Some(i) => list[(i + n - count % n) % n],
+                    None => list[0],
+                };
+                self.push_jump(w);
+                self.show_buffer(w, next);
+            }
+            Action::RotatePrimary { forward } => {
+                let sel = self.view(w).sel;
+                let n = sel.ranges().len();
+                let i = sel.primary_index();
+                let k = count % n;
+                let j = if forward {
+                    (i + k) % n
+                } else {
+                    (i + n - k) % n
+                };
+                self.set_selection(w, Selection::new(sel.ranges().to_vec(), j));
+            }
+            Action::MatchBracket => {
+                let v = self.view(w);
+                let len = v.text.len_chars();
+                let extend = v.mode == Mode::Extend;
+                let mut any = false;
+                let sel = v
+                    .sel
+                    .transform(|r| match matching_bracket(&v.text, r.cursor()) {
+                        Some(m) => {
+                            any = true;
+                            r.put_cursor(m, len, extend)
+                        }
+                        None => r,
+                    });
+                if !any {
+                    return Err(failed("no bracket pair under the cursor"));
+                }
+                self.set_selection(w, sel);
+            }
+            Action::RepeatFind => {
+                let m = self
+                    .window(w)
+                    .and_then(|x| x.last_find)
+                    .ok_or_else(|| failed("no find to repeat"))?;
+                self.do_move(w, m, count);
+            }
+            Action::GotoPreviousBuffer => {
+                let prev = self
+                    .pane(focus)
+                    .and_then(|p| p.previous)
+                    .filter(|b| self.buffer(*b).is_some())
+                    .ok_or_else(|| failed("no previous buffer"))?;
+                self.push_jump(w);
+                self.show_buffer(w, prev);
+            }
+            Action::EnsureForward => {
+                let sel = self.view(w).sel.transform(|r| Range::new(r.from(), r.to()));
+                self.set_selection(w, sel);
+            }
+            Action::DeleteNoYank => {
+                return self.dispatch(
+                    w,
+                    Action::Delete,
+                    Ctx {
+                        register: '_',
+                        ..ctx
+                    },
+                );
+            }
+            Action::ChangeNoYank => {
+                return self.dispatch(
+                    w,
+                    Action::Change,
+                    Ctx {
+                        register: '_',
+                        ..ctx
+                    },
+                );
+            }
+            Action::RecordMacro => {
+                let reg = if ctx.register == '"' {
+                    '@'
+                } else {
+                    ctx.register
+                };
+                let win = self.window_mut(w).expect("window exists");
+                match win.recording.take() {
+                    Some((reg, keys)) => {
+                        let text = keys.iter().map(key_name).collect::<Vec<_>>().join(" ");
+                        self.registers_mut()
+                            .set(reg, vec![text])
+                            .map_err(|c| failed(format!("invalid register: {c}")))?;
+                        self.set_message(w, format!("recorded @{reg}"), false);
+                    }
+                    None => {
+                        win.recording = Some((reg, Vec::new()));
+                        self.set_message(w, format!("recording @{reg}"), false);
+                    }
+                }
+            }
+            Action::ReplayMacro => {
+                if self.replaying > 0 {
+                    return Err(failed("a macro can't replay a macro"));
+                }
+                let reg = if ctx.register == '"' {
+                    '@'
+                } else {
+                    ctx.register
+                };
+                let text = match self.registers().get(reg) {
+                    Some([text, ..]) => text.clone(),
+                    _ => return Err(failed(format!("register @{reg} is empty"))),
+                };
+                let keys = parse_keys(&text).map_err(|e| failed(format!("macro @{reg}: {e}")))?;
+                self.replay_keys(w, &keys, count);
+            }
+            Action::RepeatInsert => {
+                if self.replaying > 0 {
+                    return Err(failed("a macro can't repeat an insert"));
+                }
+                let keys = self
+                    .window(w)
+                    .map(|x| x.last_insert.clone())
+                    .unwrap_or_default();
+                if keys.is_empty() {
+                    return Err(failed("nothing to repeat"));
+                }
+                self.replay_keys(w, &keys, count);
+            }
+            Action::DeleteWordBackward => {
+                let v = self.view(w);
+                let (cs, after) = edit::delete_word_backward(&v.text, &v.sel);
+                self.edit(w, cs, after, Some(w));
+            }
+            Action::DeleteToLineStart => {
+                let v = self.view(w);
+                let (cs, after) = edit::delete_to_line_start(&v.text, &v.sel);
+                self.edit(w, cs, after, Some(w));
+            }
+            Action::DeleteToLineEnd => {
+                let v = self.view(w);
+                let (cs, after) = edit::delete_to_line_end(&v.text, &v.sel);
+                self.edit(w, cs, after, Some(w));
+            }
             Action::OpenFile { path, force } => {
                 if !force {
                     self.check_unsaved(Closing::Replace(focus))?;
@@ -333,6 +643,54 @@ impl Session {
             Action::Format => self.lsp_format(w).map_err(failed)?,
             Action::Complete => self.lsp_complete(w).map_err(failed)?,
             Action::FormatSelections => self.lsp_format_selection(w).map_err(failed)?,
+            Action::SelectRegex { op, pattern } => {
+                let pattern = if pattern.is_empty() {
+                    self.search_pattern()?
+                } else {
+                    pattern
+                };
+                let v = self.view(w);
+                let sel = match op {
+                    RegexOp::Select => select::select_matches(&v.text, &v.sel, &pattern),
+                    RegexOp::Split => select::split_on_matches(&v.text, &v.sel, &pattern),
+                    RegexOp::Keep => select::keep_matching(&v.text, &v.sel, &pattern, true),
+                    RegexOp::Remove => select::keep_matching(&v.text, &v.sel, &pattern, false),
+                }
+                .map_err(failed)?;
+                self.set_selection(w, sel);
+            }
+            Action::SplitLines => {
+                let v = self.view(w);
+                self.set_selection(w, select::split_lines(&v.text, &v.sel));
+            }
+            Action::JoinLines => {
+                let v = self.view(w);
+                let (cs, after) = select::join_lines(&v.text, &v.sel);
+                self.edit(w, cs, after, None);
+            }
+            Action::ChangeCase(case) => {
+                let f = match case {
+                    Case::Switch => select::switch_case,
+                    Case::Lower => select::lower,
+                    Case::Upper => select::upper,
+                };
+                let v = self.view(w);
+                let (cs, after) = select::change_case(&v.text, &v.sel, f);
+                self.edit(w, cs, after, None);
+            }
+            Action::TrimSelections => {
+                let v = self.view(w);
+                self.set_selection(w, select::trim(&v.text, &v.sel));
+            }
+            Action::ReplaceWithYanked => {
+                let values = match self.registers().get(ctx.register) {
+                    Some(v) if !v.is_empty() => v.to_vec(),
+                    _ => return Err(failed("register is empty")),
+                };
+                let v = self.view(w);
+                let (cs, after) = select::replace_with(&v.text, &v.sel, &values);
+                self.edit(w, cs, after, None);
+            }
             Action::Reload { force } => {
                 let buf = self.focused_buffer(w);
                 let name = self
@@ -567,6 +925,21 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Feeds `keys` to the window `count` times, as a macro does (not
+    /// recorded, and not able to replay more).
+    fn replay_keys(&mut self, w: WindowId, keys: &[crate::core::key::Key], count: usize) {
+        self.replaying += 1;
+        for _ in 0..count.min(MAX_EDIT_REPEAT) {
+            for k in keys {
+                if self.window(w).is_none() {
+                    break;
+                }
+                self.handle_key(w, *k);
+            }
+        }
+        self.replaying -= 1;
     }
 
     /// Moves the focused pane through its jumplist.

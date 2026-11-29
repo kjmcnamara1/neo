@@ -5,6 +5,11 @@ use crate::core::layout::Axis;
 
 /// Every command name `parse` accepts, aliases included, for completion.
 pub const COMMANDS: &[&str] = &[
+    "bn",
+    "bnext",
+    "bp",
+    "bprev",
+    "bprevious",
     "close-space",
     "detach",
     "e",
@@ -112,6 +117,8 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "lua" => Ok(vec![Action::EvalLua(args.to_string())]),
         "earlier" => Ok(vec![Action::Earlier(count()?)]),
         "format" | "fmt" => Ok(vec![Action::Format]),
+        "bn" | "bnext" => Ok(vec![Action::CycleBuffer { forward: true }]),
+        "bp" | "bprev" | "bprevious" => Ok(vec![Action::CycleBuffer { forward: false }]),
         "lsp-info" => Ok(vec![Action::LspInfo]),
         "rename" if args.is_empty() => Err("usage: :rename <name>".to_string()),
         "rename" => Ok(vec![Action::LspRename(args.to_string())]),

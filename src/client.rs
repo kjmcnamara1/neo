@@ -156,17 +156,37 @@ fn restore_terminal() {
 
 struct TerminalGuard;
 
+/// Raw mode and the alternate screen.
+fn enter_terminal() -> io::Result<()> {
+    enable_raw_mode()?;
+    TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+    let mut out = io::stdout();
+    if let Err(e) = queue!(out, EnterAlternateScreen).and_then(|()| out.flush()) {
+        restore_terminal();
+        return Err(e);
+    }
+    Ok(())
+}
+
 impl TerminalGuard {
     fn enter() -> io::Result<TerminalGuard> {
-        enable_raw_mode()?;
-        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
-        let mut out = io::stdout();
-        if let Err(e) = queue!(out, EnterAlternateScreen).and_then(|()| out.flush()) {
-            restore_terminal();
-            return Err(e);
-        }
+        enter_terminal()?;
         Ok(TerminalGuard)
     }
+}
+
+/// `ctrl-z`: give the terminal back and stop until the shell resumes us
+/// (`fg`), then take it again. The window stays in the server meanwhile.
+fn suspend() {
+    restore_terminal();
+    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TSTP);
+    // Execution continues here after SIGCONT.
+    let _ = enter_terminal();
+}
+
+/// Whether `k` is the suspend key, which the client keeps for itself.
+fn is_suspend(k: &Key) -> bool {
+    k.code == KeyCode::Char('z') && k.mods.ctrl && !k.mods.alt
 }
 
 impl Drop for TerminalGuard {
@@ -331,6 +351,14 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
         while let Ok(ev) = crossterm::event::read() {
             let msg = match ev {
                 Event::Key(k) => match key_from_crossterm(k) {
+                    Some(key) if is_suspend(&key) => {
+                        suspend();
+                        // A resize makes the server redraw everything.
+                        let Ok((width, height)) = crossterm::terminal::size() else {
+                            continue;
+                        };
+                        ClientMsg::Resize { width, height }
+                    }
                     Some(key) => ClientMsg::Key(key),
                     None => continue,
                 },
@@ -482,6 +510,13 @@ mod tests {
         assert!(s[a..].starts_with("ab"));
         assert!(s[a..c].contains("\x1b[0m"));
         assert!(!s[a..c].contains("\x1b[1m"));
+    }
+
+    #[test]
+    fn only_ctrl_z_suspends() {
+        assert!(is_suspend(&Key::ctrl('z')));
+        assert!(!is_suspend(&Key::ctrl('Z')));
+        assert!(!is_suspend(&Key::char('z')));
     }
 
     #[test]

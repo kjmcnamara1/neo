@@ -21,6 +21,7 @@ pub mod popup;
 pub mod prompt;
 pub mod registers;
 pub mod search;
+pub mod select;
 pub mod selection;
 pub mod session;
 pub mod snippet;

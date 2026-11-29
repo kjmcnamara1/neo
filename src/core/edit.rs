@@ -3,7 +3,7 @@ use ropey::Rope;
 use crate::core::buffer::LineEnding;
 use crate::core::changeset::{Assoc, ChangeSet};
 use crate::core::selection::{Range, Selection};
-use crate::core::text::{last_line, line_end, line_start};
+use crate::core::text::{char_class, last_line, line_end, line_start};
 
 /// One replacement of `from..to` by `ins`.
 pub(crate) type Edit = (usize, usize, String);
@@ -120,6 +120,133 @@ pub fn delete_forward(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
             (pos, (pos + 1).min(len))
         }
     })
+}
+
+/// Insert `ctrl-w`: back over blanks, then over one class of chars (word
+/// or punctuation); at a line start, the line break.
+pub fn delete_word_backward(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
+    delete_gaps(text, sel, |t, pos| {
+        let line_start = line_start(t, t.char_to_line(pos));
+        if pos == line_start {
+            let back = if pos >= 2 && t.char(pos - 2) == '\r' && t.char(pos - 1) == '\n' {
+                2
+            } else {
+                usize::from(pos > 0)
+            };
+            return (pos - back, pos);
+        }
+        let mut a = pos;
+        while a > line_start && matches!(t.char(a - 1), ' ' | '\t') {
+            a -= 1;
+        }
+        if a > line_start {
+            let class = char_class(t.char(a - 1));
+            while a > line_start && char_class(t.char(a - 1)) == class {
+                a -= 1;
+            }
+        }
+        (a, pos)
+    })
+}
+
+/// Insert `ctrl-u`: back to the line's start.
+pub fn delete_to_line_start(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
+    delete_gaps(text, sel, |t, pos| {
+        (line_start(t, t.char_to_line(pos)), pos)
+    })
+}
+
+/// Insert `ctrl-k`: to the line's end (not its line break).
+pub fn delete_to_line_end(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
+    delete_gaps(text, sel, |t, pos| {
+        let end = line_end(t, t.char_to_line(pos));
+        (pos, end.max(pos))
+    })
+}
+
+/// `X`: each selection grown to whole lines.
+pub fn extend_to_line_bounds(text: &Rope, sel: &Selection) -> Selection {
+    let len = text.len_chars();
+    sel.clone().transform(|r| {
+        let first = text.char_to_line(r.from().min(len));
+        let last = text.char_to_line(r.to().saturating_sub(1).max(r.from()).min(len));
+        let (a, b) = (line_start(text, first), line_start(text, last + 1));
+        if b > a { Range::new(a, b) } else { r }
+    })
+}
+
+/// `alt-x`: each selection shrunk to the whole lines inside it; one that
+/// holds no whole line is kept.
+pub fn shrink_to_line_bounds(text: &Rope, sel: &Selection) -> Selection {
+    let len = text.len_chars();
+    sel.clone().transform(|r| {
+        let first = text.char_to_line(r.from().min(len));
+        let a = if line_start(text, first) == r.from() {
+            r.from()
+        } else {
+            line_start(text, first + 1)
+        };
+        let last = text.char_to_line(r.to().min(len));
+        let b = if line_start(text, last) == r.to() || r.to() == len {
+            r.to()
+        } else {
+            line_start(text, last)
+        };
+        if b > a { Range::new(a, b) } else { r }
+    })
+}
+
+/// `ctrl-a`/`ctrl-x`: the decimal number at or after each cursor on its
+/// line, plus `delta` (saturating). Selections without a number keep
+/// theirs; the others cover the new number. `None` when no selection has
+/// a number.
+pub fn increment(text: &Rope, sel: &Selection, delta: i64) -> Option<(ChangeSet, Selection)> {
+    let len = text.len_chars();
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut which: Vec<Option<usize>> = Vec::new();
+    for r in sel.ranges() {
+        let c = r.cursor().min(len);
+        let line = text.char_to_line(c);
+        let (ls, le) = (line_start(text, line), line_end(text, line));
+        let digit = |i: usize| i < le && text.char(i).is_ascii_digit();
+        // The number under the cursor, else the next one on the line.
+        let mut a = c;
+        while a > ls && digit(a - 1) {
+            a -= 1;
+        }
+        if !digit(a) {
+            a = (c..le).find(|&i| digit(i)).unwrap_or(le);
+            if a == le {
+                which.push(None);
+                continue;
+            }
+        }
+        let mut b = a;
+        while digit(b) {
+            b += 1;
+        }
+        let neg = a > ls && text.char(a - 1) == '-';
+        let start = if neg { a - 1 } else { a };
+        let digits: String = text.slice(a..b).chars().collect();
+        let n: i64 = digits.parse::<i64>().unwrap_or(i64::MAX);
+        let n = if neg { -n } else { n };
+        which.push(Some(edits.len()));
+        edits.push((start, b, n.saturating_add(delta).to_string()));
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    let (cs, placed) = build(len, &edits);
+    let ranges = sel
+        .ranges()
+        .iter()
+        .zip(&which)
+        .map(|(&r, w)| match w {
+            Some(i) => Range::new(placed[*i].0, placed[*i].1),
+            None => cs.map_selection(&Selection::single(r)).primary(),
+        })
+        .collect();
+    Some((cs, Selection::new(ranges, sel.primary_index())))
 }
 
 fn delete_ranges(text: &Rope, sel: &Selection) -> (ChangeSet, Vec<(usize, usize)>) {
@@ -617,5 +744,54 @@ mod tests {
             gaps_to_points(&t, &gaps(&[1, 3])).ranges(),
             &[Range::new(1, 2), Range::new(3, 3)]
         );
+    }
+
+    #[test]
+    fn insert_deletes_back_by_word_and_to_line_edges() {
+        let t = Rope::from("let foo.bar  \nx");
+        // Gap after the two blanks: blanks, then "bar".
+        let (cs, after) = delete_word_backward(&t, &gaps(&[13]));
+        let mut n = t.clone();
+        cs.apply(&mut n);
+        assert_eq!(n.to_string(), "let foo.\nx");
+        assert_eq!(after.primary(), Range::new(8, 8));
+        // At a line start: the line break.
+        let (cs, _) = delete_word_backward(&t, &gaps(&[14]));
+        let mut n = t.clone();
+        cs.apply(&mut n);
+        assert_eq!(n.to_string(), "let foo.bar  x");
+        let (cs, _) = delete_to_line_start(&t, &gaps(&[8]));
+        let mut n = t.clone();
+        cs.apply(&mut n);
+        assert_eq!(n.to_string(), "bar  \nx");
+        let (cs, _) = delete_to_line_end(&t, &gaps(&[4]));
+        let mut n = t.clone();
+        cs.apply(&mut n);
+        assert_eq!(n.to_string(), "let \nx");
+    }
+
+    #[test]
+    fn line_bounds_grow_and_shrink() {
+        let t = Rope::from("ab\ncd\nef\n");
+        let grown = extend_to_line_bounds(&t, &sel(&[(1, 4)]));
+        assert_eq!(grown.primary(), Range::new(0, 6));
+        let shrunk = shrink_to_line_bounds(&t, &sel(&[(1, 8)]));
+        assert_eq!(shrunk.primary(), Range::new(3, 6));
+        // No whole line inside: unchanged.
+        assert_eq!(
+            shrink_to_line_bounds(&t, &sel(&[(1, 2)])).primary(),
+            Range::new(1, 2)
+        );
+    }
+
+    #[test]
+    fn increment_finds_the_number_at_or_after_the_cursor() {
+        let t = Rope::from("x = 9, y = -3\nnone");
+        let (cs, after) = increment(&t, &sel(&[(0, 1), (12, 13)]), 2).unwrap();
+        let mut n = t.clone();
+        cs.apply(&mut n);
+        assert_eq!(n.to_string(), "x = 11, y = -1\nnone");
+        assert_eq!(after.ranges()[0], Range::new(4, 6));
+        assert!(increment(&t, &sel(&[(16, 17)]), 1).is_none());
     }
 }

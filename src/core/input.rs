@@ -22,8 +22,43 @@ fn plain_char(key: &Key) -> Option<char> {
 }
 
 impl Session {
-    /// Feeds one key to the window's modal input state machine.
+    /// Feeds one key to the window's modal input state machine. While a
+    /// macro records, the key is added to it (unless this key started or
+    /// stopped the recording, or a macro is replaying).
     pub fn handle_key(&mut self, w: WindowId, key: Key) {
+        let Some(win) = self.window(w) else { return };
+        let recording = win.recording.is_some();
+        let was_insert = win.mode == Mode::Insert;
+        self.handle_key_inner(w, key);
+        if self.replaying > 0 {
+            return;
+        }
+        let Some(win) = self.window_mut(w) else {
+            return;
+        };
+        if recording && let Some((_, keys)) = win.recording.as_mut() {
+            keys.push(key);
+        }
+        // `.` repeats the last insert session: the key that entered Insert
+        // mode and everything up to leaving it.
+        match (was_insert, win.mode == Mode::Insert) {
+            (false, true) => win.insert_keys = Some(vec![key]),
+            (true, true) => {
+                if let Some(keys) = win.insert_keys.as_mut() {
+                    keys.push(key);
+                }
+            }
+            (true, false) => {
+                if let Some(mut keys) = win.insert_keys.take() {
+                    keys.push(key);
+                    win.last_insert = keys;
+                }
+            }
+            (false, false) => {}
+        }
+    }
+
+    fn handle_key_inner(&mut self, w: WindowId, key: Key) {
         let Some(win) = self.window_mut(w) else {
             return;
         };
@@ -96,6 +131,7 @@ impl Session {
                     }
                     PromptKind::Lua(id) => self.run_lua(w, LuaCall::Prompt(id, s)),
                     PromptKind::Rename => self.apply(w, Action::LspRename(s)),
+                    PromptKind::Regex(op) => self.apply(w, Action::SelectRegex { op, pattern: s }),
                     PromptKind::Search { forward } => {
                         let a = if s.is_empty() {
                             if forward {
@@ -136,7 +172,11 @@ impl Session {
             return Ok(());
         };
         let action = match ca {
-            CharAction::Find { kind, forward } => Action::Move(Motion::Find { ch, kind, forward }),
+            CharAction::Find { kind, forward } => {
+                let m = Motion::Find { ch, kind, forward };
+                self.window_mut(w).expect("window exists").last_find = Some(m);
+                Action::Move(m)
+            }
             CharAction::Replace => Action::Replace(ch),
             CharAction::SelectRegister | CharAction::Lua(_) => unreachable!("handled above"),
         };
@@ -351,6 +391,219 @@ mod tests {
         press(&mut f.s, f.w, KeyCode::Delete);
         assert_eq!(f.text(), "c\nc\n");
         assert_eq!(f.sel().ranges().len(), 2);
+    }
+    fn texts(f: &Fx) -> Vec<String> {
+        let t = f.text();
+        let chars: Vec<char> = t.chars().collect();
+        f.sel()
+            .ranges()
+            .iter()
+            .map(|r| chars[r.from()..r.to()].iter().collect())
+            .collect()
+    }
+    #[test]
+    fn regex_select_split_keep_remove() {
+        let mut f = with_text("foo bar baz\n");
+        k(&mut f.s, f.w, "%s");
+        assert_eq!(f.win().prompt.as_ref().unwrap().prefix_text(), "select: ");
+        k(&mut f.s, f.w, "ba.");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(texts(&f), ["bar", "baz"]);
+        k(&mut f.s, f.w, "Kz");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(texts(&f), ["baz"]);
+        k(&mut f.s, f.w, "%S ");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(texts(&f), ["foo", "bar", "baz\n"]);
+        f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-K").unwrap()[0]);
+        k(&mut f.s, f.w, "o");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(texts(&f), ["bar", "baz\n"]);
+        // No match: an error, and the selection stays.
+        k(&mut f.s, f.w, "sq");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(f.message().unwrap().text, "no matches");
+        assert_eq!(texts(&f), ["bar", "baz\n"]);
+    }
+    #[test]
+    fn empty_regex_reuses_the_search() {
+        let mut f = with_text("ab cb ab\n");
+        k(&mut f.s, f.w, "/b");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        k(&mut f.s, f.w, "%s");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(texts(&f), ["b", "b", "b"]);
+    }
+    #[test]
+    fn join_case_trim_and_replace() {
+        let mut f = with_text("one\n  two\n  three\n");
+        k(&mut f.s, f.w, "xxxJ");
+        assert_eq!(f.text(), "one two three\n");
+        k(&mut f.s, f.w, "u");
+        assert_eq!(f.text(), "one\n  two\n  three\n");
+        k(&mut f.s, f.w, "%~");
+        assert_eq!(f.text(), "ONE\n  TWO\n  THREE\n");
+        k(&mut f.s, f.w, "%`");
+        assert_eq!(f.text(), "one\n  two\n  three\n");
+        k(&mut f.s, f.w, "%");
+        f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-s").unwrap()[0]);
+        k(&mut f.s, f.w, "_");
+        assert_eq!(texts(&f), ["one", "two", "three"]);
+        // Yank "one" to register a, then replace every line with it.
+        k(&mut f.s, f.w, ",\"ay%");
+        f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-s").unwrap()[0]);
+        k(&mut f.s, f.w, "_\"aR");
+        assert_eq!(f.text(), "one\n  one\n  one\n");
+    }
+    #[test]
+    fn view_and_window_motions() {
+        let mut f = fx(80, 12);
+        f.open_lines(100);
+        // Line 50, then centre it in the 12-row pane.
+        k(&mut f.s, f.w, "50ggzz");
+        assert_eq!(cursor_line(&f), 49);
+        assert_eq!(f.scroll(), 49 - 6);
+        k(&mut f.s, f.w, "zt");
+        assert_eq!(f.scroll(), 49 - 5); // scrolloff 5 keeps lines above
+        k(&mut f.s, f.w, "gb");
+        assert_eq!(cursor_line(&f), f.scroll() + 12 - 1 - 5);
+        let before = f.scroll();
+        press_key(&mut f.s, f.w, Key::ctrl('f'));
+        assert_eq!(f.scroll(), before + 12);
+        k(&mut f.s, f.w, "zk");
+        assert_eq!(f.scroll(), before + 11);
+    }
+    #[test]
+    fn increment_line_bounds_and_insert_deletes_by_key() {
+        let mut f = with_text("n = 41\nfoo bar\n");
+        k(&mut f.s, f.w, "2");
+        press_key(&mut f.s, f.w, Key::ctrl('a'));
+        assert_eq!(f.text(), "n = 43\nfoo bar\n");
+        press_key(&mut f.s, f.w, Key::ctrl('x'));
+        assert_eq!(f.text(), "n = 42\nfoo bar\n");
+        k(&mut f.s, f.w, "jX");
+        assert_eq!(texts(&f), ["foo bar\n"]);
+        k(&mut f.s, f.w, "A");
+        press_key(&mut f.s, f.w, Key::ctrl('w'));
+        assert_eq!(f.text(), "n = 42\nfoo \n");
+        press_key(&mut f.s, f.w, Key::ctrl('u'));
+        assert_eq!(f.text(), "n = 42\n\n");
+    }
+    #[test]
+    fn macros_record_and_replay() {
+        let mut f = with_text("x\n");
+        k(&mut f.s, f.w, "Q");
+        assert_eq!(f.message().unwrap().text, "recording @@");
+        k(&mut f.s, f.w, "Ia- +\"");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "Q");
+        assert_eq!(f.message().unwrap().text, "recorded @@");
+        assert_eq!(f.text(), "a- +\"x\n");
+        assert_eq!(f.s.registers().get('@').unwrap(), ["I a - space + \" esc"]);
+        k(&mut f.s, f.w, "2q");
+        assert_eq!(f.text(), "a- +\"a- +\"a- +\"x\n");
+        // Into a named register, and the default stays.
+        k(&mut f.s, f.w, "\"bQxdQ");
+        k(&mut f.s, f.w, "u\"bq");
+        assert_eq!(f.text(), "");
+        assert_eq!(f.s.registers().get('@').unwrap(), ["I a - space + \" esc"]);
+    }
+    #[test]
+    fn replaying_an_empty_macro_is_an_error() {
+        let mut f = with_text("x");
+        k(&mut f.s, f.w, "q");
+        assert_eq!(f.message().unwrap().text, "register @@ is empty");
+    }
+    #[test]
+    fn buffers_cycle_and_selections_rotate() {
+        let mut f = fx(80, 24);
+        let dir = f._tmp.path().to_path_buf();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.join(name), name).unwrap();
+            f.s.apply(
+                f.w,
+                crate::core::action::Action::OpenFile {
+                    path: dir.join(name),
+                    force: false,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(f.text(), "b.txt");
+        k(&mut f.s, f.w, "gn");
+        assert_eq!(f.text(), "a.txt");
+        k(&mut f.s, f.w, "gp");
+        assert_eq!(f.text(), "b.txt");
+        press_key(&mut f.s, f.w, Key::ctrl('o'));
+        assert_eq!(f.text(), "a.txt");
+        // Three cursors; ")" moves the primary on, "(" back.
+        k(&mut f.s, f.w, "%s\\w");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        let first = f.sel().primary_index();
+        k(&mut f.s, f.w, ")");
+        assert_eq!(f.sel().primary_index(), first + 1);
+        k(&mut f.s, f.w, "((");
+        assert_eq!(f.sel().primary_index(), (first + 3) % 4);
+    }
+    #[test]
+    fn delete_and_change_without_yank() {
+        let mut f = with_text("ab\n");
+        k(&mut f.s, f.w, "yl");
+        f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-d").unwrap()[0]);
+        assert_eq!(f.text(), "a\n");
+        assert_eq!(f.s.registers().get('"').unwrap(), ["a"]);
+        f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-c").unwrap()[0]);
+        assert_eq!(f.mode(), Mode::Insert);
+        assert_eq!(f.s.registers().get('"').unwrap(), ["a"]);
+    }
+    #[test]
+    fn dot_repeats_the_last_insert() {
+        let mut f = with_text("a\n");
+        k(&mut f.s, f.w, "Ax");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "2.");
+        assert_eq!(f.text(), "axxx\n");
+        k(&mut f.s, f.w, "oy");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, ".");
+        assert_eq!(f.text(), "axxx\ny\ny\n");
+        // A macro with `.` inside is refused there.
+        let mut g = with_text("");
+        k(&mut g.s, g.w, ".");
+        assert_eq!(g.message().unwrap().text, "nothing to repeat");
+    }
+    #[test]
+    fn repeat_find_previous_buffer_and_forward() {
+        let mut f = with_text("a,b,c,d,e\n");
+        k(&mut f.s, f.w, "f,");
+        assert_eq!(f.sel().primary().cursor(), 1);
+        let alt = |s: &str| crate::core::keyparse::parse_keys(s).unwrap()[0];
+        f.s.handle_key(f.w, alt("alt-."));
+        assert_eq!(f.sel().primary().cursor(), 3);
+        k(&mut f.s, f.w, "2");
+        f.s.handle_key(f.w, alt("alt-."));
+        assert_eq!(f.sel().primary().cursor(), 7);
+        // Backward selections face forward again.
+        f.s.handle_key(f.w, alt("alt-;"));
+        assert!(f.sel().primary().head < f.sel().primary().anchor);
+        f.s.handle_key(f.w, alt("alt-:"));
+        assert!(f.sel().primary().head > f.sel().primary().anchor);
+        // ga: back to the buffer shown before.
+        let other = f._tmp.path().join("o.txt");
+        std::fs::write(&other, "o").unwrap();
+        let first = f.buffer_of(f.focus());
+        f.s.apply(
+            f.w,
+            crate::core::action::Action::OpenFile {
+                path: other,
+                force: false,
+            },
+        )
+        .unwrap();
+        k(&mut f.s, f.w, "ga");
+        assert_eq!(f.buffer_of(f.focus()), first);
+        k(&mut f.s, f.w, "ga");
+        assert_eq!(f.text(), "o");
     }
     #[test]
     fn command_prompt_executes() {
