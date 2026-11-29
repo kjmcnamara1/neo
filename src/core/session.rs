@@ -94,6 +94,12 @@ pub struct Window {
     pub last_insert: Vec<crate::core::key::Key>,
     /// The last `f`/`t`/`F`/`T`, for `alt-.`.
     pub last_find: Option<crate::core::motion::Motion>,
+    /// Register `/` matches are highlighted (set by a search, cleared by
+    /// `esc` or `:noh`).
+    pub hlsearch: bool,
+    /// While a search prompt is open: the pane, selection and scroll it
+    /// started from, restored by Esc and before each incremental search.
+    pub search_origin: Option<(PaneId, Selection, usize)>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -358,6 +364,8 @@ impl Session {
                 insert_keys: None,
                 last_insert: Vec::new(),
                 last_find: None,
+                hlsearch: false,
+                search_origin: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },

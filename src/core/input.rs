@@ -109,9 +109,16 @@ impl Session {
             _ => None,
         };
         match prompt.handle(key) {
-            PromptEvent::Pending => Ok(()),
+            PromptEvent::Pending => {
+                if matches!(kind, PromptKind::Search { .. }) {
+                    self.incsearch(w);
+                }
+                Ok(())
+            }
             PromptEvent::Cancel => {
                 win.prompt = None;
+                self.restore_search_origin(w);
+                self.window_mut(w).expect("window exists").search_origin = None;
                 if let Some(id) = id {
                     self.drop_pending(id);
                 }
@@ -119,6 +126,9 @@ impl Session {
             }
             PromptEvent::Submit(s) => {
                 win.prompt = None;
+                // The search runs again from where the prompt started.
+                self.restore_search_origin(w);
+                self.window_mut(w).expect("window exists").search_origin = None;
                 match kind {
                     PromptKind::Command => {
                         if s.trim().is_empty() {
@@ -634,6 +644,63 @@ mod tests {
         assert_eq!(f.sel().primary(), Range::new(2, 4));
         k(&mut f.s, f.w, "n");
         assert_eq!(f.sel().primary(), Range::new(5, 7));
+    }
+    #[test]
+    fn incsearch_moves_while_typing_and_esc_restores() {
+        let mut f = with_text("abc abd abc");
+        k(&mut f.s, f.w, "/b");
+        assert_eq!(f.sel().primary(), Range::new(1, 2));
+        k(&mut f.s, f.w, "d");
+        assert_eq!(f.sel().primary(), Range::new(5, 7));
+        k(&mut f.s, f.w, "zz");
+        assert_eq!(f.sel().primary(), Range::new(0, 1));
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        assert_eq!(f.sel().primary(), Range::new(5, 7));
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.sel().primary(), Range::new(0, 1));
+        assert!(f.win().search_origin.is_none());
+        assert!(!f.win().hlsearch);
+    }
+    #[test]
+    fn incsearch_restores_scroll_on_esc() {
+        let body: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let mut f = with_text(&body);
+        k(&mut f.s, f.w, "/line 90");
+        let focus = f.win().focus;
+        assert!(f.s.pane(focus).unwrap().scroll > 0);
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.s.pane(focus).unwrap().scroll, 0);
+    }
+    #[test]
+    fn incsearch_invalid_regex_keeps_start_quietly() {
+        let mut f = with_text("a(b");
+        k(&mut f.s, f.w, "/(");
+        assert_eq!(f.sel().primary(), Range::new(0, 1));
+        assert!(f.message().is_none());
+        k(&mut f.s, f.w, "b)");
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        k(&mut f.s, f.w, "\\(b");
+        assert_eq!(f.sel().primary(), Range::new(1, 3));
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(f.sel().primary(), Range::new(1, 3));
+        assert!(f.win().hlsearch);
+    }
+    #[test]
+    fn esc_and_noh_clear_search_highlight() {
+        let mut f = with_text("x ab ab");
+        k(&mut f.s, f.w, "/ab");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert!(f.win().hlsearch);
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert!(!f.win().hlsearch);
+        k(&mut f.s, f.w, "n");
+        assert!(f.win().hlsearch);
+        k(&mut f.s, f.w, ":noh");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert!(!f.win().hlsearch);
     }
     #[test]
     fn unknown_key_resets_state() {

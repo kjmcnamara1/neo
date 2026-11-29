@@ -3,6 +3,10 @@ name = "default"
 [Selection]
 bg = "bright_black"
 
+[Search]
+bg = "yellow"
+fg = "black"
+
 [ErrorMsg]
 fg = "red"
 

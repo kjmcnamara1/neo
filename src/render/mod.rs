@@ -56,6 +56,15 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
     let area = win.area();
     let mode = win.mode;
     let tab_width = win.options.tab_width;
+    let search = search_regex(session, win);
+    let ctx = PaneCtx {
+        mode,
+        tab_width,
+        hl: &session.highlights,
+        loader: &session.syntax,
+        user_lua: session.lua.as_ref(),
+        search: search.as_ref(),
+    };
 
     for (pane_id, rect) in win.layout.rects(area) {
         if rect.width == 0 || rect.height == 0 {
@@ -68,18 +77,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             continue;
         };
         let focused = pane_id == win.focus;
-        if let Some(pos) = render_pane(
-            &mut grid,
-            rect,
-            pane,
-            buffer,
-            mode,
-            focused,
-            tab_width,
-            &session.highlights,
-            &session.syntax,
-            session.lua.as_ref(),
-        ) {
+        if let Some(pos) = render_pane(&mut grid, rect, pane, buffer, focused, &ctx) {
             cursor = Some(pos);
         }
     }
@@ -489,22 +487,53 @@ fn render_which_key(grid: &mut Grid, width: u16, height: u16, map: &Keymap, hl: 
     }
 }
 
+/// What every pane of a window is drawn with.
+struct PaneCtx<'a> {
+    mode: Mode,
+    tab_width: usize,
+    hl: &'a Highlights,
+    loader: &'a SyntaxLoader,
+    user_lua: Option<&'a mlua::Lua>,
+    /// The search pattern whose matches are highlighted.
+    search: Option<&'a regex::Regex>,
+}
+
+/// The pattern to highlight: the open search prompt's line, else register
+/// `/` while `hlsearch` is on. None when it doesn't compile.
+fn search_regex(session: &Session, win: &crate::core::session::Window) -> Option<regex::Regex> {
+    let pattern = match &win.prompt {
+        Some(p) if matches!(p.kind, crate::core::prompt::PromptKind::Search { .. }) => {
+            p.line.clone()
+        }
+        _ if win.hlsearch => session.registers().get('/')?.first()?.clone(),
+        _ => return None,
+    };
+    if pattern.is_empty() {
+        return None;
+    }
+    regex::Regex::new(&pattern).ok()
+}
+
 /// Draws one pane; returns the terminal cursor position when `focused` and
 /// the primary cursor is visible. Each glyph is styled Normal, then its
-/// syntax spans (lowest key first), then Selection, then Cursor.
-#[allow(clippy::too_many_arguments)]
+/// syntax spans (lowest key first), then Search, then Selection, then
+/// Cursor.
 fn render_pane(
     grid: &mut Grid,
     rect: Rect,
     pane: &Pane,
     buffer: &Buffer,
-    mode: Mode,
     focused: bool,
-    tab_width: usize,
-    hl: &Highlights,
-    loader: &SyntaxLoader,
-    user_lua: Option<&mlua::Lua>,
+    ctx: &PaneCtx,
 ) -> Option<(u16, u16)> {
+    let PaneCtx {
+        mode,
+        tab_width,
+        hl,
+        loader,
+        user_lua,
+        search,
+    } = *ctx;
     let normal = hl.resolve(pane.hl_ns, "Normal");
     let lines = buffer.line_count();
     let first = pane.scroll.min(lines);
@@ -520,6 +549,16 @@ fn render_pane(
         user_lua,
     );
     let diags = diagnostic_marks(buffer, first..last, visible.clone());
+    let mut searched = vec![false; if search.is_some() { visible.len() } else { 0 }];
+    if let Some(re) = search {
+        for r in crate::core::search::matches_in(&buffer.text, re, visible.clone()) {
+            let (a, b) = (r.from().max(visible.start), r.to().min(visible.end));
+            for slot in &mut searched[a - visible.start..b.max(a) - visible.start] {
+                *slot = true;
+            }
+        }
+    }
+    let search_style = hl.resolve(pane.hl_ns, "Search");
     let underline: [Style; 4] =
         SEVERITIES.map(|s| hl.resolve(pane.hl_ns, &format!("DiagnosticUnderline{}", s.group())));
     let virtual_text: [Style; 4] = SEVERITIES.map(|s| {
@@ -566,6 +605,9 @@ fn render_pane(
             let mut base = rel.and_then(|i| syntax.get(i)).copied().unwrap_or(normal);
             if let Some(sev) = rel.and_then(|i| diags.under.get(i)).copied().flatten() {
                 base = base.overlaid(underline[sev as usize - 1]);
+            }
+            if rel.and_then(|i| searched.get(i)).copied().unwrap_or(false) {
+                base = base.overlaid(search_style);
             }
             let style = if selected {
                 base.overlaid(selection)
@@ -811,6 +853,28 @@ mod tests {
             code: None,
             client: crate::lsp::ClientId(1),
         }
+    }
+
+    #[test]
+    fn search_matches_highlight_until_cleared() {
+        let mut f = fx(10, 3, "x ab ab\n");
+        let search = f.s.highlights.ui("Search");
+        f.s.apply(
+            f.w,
+            Action::Search {
+                pattern: "ab".into(),
+                forward: true,
+            },
+        )
+        .unwrap();
+        set_sel(&mut f, vec![Range::point(0, 8)], 0);
+        let fr = frame(&f);
+        for x in [2, 3, 5, 6] {
+            assert_eq!(fr.grid.get(x, 0).style, search, "col {x}");
+        }
+        assert_ne!(fr.grid.get(4, 0).style, search);
+        f.s.apply(f.w, Action::ClearSearchHighlight).unwrap();
+        assert_ne!(frame(&f).grid.get(2, 0).style, search);
     }
 
     #[test]

@@ -175,6 +175,8 @@ pub enum Action {
     SearchNext,
     SearchPrev,
     SearchSelection,
+    /// `esc` / `:noh`: stop highlighting register `/` matches.
+    ClearSearchHighlight,
     OpenPrompt(PromptKind),
     /// `ctrl-o`: back to where the last long jump left.
     JumpBackward,
@@ -894,18 +896,30 @@ impl Session {
                 self.registers_mut()
                     .set('/', vec![pattern.clone()])
                     .map_err(|c| failed(format!("invalid register: {c}")))?;
+                self.window_mut(w).expect("window exists").hlsearch = true;
                 self.search(w, &pattern, forward)?;
             }
             Action::SearchNext => {
                 let pattern = self.search_pattern()?;
+                self.window_mut(w).expect("window exists").hlsearch = true;
                 self.search(w, &pattern, true)?;
             }
             Action::SearchPrev => {
                 let pattern = self.search_pattern()?;
+                self.window_mut(w).expect("window exists").hlsearch = true;
                 self.search(w, &pattern, false)?;
             }
+            Action::ClearSearchHighlight => {
+                self.window_mut(w).expect("window exists").hlsearch = false;
+            }
             Action::OpenPrompt(kind) => {
-                self.window_mut(w).expect("window exists").prompt = Some(Prompt::new(kind));
+                let origin = matches!(kind, PromptKind::Search { .. }).then(|| {
+                    let pane = self.pane(focus).expect("focused pane exists");
+                    (focus, pane.selection.clone(), pane.scroll)
+                });
+                let win = self.window_mut(w).expect("window exists");
+                win.prompt = Some(Prompt::new(kind));
+                win.search_origin = origin;
             }
             Action::GotoDiagnostic(j) => self.goto_diagnostic(w, j)?,
             Action::JumpBackward => self.jump(w, true)?,
@@ -922,6 +936,7 @@ impl Session {
                 self.registers_mut()
                     .set('/', vec![regex::escape(&text)])
                     .map_err(|c| failed(format!("invalid register: {c}")))?;
+                self.window_mut(w).expect("window exists").hlsearch = true;
             }
         }
         Ok(())
@@ -1271,6 +1286,52 @@ impl Session {
             };
             self.set_message(w, msg, false);
         }
+    }
+
+    /// Puts the pane a search prompt started from back to its selection
+    /// and scroll.
+    pub(crate) fn restore_search_origin(&mut self, w: WindowId) {
+        let Some((pane, sel, scroll)) = self.window(w).and_then(|x| x.search_origin.clone()) else {
+            return;
+        };
+        if let Some(p) = self.pane_mut(pane) {
+            p.selection = sel;
+            p.scroll = scroll;
+        }
+    }
+
+    /// While a search prompt is open: searches for its line from where
+    /// the prompt started and selects the match. No match, or a regex
+    /// that doesn't compile yet, leaves the starting selection.
+    pub(crate) fn incsearch(&mut self, w: WindowId) {
+        self.restore_search_origin(w);
+        let Some(win) = self.window(w) else { return };
+        let (Some((pane, sel, _)), Some(prompt)) = (&win.search_origin, &win.prompt) else {
+            return;
+        };
+        let PromptKind::Search { forward } = prompt.kind else {
+            return;
+        };
+        if prompt.line.is_empty() || *pane != win.focus {
+            return;
+        }
+        let v = self.view(w);
+        let primary = sel.primary();
+        let from = if forward {
+            primary.cursor()
+        } else {
+            primary.from()
+        };
+        let Ok(Some((range, _))) = find(&v.text, &prompt.line, from, forward) else {
+            return;
+        };
+        let next = if v.mode == Mode::Extend {
+            sel.clone().push(range)
+        } else {
+            Selection::single(range)
+        };
+        self.set_selection(w, next);
+        self.ensure_cursor_visible(w);
     }
 
     fn search_pattern(&self) -> Result<String, ActionError> {
