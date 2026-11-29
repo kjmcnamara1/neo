@@ -111,6 +111,25 @@ pub enum Action {
     SearchPrev,
     SearchSelection,
     OpenPrompt(PromptKind),
+    /// `ctrl-o`: back to where the last long jump left.
+    JumpBackward,
+    /// `ctrl-i`: forward again after `JumpBackward`.
+    JumpForward,
+    /// Asks a language server where the symbol at the cursor is defined
+    /// (declared, typed, implemented) and goes there.
+    LspGoto(crate::lsp::GotoKind),
+    /// Shows a language server's hover docs for the cursor.
+    Hover,
+    /// `:format`: a language server formats the buffer.
+    Format,
+    /// Selects a diagnostic (next, previous, first, last).
+    GotoDiagnostic(crate::core::diagnostic::DiagJump),
+    /// `:lsp-info`
+    LspInfo,
+    /// `:lsp-stop [name]`
+    LspStop(Option<String>),
+    /// `:lsp-restart [name]`
+    LspRestart(Option<String>),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -194,17 +213,19 @@ impl Session {
         match action {
             Action::SplitPane(axis) => {
                 let pane = self.pane(focus).expect("focused pane exists");
-                let (buffer, scroll, hscroll, selection) = (
+                let (buffer, scroll, hscroll, selection, jumps) = (
                     pane.buffer,
                     pane.scroll,
                     pane.hscroll,
                     pane.selection.clone(),
+                    pane.jumps.clone(),
                 );
                 let new = self.new_pane(buffer);
                 let p = self.pane_mut(new).expect("new pane exists");
                 p.scroll = scroll;
                 p.hscroll = hscroll;
                 p.selection = selection;
+                p.jumps = jumps;
                 let win = self.window_mut(w).expect("window exists");
                 win.layout.split(focus, new, axis);
                 win.focus = new;
@@ -278,11 +299,15 @@ impl Session {
             Action::CallLua(f) => self.run_lua(w, LuaCall::Function(f, count))?,
             Action::EvalLua(code) => self.run_lua(w, LuaCall::Chunk(code))?,
             Action::SetOption { name, value } => self.set_option(w, &name, &value)?,
-            Action::Write { path } => self.write_buffer(w, path)?,
-            Action::WriteQuit { force } => {
-                self.write_buffer(w, None)?;
-                return self.dispatch(w, Action::ClosePane { force }, ctx);
+            Action::Write { path } => {
+                self.save(w, path, None)?;
             }
+            Action::WriteQuit { force } => {
+                if !self.save(w, None, Some(force))? {
+                    return self.dispatch(w, Action::ClosePane { force }, ctx);
+                }
+            }
+            Action::Format => self.lsp_format(w).map_err(failed)?,
 
             Action::Move(m) => self.do_move(w, m, count),
             Action::EnterInsert(pos) => {
@@ -442,6 +467,14 @@ impl Session {
             Action::OpenPrompt(kind) => {
                 self.window_mut(w).expect("window exists").prompt = Some(Prompt::new(kind));
             }
+            Action::GotoDiagnostic(j) => self.goto_diagnostic(w, j)?,
+            Action::JumpBackward => self.jump(w, true)?,
+            Action::JumpForward => self.jump(w, false)?,
+            Action::LspGoto(kind) => self.lsp_goto(w, kind).map_err(failed)?,
+            Action::Hover => self.lsp_hover(w).map_err(failed)?,
+            Action::LspInfo => self.lsp_info(w),
+            Action::LspStop(name) => self.lsp_stop_cmd(w, name.as_deref()).map_err(failed)?,
+            Action::LspRestart(name) => self.lsp_restart_cmd(w, name.as_deref()).map_err(failed)?,
             Action::SearchSelection => {
                 let v = self.view(w);
                 let r = v.sel.primary();
@@ -452,6 +485,49 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    /// Moves the focused pane through its jumplist.
+    fn jump(&mut self, w: WindowId, back: bool) -> Result<(), ActionError> {
+        let focus = self.focused_pane_id(w);
+        let exists: std::collections::BTreeSet<BufferId> =
+            self.buffers_iter().map(|b| b.id).collect();
+        let pane = self.pane_mut(focus).expect("focused pane exists");
+        pane.jumps.retain(|b| exists.contains(&b));
+        let current = (pane.buffer, pane.selection.clone());
+        let target = if back {
+            pane.jumps.back(current)
+        } else {
+            pane.jumps.forward()
+        };
+        let Some((buf, sel)) = target else {
+            return Err(failed(if back {
+                "no older jump"
+            } else {
+                "no newer jump"
+            }));
+        };
+        self.go_to(w, buf, sel);
+        Ok(())
+    }
+
+    /// Shows `buf` in the focused pane with `sel` (clamped).
+    pub(crate) fn go_to(&mut self, w: WindowId, buf: BufferId, sel: Selection) {
+        let focus = self.focused_pane_id(w);
+        if self.pane(focus).is_some_and(|p| p.buffer != buf) {
+            self.show_buffer(w, buf);
+        }
+        let Some(b) = self.buffer(buf) else { return };
+        let sel = crlf_safe(&b.text, sel.clamp(b.text.len_chars()));
+        self.pane_mut(focus).expect("focused pane exists").selection = sel;
+    }
+
+    /// Records the focused pane's position in its jumplist.
+    pub(crate) fn push_jump(&mut self, w: WindowId) {
+        let focus = self.focused_pane_id(w);
+        let pane = self.pane_mut(focus).expect("focused pane exists");
+        let here = (pane.buffer, pane.selection.clone());
+        pane.jumps.push(here);
     }
 
     fn check_unsaved(&self, closing: Closing) -> Result<(), ActionError> {
@@ -470,35 +546,69 @@ impl Session {
         crate::paths::normalize_path(root, p)
     }
 
-    fn write_buffer(&mut self, w: WindowId, path: Option<PathBuf>) -> Result<(), ActionError> {
+    /// Writes the focused buffer, unless format on save parks the write
+    /// until the formatting reply; `close` (with its force) then closes
+    /// the pane after the write. Returns whether the write was parked. A
+    /// second save while one is parked writes at once.
+    fn save(
+        &mut self,
+        w: WindowId,
+        path: Option<PathBuf>,
+        close: Option<bool>,
+    ) -> Result<bool, ActionError> {
         let buf = self.focused_buffer(w);
-        let path = match path {
-            Some(p) => {
-                let full = self.resolve_path(w, &p);
-                if self
-                    .buffers_iter()
-                    .any(|b| b.id != buf && b.path.as_deref() == Some(&full))
-                {
-                    return Err(failed(format!("buffer already open: {}", full.display())));
-                }
-                Some(full)
-            }
-            None => None,
-        };
-        let b = self.buffer_mut(buf).expect("pane buffer exists");
+        let path = self.write_path(w, buf, path)?;
+        if self.park_write(w, buf, path.clone(), close) {
+            return Ok(true);
+        }
+        self.write_buffer(Some(w), buf, path)?;
+        Ok(false)
+    }
+
+    /// `p` resolved against the window's directory, refused if another
+    /// buffer has that file.
+    fn write_path(
+        &self,
+        w: WindowId,
+        buf: BufferId,
+        p: Option<PathBuf>,
+    ) -> Result<Option<PathBuf>, ActionError> {
+        let Some(p) = p else { return Ok(None) };
+        let full = self.resolve_path(w, &p);
+        if self
+            .buffers_iter()
+            .any(|b| b.id != buf && b.path.as_deref() == Some(&full))
+        {
+            return Err(failed(format!("buffer already open: {}", full.display())));
+        }
+        Ok(Some(full))
+    }
+
+    /// Writes `buf` (to `path`, already resolved), reporting on `w`.
+    pub(crate) fn write_buffer(
+        &mut self,
+        w: Option<WindowId>,
+        buf: BufferId,
+        path: Option<PathBuf>,
+    ) -> Result<(), ActionError> {
+        let b = self
+            .buffer_mut(buf)
+            .ok_or_else(|| failed("buffer is gone"))?;
         let (lines, bytes) = b
             .write(path.as_deref())
             .map_err(|e| failed(e.to_string()))?;
         let name = b.display_name();
-        self.set_message(w, format!("written \"{name}\" {lines}L {bytes}B"), false);
+        if let Some(w) = w {
+            self.set_message(w, format!("written \"{name}\" {lines}L {bytes}B"), false);
+        }
         Ok(())
     }
 
-    fn focused_pane_id(&self, w: WindowId) -> PaneId {
+    pub(crate) fn focused_pane_id(&self, w: WindowId) -> PaneId {
         self.window(w).expect("window exists").focus
     }
 
-    fn focused_buffer(&self, w: WindowId) -> BufferId {
+    pub(crate) fn focused_buffer(&self, w: WindowId) -> BufferId {
         self.pane(self.focused_pane_id(w))
             .expect("focused pane exists")
             .buffer
@@ -638,7 +748,7 @@ impl Session {
                 Hist::Later => b.later(n),
             };
             let Some((cs, sel)) = step else { break };
-            self.sync_panes(focus, buf, &cs, sel);
+            self.sync_panes(Some(focus), buf, &cs, sel);
             moved = true;
         }
         if !moved {

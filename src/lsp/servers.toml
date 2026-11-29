@@ -1,0 +1,43 @@
+# Built-in language servers. `config.toml` `[lsp.<name>]` and
+# `neo.api.lsp_config` override these field by field; `enabled = false`
+# turns one off. A missing executable is only logged.
+
+[rust-analyzer]
+command = ["rust-analyzer"]
+languages = ["rust"]
+root_markers = ["Cargo.toml", ".git"]
+
+[gopls]
+command = ["gopls"]
+languages = ["go"]
+root_markers = ["go.work", "go.mod", ".git"]
+
+[clangd]
+command = ["clangd"]
+languages = ["c", "cpp"]
+root_markers = ["compile_commands.json", "compile_flags.txt", ".clangd", ".git"]
+
+[pyright]
+command = ["pyright-langserver", "--stdio"]
+languages = ["python"]
+root_markers = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pyrightconfig.json", ".git"]
+
+[typescript-language-server]
+command = ["typescript-language-server", "--stdio"]
+languages = ["javascript", "typescript", "tsx"]
+root_markers = ["tsconfig.json", "jsconfig.json", "package.json", ".git"]
+
+[lua-language-server]
+command = ["lua-language-server"]
+languages = ["lua"]
+root_markers = [".luarc.json", ".luarc.jsonc", ".stylua.toml", "stylua.toml", ".git"]
+
+[bash-language-server]
+command = ["bash-language-server", "start"]
+languages = ["bash"]
+root_markers = [".git"]
+
+[zls]
+command = ["zls"]
+languages = ["zig"]
+root_markers = ["build.zig", ".git"]

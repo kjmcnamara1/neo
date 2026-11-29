@@ -9,10 +9,12 @@ use crate::core::bindings::Keymaps;
 use crate::core::buffer::{Buffer, OpenError};
 use crate::core::changeset::ChangeSet;
 use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
+use crate::core::jumplist::Jumplist;
 use crate::core::keymap::KeyState;
 use crate::core::layout::Layout;
 use crate::core::mode::Mode;
 use crate::core::options::{Options, OptionsLayer};
+use crate::core::popup::Popup;
 use crate::core::prompt::Prompt;
 use crate::core::registers::Registers;
 use crate::core::selection::{Range, Selection};
@@ -77,6 +79,8 @@ pub struct Window {
     pub message: Option<Message>,
     pub keys: KeyState,
     pub prompt: Option<Prompt>,
+    /// Hover docs near the cursor; the next key closes it.
+    pub popup: Option<Popup>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -95,6 +99,7 @@ pub struct Pane {
     pub selection: Selection,
     /// Highlight namespace for this pane's styles (0 is global).
     pub hl_ns: u32,
+    pub jumps: Jumplist,
 }
 
 /// A grammar the server should install in the background. It carries every
@@ -170,6 +175,8 @@ pub struct Session {
     /// Set by `note_missing_runtime`; shown with the config errors.
     runtime_missing: bool,
     system_runtime: Option<PathBuf>,
+    /// Language server clients and what they wait to send.
+    pub(crate) lsp: crate::lsp::Lsp,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -206,6 +213,7 @@ impl Session {
             runtime_errors: Vec::new(),
             runtime_missing: false,
             system_runtime: None,
+            lsp: crate::lsp::Lsp::default(),
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -230,6 +238,7 @@ impl Session {
                 hscroll: 0,
                 selection: Selection::single(Range::point(0, len)),
                 hl_ns: 0,
+                jumps: Jumplist::default(),
             },
         );
         id
@@ -318,6 +327,7 @@ impl Session {
                 message: None,
                 keys: KeyState::default(),
                 prompt: None,
+                popup: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },
@@ -741,6 +751,7 @@ impl Session {
         self.install_failed.clear();
         self.installed.clear();
         self.install_tool_missing = false;
+        self.lsp.reset();
         if let Some(lua) = &self.lua {
             self.syntax
                 .queries
@@ -900,10 +911,7 @@ impl Session {
     }
 
     pub fn open_file(&mut self, w: WindowId, path: &Path) -> Result<BufferId, OpenError> {
-        let (space, focus) = {
-            let win = self.windows.get(&w).expect("open_file: unknown window");
-            (win.space, win.focus)
-        };
+        assert!(self.windows.contains_key(&w), "open_file: unknown window");
         let buf = match self
             .buffers
             .values()
@@ -918,7 +926,19 @@ impl Session {
                 id
             }
         };
-        let len = self.buffers[&buf].text.len_chars();
+        self.show_buffer(w, buf);
+        Ok(buf)
+    }
+
+    /// Shows `buf` in the window's focused pane with the cursor at the
+    /// start, and adds it to the window's space. A scratch buffer it
+    /// replaces is dropped if no other pane shows it.
+    pub(crate) fn show_buffer(&mut self, w: WindowId, buf: BufferId) {
+        let Some(win) = self.windows.get(&w) else {
+            return;
+        };
+        let (space, focus) = (win.space, win.focus);
+        let len = self.buffers.get(&buf).map_or(0, |b| b.text.len_chars());
         let pane = self.panes.get_mut(&focus).expect("focused pane exists");
         let old = pane.buffer;
         pane.buffer = buf;
@@ -938,7 +958,6 @@ impl Session {
                 }
             }
         }
-        Ok(buf)
     }
 
     pub fn close_window(&mut self, w: WindowId) {
@@ -1198,14 +1217,35 @@ impl Session {
         {
             b.edit(changes.clone(), &before, &after, group);
         }
-        self.sync_panes(focus, buf, &changes, after);
+        self.sync_panes(Some(focus), buf, &changes, after);
+    }
+
+    /// Applies `changes` to `buf` outside any window (a server's edits):
+    /// every pane on it maps its selection, and history records the first
+    /// such pane's selection (or the start) around the change.
+    pub(crate) fn edit_buffer(&mut self, buf: BufferId, changes: ChangeSet) {
+        if changes.is_identity() {
+            return;
+        }
+        let Some(b) = self.buffers.get(&buf) else {
+            return;
+        };
+        let before = self.panes.values().find(|p| p.buffer == buf).map_or_else(
+            || Selection::single(Range::point(0, b.text.len_chars())),
+            |p| p.selection.clone(),
+        );
+        let after = changes.map_selection(&before);
+        if let Some(b) = self.buffers.get_mut(&buf) {
+            b.edit(changes.clone(), &before, &after, None);
+        }
+        self.sync_panes(None, buf, &changes, after);
     }
 
     /// After `changes` landed in `buf`: the pane `focus` takes `after`; other
     /// panes on the buffer map their selection and clamp their scroll.
     pub(crate) fn sync_panes(
         &mut self,
-        focus: PaneId,
+        focus: Option<PaneId>,
         buf: BufferId,
         changes: &ChangeSet,
         after: Selection,
@@ -1214,8 +1254,11 @@ impl Session {
             return;
         };
         let (len, last) = (b.text.len_chars(), last_line(&b.text));
+        for pane in self.panes.values_mut() {
+            pane.jumps.map(buf, changes);
+        }
         for pane in self.panes.values_mut().filter(|p| p.buffer == buf) {
-            if pane.id == focus {
+            if Some(pane.id) == focus {
                 pane.selection = crlf_safe(&b.text, after.clone().clamp(len));
             } else {
                 pane.selection =

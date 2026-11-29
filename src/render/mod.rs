@@ -6,11 +6,13 @@ pub use style::{Color, Style};
 
 use crate::core::bindings::binding_label;
 use crate::core::buffer::Buffer;
+use crate::core::diagnostic::{Diagnostic, Severity};
 use crate::core::ids::WindowId;
 use crate::core::keymap::{Binding, Keymap};
 use crate::core::keyparse::key_name;
 use crate::core::layout::{Axis, Rect};
 use crate::core::mode::Mode;
+use crate::core::popup::{Popup, wrap};
 use crate::core::prompt::Completion;
 use crate::core::session::{Pane, Session};
 use crate::core::text::inside_crlf;
@@ -99,6 +101,16 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         }
     }
 
+    if let (Some(popup), Some((cx, cy))) = (&win.popup, cursor) {
+        render_popup(
+            &mut grid,
+            (win.width, win.height),
+            (cx, cy),
+            popup,
+            session.highlights.ui("NormalFloat"),
+        );
+    }
+
     let mut cursor_shape = match mode {
         Mode::Normal => CursorShape::Block,
         Mode::Insert => CursorShape::Bar,
@@ -175,6 +187,71 @@ fn render_completion(grid: &mut Grid, y: u16, width: u16, c: &Completion, hl: &H
     }
 }
 
+/// Widest popup text, in cells.
+const POPUP_MAX_WIDTH: usize = 80;
+
+/// The popup boxed next to the cursor at `(cx, cy)`: above it when the
+/// lines fit there, else below, at most half the window high and never
+/// over the message line. Cut text ends in `…`.
+fn render_popup(
+    grid: &mut Grid,
+    (width, height): (u16, u16),
+    (cx, cy): (u16, u16),
+    popup: &Popup,
+    style: Style,
+) {
+    let rows_avail = height.saturating_sub(1) as usize;
+    if rows_avail == 0 || width < 3 {
+        return;
+    }
+    let cell_width = |l: &str| layout_line(l, 1).iter().map(|g| g.width).sum::<usize>();
+    let inner = (width as usize - 2).min(POPUP_MAX_WIDTH);
+    let content_w = popup
+        .lines
+        .iter()
+        .map(|l| cell_width(l))
+        .max()
+        .unwrap_or(0)
+        .clamp(1, inner);
+    let mut rows: Vec<String> = popup
+        .lines
+        .iter()
+        .flat_map(|l| wrap(l, content_w))
+        .collect();
+    let max_h = (height as usize / 2).max(1);
+    let (cy, n) = (cy as usize, rows.len());
+    let above = cy.min(max_h);
+    let below = rows_avail.saturating_sub(cy + 1).min(max_h);
+    let (top, h) = if n <= above {
+        (cy - n, n)
+    } else if n <= below {
+        (cy + 1, n)
+    } else if above >= below {
+        (cy - above, above)
+    } else {
+        (cy + 1, below)
+    };
+    if h == 0 {
+        return;
+    }
+    if rows.len() > h {
+        rows.truncate(h);
+        rows[h - 1] = "…".to_string();
+    }
+    let box_w = content_w + 2;
+    let x = (cx as usize).min(width as usize - box_w);
+    for (i, r) in rows.iter().enumerate() {
+        grid.put_line(
+            x as u16,
+            (top + i) as u16,
+            box_w as u16,
+            &format!(" {r} "),
+            style,
+            1,
+        );
+    }
+}
+
 /// The keys that may follow the pending prefix, boxed at the bottom right
 /// above the message line, sorted by key.
 fn render_which_key(grid: &mut Grid, width: u16, height: u16, map: &Keymap, hl: &Highlights) {
@@ -237,6 +314,12 @@ fn render_pane(
         loader,
         user_lua,
     );
+    let diags = diagnostic_marks(buffer, first..last, visible.clone());
+    let underline: [Style; 4] =
+        SEVERITIES.map(|s| hl.resolve(pane.hl_ns, &format!("DiagnosticUnderline{}", s.group())));
+    let virtual_text: [Style; 4] = SEVERITIES.map(|s| {
+        normal.overlaid(hl.resolve(pane.hl_ns, &format!("DiagnosticVirtualText{}", s.group())))
+    });
     let selection = hl.resolve(pane.hl_ns, "Selection");
     let cursor_style = hl.resolve(pane.hl_ns, "Cursor");
     let ranges = pane.selection.ranges();
@@ -266,11 +349,11 @@ fn render_pane(
             let selected = ranges
                 .iter()
                 .any(|r| !r.is_empty() && r.from() < abs_end && abs_start < r.to());
-            let base = abs_start
-                .checked_sub(visible.start)
-                .and_then(|i| syntax.get(i))
-                .copied()
-                .unwrap_or(normal);
+            let rel = abs_start.checked_sub(visible.start);
+            let mut base = rel.and_then(|i| syntax.get(i)).copied().unwrap_or(normal);
+            if let Some(sev) = rel.and_then(|i| diags.under.get(i)).copied().flatten() {
+                base = base.overlaid(underline[sev as usize - 1]);
+            }
             let style = if selected {
                 base.overlaid(selection)
             } else {
@@ -297,6 +380,23 @@ fn render_pane(
                     ""
                 };
                 grid.put(rect.x + (off + c) as u16, y, sym, style);
+            }
+        }
+
+        if let Some(d) = diags.eol.get(&idx) {
+            // One cell after the line's last cell.
+            let col = glyphs.last().map_or(0, |g| g.col + g.width) + 1;
+            if col >= hscroll && col - hscroll < width {
+                let off = col - hscroll;
+                let first = d.message.lines().next().unwrap_or("");
+                grid.put_line(
+                    rect.x + off as u16,
+                    y,
+                    (width - off) as u16,
+                    &format!("■ {first}"),
+                    virtual_text[d.severity as usize - 1],
+                    tab_width,
+                );
             }
         }
 
@@ -339,6 +439,58 @@ fn render_pane(
         }
     }
     terminal_cursor
+}
+
+const SEVERITIES: [Severity; 4] = [
+    Severity::Error,
+    Severity::Warn,
+    Severity::Info,
+    Severity::Hint,
+];
+
+/// What the diagnostics of the visible lines draw.
+struct DiagMarks<'a> {
+    /// The most severe diagnostic under each char of the visible range.
+    under: Vec<Option<Severity>>,
+    /// Per line, the most severe diagnostic starting on it.
+    eol: HashMap<usize, &'a Diagnostic>,
+}
+
+/// `lines` and `visible` (chars) cover the same text. An empty
+/// diagnostic underlines the char it sits on.
+fn diagnostic_marks(
+    buffer: &Buffer,
+    lines: std::ops::Range<usize>,
+    visible: std::ops::Range<usize>,
+) -> DiagMarks<'_> {
+    let mut under = vec![None; visible.len()];
+    let mut eol: HashMap<usize, &Diagnostic> = HashMap::new();
+    let len = buffer.text.len_chars();
+    for d in &buffer.diagnostics {
+        let start = d.range.start.min(len);
+        let end = d.range.end.min(len).max(start + 1);
+        if start >= visible.end {
+            break;
+        }
+        if end <= visible.start {
+            continue;
+        }
+        let line = buffer.text.char_to_line(start);
+        if lines.contains(&line) {
+            let e = eol.entry(line).or_insert(d);
+            if d.severity < e.severity {
+                *e = d;
+            }
+        }
+        for slot in &mut under
+            [start.max(visible.start) - visible.start..end.min(visible.end) - visible.start]
+        {
+            if slot.is_none_or(|s: Severity| d.severity < s) {
+                *slot = Some(d.severity);
+            }
+        }
+    }
+    DiagMarks { under, eol }
 }
 
 /// The style of each char in `visible`: Normal, then every covering span's
@@ -435,6 +587,85 @@ mod tests {
 
     fn frame(f: &Fx) -> Frame {
         render_window(&f.s, f.w)
+    }
+
+    fn diag(start: usize, end: usize, severity: Severity, message: &str) -> Diagnostic {
+        Diagnostic {
+            range: start..end,
+            severity,
+            message: message.into(),
+            source: None,
+            code: None,
+            client: crate::lsp::ClientId(1),
+        }
+    }
+
+    #[test]
+    fn diagnostics_underline_and_show_at_line_end() {
+        let mut f = fx(14, 3, "let x\nok\n");
+        let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        f.s.buffer_mut(b).unwrap().diagnostics = vec![
+            diag(4, 5, Severity::Warn, "unused"),
+            diag(4, 5, Severity::Error, "bad thing\nmore"),
+        ];
+        let fr = frame(&f);
+        assert!(fr.grid.get(4, 0).style.underline);
+        assert!(!fr.grid.get(3, 0).style.underline);
+        // "let x" is 5 cells; one blank, then the most severe one, clipped.
+        assert_eq!(fr.grid.lines()[0], "let x ■ bad th");
+        assert_eq!(fr.grid.get(6, 0).style.fg, Color::Indexed(1));
+        assert_eq!(fr.grid.lines()[1].trim_end(), "ok");
+    }
+
+    #[test]
+    fn empty_diagnostic_underlines_its_char() {
+        let mut f = fx(10, 3, "abc");
+        let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        f.s.buffer_mut(b).unwrap().diagnostics = vec![diag(1, 1, Severity::Hint, "h")];
+        let fr = frame(&f);
+        assert!(fr.grid.get(1, 0).style.underline);
+        assert!(!fr.grid.get(2, 0).style.underline);
+    }
+
+    fn popup(f: &mut Fx, lines: &[&str]) {
+        f.s.window_mut(f.w).unwrap().popup = Some(crate::core::popup::Popup {
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+        });
+    }
+
+    #[test]
+    fn popup_sits_above_the_cursor_when_it_fits() {
+        let mut f = fx(20, 8, "a\nb\nc\nd\ne\n");
+        set_sel(&mut f, vec![Range::new(6, 7)], 0); // line 3
+        popup(&mut f, &["hello", "world!"]);
+        let fr = frame(&f);
+        assert_eq!(fr.grid.lines()[1].trim_end(), " hello");
+        assert!(fr.grid.lines()[2].starts_with(" world! "));
+        assert!(fr.grid.get(0, 1).style.reverse);
+        assert_eq!(fr.cursor, Some((0, 3)));
+    }
+
+    #[test]
+    fn popup_goes_below_and_is_cut_when_tall() {
+        let mut f = fx(20, 8, "a\nb\n");
+        popup(&mut f, &["1", "2", "3", "4", "5", "6"]);
+        let fr = frame(&f);
+        // Cursor on row 0: below, at most half the window (4 rows).
+        let rows: Vec<String> = fr.grid.lines()[1..5]
+            .iter()
+            .map(|l| l.chars().take(3).collect())
+            .collect();
+        assert_eq!(rows, [" 1 ", " 2 ", " 3 ", " … "]);
+        assert!(!fr.grid.lines()[5].starts_with(" 5"));
+    }
+
+    #[test]
+    fn popup_wraps_long_lines_to_the_window() {
+        let mut f = fx(8, 8, "x\n");
+        popup(&mut f, &["abcdefghij"]);
+        let fr = frame(&f);
+        assert_eq!(fr.grid.lines()[1], " abcdef ");
+        assert_eq!(fr.grid.lines()[2], " ghij   ");
     }
 
     #[test]

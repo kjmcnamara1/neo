@@ -30,11 +30,9 @@ pub fn long_class(c: char) -> CharClass {
     }
 }
 
+/// Lines break at LF, CR and CRLF only (ropey's `cr_lines`), as in LSP.
 fn is_line_break(c: char) -> bool {
-    matches!(
-        c,
-        '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-    )
+    matches!(c, '\n' | '\r')
 }
 
 pub fn line_start(text: &Rope, line: usize) -> usize {
@@ -175,5 +173,17 @@ mod tests {
         assert_eq!(first_non_ws(&t, 1), 5);
         assert_eq!(last_line(&t), 2);
         assert_eq!(last_line(&Rope::from("a\nb\n")), 1);
+    }
+    #[test]
+    fn form_feed_does_not_break_line() {
+        let t = Rope::from("a\x0Cb\u{2028}c\n");
+        assert_eq!(t.len_lines(), 2);
+        assert_eq!(line_end(&t, 0), 5);
+    }
+    #[test]
+    fn lone_cr_breaks_line() {
+        let t = Rope::from("a\rb");
+        assert_eq!(t.len_lines(), 2);
+        assert_eq!(line_end(&t, 0), 1);
     }
 }

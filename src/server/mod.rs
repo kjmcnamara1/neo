@@ -8,12 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+mod lsp;
 
 use crate::core::action::Action;
 use crate::core::ids::WindowId;
 use crate::core::session::{InstallOutcome, InstallRequest, Session};
+use crate::lsp::{self as lsp_model, LspIn};
 use crate::paths::normalize_path;
 use crate::protocol::{ClientMsg, ServerMsg, handshake, read_msg, write_msg};
 use crate::render::{CursorShape, Grid, render_window};
@@ -31,6 +35,8 @@ enum Event {
     Gone(ClientId),
     /// A background grammar install ended.
     InstallDone(String, InstallOutcome),
+    /// A language server process sent something or ended.
+    Lsp(lsp_model::ClientId, LspIn),
 }
 
 struct Client {
@@ -104,7 +110,14 @@ impl Server {
         let (events_tx, events) = mpsc::channel::<Event>();
         // The accept thread may stay blocked in accept() after run returns.
         let installs_tx = events_tx.clone();
+        let lsp_tx = Mutex::new(events_tx.clone());
         thread::spawn(move || accept_loop(listener, events_tx));
+        let mut procs = lsp::LspProcs::new(Arc::new(move |id, input| {
+            let _ = lsp_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(Event::Lsp(id, input));
+        }));
 
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
         let mut installs =
@@ -124,11 +137,29 @@ impl Server {
             for req in session.take_install_requests() {
                 installs.push(req);
             }
+            drain_lsp(&mut session, &mut procs);
         }
         // Unlink first: a client told "done" must not find the dying server.
         let _ = std::fs::remove_file(&socket);
+        session.lsp_shutdown_all();
+        drain_lsp(&mut session, &mut procs);
+        procs.shutdown();
         shutdown(clients);
         Ok(())
+    }
+}
+
+/// Starts requested servers, then writes queued messages, then closes the
+/// stopped servers (after their last messages).
+fn drain_lsp(session: &mut Session, procs: &mut lsp::LspProcs) {
+    for req in session.take_lsp_spawns() {
+        procs.spawn(req);
+    }
+    for (id, m) in session.take_lsp_outbox() {
+        procs.send(id, m);
+    }
+    for id in session.take_lsp_stops() {
+        procs.stop(id);
     }
 }
 
@@ -197,6 +228,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
             }
         }
         Event::InstallDone(lang, outcome) => session.install_finished(&lang, outcome),
+        Event::Lsp(id, input) => session.lsp_input(id, input),
         Event::Msg(id, msg) => {
             let Some(client) = clients.get_mut(&id) else {
                 return;
@@ -261,6 +293,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         _ => true,
     });
     session.update_syntax();
+    session.update_lsp();
     for client in clients.values_mut() {
         let Some(w) = client.window else { continue };
         let frame = render_window(session, w);

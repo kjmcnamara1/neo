@@ -2,6 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::changeset::ChangeSet;
+use super::diagnostic::{self, Diagnostic};
 use super::history::History;
 use super::ids::{BufferId, WindowId};
 use super::selection::Selection;
@@ -61,6 +62,15 @@ pub struct Buffer {
     pending: Option<Pending>,
     /// Syntax trees, when the buffer's language is known.
     pub syntax: Option<Syntax>,
+    /// Bumped by every text change; the LSP document version.
+    pub version: i32,
+    /// Bumped by every successful write (drives `didSave`).
+    pub save_count: u32,
+    /// The text at the last LSP sync and the change made since, composed;
+    /// taken by `Session::update_lsp`.
+    pub lsp_sync: Option<(ropey::Rope, ChangeSet)>,
+    /// From language servers, sorted by start; mapped through edits.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 impl Buffer {
@@ -74,6 +84,10 @@ impl Buffer {
             saved: 0,
             pending: None,
             syntax: None,
+            version: 0,
+            save_count: 0,
+            lsp_sync: None,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -101,6 +115,10 @@ impl Buffer {
             saved: 0,
             pending: None,
             syntax: None,
+            version: 0,
+            save_count: 0,
+            lsp_sync: None,
+            diagnostics: Vec::new(),
         })
     }
 
@@ -146,7 +164,7 @@ impl Buffer {
         group: Option<WindowId>,
     ) {
         let inversion = changes.invert(&self.text);
-        self.edit_syntax(&changes);
+        self.note_change(&changes);
         changes.apply(&mut self.text);
         if let (Some(w), Some(p)) = (group, self.pending.as_mut())
             && p.owner == w
@@ -175,11 +193,18 @@ impl Buffer {
         }
     }
 
-    /// Tells the syntax trees about `cs`, which is about to be applied.
-    fn edit_syntax(&mut self, cs: &ChangeSet) {
+    /// Records `cs`, which is about to be applied: the syntax trees, the
+    /// version and the pending LSP sync all learn of it.
+    fn note_change(&mut self, cs: &ChangeSet) {
         if let Some(syntax) = self.syntax.as_mut() {
             syntax.edit(&self.text, cs);
         }
+        diagnostic::map(&mut self.diagnostics, cs);
+        self.version = self.version.wrapping_add(1);
+        self.lsp_sync = Some(match self.lsp_sync.take() {
+            Some((old, prev)) => (old, prev.compose(cs.clone())),
+            None => (self.text.clone(), cs.clone()),
+        });
     }
 
     /// The window whose insert session is pending, if any.
@@ -197,7 +222,7 @@ impl Buffer {
     pub fn undo(&mut self) -> Option<(ChangeSet, Selection)> {
         self.commit_pending();
         let step = self.history.undo()?;
-        self.edit_syntax(&step.0);
+        self.note_change(&step.0);
         step.0.apply(&mut self.text);
         Some(step)
     }
@@ -205,7 +230,7 @@ impl Buffer {
     pub fn redo(&mut self) -> Option<(ChangeSet, Selection)> {
         self.commit_pending();
         let step = self.history.redo()?;
-        self.edit_syntax(&step.0);
+        self.note_change(&step.0);
         step.0.apply(&mut self.text);
         Some(step)
     }
@@ -213,7 +238,7 @@ impl Buffer {
     pub fn earlier(&mut self, n: usize) -> Option<(ChangeSet, Selection)> {
         self.commit_pending();
         let step = self.history.earlier(n)?;
-        self.edit_syntax(&step.0);
+        self.note_change(&step.0);
         step.0.apply(&mut self.text);
         Some(step)
     }
@@ -221,7 +246,7 @@ impl Buffer {
     pub fn later(&mut self, n: usize) -> Option<(ChangeSet, Selection)> {
         self.commit_pending();
         let step = self.history.later(n)?;
-        self.edit_syntax(&step.0);
+        self.note_change(&step.0);
         step.0.apply(&mut self.text);
         Some(step)
     }
@@ -245,6 +270,7 @@ impl Buffer {
         self.write_atomic(&target, &tmp)?;
         self.path = Some(candidate);
         self.saved = self.history.current();
+        self.save_count = self.save_count.wrapping_add(1);
 
         let ends_nl =
             self.text.len_chars() > 0 && self.text.char(self.text.len_chars() - 1) == '\n';

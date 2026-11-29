@@ -2,7 +2,7 @@
 
 A modal terminal text editor modeled on [Helix](https://helix-editor.com), built like tmux: a background **session server** owns every buffer, layout and undo history, and each `neo` you run in a terminal is a thin client attached to it over a Unix socket. Close a terminal, or detach, and nothing is lost. Run `neo` again to pick up where you left off, or open a second terminal that edits the same buffers live.
 
-> Status: early. It has core Helix-style editing, splits, multiple terminals and sessions. It has a `config.toml` and an `init.lua` for options and keymaps, and tree-sitter syntax highlighting with nvim-style queries and themes. It has no clipboard, LSP or buffer picker yet (see [Limitations](#limitations)).
+> Status: early. It has core Helix-style editing, splits, multiple terminals and sessions. It has a `config.toml` and an `init.lua` for options and keymaps, tree-sitter syntax highlighting with nvim-style queries and themes, and language servers for diagnostics, goto, hover and formatting. It has no clipboard, completion or buffer picker yet (see [Limitations](#limitations)).
 
 ## Build and run
 
@@ -48,6 +48,8 @@ The first `neo` starts the server in the background automatically. The server ex
 Editing works like Helix: **select, then act**. Motions move or extend the selection, and commands like `d`/`c`/`y` act on it. The cursor shape shows the mode: block = Normal, bar = Insert, underline = Extend (select).
 
 The bottom row shows the `:` / `/` / `?` prompt while it is open, and otherwise the last message. A message stays until your next key press.
+
+Lines end at LF, CRLF or a lone CR, as in the Language Server Protocol. Other separators (form feed, `U+2028`, …) are ordinary characters.
 
 ### Normal mode
 
@@ -114,6 +116,17 @@ Each buffer has its own undo tree. One insert session, or one normal-mode comman
 | `n` / `N` | next / previous match. The message `search wrapped` means the search went past the end |
 | `*` | use the current selection as the search pattern |
 
+**Language servers** (see [Language servers](#language-servers))
+
+| Key | Action |
+|---|---|
+| `gd` / `gD` | go to the definition / declaration of the symbol under the cursor |
+| `gy` / `gi` | go to its type definition / implementation |
+| `space k` | show its documentation (hover) in a popup; any key closes it |
+| `]d` / `[d` | select the next / previous diagnostic (wrapping), showing its message |
+| `]D` / `[D` | select the last / first diagnostic |
+| `ctrl-o` / `ctrl-i` (`Tab`) | jump back / forward through the pane's jumplist |
+
 **Windows and panes**
 
 | Key | Action |
@@ -143,6 +156,9 @@ Type to insert. `Enter` inserts a newline, `Tab` a tab, and `Backspace` / `Delet
 | `:close-space` | close this space |
 | `:detach` | detach this terminal, keeping everything |
 | `:earlier [n]` / `:later [n]` | step through history by time |
+| `:format` / `:fmt` | have the language server format the buffer |
+| `:lsp-info` | show the buffer's language servers, their state and root |
+| `:lsp-stop [name]` / `:lsp-restart [name]` | stop / restart the buffer's language servers, or every one called `name` |
 | `:set <option> <value>` (or `:set <option>=<value>`) | set an [option](#options) for this terminal only; an invalid value changes nothing |
 | `:reload-config` | re-read `config.toml` and `init.lua` (see [Configuration](#configuration)), and reload parsers, queries and themes |
 | `:lua <code>` | run Lua in this window (see [Lua](#lua-initlua)) |
@@ -174,7 +190,7 @@ tab_width = 2
 
 Insert-mode bindings are single keys bound to plain actions.
 
-Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the file takes the top-level keys `theme`, `runtimepath` and `auto_install`, and the tables `[highlight.<group>]`, `[filetype.extension]`, `[filetype.filename]` and `[grammar.<lang>]` (see [Syntax highlighting and themes](#syntax-highlighting-and-themes)). Key overrides are applied on top of the built-in keymap, so you only list what you change.
+Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the file takes the top-level keys `theme`, `runtimepath` and `auto_install`, and the tables `[highlight.<group>]`, `[filetype.extension]`, `[filetype.filename]` and `[grammar.<lang>]` (see [Syntax highlighting and themes](#syntax-highlighting-and-themes)) and `[lsp.<name>]` (see [Language servers](#language-servers)). Key overrides are applied on top of the built-in keymap, so you only list what you change.
 
 ### Options
 
@@ -218,6 +234,8 @@ Action names:
 **Search and prompt:** `search_forward` `search_backward` `search_next` `search_prev` `search_selection` `command_prompt`
 
 **Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `close_window` `close_space` `quit_session` `write` `write_quit` `detach`
+
+**Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
 
 **Config:** `reload_config`
 
@@ -362,7 +380,7 @@ Attributes: `fg`, `bg`, `bold`, `italic`, `underline`, `strikethrough`, `reverse
 
 `link = "Other"` starts from `Other`'s fully resolved style, and the group's own keys then override it. **This differs from Neovim**, where `link` ignores the group's other keys. Link cycles are an error.
 
-The UI groups are `Normal` (text and empty areas), `Selection`, `Cursor` (secondary and unfocused cursors), `ErrorMsg`, `WinSeparator`, `Pmenu` (the which-key popup and completion list) and `PmenuSel` (the selected completion).
+The UI groups are `Normal` (text and empty areas), `Selection`, `Cursor` (secondary and unfocused cursors), `ErrorMsg`, `WinSeparator`, `Pmenu` (the which-key popup and completion list), `PmenuSel` (the selected completion) and `NormalFloat` (the hover popup; linked to `Pmenu` by default). Diagnostics use `DiagnosticUnderline{Error,Warn,Info,Hint}` for the underlined text and `DiagnosticVirtualText{…}` (linked to `Diagnostic{…}`) for the message at the end of the line.
 
 Select a theme by its `name`, and override single groups, in `config.toml`:
 
@@ -396,6 +414,7 @@ These go in `init.lua` (rebuilt on every `:reload-config`) or run at runtime (th
 | `neo.api.add_grammar(lang, spec)` | a user grammar; `spec` takes `[grammar.<lang>]`'s keys |
 | `neo.api.set_auto_install(bool)` | turn auto-install on or off |
 | `neo.api.add_predicate(name, fn)` | a custom query predicate (see [Queries](#queries)) |
+| `neo.api.lsp_config(name, spec)` | configure a language server; `spec` takes `[lsp.<name>]`'s keys and merges into earlier calls (see [Language servers](#language-servers)) |
 
 In a pane with a namespace, each step of a group's name fallback checks the namespace first, then the global groups. UI groups outside panes (the message line, `WinSeparator`) use the global groups only.
 
@@ -411,7 +430,58 @@ These read and change the focused buffer and need a window, like `neo.cmd`, so c
 | `neo.set_selections(list, primary)` | replace the selections. An entry is `{ anchor, head }`, or `{ cursor = {row, col} }`, which moves that selection's cursor (extending in Extend mode). Positions inside a CRLF break are corrected. An empty list or a bad position is an error |
 | `neo.getkey(fn)` | call `fn(key)` with the name of the next key (`"a"`, `"esc"`, `"ctrl-x"`, …). A bound function returns first and `fn` runs later |
 | `neo.prompt(label, fn)` | show a prompt; submitting calls `fn(text)`, cancelling calls nothing |
+| `neo.diagnostics(first, last)` | the diagnostics touching rows `[first, last)`, as `{ { range = RANGE, severity = "error"\|"warn"\|"info"\|"hint", message = "...", source = "..." }, ... }` |
 | `neo.treesitter.matches(kind, first, last)` | the matches of the `kind` query (`"textobjects"`, `"highlights"`, …) for rows `[first, last)` of the focused buffer in every syntax layer, as `{ { lang = "python", captures = { ["function.outer"] = RANGE, ... } }, ... }`. Predicates and directives are applied. A capture of several nodes yields the range spanning them. It returns `nil, "timeout"` when the query runs over its time budget |
+
+## Language servers
+
+neo starts [language servers](https://microsoft.github.io/language-server-protocol/) for the files you open, and uses them for diagnostics, goto, hover and formatting. Each server runs once per **project root**: the nearest directory above the file that holds one of the server's `root_markers`, or else the space root. Every buffer whose filetype the server lists is opened on it and kept in sync as you type, undo and save.
+
+These servers are configured out of the box. Each starts only if its command is on your `PATH`; a missing one is noted in the server log and nothing else:
+
+| Server | Command | Filetypes |
+|---|---|---|
+| `rust-analyzer` | `rust-analyzer` | rust |
+| `gopls` | `gopls` | go |
+| `clangd` | `clangd` | c, cpp |
+| `pyright` | `pyright-langserver --stdio` | python |
+| `typescript-language-server` | `typescript-language-server --stdio` | javascript, typescript, tsx |
+| `lua-language-server` | `lua-language-server` | lua |
+| `bash-language-server` | `bash-language-server start` | bash |
+| `zls` | `zls` | zig |
+
+Configure servers in `config.toml`. A table for a built-in server changes only the keys you give; a new name adds a server (then `command` is required):
+
+```toml
+[lsp.rust-analyzer]
+format_on_save = true
+settings = { rust-analyzer = { check = { command = "clippy" } } }
+
+[lsp.ruff]
+command = ["ruff", "server"]          # argv, run without a shell, in the project root
+languages = ["python"]                # neo filetype names
+root_markers = ["pyproject.toml", ".git"]   # default [".git"]
+init_options = {}                      # sent as initializationOptions
+
+[lsp.pyright]
+enabled = false                        # turn a server off
+```
+
+`settings` is what the server reads through `workspace/configuration` (and receives once after starting). Or configure servers from `init.lua` with `neo.api.lsp_config(name, spec)`, which takes the same keys and wins over `config.toml`. Layers merge key by key, and `settings` and `init_options` merge deeply, like Neovim's `vim.lsp.config`:
+
+```lua
+neo.api.lsp_config("rust-analyzer", { settings = { ["rust-analyzer"] = { cargo = { features = "all" } } } })
+```
+
+**Diagnostics** underline the text they cover and show the most severe message starting on a line after its end (`■ message`). They follow your edits until the server sends new ones. `]d` / `[d` select them one by one and show the full message; `m a d` selects the one around the cursor.
+
+**Goto** (`gd`, `gD`, `gy`, `gi`) opens the first location the server returns, in the focused pane, and selects the symbol. When there are several, the message says so; listing them all waits for the picker. Each goto records where you were in the pane's **jumplist**: `ctrl-o` goes back and `ctrl-i` (or `Tab`) forward. The jumplist holds 50 positions per pane, and they follow edits.
+
+**Hover** (`space k`) shows the server's documentation for the symbol under the cursor in a popup next to it, as plain text. Any key closes it.
+
+**Formatting:** `:format` asks the server to format the buffer, as one undo step. With `format_on_save = true`, `:w` and `:wq` format first and write when the server answers (or fails, or exits). If a server never answers, `:w` again writes at once.
+
+`:lsp-info` shows the focused buffer's servers. A server that exits or fails to start shows `lsp: <name> …` and is not restarted until `:lsp-restart` or `:reload-config`. `:reload-config` doesn't restart running servers, so their new config applies after `:lsp-restart`. Errors and warnings a server reports show on the message line as `lsp: <name>: <message>`. Everything else a server says, including its stderr, goes to the server log. Servers are stopped when the session ends.
 
 ## Textobjects
 
@@ -439,6 +509,7 @@ Textobjects follow [mini.ai](https://github.com/echasnovski/mini.nvim/blob/main/
 | `f` | a function call, `name(...)`; the name may contain dots |
 | `a` | an argument inside brackets. `a` includes one adjacent comma |
 | `?` | prompts for the left and right edges, then selects between them |
+| `d` | a language server diagnostic |
 | other punctuation or space | the text between two of that character, e.g. `m i ,` |
 
 Quote pairs match only within one line, and `pair` does not skip escaped delimiters (mini.ai does the same).
@@ -543,8 +614,9 @@ To end everything: `:qa` (or `:qa!` to discard changes). To stop a server from a
 These are known gaps; they are planned for later:
 
 - Configuration covers only three options, key bindings and highlighting.
-- No `s` split-select, macros, marks or jumplist. No surround or dot-repeat.
-- No diagnostic textobject until LSP. Textobject patterns and pairs search only the `n_lines` window around each selection.
+- No `s` split-select, macros or marks. Only language server gotos record jumps. No surround or dot-repeat.
+- Textobject patterns and pairs search only the `n_lines` window around each selection.
+- Language servers: no completion, signature help, rename, code actions or reference lists yet, and no list of all diagnostics or goto locations (that waits for the picker). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. Diagnostics have no sign column, and are plain-underlined (no undercurl). A server that never answers a request isn't timed out.
 - Highlighting uses only `highlights.scm` and `injections.scm`: no folds, indents, locals or conceal. There is no 256-color fallback for RGB colors (truecolor is assumed), no in-editor install command and no `ensure_installed` list. Parsers stay loaded until the server exits.
 - A custom Lua predicate has no time limit, like `:lua`: an infinite loop in one hangs the server.
 - A file over the parse time limit stays unhighlighted while you edit it. It is retried only after `:reload-config`, or once its size drops below half of what it was when parsing timed out. Injections are re-queried over the whole tree on each update.

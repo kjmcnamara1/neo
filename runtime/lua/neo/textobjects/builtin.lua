@@ -110,6 +110,16 @@ local defs = {
   t = { pattern = "<([%p%w]-)%f[^<%w][^<>]->.-</%1>", inner = "^<.->().*()</[^/]->$" },
   f = { pattern = "%f[%w_%.][%w_%.]+%b()", inner = "^.-%(().*()%)$" },
   a = { find = argument },
+  -- A language server diagnostic.
+  d = {
+    find = function(ctx)
+      local out = {}
+      for _, d in ipairs(neo.diagnostics(ctx.window.first_row, ctx.window.last_row)) do
+        out[#out + 1] = { a = d.range }
+      end
+      return out
+    end,
+  },
 }
 
 for open, close in pairs({ ["("] = ")", ["["] = "]", ["{"] = "}", ["<"] = ">" }) do

@@ -43,6 +43,9 @@ pub struct LuaLayer {
     /// Grammars added from Lua; win over `config.toml`'s by name.
     pub grammar: std::collections::BTreeMap<String, crate::config::GrammarSpec>,
     pub auto_install: Option<bool>,
+    /// Language servers configured from Lua; win over `config.toml`'s per
+    /// field.
+    pub lsp: std::collections::BTreeMap<String, crate::lsp::config::ServerLayer>,
 }
 
 pub enum LuaCall {
@@ -407,6 +410,31 @@ fn with_host<R>(
                 Ok(out)
             })?,
         )?;
+        neo.set(
+            "diagnostics",
+            scope.create_function(move |lua, (first, last): (usize, usize)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let b = focused_buffer(s, w)?;
+                let t = &b.text;
+                let out = lua.create_table()?;
+                // Those touching rows `[first, last)`, like `neo.lines`.
+                for d in &b.diagnostics {
+                    let (sr, sc) = text::char_to_pos(t, d.range.start);
+                    let (er, ec) = text::char_to_pos(t, d.range.end);
+                    if sr >= last || er < first {
+                        continue;
+                    }
+                    let e = lua.create_table()?;
+                    e.set("range", lua.create_sequence_from([sr, sc, er, ec])?)?;
+                    e.set("severity", d.severity.name())?;
+                    e.set("message", d.message.as_str())?;
+                    e.set("source", d.source.as_deref())?;
+                    out.push(e)?;
+                }
+                Ok(out)
+            })?,
+        )?;
         let ts: Table = neo.get("treesitter")?;
         ts.set(
             "matches",
@@ -612,6 +640,21 @@ fn with_host<R>(
                 spec.validate(&name)
                     .map_err(|e| rt(format!("add_grammar: {e}")))?;
                 h.layer().grammar.insert(name, spec);
+                Ok(())
+            })?,
+        )?;
+        api.set(
+            "lsp_config",
+            scope.create_function(move |_, (name, spec): (String, Table)| {
+                let mut h = borrow()?;
+                let json = crate::lsp::config::lua_to_json(&Value::Table(spec))
+                    .map_err(|e| rt(format!("lsp_config: {e}")))?;
+                let layer: crate::lsp::config::ServerLayer = serde_json::from_value(json)
+                    .map_err(|e| rt(format!("lsp_config: {name}: {e}")))?;
+                layer
+                    .validate(&name)
+                    .map_err(|e| rt(format!("lsp_config: {e}")))?;
+                h.layer().lsp.entry(name).or_default().overlay(&layer);
                 Ok(())
             })?,
         )?;
@@ -1405,6 +1448,33 @@ mod tests {
         assert!(f.s.auto_install());
         lua(&mut f, "neo.api.set_auto_install(false)").unwrap();
         assert!(!f.s.auto_install());
+    }
+
+    #[test]
+    fn lsp_config_merges_over_toml() {
+        let mut f = fx(80, 24);
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[lsp.rust-analyzer]\ncommand = [\"ra\"]\nsettings = { a = 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("init.lua"),
+            "neo.api.lsp_config('rust-analyzer', { settings = { b = { 'x' } } })\n\
+             neo.api.lsp_config('rust-analyzer', { format_on_save = true })",
+        )
+        .unwrap();
+        f.s.load_config(dir);
+        let ra = &f.s.lsp_servers()["rust-analyzer"];
+        assert_eq!(ra.command, ["ra"]);
+        assert!(ra.format_on_save);
+        assert_eq!(ra.settings, serde_json::json!({"a": 1, "b": ["x"]}));
+        let e = lua(&mut f, "neo.api.lsp_config('x', { bogus = 1 })").unwrap_err();
+        assert!(e.contains("lsp_config: x: unknown field `bogus`"), "{e}");
+        let e = lua(&mut f, "neo.api.lsp_config('a b', {})").unwrap_err();
+        assert!(e.contains("invalid server name"), "{e}");
     }
 
     #[test]

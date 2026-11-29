@@ -15,6 +15,45 @@ reverse = true
 [PmenuSel]
 bold = true
 
+[NormalFloat]
+link = "Pmenu"
+
+[DiagnosticError]
+fg = "red"
+
+[DiagnosticWarn]
+fg = "yellow"
+
+[DiagnosticInfo]
+fg = "blue"
+
+[DiagnosticHint]
+fg = "cyan"
+
+[DiagnosticUnderlineError]
+underline = true
+
+[DiagnosticUnderlineWarn]
+underline = true
+
+[DiagnosticUnderlineInfo]
+underline = true
+
+[DiagnosticUnderlineHint]
+underline = true
+
+[DiagnosticVirtualTextError]
+link = "DiagnosticError"
+
+[DiagnosticVirtualTextWarn]
+link = "DiagnosticWarn"
+
+[DiagnosticVirtualTextInfo]
+link = "DiagnosticInfo"
+
+[DiagnosticVirtualTextHint]
+link = "DiagnosticHint"
+
 ["@keyword"]
 fg = "magenta"
 

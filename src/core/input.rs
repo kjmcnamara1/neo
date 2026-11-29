@@ -27,6 +27,11 @@ impl Session {
             return;
         };
         win.message = None;
+        // A popup closes on any key; Esc does nothing else.
+        if win.popup.take().is_some() && key.code == KeyCode::Esc && key.mods == Default::default()
+        {
+            return;
+        }
         let result = if win.prompt.is_some() {
             self.prompt_key(w, key)
         } else if win.keys.awaiting.is_some() {

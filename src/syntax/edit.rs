@@ -2,9 +2,8 @@
 //! `(row, byte column)` points).
 //!
 //! Rows count `\n` only, as tree-sitter does. That differs from ropey's
-//! lines, which also break on lone `\r`, form feeds and Unicode separators,
-//! so points are computed by scanning bytes rather than from ropey's line
-//! index.
+//! lines, which also break on a lone `\r`, so points are computed by
+//! scanning bytes rather than from ropey's line index.
 
 use ropey::Rope;
 use tree_sitter::{InputEdit, Point};
