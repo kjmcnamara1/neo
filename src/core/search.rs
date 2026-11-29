@@ -47,9 +47,49 @@ pub fn find(
     }
 }
 
+/// The non-empty matches of `re` overlapping the chars `chars` (char
+/// indices). Only the lines holding `chars` are searched, so `^` also
+/// matches at the first of them.
+pub fn matches_in(text: &Rope, re: &Regex, chars: std::ops::Range<usize>) -> Vec<Range> {
+    let len = text.len_chars();
+    let (start, end) = (chars.start.min(len), chars.end.min(len));
+    let first = text.char_to_line(start);
+    let last = text.char_to_line(end);
+    let from = text.line_to_char(first);
+    let to = if last + 1 < text.len_lines() {
+        text.line_to_char(last + 1)
+    } else {
+        len
+    };
+    let slice = text.slice(from..to);
+    let hay = slice.to_string();
+    re.find_iter(&hay)
+        .filter(|m| m.start() != m.end())
+        .map(|m| {
+            Range::new(
+                from + slice.byte_to_char(m.start()),
+                from + slice.byte_to_char(m.end()),
+            )
+        })
+        .filter(|r| r.from() < end.max(start + 1) && r.to() > start)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_in_overlapping_range_only() {
+        let t = Rope::from("ab x\nab äab\nab");
+        let re = Regex::new("ab|x*").unwrap();
+        // Line 1 is chars 5..12: "ab äab".
+        assert_eq!(
+            matches_in(&t, &re, 5..12),
+            vec![Range::new(5, 7), Range::new(9, 11)]
+        );
+        assert_eq!(matches_in(&t, &re, 6..8), vec![Range::new(5, 7)]);
+    }
 
     #[test]
     fn search_forward_backward_wrap() {

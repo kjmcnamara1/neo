@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::client::{Client, Doc, State};
 use super::jsonrpc::{Id, METHOD_NOT_FOUND, Message, RpcError};
+use super::pick::ItemsKind;
 use super::position::{
     ContentChange, LspRange, char_to_position, chars_to_range, content_changes, range_to_chars,
     text_edits,
@@ -118,7 +119,7 @@ pub(super) fn initialize_params(c: &Client) -> Value {
 
 /// `(uri, range)` of each location in a `Location | Location[] |
 /// LocationLink[]` reply; a link's `targetSelectionRange` is preferred.
-fn locations(v: &Value) -> Vec<(String, LspRange)> {
+pub(super) fn locations(v: &Value) -> Vec<(String, LspRange)> {
     let one = |l: &Value| -> Option<(String, LspRange)> {
         let (uri, range) = match l.get("targetUri") {
             Some(uri) => (
@@ -181,6 +182,9 @@ impl Session {
             };
             // Taken from every buffer, so the next change starts afresh.
             let sync = b.lsp_sync.take();
+            if b.transient {
+                continue;
+            }
             let Some(path) = b.path.clone() else { continue };
             let Some(lang) = filetypes.detect(&path) else {
                 continue;
@@ -552,6 +556,15 @@ impl Session {
                 Ok(v) => self.goto_reply(id, w, kind, &v),
                 Err(e) => self.lsp_error(w, &name, kind.label(), &e),
             },
+            Pending::Items { w, list, doc, kind } => match result {
+                Ok(v) => self.items_reply(id, w, (list, doc), kind, &v),
+                Err(e) => {
+                    if let Some(l) = self.buffer_mut(list).and_then(|b| b.items.as_mut()) {
+                        l.running = false;
+                    }
+                    self.lsp_error(w, &name, kind.label(), &e)
+                }
+            },
         }
     }
 
@@ -817,6 +830,26 @@ impl Session {
             self.set_message(w, format!("no {} found", kind.label()), false);
             return;
         };
+        // Several: a picker lists them (falling back to the first).
+        let mut picker_error = None;
+        if locations.len() > 1 {
+            let doc = self.focused_buffer(w);
+            let items = self.lsp_list(id, w, doc, ItemsKind::Goto(kind), v);
+            let list = self.create_scratch(Some(format!("{}s", kind.label())), true);
+            self.set_items(list, items);
+            let chunk = format!(
+                "require('neo.picker').pick({{ source = 'locations', buf = {}, title = {:?} }})",
+                list.0,
+                format!("{}s", kind.label())
+            );
+            match self.run_lua(w, crate::lua::LuaCall::Chunk(chunk)) {
+                Ok(()) => return,
+                Err(e) => {
+                    self.remove_buffer(list);
+                    picker_error = Some(e.to_string());
+                }
+            }
+        }
         let Some(path) = uri_to_path(uri) else {
             self.push_error(w, format!("lsp: can't open {uri}"));
             return;
@@ -839,15 +872,8 @@ impl Session {
         };
         self.go_to(w, buf, Selection::single(r));
         self.ensure_cursor_visible(w);
-        if locations.len() > 1 {
-            self.set_message(
-                w,
-                format!(
-                    "1 of {} locations (a list comes with the picker)",
-                    locations.len()
-                ),
-                false,
-            );
+        if let Some(e) = picker_error {
+            self.push_error(w, e);
         }
     }
 

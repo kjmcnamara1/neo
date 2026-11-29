@@ -138,15 +138,30 @@ Each buffer has its own undo tree. One insert session, or one normal-mode comman
 
 | Key | Action |
 |---|---|
-| `/` / `?` | search forward / backward (regex). An empty pattern repeats the last search |
+| `/` / `?` | search forward / backward (regex). The selection moves to the match as you type; `Esc` puts it back. An empty pattern repeats the last search |
 | `n` / `N` | next / previous match. The message `search wrapped` means the search went past the end |
 | `*` | use the current selection as the search pattern |
+| `Esc` | stop highlighting the matches (also `:noh`) |
+
+Every match of the search pattern in view is highlighted (`Search`) while you type it and after a search, until `Esc` or `:noh`.
+
+**Pickers** (see [Pickers](#pickers))
+
+| Key | Action |
+|---|---|
+| `space f` | files in the project (honouring `.gitignore`) |
+| `space /` | live grep |
+| `space b` | the space's buffers |
+| `space d` / `space D` | diagnostics in this buffer / everywhere |
+| `space s` / `space S` | symbols in this buffer / the workspace |
+| `gr` | references to the symbol under the cursor |
+| `space p` | the list of pickers |
 
 **Language servers** (see [Language servers](#language-servers))
 
 | Key | Action |
 |---|---|
-| `gd` / `gD` | go to the definition / declaration of the symbol under the cursor |
+| `gd` / `gD` | go to the definition / declaration of the symbol under the cursor (several results open a picker) |
 | `gy` / `gi` | go to its type definition / implementation |
 | `space k` | show its documentation (hover) in a popup; any key closes it |
 | `space r` | rename the symbol everywhere (prompts for the new name) |
@@ -199,6 +214,7 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:set <option> <value>` (or `:set <option>=<value>`) | set an [option](#options) for this terminal only; an invalid value changes nothing |
 | `:reload-config` | re-read `config.toml` and `init.lua` (see [Configuration](#configuration)), and reload parsers, queries and themes |
 | `:lua <code>` | run Lua in this window (see [Lua](#lua-initlua)) |
+| `:noh` / `:nohlsearch` | stop highlighting search matches |
 
 Inside the prompt, these keys edit the line: `←`, `→`, `Home`, `End`, `Backspace`, `Delete` and `ctrl-u` (clear). `Enter` runs the command. `Esc` cancels, as does `Backspace` on an empty line.
 
@@ -470,6 +486,70 @@ These read and change the focused buffer and need a window, like `neo.cmd`, so c
 | `neo.diagnostics(first, last)` | the diagnostics touching rows `[first, last)`, as `{ { range = RANGE, severity = "error"\|"warn"\|"info"\|"hint", message = "...", source = "..." }, ... }` |
 | `neo.treesitter.matches(kind, first, last)` | the matches of the `kind` query (`"textobjects"`, `"highlights"`, …) for rows `[first, last)` of the focused buffer in every syntax layer, as `{ { lang = "python", captures = { ["function.outer"] = RANGE, ... } }, ... }`. Predicates and directives are applied. A capture of several nodes yields the range spanning them. It returns `nil, "timeout"` when the query runs over its time budget |
 
+## Pickers
+
+A picker lists items (files, grep results, buffers, diagnostics, symbols, references) in a floating or docked panel, in the style of [snacks.nvim](https://github.com/folke/snacks.nvim)'s picker. It opens with its filter prompt active:
+
+- Typing filters the list (fuzzy, with fzf's syntax: `'exact`, `^prefix`, `suffix$`, `!not`). For live sources (grep, workspace symbols) the text is the query instead.
+- `ctrl-n` / `ctrl-p` (or the arrows) move; `Enter` opens the item under the cursor; `Esc` leaves the prompt for the list.
+- In the list, Normal-mode keys work (motions, `/`, selections), and: `Enter` opens, `Esc` / `q` close, `f` / `i` filter again, `alt-p` toggles the preview, `alt-h` / `alt-i` toggle hidden / gitignored files (files and grep), `ctrl-v` / `ctrl-s` open in a vertical / horizontal split.
+
+The preview pane shows the item under the cursor. Files are loaded only for the preview (no language server) and dropped when you move on, unless you open them.
+
+Pickers live in the runtime (`runtime/lua/neo/picker/`) and are configured from `init.lua`:
+
+```lua
+local picker = require("neo.picker")
+picker.setup {
+  layout = "ivy",                                 -- default, vertical, ivy, sidebar, select
+  sources = { files = { hidden = true } },        -- per-source defaults
+  keys = { ["ctrl-t"] = "toggle_preview" },       -- list keys: action name, function(picker) or false
+  layouts = {                                     -- add or replace layouts
+    tall = { float = { width = 0.5, height = 0.9 }, box = "column", "list", "preview" },
+  },
+}
+neo.keys.normal["space g"] = function() picker.pick("grep", { layout = "tall" }) end
+picker.pick { title = "Colours", items = { { text = "red" }, { text = "blue", hex = "#00f" } },
+  confirm = function(p, item) p:close(); neo.notify(item.hex) end }
+```
+
+A layout is a `neo.win.open` spec (below) whose panes are the placeholders `"list"` and `"preview"`. Items given in Lua take `text` or `segments = { { text, group }, ... }`, and optionally `file` (relative to the space root), `buf`, `pos = { row, col }` and `end_pos`; any other fields come back from `picker:current()`. Sources: `files`, `grep`, `buffers`, `diagnostics`, `diagnostics_workspace`, `lsp_references`, `lsp_symbols`, `lsp_workspace_symbols`, `pickers`.
+
+### Windows from Lua
+
+`require("neo.win")` makes windows in snacks.win's style:
+
+```lua
+local w = require("neo.win").new { text = { "hello" }, position = "float", width = 0.5, height = 10,
+  title = "Hi", keys = { x = function(w) w:close() end } }
+w:hide(); w:show(); w:toggle(); w:set_lines({ "bye" }); w:close()
+```
+
+`position` is `"float"`, `"left"`, `"right"`, `"top"` or `"bottom"`; sizes below 1 are fractions of the window. `q` closes it.
+
+The functions underneath (like the plugin API, they need a window):
+
+| Function | Does |
+|---|---|
+| `neo.buf.create{ name?, lines?, readonly?, keep? }` | a scratch buffer (never "modified"); returns its id. Without `keep` it goes when no pane shows it |
+| `neo.buf.set_lines(buf, lines)` / `neo.buf.lines(buf)` | replace / read a scratch buffer's lines |
+| `neo.buf.keys(buf, mode, keys, fn \| action \| false)` | bind keys in that buffer only (`"normal"`, `"insert"`, `"extend"`) |
+| `neo.buf.delete(buf)` / `neo.buf.valid(buf)` | delete a pathless buffer no pane shows / check one exists |
+| `neo.win.open(spec)` | a panel: `{ float = { width, height, row?, col? } }` or `{ dock = "left", size = 40 }`, plus `title`, `border`, `box = "row"\|"column"`, panes in the list part (`{ buf, name?, title?, input?, hidden? }`, or a nested box) and `enter = name`. Returns `{ id, panes = { [name] = pane } }`. Closing any of its panes closes it |
+| `neo.win.close(id)` / `neo.win.valid(id)` | close / check a panel; focus returns where it was |
+| `neo.win.focus(pane)` / `neo.win.current()` / `neo.win.buf(pane)` | focus a pane / the focused pane / a pane's buffer |
+| `neo.win.hide(pane, bool)` / `neo.win.set_title(pane, title)` | hide (no space taken) or show a panel's pane / set its title |
+| `neo.items.set(buf, items)` | make `buf` an item buffer with these items (see above) |
+| `neo.items.files(buf, opts)` / `neo.items.grep(buf, opts)` | fill it in the background: `{ cwd?, hidden?, ignored? }`, and for grep `pattern` or `live = true` |
+| `neo.items.lsp(buf, kind)` | fill it from the language server: `"references"`, `"document_symbols"`, `"workspace_symbols"` (live), `"definition"`, `"declaration"`, `"type_definition"`, `"implementation"` |
+| `neo.items.query(buf[, q])` / `neo.items.count(buf)` | get or set the filter / the shown and total counts and whether a finder runs |
+| `neo.items.current(pane?)` / `neo.items.selected(pane?)` | the item under the cursor / the items on every selected row |
+| `neo.items.preview(buf, pane)` | preview the item under the cursor in `pane` |
+| `neo.open(path_or_buf, pos?)` | open it in the focused pane at `pos`, recording a jump |
+| `neo.buffers()` / `neo.diagnostics_all()` / `neo.cwd()` | the space's buffers / every buffer's diagnostics / the space root |
+
+`filter_items` (an action for key bindings) opens the filter prompt of an item buffer.
+
 ## Language servers
 
 neo starts [language servers](https://microsoft.github.io/language-server-protocol/) for the files you open, and uses them for diagnostics, completion, signature help, goto, hover, rename, code actions, references and formatting. Each server runs once per **project root**: the nearest directory above the file that holds one of the server's `root_markers`, or else the space root. Every buffer whose filetype the server lists is opened on it and kept in sync as you type, undo and save.
@@ -512,7 +592,7 @@ neo.api.lsp_config("rust-analyzer", { settings = { ["rust-analyzer"] = { cargo =
 
 **Diagnostics** underline the text they cover and show the most severe message starting on a line after its end (`■ message`). They follow your edits until the server sends new ones. `]d` / `[d` select them one by one and show the full message; `m a d` selects the one around the cursor.
 
-**Goto** (`gd`, `gD`, `gy`, `gi`) opens the first location the server returns, in the focused pane, and selects the symbol. When there are several, the message says so; listing them all waits for the picker. Each goto records where you were in the pane's **jumplist**: `ctrl-o` goes back and `ctrl-i` (or `Tab`) forward. The jumplist holds 50 positions per pane, and they follow edits.
+**Goto** (`gd`, `gD`, `gy`, `gi`) opens the first location the server returns, in the focused pane, and selects the symbol. When there are several, a picker lists them instead. Each goto records where you were in the pane's **jumplist**: `ctrl-o` goes back and `ctrl-i` (or `Tab`) forward. The jumplist holds 50 positions per pane, and they follow edits.
 
 **Hover** (`space k`) shows the server's documentation for the symbol under the cursor in a popup next to it, as plain text. Any key closes it.
 
@@ -663,16 +743,16 @@ These are known gaps; they are planned for later:
 - Configuration covers only three options, key bindings and highlighting.
 - No marks or surround. Only language server gotos, buffer cycling and `ctrl-s` record jumps.
 - Textobject patterns and pairs search only the `n_lines` window around each selection.
-- Language servers: no list of references, all diagnostics or all goto locations (that waits for the picker). Completion flattens snippets (no tab stops). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. Diagnostics have no sign column, and are plain-underlined (no undercurl). A server that never answers a request isn't timed out.
+- Language servers: completion flattens snippets (no tab stops). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. Diagnostics have no sign column, and are plain-underlined (no undercurl). A server that never answers a request isn't timed out.
 - Highlighting uses only `highlights.scm` and `injections.scm`: no folds, indents, locals or conceal. There is no 256-color fallback for RGB colors (truecolor is assumed), no in-editor install command and no `ensure_installed` list. Parsers stay loaded until the server exits.
 - A custom Lua predicate has no time limit, like `:lua`: an infinite loop in one hangs the server.
 - A file over the parse time limit stays unhighlighted while you edit it. It is retried only after `:reload-config`, or once its size drops below half of what it was when parsing timed out. Injections are re-queried over the whole tree on each update.
 - A capture can't unset an attribute (such as `bold`) that a lower-priority capture set.
 - `; inherits:` names are read only from the files that are used (the base and the `; extends` files). Neovim also reads them from a second base file that it otherwise ignores. An `inherits` modeline without the colon isn't recognized.
-- No buffer list or picker. A file you open replaces the pane's buffer. Replaced buffers stay in the session; `gn` / `gp` cycle through the space's buffers.
+- A file you open replaces the pane's buffer. Replaced buffers stay in the session; `gn` / `gp` and the buffers picker reach them.
+- Pickers: panes in a box share its space equally (no per-pane sizes); confirm opens only the item under the cursor; no frecency, history or resume; previews show files and buffers only. `:reload-config` closes open pickers. No file tree or multi-file buffer yet.
 - No system clipboard. A file changed on disk isn't reloaded by itself: use `:reload` (or `:reload-all`).
 - Motions are char-based rather than grapheme-aware.
-- Search doesn't highlight all matches and doesn't search incrementally.
 
 ## Development
 

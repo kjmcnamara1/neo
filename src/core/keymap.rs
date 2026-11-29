@@ -136,7 +136,10 @@ mod tests {
             code: KeyCode::Esc,
             mods: Default::default(),
         };
-        assert!(normal.get(&esc).is_none());
+        assert!(matches!(
+            normal.get(&esc),
+            Some(Binding::Action(Action::ClearSearchHighlight))
+        ));
         assert!(matches!(
             ks.mode(Mode::Extend).get(&esc),
             Some(Binding::Action(Action::ToggleExtend))

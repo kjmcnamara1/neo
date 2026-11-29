@@ -104,14 +104,24 @@ impl Session {
             });
             return Ok(());
         }
+        if kind == PromptKind::Filter {
+            return self.filter_key(w, key);
+        }
         let id = match kind {
             PromptKind::Lua(id) => Some(id),
             _ => None,
         };
         match prompt.handle(key) {
-            PromptEvent::Pending => Ok(()),
+            PromptEvent::Pending => {
+                if matches!(kind, PromptKind::Search { .. }) {
+                    self.incsearch(w);
+                }
+                Ok(())
+            }
             PromptEvent::Cancel => {
                 win.prompt = None;
+                self.restore_search_origin(w);
+                self.window_mut(w).expect("window exists").search_origin = None;
                 if let Some(id) = id {
                     self.drop_pending(id);
                 }
@@ -119,6 +129,9 @@ impl Session {
             }
             PromptEvent::Submit(s) => {
                 win.prompt = None;
+                // The search runs again from where the prompt started.
+                self.restore_search_origin(w);
+                self.window_mut(w).expect("window exists").search_origin = None;
                 match kind {
                     PromptKind::Command => {
                         if s.trim().is_empty() {
@@ -130,6 +143,7 @@ impl Session {
                         Ok(())
                     }
                     PromptKind::Lua(id) => self.run_lua(w, LuaCall::Prompt(id, s)),
+                    PromptKind::Filter => unreachable!("filter keys go to filter_key"),
                     PromptKind::Rename => self.apply(w, Action::LspRename(s)),
                     PromptKind::Regex(op) => self.apply(w, Action::SelectRegex { op, pattern: s }),
                     PromptKind::Search { forward } => {
@@ -148,6 +162,52 @@ impl Session {
                         self.apply(w, a)
                     }
                 }
+            }
+        }
+    }
+
+    /// A key for the filter prompt: list moves, live query edits, Esc
+    /// (keeps the query) and Enter (then `enter` as in Normal mode, so the
+    /// buffer's own binding confirms).
+    fn filter_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
+        let plain = key.mods == Default::default();
+        let ctrl = key.mods.ctrl && !key.mods.alt;
+        let down = (plain && key.code == KeyCode::Down)
+            || (ctrl && matches!(key.code, KeyCode::Char('n' | 'j')));
+        let up = (plain && key.code == KeyCode::Up)
+            || (ctrl && matches!(key.code, KeyCode::Char('p' | 'k')));
+        if down || up {
+            let m = if down {
+                Motion::LineDown
+            } else {
+                Motion::LineUp
+            };
+            return self.apply(w, Action::Move(m));
+        }
+        let buf = self.focused_buffer(w);
+        let win = self.window_mut(w).expect("window exists");
+        let prompt = win.prompt.as_mut().expect("prompt open");
+        let event = prompt.handle(key);
+        let line = prompt.line.clone();
+        match event {
+            PromptEvent::Pending => {
+                let unchanged = self
+                    .buffer(buf)
+                    .and_then(|b| b.items.as_ref())
+                    .is_some_and(|l| l.query() == line);
+                if unchanged {
+                    return Ok(());
+                }
+                self.set_item_query(w, buf, &line)
+                    .map_err(ActionError::Failed)
+            }
+            PromptEvent::Cancel => {
+                self.window_mut(w).expect("window exists").prompt = None;
+                Ok(())
+            }
+            PromptEvent::Submit(_) => {
+                self.window_mut(w).expect("window exists").prompt = None;
+                self.normal_key(w, key)
             }
         }
     }
@@ -234,9 +294,22 @@ impl Session {
         }
     }
 
+    /// The binding for `keys` in `mode`: the focused buffer's keymap
+    /// first, then the session's.
+    pub(crate) fn binding_for(&self, w: WindowId, mode: Mode, keys: &[Key]) -> Option<Binding> {
+        let buffer = self
+            .window(w)
+            .and_then(|win| self.pane(win.focus))
+            .and_then(|p| self.buffer(p.buffer));
+        if let Some(b) = buffer.and_then(|b| b.keymaps.mode(mode).lookup(keys)) {
+            return Some(b.clone());
+        }
+        self.keymaps.mode(mode).lookup(keys).cloned()
+    }
+
     fn insert_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
-        let action = match self.keymaps.mode(Mode::Insert).get(&key) {
-            Some(Binding::Action(a)) => a.clone(),
+        let action = match self.binding_for(w, Mode::Insert, &[key]) {
+            Some(Binding::Action(a)) => a,
             _ => match plain_char(&key) {
                 Some(c) => Action::InsertChar(c),
                 None => return Ok(()),
@@ -261,7 +334,7 @@ impl Session {
         win.keys.pending.push(key);
         let pending = win.keys.pending.clone();
         let (count, register) = (win.keys.count, win.keys.register);
-        let binding = self.keymaps.mode(mode).lookup(&pending).cloned();
+        let binding = self.binding_for(w, mode, &pending);
         let win = self.window_mut(w).expect("window exists");
         match binding {
             Some(Binding::Prefix(_)) => Ok(()),
@@ -634,6 +707,239 @@ mod tests {
         assert_eq!(f.sel().primary(), Range::new(2, 4));
         k(&mut f.s, f.w, "n");
         assert_eq!(f.sel().primary(), Range::new(5, 7));
+    }
+    fn bind_local(f: &mut Fx, scope: crate::core::bindings::Scope, keys: &str, name: &str) {
+        let b = f.buffer_of(f.focus());
+        let keys = crate::core::keyparse::parse_keys(keys).unwrap();
+        let binding = crate::core::bindings::binding_by_name(name).unwrap();
+        f.s.buffer_mut(b)
+            .unwrap()
+            .keymaps
+            .bind(scope, &keys, Some(binding));
+    }
+
+    /// Shows a fresh read-only scratch buffer holding `text`.
+    fn show_scratch(f: &mut Fx, text: &str, readonly: bool) -> crate::core::ids::BufferId {
+        let b = f.s.create_scratch(Some("list".into()), readonly);
+        f.s.buffer_mut(b).unwrap().set_text_untracked(text);
+        f.s.show_buffer(f.w, b);
+        b
+    }
+
+    fn item_list(f: &mut Fx, texts: &[&str]) -> crate::core::ids::BufferId {
+        use crate::core::bindings::Scope;
+        use crate::core::items::Item;
+        let b = show_scratch(f, "", true);
+        f.s.set_items(b, texts.iter().map(|t| Item::plain(t)).collect());
+        bind_local(f, Scope::Normal, "f", "filter_items");
+        b
+    }
+
+    #[test]
+    fn filter_prompt_filters_live_and_enter_runs_buffer_binding() {
+        use crate::core::bindings::Scope;
+        let mut f = with_text("x");
+        let b = item_list(&mut f, &["foo", "bar", "baz"]);
+        bind_local(&mut f, Scope::Normal, "enter", "select_line");
+        k(&mut f.s, f.w, "fba");
+        assert_eq!(f.text(), "bar\nbaz");
+        press_key(&mut f.s, f.w, Key::ctrl('n'));
+        assert_eq!(cursor_line(&f), 1);
+        press(&mut f.s, f.w, KeyCode::Up);
+        assert_eq!(cursor_line(&f), 0);
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert!(f.win().prompt.is_none());
+        assert_eq!(f.s.buffer(b).unwrap().items.as_ref().unwrap().query(), "ba");
+        // `f` reopens with the query; enter confirms through `enter`.
+        k(&mut f.s, f.w, "fz");
+        assert_eq!(f.text(), "baz");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert!(f.win().prompt.is_none());
+        assert_eq!(f.sel().primary(), Range::new(0, 3));
+    }
+
+    #[test]
+    fn filter_items_needs_an_item_buffer() {
+        let mut f = with_text("x");
+        f.s.apply(f.w, crate::core::action::Action::FilterItems)
+            .unwrap_err();
+        let e =
+            f.s.apply(f.w, crate::core::action::Action::FilterItems)
+                .unwrap_err();
+        assert_eq!(e.to_string(), "not an item buffer");
+    }
+
+    #[test]
+    fn appended_items_keep_the_cursor_row() {
+        use crate::core::items::Item;
+        let mut f = with_text("x");
+        let b = item_list(&mut f, &["a", "b", "c"]);
+        k(&mut f.s, f.w, "jj");
+        f.s.push_items(b, vec![Item::plain("d")]);
+        assert_eq!(cursor_line(&f), 2);
+        assert_eq!(f.text(), "a\nb\nc\nd");
+        assert_eq!(
+            f.s.item_under_cursor(f.focus()).unwrap().text,
+            "c".to_string()
+        );
+        k(&mut f.s, f.w, "xJ");
+        assert_eq!(f.s.item_rows(f.focus()), vec![2]);
+        k(&mut f.s, f.w, "C");
+        assert_eq!(f.s.item_rows(f.focus()), vec![2, 3]);
+    }
+
+    #[test]
+    fn buffer_keymap_wins_in_its_buffer_only() {
+        use crate::core::bindings::Scope;
+        let mut f = with_text("ab\ncd");
+        bind_local(&mut f, Scope::Normal, "q", "select_all");
+        bind_local(&mut f, Scope::Normal, "g x", "move_file_end");
+        k(&mut f.s, f.w, "q");
+        assert_eq!(f.sel().primary(), Range::new(0, 5));
+        k(&mut f.s, f.w, "gx");
+        assert_eq!(cursor_line(&f), 1);
+        k(&mut f.s, f.w, "gg");
+        assert_eq!(cursor_line(&f), 0);
+        // Another buffer: `q` replays a macro again (nothing recorded).
+        show_scratch(&mut f, "zz", false);
+        k(&mut f.s, f.w, "q");
+        assert_eq!(f.sel().primary(), Range::new(0, 1));
+    }
+
+    #[test]
+    fn buffer_keymap_in_insert_mode() {
+        use crate::core::bindings::Scope;
+        let mut f = with_text("ab");
+        bind_local(&mut f, Scope::Insert, "ctrl-n", "insert_newline");
+        k(&mut f.s, f.w, "i");
+        press_key(&mut f.s, f.w, Key::ctrl('n'));
+        assert_eq!(f.text(), "\nab");
+    }
+
+    #[test]
+    fn read_only_buffer_refuses_edits() {
+        let mut f = with_text("x");
+        show_scratch(&mut f, "one\ntwo", true);
+        for keys in ["d", "ihi", "xp"] {
+            k(&mut f.s, f.w, keys);
+            press(&mut f.s, f.w, KeyCode::Esc);
+        }
+        assert_eq!(f.text(), "one\ntwo");
+        k(&mut f.s, f.w, "d");
+        assert_eq!(
+            f.message(),
+            Some(Message {
+                text: "buffer is read-only".into(),
+                error: true
+            })
+        );
+    }
+
+    #[test]
+    fn nofile_buffer_never_blocks_quit_and_has_a_name() {
+        let mut f = with_text("x");
+        f.s.apply(
+            f.w,
+            crate::core::action::Action::SplitPane(crate::core::layout::Axis::Row),
+        )
+        .unwrap();
+        let b = show_scratch(&mut f, "", false);
+        k(&mut f.s, f.w, "ihello");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.s.buffer(b).unwrap().display_name(), "list");
+        assert!(!f.s.buffer(b).unwrap().modified());
+        k(&mut f.s, f.w, ":q");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(panes(&f), 1);
+        assert!(f.s.buffer(b).is_none());
+    }
+
+    #[test]
+    fn lua_state_replaced_closes_panels_and_clears_keymaps() {
+        use crate::core::bindings::Scope;
+        use crate::core::layout::{Dim, PanelSpec, Place, Tree};
+        let mut f = with_text("ab");
+        let origin = f.focus();
+        bind_local(&mut f, Scope::Normal, "q", "select_all");
+        let list = f.s.create_scratch(None, true);
+        let p = f.s.new_pane(list);
+        let spec = PanelSpec {
+            place: Place::Dock {
+                edge: crate::core::layout::Edge::Left,
+                size: Dim::Cells(10),
+            },
+            border: false,
+            title: None,
+            input: None,
+            tree: Tree::Pane(p),
+        };
+        f.s.open_panel(f.w, spec, p);
+        assert_eq!(f.focus(), p);
+        f.s.lua_state_replaced();
+        assert_eq!(f.focus(), origin);
+        assert!(f.win().layout.panels().is_empty());
+        // The list buffer went with its only pane.
+        assert!(f.s.buffer(list).is_none());
+        k(&mut f.s, f.w, "q");
+        assert_eq!(f.sel().primary(), Range::new(0, 1));
+    }
+
+    #[test]
+    fn incsearch_moves_while_typing_and_esc_restores() {
+        let mut f = with_text("abc abd abc");
+        k(&mut f.s, f.w, "/b");
+        assert_eq!(f.sel().primary(), Range::new(1, 2));
+        k(&mut f.s, f.w, "d");
+        assert_eq!(f.sel().primary(), Range::new(5, 7));
+        k(&mut f.s, f.w, "zz");
+        assert_eq!(f.sel().primary(), Range::new(0, 1));
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        assert_eq!(f.sel().primary(), Range::new(5, 7));
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.sel().primary(), Range::new(0, 1));
+        assert!(f.win().search_origin.is_none());
+        assert!(!f.win().hlsearch);
+    }
+    #[test]
+    fn incsearch_restores_scroll_on_esc() {
+        let body: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        let mut f = with_text(&body);
+        k(&mut f.s, f.w, "/line 90");
+        let focus = f.win().focus;
+        assert!(f.s.pane(focus).unwrap().scroll > 0);
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.s.pane(focus).unwrap().scroll, 0);
+    }
+    #[test]
+    fn incsearch_invalid_regex_keeps_start_quietly() {
+        let mut f = with_text("a(b");
+        k(&mut f.s, f.w, "/(");
+        assert_eq!(f.sel().primary(), Range::new(0, 1));
+        assert!(f.message().is_none());
+        k(&mut f.s, f.w, "b)");
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        k(&mut f.s, f.w, "\\(b");
+        assert_eq!(f.sel().primary(), Range::new(1, 3));
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(f.sel().primary(), Range::new(1, 3));
+        assert!(f.win().hlsearch);
+    }
+    #[test]
+    fn esc_and_noh_clear_search_highlight() {
+        let mut f = with_text("x ab ab");
+        k(&mut f.s, f.w, "/ab");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert!(f.win().hlsearch);
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert!(!f.win().hlsearch);
+        k(&mut f.s, f.w, "n");
+        assert!(f.win().hlsearch);
+        k(&mut f.s, f.w, ":noh");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert!(!f.win().hlsearch);
     }
     #[test]
     fn unknown_key_resets_state() {

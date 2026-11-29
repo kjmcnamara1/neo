@@ -8,10 +8,10 @@ use crate::core::action::ActionError;
 use crate::core::bindings::Keymaps;
 use crate::core::buffer::{Buffer, OpenError};
 use crate::core::changeset::ChangeSet;
-use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
+use crate::core::ids::{BufferId, PaneId, PanelId, SpaceId, WindowId};
 use crate::core::jumplist::Jumplist;
 use crate::core::keymap::KeyState;
-use crate::core::layout::Layout;
+use crate::core::layout::{Layout, PanelSpec};
 use crate::core::menu::Menu;
 use crate::core::mode::Mode;
 use crate::core::options::{Options, OptionsLayer};
@@ -94,6 +94,12 @@ pub struct Window {
     pub last_insert: Vec<crate::core::key::Key>,
     /// The last `f`/`t`/`F`/`T`, for `alt-.`.
     pub last_find: Option<crate::core::motion::Motion>,
+    /// Register `/` matches are highlighted (set by a search, cleared by
+    /// `esc` or `:noh`).
+    pub hlsearch: bool,
+    /// While a search prompt is open: the pane, selection and scroll it
+    /// started from, restored by Esc and before each incremental search.
+    pub search_origin: Option<(PaneId, Selection, usize)>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -118,6 +124,8 @@ pub struct Pane {
     /// The display columns the last vertical move aimed for, valid while
     /// the selection is still the one it left.
     pub sticky: Option<(Selection, Vec<usize>)>,
+    /// Drawn on a float's top border above the pane.
+    pub title: Option<String>,
 }
 
 /// A grammar the server should install in the background. It carries every
@@ -185,6 +193,13 @@ pub struct Session {
     install_tool_missing: bool,
     /// Requests not yet taken by the server.
     install_requests: Vec<InstallRequest>,
+    /// Running finders: the item buffer each fills and its cancel flag.
+    pub(crate) finders: BTreeMap<
+        crate::finder::FinderId,
+        (BufferId, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    >,
+    /// Finders not yet taken by the server.
+    pub(crate) finder_spawns: Vec<crate::finder::FinderJob>,
     config_error: Option<String>,
     init_error: Option<String>,
     /// Plugin failures from the last `load_config`/`reload_config`, each
@@ -229,6 +244,8 @@ impl Session {
             installed: BTreeSet::new(),
             install_tool_missing: false,
             install_requests: Vec::new(),
+            finders: BTreeMap::new(),
+            finder_spawns: Vec::new(),
             config_error: None,
             init_error: None,
             runtime_errors: Vec::new(),
@@ -242,7 +259,7 @@ impl Session {
         }
     }
 
-    fn alloc(&mut self) -> u64 {
+    pub(crate) fn alloc(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         id
@@ -263,9 +280,48 @@ impl Session {
                 jumps: Jumplist::default(),
                 previous: None,
                 sticky: None,
+                title: None,
             },
         );
         id
+    }
+
+    /// Adds a panel to the window and focuses `focus`; closing it later
+    /// refocuses the pane focused now.
+    pub(crate) fn open_panel(&mut self, w: WindowId, spec: PanelSpec, focus: PaneId) -> PanelId {
+        let id = PanelId(self.alloc());
+        let win = self.windows.get_mut(&w).expect("window exists");
+        let back = win.focus;
+        win.layout.add_panel(id, spec, Some(back));
+        if win.layout.panes().contains(&focus) {
+            win.focus = focus;
+        }
+        id
+    }
+
+    /// Removes the panel and its panes; focus returns where it was before
+    /// the panel opened when it was inside.
+    pub(crate) fn close_panel(&mut self, w: WindowId, id: PanelId) {
+        let Some(win) = self.windows.get_mut(&w) else {
+            return;
+        };
+        let Some(panel) = win.layout.remove_panel(id) else {
+            return;
+        };
+        let panes = panel.panes();
+        if panes.contains(&win.focus) {
+            win.focus = Self::fallback_focus(&win.layout, panel.return_focus);
+        }
+        for p in panes {
+            self.drop_pane(p);
+        }
+    }
+
+    /// `want` if the layout still holds it, else the first tiled pane.
+    pub(crate) fn fallback_focus(layout: &Layout, want: Option<PaneId>) -> PaneId {
+        let panes = layout.panes();
+        want.filter(|p| panes.contains(p))
+            .unwrap_or_else(|| layout.tiled_panes()[0])
     }
 
     fn unique_space_name(&self, base: &str) -> String {
@@ -358,6 +414,8 @@ impl Session {
                 insert_keys: None,
                 last_insert: Vec::new(),
                 last_find: None,
+                hlsearch: false,
+                search_origin: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },
@@ -994,14 +1052,11 @@ impl Session {
         if !sp.buffers.contains(&buf) {
             sp.buffers.push(buf);
         }
+        if let Some(b) = self.buffers.get_mut(&buf) {
+            b.transient = false;
+        }
         if old != buf {
-            let old_is_scratch = self.buffers.get(&old).is_some_and(|b| b.path.is_none());
-            if old_is_scratch && !self.panes.values().any(|p| p.buffer == old) {
-                self.buffers.remove(&old);
-                for s in self.spaces.values_mut() {
-                    s.buffers.retain(|b| *b != old);
-                }
-            }
+            self.drop_if_orphan(old);
         }
     }
 
@@ -1016,7 +1071,7 @@ impl Session {
             }
         }
         for b in shown {
-            self.drop_if_orphan_scratch(b);
+            self.drop_if_orphan(b);
         }
         let empty = match self.spaces.get_mut(&win.space) {
             Some(sp) => {
@@ -1030,14 +1085,65 @@ impl Session {
         }
     }
 
-    /// Removes a pathless buffer that no pane shows anymore.
-    fn drop_if_orphan_scratch(&mut self, b: BufferId) {
-        let scratch = self.buffers.get(&b).is_some_and(|x| x.path.is_none());
-        if scratch && !self.panes.values().any(|p| p.buffer == b) {
-            self.buffers.remove(&b);
-            for s in self.spaces.values_mut() {
-                s.buffers.retain(|x| *x != b);
+    /// Removes a pathless or transient buffer that no pane shows anymore.
+    pub(crate) fn drop_if_orphan(&mut self, b: BufferId) {
+        let droppable = self
+            .buffers
+            .get(&b)
+            .is_some_and(|x| (x.path.is_none() && !x.keep) || x.transient);
+        if droppable && !self.panes.values().any(|p| p.buffer == b) {
+            self.remove_buffer(b);
+        }
+    }
+
+    /// The one way a buffer leaves the session.
+    pub(crate) fn remove_buffer(&mut self, b: BufferId) {
+        if self.buffers.remove(&b).is_none() {
+            return;
+        }
+        self.cancel_finder(b);
+        if let Some(lua) = &self.lua {
+            crate::lua::drop_items(lua, b);
+        }
+        for s in self.spaces.values_mut() {
+            s.buffers.retain(|x| *x != b);
+        }
+    }
+
+    /// A `nofile` buffer in no space (`neo.buf.create`).
+    pub(crate) fn create_scratch(&mut self, name: Option<String>, readonly: bool) -> BufferId {
+        let id = BufferId(self.alloc());
+        let mut b = Buffer::scratch(id);
+        b.name = name;
+        b.nofile = true;
+        b.readonly = readonly;
+        self.buffers.insert(id, b);
+        id
+    }
+
+    /// The Lua state was replaced: Lua functions bound to keys or panels
+    /// belonged to the old one, so every panel closes and buffer keymaps
+    /// empty.
+    pub(crate) fn lua_state_replaced(&mut self) {
+        let ws: Vec<WindowId> = self.windows.keys().copied().collect();
+        for w in ws {
+            let ids: Vec<PanelId> = self.windows[&w]
+                .layout
+                .panels()
+                .iter()
+                .map(|p| p.id)
+                .collect();
+            for id in ids {
+                self.close_panel(w, id);
             }
+        }
+        for b in self.buffers.values_mut() {
+            b.keymaps = Keymaps::default();
+            b.keep = false;
+        }
+        let ids: Vec<BufferId> = self.buffers.keys().copied().collect();
+        for b in ids {
+            self.drop_if_orphan(b);
         }
     }
 
@@ -1060,6 +1166,10 @@ impl Session {
     /// Whether any pane shows `buf`.
     pub(crate) fn buffer_shown(&self, buf: BufferId) -> bool {
         self.panes.values().any(|p| p.buffer == buf)
+    }
+
+    pub(crate) fn windows_iter(&self) -> impl Iterator<Item = &Window> {
+        self.windows.values()
     }
 
     pub(crate) fn buffers_iter(&self) -> impl Iterator<Item = &Buffer> {
@@ -1138,7 +1248,7 @@ impl Session {
                 let Some(win) = self.windows.get(&w) else {
                     return Vec::new();
                 };
-                if win.layout.panes().len() <= 1 {
+                if win.layout.panel_of(p).is_none() && win.layout.tiled_panes().len() <= 1 {
                     return self.unsaved_lost_by(Closing::Window(w));
                 }
                 let Some(pane) = self.panes.get(&p) else {
@@ -1170,8 +1280,17 @@ impl Session {
             .spaces
             .values()
             .flat_map(|s| s.buffers.iter().copied())
+            .chain(self.panes.values().map(|p| p.buffer))
             .collect();
-        self.buffers.retain(|id, _| keep.contains(id));
+        let gone: Vec<BufferId> = self
+            .buffers
+            .keys()
+            .filter(|id| !keep.contains(id))
+            .copied()
+            .collect();
+        for b in gone {
+            self.remove_buffer(b);
+        }
         if self.spaces.is_empty() {
             self.finished = true;
         }
@@ -1278,6 +1397,10 @@ impl Session {
             return;
         };
         let (buf, before) = (pane.buffer, pane.selection.clone());
+        if self.buffers.get(&buf).is_some_and(|b| b.readonly) {
+            self.set_message(w, "buffer is read-only", true);
+            return;
+        }
         if !changes.is_identity()
             && let Some(b) = self.buffers.get_mut(&buf)
         {
@@ -1293,7 +1416,7 @@ impl Session {
         if changes.is_identity() {
             return;
         }
-        let Some(b) = self.buffers.get(&buf) else {
+        let Some(b) = self.buffers.get(&buf).filter(|b| !b.readonly) else {
             return;
         };
         let before = self.panes.values().find(|p| p.buffer == buf).map_or_else(
@@ -1406,14 +1529,7 @@ impl Session {
         let Some(pane) = self.panes.remove(&id) else {
             return;
         };
-        let b = pane.buffer;
-        let scratch = self.buffers.get(&b).is_some_and(|x| x.path.is_none());
-        if scratch && !self.panes.values().any(|p| p.buffer == b) {
-            self.buffers.remove(&b);
-            for s in self.spaces.values_mut() {
-                s.buffers.retain(|x| *x != b);
-            }
-        }
+        self.drop_if_orphan(pane.buffer);
     }
 }
 

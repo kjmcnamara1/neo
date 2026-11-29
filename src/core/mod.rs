@@ -8,6 +8,8 @@ pub mod edit;
 pub mod history;
 pub mod ids;
 pub mod input;
+pub mod item_buffers;
+pub mod items;
 pub mod jumplist;
 pub mod key;
 pub mod keymap;

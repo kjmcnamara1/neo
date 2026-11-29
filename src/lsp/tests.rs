@@ -507,7 +507,7 @@ pub(crate) fn request_id(out: &[(ClientId, Message)], method: &str) -> Id {
         .unwrap_or_else(|| panic!("no {method} in {:?}", methods(out)))
 }
 
-fn loc(uri: &str, line: u32, c0: u32, c1: u32) -> Value {
+pub(crate) fn loc(uri: &str, line: u32, c0: u32, c1: u32) -> Value {
     json!({"uri": uri, "range": {"start": {"line": line, "character": c0}, "end": {"line": line, "character": c1}}})
 }
 
@@ -556,7 +556,9 @@ fn goto_another_file_opens_it_and_ctrl_o_returns() {
     let b = l.f.buffer_of(l.f.focus());
     assert_ne!(b, a);
     assert_eq!(l.f.sel().primary(), Range::new(2, 3));
-    assert_eq!(l.msg(), "1 of 2 locations (a list comes with the picker)");
+    // Without the picker runtime, the first location and the error.
+    assert!(l.msg().starts_with("lua: "), "{}", l.msg());
+    assert!(l.f.s.buffers_iter().all(|b| b.items.is_none()));
     l.f.do_(Action::JumpBackward);
     assert_eq!(l.f.buffer_of(l.f.focus()), a);
 }
@@ -960,4 +962,19 @@ fn lsp_info_shows_work_in_progress() {
         "{}",
         l.msg()
     );
+}
+
+#[test]
+fn transient_buffers_get_no_language_server() {
+    let mut l = lfx("");
+    let p = l.proj.join("t.fk");
+    std::fs::create_dir_all(&l.proj).unwrap();
+    std::fs::write(&p, "x").unwrap();
+    let b = l.f.s.load_buffer(&p, None).unwrap();
+    l.f.s.buffer_mut(b).unwrap().transient = true;
+    assert!(l.tick().is_empty());
+    assert!(l.spawns().is_empty());
+    // Shown for real, it opens with a server.
+    l.f.s.show_buffer(l.f.w, b);
+    assert_eq!(methods(&l.tick()), ["initialize"]);
 }

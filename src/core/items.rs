@@ -1,0 +1,317 @@
+//! Item buffers: a buffer whose lines are items (picker rows), filtered by
+//! a fuzzy query. The buffer's text is the shown items, one per line.
+
+use std::path::PathBuf;
+
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+
+use crate::core::ids::{BufferId, PaneId};
+
+/// A highlight group over the bytes `start..end` of an item's text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+    pub group: String,
+}
+
+/// What an item points at, for preview and confirm.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    /// An absolute path.
+    Path(PathBuf),
+    Buffer(BufferId),
+}
+
+/// A 0-based row and byte column, as the Lua API counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ItemPos {
+    pub row: usize,
+    pub col: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    /// One line: no `\n` or `\r`.
+    pub text: String,
+    pub spans: Vec<Span>,
+    pub target: Option<Target>,
+    pub pos: Option<ItemPos>,
+    pub end: Option<ItemPos>,
+    /// Index of the Lua table this item came from (`neo.items.set`).
+    pub lua: Option<u32>,
+}
+
+impl Item {
+    pub fn plain(text: &str) -> Item {
+        Item {
+            text: one_line(text),
+            spans: Vec::new(),
+            target: None,
+            pos: None,
+            end: None,
+            lua: None,
+        }
+    }
+}
+
+/// The char index of `pos` in `text`, clamped to the line.
+pub fn pos_char(text: &ropey::Rope, pos: ItemPos) -> usize {
+    let row = pos.row.min(text.len_lines().saturating_sub(1));
+    let start = text.line_to_char(row);
+    let line = crate::core::text::line_end(text, row) - start;
+    let mut bytes = 0;
+    let mut chars = 0;
+    for c in text.slice(start..start + line).chars() {
+        if bytes >= pos.col {
+            break;
+        }
+        bytes += c.len_utf8();
+        chars += 1;
+    }
+    start + chars
+}
+
+/// `text` with line breaks turned into spaces.
+pub fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
+}
+
+/// A shown item: its index and its score for the current query.
+#[derive(Clone, Copy, Debug)]
+struct Shown {
+    idx: u32,
+    score: u32,
+}
+
+/// Display order: best score first, then source order.
+fn before(a: &Shown, b: &Shown) -> bool {
+    (std::cmp::Reverse(a.score), a.idx) < (std::cmp::Reverse(b.score), b.idx)
+}
+
+fn matcher() -> Matcher {
+    Matcher::new(Config::DEFAULT.match_paths())
+}
+
+/// A source that re-runs with each query instead of being filtered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Live {
+    Grep(crate::finder::WalkOpts),
+    /// `workspace/symbol` from this client.
+    WorkspaceSymbols(crate::lsp::ClientId),
+}
+
+#[derive(Default)]
+pub struct ItemLayer {
+    items: Vec<Item>,
+    shown: Vec<Shown>,
+    query: String,
+    pattern: Option<Pattern>,
+    /// The pane that previews the item under the cursor.
+    pub preview: Option<PaneId>,
+    /// A finder is still adding items.
+    pub running: bool,
+    pub live: Option<Live>,
+    /// What the preview pane shows now (`None`: not set up yet).
+    pub(crate) previewed: Option<Option<(Target, Option<ItemPos>)>>,
+}
+
+impl ItemLayer {
+    pub fn new() -> ItemLayer {
+        ItemLayer::default()
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn total(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn shown_len(&self) -> usize {
+        self.shown.len()
+    }
+
+    /// The item shown on `row`.
+    pub fn item_at_row(&self, row: usize) -> Option<&Item> {
+        self.shown.get(row).map(|s| &self.items[s.idx as usize])
+    }
+
+    pub fn set_items(&mut self, items: Vec<Item>) {
+        self.items = items;
+        self.shown.clear();
+        let all: Vec<u32> = (0..self.items.len() as u32).collect();
+        self.shown = self.matching(&all);
+    }
+
+    /// Adds items after the others, merging the matching ones in by score.
+    pub fn push_items(&mut self, items: Vec<Item>) {
+        let first = self.items.len() as u32;
+        self.items.extend(items);
+        let new: Vec<u32> = (first..self.items.len() as u32).collect();
+        let new = self.matching(&new);
+        if self.pattern.is_none() {
+            self.shown.extend(new);
+            return;
+        }
+        let old = std::mem::take(&mut self.shown);
+        let mut out = Vec::with_capacity(old.len() + new.len());
+        let (mut a, mut b) = (old.into_iter().peekable(), new.into_iter().peekable());
+        while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+            if before(y, x) {
+                out.push(b.next().expect("peeked"));
+            } else {
+                out.push(a.next().expect("peeked"));
+            }
+        }
+        out.extend(a);
+        out.extend(b);
+        self.shown = out;
+    }
+
+    pub fn set_query(&mut self, query: &str) {
+        self.query = query.to_string();
+        self.pattern = (!query.trim().is_empty())
+            .then(|| Pattern::parse(query, CaseMatching::Smart, Normalization::Smart));
+        let all: Vec<u32> = (0..self.items.len() as u32).collect();
+        self.shown = self.matching(&all);
+    }
+
+    /// Records the query of a live source, which filters nothing itself.
+    pub fn set_live_query(&mut self, query: &str) {
+        self.query = query.to_string();
+        self.pattern = None;
+    }
+
+    /// The items of `idxs` (ascending) that match, in display order.
+    fn matching(&self, idxs: &[u32]) -> Vec<Shown> {
+        let Some(pattern) = &self.pattern else {
+            return idxs.iter().map(|&idx| Shown { idx, score: 0 }).collect();
+        };
+        let mut m = matcher();
+        let mut buf = Vec::new();
+        let mut out: Vec<Shown> = idxs
+            .iter()
+            .filter_map(|&idx| {
+                let text = &self.items[idx as usize].text;
+                let score = pattern.score(Utf32Str::new(text, &mut buf), &mut m)?;
+                Some(Shown { idx, score })
+            })
+            .collect();
+        out.sort_by_key(|s| (std::cmp::Reverse(s.score), s.idx));
+        out
+    }
+
+    /// The char indices of `row`'s text that the query matched, sorted.
+    pub fn hits(&self, row: usize, m: &mut Matcher) -> Vec<u32> {
+        let (Some(pattern), Some(item)) = (&self.pattern, self.item_at_row(row)) else {
+            return Vec::new();
+        };
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        pattern.indices(Utf32Str::new(&item.text, &mut buf), m, &mut out);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// A matcher for `hits`.
+    pub fn matcher() -> Matcher {
+        matcher()
+    }
+
+    /// The shown items' text, one per line.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for (i, s) in self.shown.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&self.items[s.idx as usize].text);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer(texts: &[&str]) -> ItemLayer {
+        let mut l = ItemLayer::new();
+        l.set_items(texts.iter().map(|t| Item::plain(t)).collect());
+        l
+    }
+
+    fn shown(l: &ItemLayer) -> Vec<String> {
+        (0..l.shown_len())
+            .map(|r| l.item_at_row(r).unwrap().text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn fuzzy_query_filters_and_ranks() {
+        let mut l = layer(&["zzz", "fab", "foo/bar.rs"]);
+        l.set_query("fb");
+        // A segment start after `/` scores higher.
+        assert_eq!(shown(&l), vec!["foo/bar.rs", "fab"]);
+        let mut m = ItemLayer::matcher();
+        assert_eq!(l.hits(0, &mut m), vec![0, 4]);
+        assert_eq!(l.hits(1, &mut m), vec![0, 2]);
+        l.set_query("!foo");
+        assert_eq!(shown(&l), vec!["zzz", "fab"]);
+        l.set_query("'bar");
+        assert_eq!(shown(&l), vec!["foo/bar.rs"]);
+        l.set_query("");
+        assert_eq!(shown(&l), vec!["zzz", "fab", "foo/bar.rs"]);
+        assert_eq!(l.hits(0, &mut m), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn pushed_items_merge_by_score() {
+        let mut l = layer(&["abc", "xyz"]);
+        l.set_query("abc");
+        l.push_items(vec![Item::plain("a_b_c"), Item::plain("abc!")]);
+        let s = shown(&l);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0], "abc");
+        assert!(s.contains(&"a_b_c".to_string()));
+        assert_eq!(l.total(), 4);
+    }
+
+    #[test]
+    fn many_items_keep_order_when_a_batch_arrives() {
+        let mut l = ItemLayer::new();
+        l.set_items(
+            (0..20_000)
+                .map(|i| Item::plain(&format!("f{i}.rs")))
+                .collect(),
+        );
+        l.set_query("f1");
+        let before = shown(&l);
+        l.push_items(
+            (20_000..21_000)
+                .map(|i| Item::plain(&format!("f{i}.rs")))
+                .collect(),
+        );
+        let after: Vec<String> = shown(&l)
+            .into_iter()
+            .filter(|t| before.contains(t))
+            .collect();
+        assert_eq!(after, before);
+        // Without a query, a batch simply appends.
+        l.set_query("");
+        l.push_items(vec![Item::plain("last")]);
+        assert_eq!(l.item_at_row(21_000).unwrap().text, "last");
+    }
+
+    #[test]
+    fn text_is_one_line_per_shown_item() {
+        let mut l = layer(&["a\nb", "c\r\nd"]);
+        assert_eq!(l.text(), "a b\nc  d");
+        l.set_query("cd");
+        assert_eq!(l.text(), "c  d");
+    }
+}

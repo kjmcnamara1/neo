@@ -43,6 +43,8 @@ enum Event {
     InstallDone(String, InstallOutcome),
     /// A language server process sent something or ended.
     Lsp(lsp_model::ClientId, LspIn),
+    /// A finder sent items or ended.
+    Finder(crate::finder::FinderId, crate::finder::FinderMsg),
 }
 
 struct Client {
@@ -118,6 +120,7 @@ impl Server {
         let (events_tx, events) = mpsc::channel::<Event>();
         // The accept thread may stay blocked in accept() after run returns.
         let installs_tx = events_tx.clone();
+        let finders_tx = events_tx.clone();
         let lsp_tx = Mutex::new(events_tx.clone());
         thread::spawn(move || accept_loop(listener, events_tx));
         let mut procs = lsp::LspProcs::new(Arc::new(move |id, input| {
@@ -156,6 +159,9 @@ impl Server {
             for req in session.take_install_requests() {
                 installs.push(req);
             }
+            for job in session.take_finder_spawns() {
+                spawn_finder(job, finders_tx.clone());
+            }
             drain_lsp(&mut session, &mut procs);
         }
         // Unlink first: a client told "done" must not find the dying server.
@@ -166,6 +172,23 @@ impl Server {
         shutdown(clients);
         Ok(())
     }
+}
+
+/// Runs a finder on its own thread, posting its batches and its end. A
+/// panic ends it with an error.
+fn spawn_finder(job: crate::finder::FinderJob, events: Sender<Event>) {
+    use crate::finder::FinderMsg;
+    thread::spawn(move || {
+        let id = job.id;
+        let tx = events.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::finder::run(&job.spec, &job.cancel, &mut |items| {
+                let _ = tx.send(Event::Finder(id, FinderMsg::Items(items)));
+            })
+        }))
+        .unwrap_or_else(|_| Err("finder crashed".to_string()));
+        let _ = events.send(Event::Finder(id, FinderMsg::Done(result)));
+    });
 }
 
 /// Starts requested servers, then writes queued messages, then closes the
@@ -248,6 +271,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
         }
         Event::InstallDone(lang, outcome) => session.install_finished(&lang, outcome),
         Event::Lsp(id, input) => session.lsp_input(id, input),
+        Event::Finder(id, msg) => session.finder_input(id, msg),
         Event::Msg(id, msg) => {
             let Some(client) = clients.get_mut(&id) else {
                 return;
@@ -311,6 +335,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         }
         _ => true,
     });
+    session.update_items();
     session.update_syntax();
     session.update_lsp();
     for client in clients.values_mut() {

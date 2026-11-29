@@ -1,11 +1,14 @@
 pub mod client;
 pub mod config;
 pub mod core;
+pub mod finder;
 pub mod highlight;
 pub mod install;
 pub mod lsp;
 pub mod lua;
 pub mod paths;
+#[cfg(test)]
+mod picker_tests;
 pub mod protocol;
 pub mod render;
 pub mod server;

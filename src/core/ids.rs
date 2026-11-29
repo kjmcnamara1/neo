@@ -9,4 +9,4 @@ macro_rules! define_ids {
     };
 }
 
-define_ids!(BufferId, PaneId, WindowId, SpaceId);
+define_ids!(BufferId, PaneId, WindowId, SpaceId, PanelId);

@@ -1,0 +1,249 @@
+//! Background finders: they walk a directory (honouring `.gitignore` as
+//! ripgrep and fd do) and stream items into an item buffer. The server
+//! runs each job on its own thread; the session only queues jobs and takes
+//! their messages.
+
+mod files;
+mod grep;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::core::items::{Item, Span};
+
+/// Which files a walk lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalkOpts {
+    pub cwd: PathBuf,
+    /// List dotfiles too.
+    pub hidden: bool,
+    /// List files `.gitignore`, `.ignore` and git's excludes would hide.
+    pub ignored: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinderSpec {
+    Files(WalkOpts),
+    Grep { walk: WalkOpts, pattern: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FinderId(pub u64);
+
+#[derive(Debug)]
+pub enum FinderMsg {
+    Items(Vec<Item>),
+    /// The finder ended; an error is shown to the user.
+    Done(Result<(), String>),
+}
+
+/// A finder for the server to run.
+pub struct FinderJob {
+    pub id: FinderId,
+    pub spec: FinderSpec,
+    pub cancel: Arc<AtomicBool>,
+}
+
+const BATCH_ITEMS: usize = 256;
+const BATCH_TIME: Duration = Duration::from_millis(50);
+
+/// Collects items and hands them to the sink in batches.
+struct Batcher<'a> {
+    items: Vec<Item>,
+    since: Instant,
+    sink: &'a mut dyn FnMut(Vec<Item>),
+}
+
+impl Batcher<'_> {
+    fn push(&mut self, item: Item) {
+        self.items.push(item);
+        if self.items.len() >= BATCH_ITEMS || self.since.elapsed() >= BATCH_TIME {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.items.is_empty() {
+            (self.sink)(std::mem::take(&mut self.items));
+        }
+        self.since = Instant::now();
+    }
+}
+
+/// Runs `spec`, sending items to `sink` in batches, until it ends or
+/// `cancel` is set.
+pub fn run(
+    spec: &FinderSpec,
+    cancel: &AtomicBool,
+    sink: &mut dyn FnMut(Vec<Item>),
+) -> Result<(), String> {
+    let mut out = Batcher {
+        items: Vec::new(),
+        since: Instant::now(),
+        sink,
+    };
+    let result = match spec {
+        FinderSpec::Files(walk) => files::run(walk, cancel, &mut |i| out.push(i)),
+        FinderSpec::Grep { walk, pattern } => {
+            grep::run(walk, pattern, cancel, &mut |i| out.push(i))
+        }
+    };
+    if !cancel.load(Ordering::Relaxed) {
+        out.flush();
+    }
+    result
+}
+
+/// The files of a walk: every non-directory entry, `.git/` excluded.
+fn walk(opts: &WalkOpts) -> impl Iterator<Item = PathBuf> {
+    let ignore = !opts.ignored;
+    ignore::WalkBuilder::new(&opts.cwd)
+        .hidden(!opts.hidden)
+        .ignore(ignore)
+        .git_ignore(ignore)
+        .git_global(ignore)
+        .git_exclude(ignore)
+        .parents(ignore)
+        .require_git(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .build()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_some_and(|t| !t.is_dir()))
+        .map(|e| e.into_path())
+}
+
+/// `path` relative to `cwd` when inside it, as text.
+fn relative(path: &Path, cwd: &Path) -> String {
+    path.strip_prefix(cwd)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A `PickerDir` span over the directory part of `rel` (through its last
+/// `/`), if any.
+fn dir_span(rel: &str) -> Option<Span> {
+    rel.rfind('/').map(|i| Span {
+        start: 0,
+        end: i as u32 + 1,
+        group: "PickerDir".to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::items::{ItemPos, Target};
+
+    fn tree() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        std::fs::create_dir_all(r.join(".git")).unwrap();
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(r.join(".git/HEAD"), "ref").unwrap();
+        std::fs::write(r.join(".gitignore"), "target/\n").unwrap();
+        std::fs::create_dir_all(r.join("target")).unwrap();
+        std::fs::write(r.join("target/out"), "needle").unwrap();
+        std::fs::write(r.join(".hidden"), "needle").unwrap();
+        std::fs::write(r.join("src/a.rs"), "x\n  needle here\nNeedle\n").unwrap();
+        std::fs::write(r.join("b.txt"), "ä needle").unwrap();
+        std::fs::write(r.join("bin"), b"needle\0\x01\x02").unwrap();
+        t
+    }
+
+    fn opts(t: &tempfile::TempDir, hidden: bool, ignored: bool) -> WalkOpts {
+        WalkOpts {
+            cwd: t.path().to_path_buf(),
+            hidden,
+            ignored,
+        }
+    }
+
+    fn collect(spec: &FinderSpec) -> (Vec<Item>, Result<(), String>) {
+        let mut out = Vec::new();
+        let r = run(spec, &AtomicBool::new(false), &mut |b| out.extend(b));
+        (out, r)
+    }
+
+    fn texts(items: &[Item]) -> Vec<String> {
+        let mut t: Vec<String> = items.iter().map(|i| i.text.clone()).collect();
+        t.sort();
+        t
+    }
+
+    #[test]
+    fn files_honour_ignores_and_toggles() {
+        let t = tree();
+        let (items, r) = collect(&FinderSpec::Files(opts(&t, false, false)));
+        r.unwrap();
+        assert_eq!(texts(&items), ["b.txt", "bin", "src/a.rs"]);
+        let a = items.iter().find(|i| i.text == "src/a.rs").unwrap();
+        assert_eq!(a.spans[0].end, 4);
+        assert_eq!(a.target, Some(Target::Path(t.path().join("src/a.rs"))));
+        let (items, _) = collect(&FinderSpec::Files(opts(&t, true, true)));
+        assert_eq!(
+            texts(&items),
+            [
+                ".gitignore",
+                ".hidden",
+                "b.txt",
+                "bin",
+                "src/a.rs",
+                "target/out"
+            ]
+        );
+    }
+
+    #[test]
+    fn grep_finds_lines_with_positions() {
+        let t = tree();
+        let spec = FinderSpec::Grep {
+            walk: opts(&t, false, false),
+            pattern: "needle".into(),
+        };
+        let (items, r) = collect(&spec);
+        r.unwrap();
+        assert_eq!(
+            texts(&items),
+            [
+                "b.txt:1:4: ä needle",
+                "src/a.rs:2:3:   needle here",
+                "src/a.rs:3:1: Needle"
+            ]
+        );
+        let b = items.iter().find(|i| i.text.starts_with("b.txt")).unwrap();
+        assert_eq!(b.pos, Some(ItemPos { row: 0, col: 3 }));
+        assert_eq!(b.spans[0].group, "PickerPos");
+        let (items, _) = collect(&FinderSpec::Grep {
+            walk: opts(&t, false, false),
+            pattern: "Needle".into(),
+        });
+        assert_eq!(texts(&items), ["src/a.rs:3:1: Needle"]);
+    }
+
+    #[test]
+    fn grep_rejects_a_bad_pattern() {
+        let t = tree();
+        let (_, r) = collect(&FinderSpec::Grep {
+            walk: opts(&t, false, false),
+            pattern: "(".into(),
+        });
+        let e = r.unwrap_err();
+        assert!(e.starts_with("grep: ") && !e.contains('\n'), "{e}");
+    }
+
+    #[test]
+    fn a_cancelled_finder_sends_nothing() {
+        let t = tree();
+        let mut out = Vec::new();
+        run(
+            &FinderSpec::Files(opts(&t, false, false)),
+            &AtomicBool::new(true),
+            &mut |b| out.extend(b),
+        )
+        .unwrap();
+        assert!(out.is_empty());
+    }
+}

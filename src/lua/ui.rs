@@ -1,0 +1,931 @@
+//! `neo.buf`, `neo.win`, `neo.items`, `neo.open`, `neo.buffers` and
+//! `neo.diagnostics_all`: the bones pickers are built from.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+use mlua::{Lua, Table, Value};
+
+use super::{FNS, Host, rt};
+use crate::core::bindings::{Scope, binding_by_name};
+use crate::core::ids::{BufferId, PaneId, PanelId, WindowId};
+use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line, pos_char};
+use crate::core::keymap::Binding;
+use crate::core::keyparse::parse_keys;
+use crate::core::layout::{Axis, Dim, Edge, PanelSpec, Place, Tree};
+use crate::core::selection::{Range, Selection};
+use crate::core::session::Session;
+use crate::core::text;
+use crate::finder::{FinderSpec, WalkOpts};
+
+/// Registry table of the Lua item tables of each item buffer, by buffer id.
+pub(crate) const ITEMS: &str = "neo.items";
+
+/// Forgets the Lua item tables of a buffer that left the session.
+pub(crate) fn drop_items(lua: &Lua, buf: BufferId) {
+    if let Ok(t) = lua.named_registry_value::<Table>(ITEMS) {
+        let _ = t.raw_set(buf.0, Value::Nil);
+    }
+}
+
+/// Installs the functions on `neo` for one `with_host` call.
+pub(super) fn install<'s>(
+    lua: &Lua,
+    scope: &'s mlua::Scope<'s, '_>,
+    neo: &Table,
+    host: &'s RefCell<Host<'_>>,
+) -> mlua::Result<()> {
+    let borrow = move || {
+        host.try_borrow_mut()
+            .map_err(|_| rt("neo API called while another neo call runs"))
+    };
+    // Each function runs `f` with the session and window.
+    macro_rules! run_fn {
+        (|$lua:ident, $s:ident, $w:ident, $args:tt : $ty:ty| $body:expr) => {
+            scope.create_function(move |$lua, $args: $ty| {
+                let mut h = borrow()?;
+                let ($s, $w) = h.run()?;
+                $body
+            })?
+        };
+    }
+
+    let buf = lua.create_table()?;
+    buf.set(
+        "create",
+        run_fn!(|_lua, s, _w, opts: Option<Table>| {
+            let opts = opts.unwrap_or(_lua.create_table()?);
+            let name: Option<String> = opts.get("name")?;
+            let readonly: Option<bool> = opts.get("readonly")?;
+            let lines: Option<Vec<String>> = opts.get("lines")?;
+            let keep: Option<bool> = opts.get("keep")?;
+            let id = s.create_scratch(name, readonly.unwrap_or(false));
+            s.buffer_mut(id).expect("just made").keep = keep.unwrap_or(false);
+            if let Some(lines) = lines {
+                s.buffer_mut(id)
+                    .expect("just made")
+                    .set_text_untracked(&lines.join("\n"));
+            }
+            Ok(id.0)
+        }),
+    )?;
+    buf.set(
+        "set_lines",
+        run_fn!(|_lua, s, _w, (id, lines): (u64, Vec<String>)| {
+            let b = s
+                .buffer_mut(BufferId(id))
+                .ok_or_else(|| rt(format!("no buffer {id}")))?;
+            if b.items.is_some() {
+                return Err(rt("set_lines: an item buffer's lines come from its items"));
+            }
+            b.set_text_untracked(&lines.join("\n"));
+            let len = b.text.len_chars();
+            for p in s.panes_on(BufferId(id)) {
+                let pane = s.pane_mut(p).expect("pane exists");
+                pane.selection = pane.selection.clone().clamp(len);
+                pane.scroll = 0;
+            }
+            Ok(())
+        }),
+    )?;
+    buf.set(
+        "lines",
+        run_fn!(|lua, s, _w, id: u64| {
+            let b = s
+                .buffer(BufferId(id))
+                .ok_or_else(|| rt(format!("no buffer {id}")))?;
+            let t = &b.text;
+            let out = lua.create_table()?;
+            for row in 0..t.len_lines() {
+                out.push(
+                    t.slice(text::line_start(t, row)..text::line_end(t, row))
+                        .to_string(),
+                )?;
+            }
+            Ok(out)
+        }),
+    )?;
+    buf.set(
+        "delete",
+        run_fn!(|_lua, s, _w, id: u64| {
+            let b = BufferId(id);
+            if s.buffer(b).is_some_and(|x| x.path.is_some()) {
+                return Err(rt(format!(
+                    "buffer {id} has a file; close its panes instead"
+                )));
+            }
+            if s.buffer_shown(b) {
+                return Err(rt(format!("buffer {id} is shown")));
+            }
+            s.remove_buffer(b);
+            Ok(())
+        }),
+    )?;
+    buf.set(
+        "valid",
+        run_fn!(|_lua, s, _w, id: u64| Ok(s.buffer(BufferId(id)).is_some())),
+    )?;
+    buf.set(
+        "keys",
+        run_fn!(
+            |lua, s, _w, (id, mode, keys, v): (u64, String, String, Value)| {
+                let scope = match mode.as_str() {
+                    "normal" => Scope::Normal,
+                    "extend" => Scope::Extend,
+                    "insert" => Scope::Insert,
+                    _ => return Err(rt(format!("unknown mode \"{mode}\""))),
+                };
+                let seq = parse_keys(&keys).map_err(rt)?;
+                let binding = match v {
+                    Value::Nil | Value::Boolean(false) => None,
+                    Value::String(name) => Some(binding_by_name(&name.to_str()?).map_err(rt)?),
+                    Value::Function(f) => {
+                        let fns: Table = lua.named_registry_value(FNS)?;
+                        let i = fns.raw_len() + 1;
+                        fns.raw_set(i, f)?;
+                        Some(Binding::Action(crate::core::action::Action::CallLua(i)))
+                    }
+                    _ => return Err(rt("expected an action name, a function or false")),
+                };
+                let b = s
+                    .buffer_mut(BufferId(id))
+                    .ok_or_else(|| rt(format!("no buffer {id}")))?;
+                b.keymaps.bind(scope, &seq, binding);
+                Ok(())
+            }
+        ),
+    )?;
+    neo.set("buf", buf)?;
+
+    let win = lua.create_table()?;
+    win.set(
+        "open",
+        run_fn!(|lua, s, w, spec: Table| open_panel(lua, s, w, &spec)),
+    )?;
+    win.set(
+        "close",
+        run_fn!(|_lua, s, _w, id: u64| {
+            if let Some(w) = window_of_panel(s, PanelId(id)) {
+                s.close_panel(w, PanelId(id));
+            }
+            Ok(())
+        }),
+    )?;
+    win.set(
+        "valid",
+        run_fn!(|_lua, s, _w, id: u64| Ok(window_of_panel(s, PanelId(id)).is_some())),
+    )?;
+    win.set(
+        "focus",
+        run_fn!(|_lua, s, w, pane: u64| {
+            let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
+            if !win.layout.panes().contains(&PaneId(pane)) {
+                return Err(rt(format!("no pane {pane} in this window")));
+            }
+            win.focus = PaneId(pane);
+            Ok(())
+        }),
+    )?;
+    win.set(
+        "current",
+        run_fn!(|_lua, s, w, _args: ()| {
+            Ok(s.window(w).ok_or_else(|| rt("window closed"))?.focus.0)
+        }),
+    )?;
+    win.set(
+        "buf",
+        run_fn!(|_lua, s, _w, pane: u64| Ok(s.pane(PaneId(pane)).map(|p| p.buffer.0))),
+    )?;
+    win.set(
+        "hide",
+        run_fn!(|_lua, s, w, (pane, hidden): (u64, bool)| {
+            let p = PaneId(pane);
+            let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
+            let id = win
+                .layout
+                .panel_of(p)
+                .ok_or_else(|| rt(format!("pane {pane} is not in a panel")))?;
+            let panel = win.layout.panel_mut(id).expect("panel exists");
+            if hidden {
+                panel.hidden.insert(p);
+            } else {
+                panel.hidden.remove(&p);
+            }
+            Ok(())
+        }),
+    )?;
+    win.set(
+        "set_title",
+        run_fn!(|_lua, s, _w, (pane, title): (u64, Option<String>)| {
+            let p = s
+                .pane_mut(PaneId(pane))
+                .ok_or_else(|| rt(format!("no pane {pane}")))?;
+            p.title = title;
+            Ok(())
+        }),
+    )?;
+    neo.set("win", win)?;
+
+    let items = lua.create_table()?;
+    items.set(
+        "set",
+        run_fn!(|lua, s, w, (id, list): (u64, Table)| {
+            let buf = BufferId(id);
+            if s.buffer(buf).is_none() {
+                return Err(rt(format!("no buffer {id}")));
+            }
+            let root = space_root(s, w)?;
+            let mut out = Vec::with_capacity(list.raw_len());
+            for (i, t) in list.sequence_values::<Table>().enumerate() {
+                let mut item = item_from_lua(&t?, &root)?;
+                item.lua = Some(i as u32 + 1);
+                out.push(item);
+            }
+            let store: Table = lua.named_registry_value(ITEMS)?;
+            store.raw_set(id, list)?;
+            s.set_items(buf, out);
+            Ok(())
+        }),
+    )?;
+    items.set(
+        "files",
+        run_fn!(|_lua, s, w, (id, opts): (u64, Option<Table>)| {
+            let walk = walk_opts(s, w, opts.as_ref())?;
+            let buf = item_buffer(s, id)?;
+            s.start_finder(buf, FinderSpec::Files(walk));
+            Ok(())
+        }),
+    )?;
+    items.set(
+        "grep",
+        run_fn!(|_lua, s, w, (id, opts): (u64, Option<Table>)| {
+            let walk = walk_opts(s, w, opts.as_ref())?;
+            let (pattern, live) = match &opts {
+                Some(o) => (
+                    o.get::<Option<String>>("pattern")?,
+                    o.get::<Option<bool>>("live")?.unwrap_or(false),
+                ),
+                None => (None, false),
+            };
+            let buf = item_buffer(s, id)?;
+            if live {
+                let layer = s.buffer_mut(buf).and_then(|b| b.items.as_mut());
+                layer.expect("item buffer").live = Some(Live::Grep(walk));
+                s.set_item_query(w, buf, pattern.as_deref().unwrap_or(""))
+                    .map_err(rt)?;
+            } else {
+                let pattern = pattern.ok_or_else(|| rt("grep: pattern or live required"))?;
+                s.start_finder(buf, FinderSpec::Grep { walk, pattern });
+            }
+            Ok(())
+        }),
+    )?;
+    items.set(
+        "lsp",
+        run_fn!(|_lua, s, w, (id, kind): (u64, String)| {
+            let kind = crate::lsp::pick::ItemsKind::from_name(&kind)
+                .ok_or_else(|| rt(format!("unknown list \"{kind}\"")))?;
+            let buf = item_buffer(s, id)?;
+            s.lsp_items(w, buf, kind).map_err(rt)
+        }),
+    )?;
+    items.set(
+        "query",
+        run_fn!(|_lua, s, w, (id, q): (u64, Option<String>)| {
+            let buf = BufferId(id);
+            let layer = s
+                .buffer(buf)
+                .and_then(|b| b.items.as_ref())
+                .ok_or_else(|| rt(format!("{id} is not an item buffer")))?;
+            match q {
+                None => Ok(Some(layer.query().to_string())),
+                Some(q) => {
+                    s.set_item_query(w, buf, &q).map_err(rt)?;
+                    Ok(None)
+                }
+            }
+        }),
+    )?;
+    items.set(
+        "count",
+        run_fn!(|_lua, s, _w, id: u64| {
+            let layer = s
+                .buffer(BufferId(id))
+                .and_then(|b| b.items.as_ref())
+                .ok_or_else(|| rt(format!("{id} is not an item buffer")))?;
+            Ok((layer.shown_len(), layer.total(), layer.running))
+        }),
+    )?;
+    items.set(
+        "current",
+        run_fn!(|lua, s, w, pane: Option<u64>| {
+            let pane = pane_or_focus(s, w, pane)?;
+            match s.item_under_cursor(pane) {
+                Some(item) => {
+                    let buf = s.pane(pane).expect("pane exists").buffer;
+                    Ok(Some(item_to_lua(lua, buf, item)?))
+                }
+                None => Ok(None),
+            }
+        }),
+    )?;
+    items.set(
+        "selected",
+        run_fn!(|lua, s, w, pane: Option<u64>| {
+            let pane = pane_or_focus(s, w, pane)?;
+            let buf = s.pane(pane).expect("pane exists").buffer;
+            let out = lua.create_table()?;
+            let layer = s.buffer(buf).and_then(|b| b.items.as_ref());
+            for row in s.item_rows(pane) {
+                if let Some(item) = layer.and_then(|l| l.item_at_row(row)) {
+                    out.push(item_to_lua(lua, buf, item)?)?;
+                }
+            }
+            Ok(out)
+        }),
+    )?;
+    items.set(
+        "preview",
+        run_fn!(|_lua, s, _w, (id, pane): (u64, Option<u64>)| {
+            let layer = s
+                .buffer_mut(BufferId(id))
+                .and_then(|b| b.items.as_mut())
+                .ok_or_else(|| rt(format!("{id} is not an item buffer")))?;
+            layer.preview = pane.map(PaneId);
+            layer.previewed = None;
+            Ok(())
+        }),
+    )?;
+    neo.set("items", items)?;
+
+    neo.set(
+        "open",
+        run_fn!(|_lua, s, w, (target, pos): (Value, Option<Table>)| {
+            let pos = match pos {
+                Some(p) => Some(ItemPos {
+                    row: p.get(1)?,
+                    col: p.get(2)?,
+                }),
+                None => None,
+            };
+            let buf = match target {
+                Value::Integer(id) => {
+                    let id = BufferId(id as u64);
+                    s.buffer(id)
+                        .ok_or_else(|| rt(format!("no buffer {}", id.0)))?;
+                    s.push_jump(w);
+                    s.show_buffer(w, id);
+                    id
+                }
+                Value::String(p) => {
+                    let path = space_root(s, w)?.join(&*p.to_str()?);
+                    s.push_jump(w);
+                    s.open_file(w, &path)
+                        .map_err(|e| rt(format!("open {}: {e}", path.display())))?
+                }
+                _ => return Err(rt("open: expected a path or a buffer id")),
+            };
+            if let Some(pos) = pos {
+                let t = &s.buffer(buf).expect("shown buffer exists").text;
+                let at = pos_char(t, pos);
+                let sel = Selection::single(Range::point(at, t.len_chars()));
+                s.go_to(w, buf, sel);
+            }
+            s.ensure_cursor_visible(w);
+            Ok(())
+        }),
+    )?;
+    neo.set(
+        "cwd",
+        run_fn!(|_lua, s, w, _args: ()| Ok(space_root(s, w)?.display().to_string())),
+    )?;
+    neo.set(
+        "buffers",
+        run_fn!(|lua, s, w, _args: ()| {
+            let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+            let current = s.pane(win.focus).map(|p| p.buffer);
+            let space = s.space(win.space).ok_or_else(|| rt("no space"))?;
+            let out = lua.create_table()?;
+            for id in &space.buffers {
+                let Some(b) = s.buffer(*id) else { continue };
+                let e = lua.create_table()?;
+                e.set("id", id.0)?;
+                e.set("name", b.display_name())?;
+                e.set("path", b.path.as_ref().map(|p| p.display().to_string()))?;
+                e.set("modified", b.modified())?;
+                e.set("current", current == Some(*id))?;
+                out.push(e)?;
+            }
+            Ok(out)
+        }),
+    )?;
+    neo.set(
+        "diagnostics_all",
+        run_fn!(|lua, s, _w, _args: ()| {
+            let out = lua.create_table()?;
+            for b in s.buffers_iter() {
+                let Some(path) = &b.path else { continue };
+                let t = &b.text;
+                for d in &b.diagnostics {
+                    let (sr, sc) = text::char_to_pos(t, d.range.start);
+                    let (er, ec) = text::char_to_pos(t, d.range.end);
+                    let e = lua.create_table()?;
+                    e.set("file", path.display().to_string())?;
+                    e.set("range", lua.create_sequence_from([sr, sc, er, ec])?)?;
+                    e.set("severity", d.severity.name())?;
+                    e.set("message", d.message.as_str())?;
+                    e.set("source", d.source.as_deref())?;
+                    out.push(e)?;
+                }
+            }
+            Ok(out)
+        }),
+    )?;
+    Ok(())
+}
+
+fn space_root(s: &Session, w: WindowId) -> mlua::Result<PathBuf> {
+    let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+    Ok(s.space(win.space)
+        .ok_or_else(|| rt("no space"))?
+        .root
+        .clone())
+}
+
+fn pane_or_focus(s: &Session, w: WindowId, pane: Option<u64>) -> mlua::Result<PaneId> {
+    let p = match pane {
+        Some(p) => PaneId(p),
+        None => s.window(w).ok_or_else(|| rt("window closed"))?.focus,
+    };
+    s.pane(p).ok_or_else(|| rt(format!("no pane {}", p.0)))?;
+    Ok(p)
+}
+
+fn window_of_panel(s: &Session, id: PanelId) -> Option<WindowId> {
+    s.windows_iter()
+        .find(|w| w.layout.panel(id).is_some())
+        .map(|w| w.id)
+}
+
+/// `id` as an item buffer, made one (empty) if it isn't yet.
+fn item_buffer(s: &mut Session, id: u64) -> mlua::Result<BufferId> {
+    let buf = BufferId(id);
+    let b = s.buffer(buf).ok_or_else(|| rt(format!("no buffer {id}")))?;
+    if b.items.is_none() {
+        s.set_items(buf, Vec::new());
+    }
+    Ok(buf)
+}
+
+/// `{ cwd?, hidden?, ignored? }`; `cwd` is relative to the space root.
+fn walk_opts(s: &Session, w: WindowId, opts: Option<&Table>) -> mlua::Result<WalkOpts> {
+    let root = space_root(s, w)?;
+    let get_bool = |k: &str| -> mlua::Result<bool> {
+        Ok(match opts {
+            Some(o) => o.get::<Option<bool>>(k)?.unwrap_or(false),
+            None => false,
+        })
+    };
+    let cwd = match opts {
+        Some(o) => o.get::<Option<String>>("cwd")?,
+        None => None,
+    };
+    Ok(WalkOpts {
+        cwd: cwd.map_or(root.clone(), |c| root.join(c)),
+        hidden: get_bool("hidden")?,
+        ignored: get_bool("ignored")?,
+    })
+}
+
+fn pos_from(v: Option<Table>) -> mlua::Result<Option<ItemPos>> {
+    v.map(|p| {
+        Ok(ItemPos {
+            row: p.get(1)?,
+            col: p.get(2)?,
+        })
+    })
+    .transpose()
+}
+
+/// An item from `{ text | segments, file?, buf?, pos?, end_pos? }`.
+fn item_from_lua(t: &Table, root: &std::path::Path) -> mlua::Result<Item> {
+    let mut item = match t.get::<Option<Table>>("segments")? {
+        Some(segs) => {
+            let mut item = Item::plain("");
+            for seg in segs.sequence_values::<Table>() {
+                let seg = seg?;
+                let text = one_line(&seg.get::<String>(1)?);
+                let group: Option<String> = seg.get(2)?;
+                let start = item.text.len() as u32;
+                item.text.push_str(&text);
+                if let Some(group) = group {
+                    item.spans.push(Span {
+                        start,
+                        end: item.text.len() as u32,
+                        group,
+                    });
+                }
+            }
+            item
+        }
+        None => Item::plain(
+            &t.get::<Option<String>>("text")?
+                .ok_or_else(|| rt("item needs text or segments"))?,
+        ),
+    };
+    item.target = match (
+        t.get::<Option<String>>("file")?,
+        t.get::<Option<u64>>("buf")?,
+    ) {
+        (_, Some(b)) => Some(Target::Buffer(BufferId(b))),
+        (Some(f), None) => Some(Target::Path(root.join(f))),
+        (None, None) => None,
+    };
+    item.pos = pos_from(t.get("pos")?)?;
+    item.end = pos_from(t.get("end_pos")?)?;
+    Ok(item)
+}
+
+/// The Lua table of `item` (the one it came from, if any) with `text`,
+/// `file`, `buf`, `pos` and `end_pos` filled in.
+fn item_to_lua(lua: &Lua, buf: BufferId, item: &Item) -> mlua::Result<Table> {
+    let original = match item.lua {
+        Some(i) => lua
+            .named_registry_value::<Table>(ITEMS)?
+            .raw_get::<Option<Table>>(buf.0)?
+            .map(|list| list.raw_get::<Option<Table>>(i))
+            .transpose()?
+            .flatten(),
+        None => None,
+    };
+    let t = match original {
+        Some(t) => t,
+        None => lua.create_table()?,
+    };
+    t.set("text", item.text.as_str())?;
+    match &item.target {
+        Some(Target::Path(p)) => t.set("file", p.display().to_string())?,
+        Some(Target::Buffer(b)) => t.set("buf", b.0)?,
+        None => {}
+    }
+    let pos = |p: ItemPos| lua.create_sequence_from([p.row, p.col]);
+    if let Some(p) = item.pos {
+        t.set("pos", pos(p)?)?;
+    }
+    if let Some(p) = item.end {
+        t.set("end_pos", pos(p)?)?;
+    }
+    Ok(t)
+}
+
+/// A dimension: below 1 a fraction, else cells.
+fn dim(v: f64) -> Dim {
+    if v < 1.0 {
+        Dim::Frac(v as f32)
+    } else {
+        Dim::Cells(v.min(u16::MAX as f64) as u16)
+    }
+}
+
+/// One leaf of a `neo.win.open` spec, checked before any pane is made.
+struct Leaf {
+    buf: BufferId,
+    name: Option<String>,
+    title: Option<String>,
+    input: bool,
+    hidden: bool,
+}
+
+enum Node {
+    Leaf(Leaf),
+    Box(Axis, Vec<Node>),
+}
+
+fn parse_box(s: &Session, t: &Table) -> mlua::Result<Node> {
+    let axis = match t.get::<Option<String>>("box")?.as_deref() {
+        None | Some("row") => Axis::Row,
+        Some("column") => Axis::Column,
+        Some(other) => return Err(rt(format!("unknown box \"{other}\""))),
+    };
+    let mut children = Vec::new();
+    for c in t.sequence_values::<Table>() {
+        let c = c?;
+        let nested = c.contains_key("box")? || c.raw_len() > 0;
+        children.push(if nested {
+            parse_box(s, &c)?
+        } else {
+            let id: u64 = c
+                .get::<Option<u64>>("buf")?
+                .ok_or_else(|| rt("each pane needs a buf"))?;
+            if s.buffer(BufferId(id)).is_none() {
+                return Err(rt(format!("no buffer {id}")));
+            }
+            Node::Leaf(Leaf {
+                buf: BufferId(id),
+                name: c.get("name")?,
+                title: c.get("title")?,
+                input: c.get::<Option<bool>>("input")?.unwrap_or(false),
+                hidden: c.get::<Option<bool>>("hidden")?.unwrap_or(false),
+            })
+        });
+    }
+    if children.is_empty() {
+        return Err(rt("a box needs at least one pane"));
+    }
+    Ok(Node::Box(axis, children))
+}
+
+/// Makes the panes of `node`; records names, the input pane and hidden ones.
+fn build(s: &mut Session, node: Node, made: &mut Made) -> Tree {
+    match node {
+        Node::Leaf(l) => {
+            let p = s.new_pane(l.buf);
+            s.pane_mut(p).expect("new pane").title = l.title;
+            if let Some(n) = l.name {
+                made.names.push((n, p));
+            }
+            if l.input {
+                made.input.get_or_insert(p);
+            }
+            if l.hidden {
+                made.hidden.push(p);
+            }
+            made.order.push(p);
+            Tree::Pane(p)
+        }
+        Node::Box(axis, children) => Tree::Split(
+            axis,
+            children.into_iter().map(|c| build(s, c, made)).collect(),
+        ),
+    }
+}
+
+#[derive(Default)]
+struct Made {
+    names: Vec<(String, PaneId)>,
+    input: Option<PaneId>,
+    hidden: Vec<PaneId>,
+    order: Vec<PaneId>,
+}
+
+/// `neo.win.open(spec)` → `{ id, panes = { [name] = pane } }`.
+fn open_panel(lua: &Lua, s: &mut Session, w: WindowId, spec: &Table) -> mlua::Result<Table> {
+    let float: Option<Table> = spec.get("float")?;
+    let dock: Option<String> = spec.get("dock")?;
+    let place = match (&float, dock.as_deref()) {
+        (Some(_), Some(_)) => return Err(rt("float and dock are exclusive")),
+        (None, None) => return Err(rt("float or dock required")),
+        (Some(f), None) => Place::Float {
+            width: dim(f.get::<Option<f64>>("width")?.unwrap_or(0.8)),
+            height: dim(f.get::<Option<f64>>("height")?.unwrap_or(0.8)),
+            row: f.get::<Option<f64>>("row")?.map(dim),
+            col: f.get::<Option<f64>>("col")?.map(dim),
+        },
+        (None, Some(edge)) => Place::Dock {
+            edge: match edge {
+                "left" => Edge::Left,
+                "right" => Edge::Right,
+                "top" => Edge::Top,
+                "bottom" => Edge::Bottom,
+                other => return Err(rt(format!("unknown dock \"{other}\""))),
+            },
+            size: dim(spec.get::<Option<f64>>("size")?.unwrap_or(0.3)),
+        },
+    };
+    let node = parse_box(s, spec)?;
+    let mut made = Made::default();
+    let tree = build(s, node, &mut made);
+    let enter: Option<String> = spec.get("enter")?;
+    let focus = enter
+        .and_then(|n| made.names.iter().find(|(m, _)| *m == n).map(|(_, p)| *p))
+        .unwrap_or(made.order[0]);
+    let border = spec
+        .get::<Option<bool>>("border")?
+        .unwrap_or(float.is_some());
+    let panel = PanelSpec {
+        place,
+        border,
+        title: spec.get("title")?,
+        input: made.input,
+        tree,
+    };
+    let id = s.open_panel(w, panel, focus);
+    if let Some(p) = s.window_mut(w).and_then(|x| x.layout.panel_mut(id)) {
+        p.hidden.extend(made.hidden.iter().copied());
+    }
+    let out = lua.create_table()?;
+    out.set("id", id.0)?;
+    let panes = lua.create_table()?;
+    for (n, p) in &made.names {
+        panes.set(n.as_str(), p.0)?;
+    }
+    out.set("panes", panes)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::action::Action::EvalLua;
+    use crate::core::action::tests::{Fx, fx};
+    use crate::core::ids::PaneId;
+    use crate::core::key::Key;
+    use crate::core::selection::Range;
+
+    fn lua(f: &mut Fx, code: &str) -> Result<(), String> {
+        f.s.apply(f.w, EvalLua(code.to_string()))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Runs `code` and returns the global `out` as text.
+    fn out(f: &mut Fx, code: &str) -> String {
+        lua(f, &format!("{code}; neo.notify(tostring(out))")).unwrap();
+        f.message().unwrap().text
+    }
+
+    #[test]
+    fn win_open_float_and_close() {
+        let mut f = fx(80, 24);
+        let origin = f.focus();
+        lua(
+            &mut f,
+            "local a = neo.buf.create{ lines = {'a'} }
+             local b = neo.buf.create{ lines = {'b'}, name = 'B' }
+             W = neo.win.open{ float = { width = 0.5, height = 10 }, title = 'T',
+                 { buf = a, name = 'a' }, { buf = b, name = 'b', title = 'bee' },
+                 enter = 'b' }",
+        )
+        .unwrap();
+        let b_pane = out(&mut f, "out = W.panes.b").parse::<u64>().unwrap();
+        assert_eq!(f.focus(), PaneId(b_pane));
+        assert_eq!(f.text(), "b");
+        assert_eq!(f.win().layout.panels().len(), 1);
+        assert_eq!(out(&mut f, "out = neo.win.valid(W.id)"), "true");
+        assert_eq!(out(&mut f, "out = neo.win.current() == W.panes.b"), "true");
+        lua(&mut f, "neo.win.focus(W.panes.a)").unwrap();
+        assert_eq!(f.text(), "a");
+        lua(&mut f, "neo.win.close(W.id)").unwrap();
+        assert_eq!(f.focus(), origin);
+        assert_eq!(out(&mut f, "out = neo.win.valid(W.id)"), "false");
+        assert!(f.s.pane(PaneId(b_pane)).is_none());
+    }
+
+    #[test]
+    fn win_open_dock_with_size_and_hidden() {
+        let mut f = fx(80, 24);
+        lua(
+            &mut f,
+            "local a = neo.buf.create{}
+             W = neo.win.open{ dock = 'left', size = 30, box = 'column',
+                 { buf = a, name = 'a' }, { buf = a, name = 'p', hidden = true } }",
+        )
+        .unwrap();
+        let win = f.win();
+        let rects = win.layout.rects(win.area());
+        let a = rects.iter().find(|(p, _)| *p == f.focus()).unwrap().1;
+        assert_eq!((a.x, a.width, a.height), (0, 30, 24));
+        assert_eq!(rects.len(), 2, "the hidden pane takes no space");
+        lua(&mut f, "neo.win.hide(W.panes.p, false)").unwrap();
+        let win = f.win();
+        assert_eq!(win.layout.rects(win.area()).len(), 3);
+    }
+
+    #[test]
+    fn buf_keys_bind_in_that_buffer_only() {
+        let mut f = fx(80, 24);
+        f.open_text("x");
+        lua(
+            &mut f,
+            "B = neo.buf.create{ lines = {'one', 'two'} }
+             neo.buf.keys(B, 'normal', 'q', function() neo.notify('hit') end)
+             neo.buf.keys(B, 'normal', 'Z', 'move_file_end')
+             neo.open(B)",
+        )
+        .unwrap();
+        f.s.handle_key(f.w, Key::char('q'));
+        assert_eq!(f.message().unwrap().text, "hit");
+        f.s.handle_key(f.w, Key::char('Z'));
+        assert_eq!(f.sel().primary().cursor(), 4);
+        assert_eq!(
+            lua(&mut f, "neo.buf.keys(B, 'visual', 'q', false)").unwrap_err(),
+            "lua: unknown mode \"visual\""
+        );
+    }
+
+    #[test]
+    fn items_set_current_selected_query_count() {
+        let mut f = fx(80, 24);
+        lua(
+            &mut f,
+            "B = neo.buf.create{ readonly = true }
+             neo.items.set(B, {
+               { text = 'alpha', extra = 1, file = 'a.txt', pos = {2, 3} },
+               { segments = { {'be', 'PickerDir'}, {'ta'} }, extra = 2 },
+               { text = 'gamma' } })
+             neo.open(B)",
+        )
+        .unwrap();
+        assert_eq!(f.text(), "alpha\nbeta\ngamma");
+        let root = f._tmp.path().join("proj");
+        assert_eq!(
+            out(
+                &mut f,
+                "local c = neo.items.current(); out = c.extra .. c.file .. c.pos[1] .. c.pos[2]"
+            ),
+            format!("1{}23", root.join("a.txt").display())
+        );
+        f.s.handle_key(f.w, Key::char('x'));
+        f.s.handle_key(f.w, Key::char('C'));
+        assert_eq!(
+            out(
+                &mut f,
+                "local s = neo.items.selected(); out = #s .. s[2].extra .. s[2].text"
+            ),
+            "22beta"
+        );
+        lua(&mut f, "neo.items.query(B, 'gm')").unwrap();
+        assert_eq!(f.text(), "gamma");
+        assert_eq!(
+            out(
+                &mut f,
+                "local s, t, r = neo.items.count(B); out = s .. t .. tostring(r)"
+            ),
+            "13false"
+        );
+        assert_eq!(out(&mut f, "out = neo.items.query(B)"), "gm");
+        assert!(lua(&mut f, "neo.items.set(B, { { extra = 1 } })").is_err());
+    }
+
+    #[test]
+    fn items_finders_start_from_lua() {
+        let mut f = fx(80, 24);
+        lua(
+            &mut f,
+            "B = neo.buf.create{}
+             neo.items.files(B, { hidden = true })",
+        )
+        .unwrap();
+        let job = f.s.take_finder_spawns().pop().unwrap();
+        let crate::finder::FinderSpec::Files(walk) = job.spec else {
+            panic!("files")
+        };
+        assert!(walk.hidden && !walk.ignored);
+        assert_eq!(walk.cwd, f._tmp.path().join("proj"));
+        lua(&mut f, "neo.items.grep(B, { live = true, pattern = 'x' })").unwrap();
+        let job = f.s.take_finder_spawns().pop().unwrap();
+        assert!(
+            matches!(job.spec, crate::finder::FinderSpec::Grep { pattern, .. } if pattern == "x")
+        );
+        assert!(lua(&mut f, "neo.items.grep(B, {})").is_err());
+    }
+
+    #[test]
+    fn open_puts_cursor_and_pushes_a_jump() {
+        let mut f = fx(80, 24);
+        f.open_text("start");
+        let first = f.buffer_of(f.focus());
+        let p = f._tmp.path().join("proj/o.txt");
+        std::fs::write(&p, "ab\ncdef\n").unwrap();
+        lua(&mut f, "neo.open('o.txt', { 1, 2 })").unwrap();
+        assert_eq!(f.text(), "ab\ncdef\n");
+        assert_eq!(f.sel().primary(), Range::new(5, 6));
+        f.do_(crate::core::action::Action::JumpBackward);
+        assert_eq!(f.buffer_of(f.focus()), first);
+    }
+
+    #[test]
+    fn buffers_and_bad_specs() {
+        let mut f = fx(80, 24);
+        f.open_text("x");
+        assert_eq!(
+            out(
+                &mut f,
+                "local b = neo.buffers()[#neo.buffers()]; out = b.name .. tostring(b.current)"
+            ),
+            "f.txttrue"
+        );
+        let err = |f: &mut Fx, code: &str| lua(f, code).unwrap_err();
+        assert_eq!(
+            err(&mut f, "neo.win.open{ float = {} }"),
+            "lua: a box needs at least one pane"
+        );
+        assert_eq!(
+            err(
+                &mut f,
+                "neo.win.open{ float = {}, dock = 'left', { buf = 1 } }"
+            ),
+            "lua: float and dock are exclusive"
+        );
+        assert_eq!(
+            err(&mut f, "neo.win.open{ { buf = 1 } }"),
+            "lua: float or dock required"
+        );
+        assert_eq!(
+            err(&mut f, "neo.win.open{ float = {}, { buf = 999 } }"),
+            "lua: no buffer 999"
+        );
+        assert_eq!(
+            err(&mut f, "neo.win.focus(999)"),
+            "lua: no pane 999 in this window"
+        );
+    }
+}

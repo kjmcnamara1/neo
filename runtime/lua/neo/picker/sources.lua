@@ -1,0 +1,137 @@
+-- Built-in picker sources. A source is a table of picker options: `items`
+-- (a list, or a function of the picker returning one) or `finder` (a
+-- function filling `picker.buf` with `neo.items.*`), plus defaults such as
+-- `title`, `layout` or `confirm`.
+
+local M = {}
+
+local SEV = { error = "Error", warn = "Warn", info = "Info", hint = "Hint" }
+
+local function rel(path)
+  local root = neo.cwd()
+  if path:sub(1, #root + 1) == root .. "/" then
+    return path:sub(#root + 2)
+  end
+  return path
+end
+
+M.files = {
+  title = "Files",
+  finder = function(p)
+    neo.items.files(p.buf, { cwd = p.opts.cwd, hidden = p.opts.hidden, ignored = p.opts.ignored })
+  end,
+}
+
+M.grep = {
+  title = "Grep",
+  live = true,
+  finder = function(p)
+    neo.items.grep(p.buf, {
+      cwd = p.opts.cwd,
+      hidden = p.opts.hidden,
+      ignored = p.opts.ignored,
+      live = true,
+      pattern = neo.items.query(p.buf) or p.opts.pattern,
+    })
+  end,
+}
+
+M.buffers = {
+  title = "Buffers",
+  items = function()
+    local out = {}
+    for _, b in ipairs(neo.buffers()) do
+      local segs = { { b.name } }
+      if b.modified then
+        segs[#segs + 1] = { " [+]", "PickerKind" }
+      end
+      local dir = b.path and rel(b.path):match("^(.*)/[^/]*$")
+      if dir then
+        segs[#segs + 1] = { "  " .. dir, "PickerDir" }
+      end
+      out[#out + 1] = { segments = segs, buf = b.id, current = b.current }
+    end
+    return out
+  end,
+}
+
+local function diag_item(d, target)
+  local sev = SEV[d.severity] or "Error"
+  local item = {
+    segments = { { sev:upper():sub(1, 4) .. " ", "Diagnostic" .. sev }, { (d.message:gsub("\n", " ")) } },
+    pos = { d.range[1], d.range[2] },
+    end_pos = { d.range[3], d.range[4] },
+  }
+  for k, v in pairs(target) do
+    item[k] = v
+  end
+  return item
+end
+
+M.diagnostics = {
+  title = "Diagnostics",
+  items = function(p)
+    local out = {}
+    for _, d in ipairs(neo.diagnostics(0, 2 ^ 31)) do
+      out[#out + 1] = diag_item(d, { buf = p.origin_buf })
+    end
+    return out
+  end,
+}
+
+M.diagnostics_workspace = {
+  title = "Workspace diagnostics",
+  items = function()
+    local out = {}
+    for _, d in ipairs(neo.diagnostics_all()) do
+      local item = diag_item(d, { file = d.file })
+      table.insert(item.segments, 1, { rel(d.file) .. ":" .. (d.range[1] + 1) .. " ", "PickerDir" })
+      out[#out + 1] = item
+    end
+    return out
+  end,
+}
+
+local function lsp(kind, title, live)
+  return {
+    title = title,
+    live = live,
+    finder = function(p)
+      neo.items.lsp(p.buf, kind)
+    end,
+  }
+end
+
+M.lsp_references = lsp("references", "References")
+M.lsp_symbols = lsp("document_symbols", "Symbols")
+M.lsp_workspace_symbols = lsp("workspace_symbols", "Workspace symbols", true)
+
+-- Items already in `opts.buf` (multi-result goto).
+M.locations = { title = "Locations" }
+
+M.pickers = {
+  title = "Pickers",
+  layout = "select",
+  items = function()
+    local names = {}
+    for name in pairs(M) do
+      if name ~= "locations" then
+        names[#names + 1] = name
+      end
+    end
+    table.sort(names)
+    local out = {}
+    for _, n in ipairs(names) do
+      out[#out + 1] = { text = n, source = n }
+    end
+    return out
+  end,
+  confirm = function(p, item)
+    p:close()
+    if item then
+      require("neo.picker").pick(item.source)
+    end
+  end,
+}
+
+return M

@@ -23,6 +23,8 @@ pub const COMMANDS: &[&str] = &[
     "lsp-restart",
     "lsp-stop",
     "lua",
+    "noh",
+    "nohlsearch",
     "o",
     "open",
     "q",
@@ -111,6 +113,7 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
             }])
         }
         "reload-config" => Ok(vec![Action::ReloadConfig]),
+        "noh" | "nohlsearch" => Ok(vec![Action::ClearSearchHighlight]),
         "reload" => Ok(vec![Action::Reload { force }]),
         "reload-all" => Ok(vec![Action::ReloadAll { force }]),
         "lua" if args.is_empty() => Err("usage: :lua <code>".to_string()),

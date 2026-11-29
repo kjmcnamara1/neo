@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
-use crate::core::ids::PaneId;
+use crate::core::ids::{PaneId, PanelId};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rect {
@@ -44,10 +46,136 @@ enum Node {
     Split { axis: Axis, children: Vec<Node> },
 }
 
+/// A size along one axis: whole cells, or a fraction (`0 < f <= 1`) of the
+/// window area.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Dim {
+    Cells(u16),
+    Frac(f32),
+}
+
+impl Dim {
+    /// The size within `span` cells, at most `span`.
+    pub fn resolve(self, span: u16) -> u16 {
+        match self {
+            Dim::Cells(n) => n.min(span),
+            Dim::Frac(f) => ((span as f32 * f.clamp(0.0, 1.0)).round() as u16).min(span),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Where a panel sits.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Place {
+    /// Carved from the window area before the tiled tree, with a separator
+    /// toward the rest.
+    Dock { edge: Edge, size: Dim },
+    /// Drawn above everything else; `row`/`col` `None` centre it.
+    Float {
+        width: Dim,
+        height: Dim,
+        row: Option<Dim>,
+        col: Option<Dim>,
+    },
+}
+
+/// A pane tree to build a panel from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tree {
+    Pane(PaneId),
+    Split(Axis, Vec<Tree>),
+}
+
+impl Tree {
+    fn into_node(self) -> Option<Node> {
+        match self {
+            Tree::Pane(p) => Some(Node::Leaf(p)),
+            Tree::Split(axis, children) => {
+                let mut children: Vec<Node> =
+                    children.into_iter().filter_map(Tree::into_node).collect();
+                match children.len() {
+                    0 => None,
+                    1 => children.pop(),
+                    _ => Some(Node::Split { axis, children }),
+                }
+            }
+        }
+    }
+}
+
+pub struct PanelSpec {
+    pub place: Place,
+    /// Floats only: a rounded box around the panel.
+    pub border: bool,
+    pub title: Option<String>,
+    /// Floats only: the pane whose item query the input row shows.
+    pub input: Option<PaneId>,
+    pub tree: Tree,
+}
+
+/// A pane tree docked to an edge or floating above the window.
+#[derive(Clone, Debug)]
+pub struct Panel {
+    pub id: PanelId,
+    pub place: Place,
+    pub border: bool,
+    pub title: Option<String>,
+    pub input: Option<PaneId>,
+    /// Panes that take no space (a toggled preview).
+    pub hidden: BTreeSet<PaneId>,
+    /// The pane focused when the panel opened, refocused when it closes.
+    pub return_focus: Option<PaneId>,
+    root: Node,
+}
+
+impl Panel {
+    pub fn is_float(&self) -> bool {
+        matches!(self.place, Place::Float { .. })
+    }
+
+    pub fn panes(&self) -> Vec<PaneId> {
+        let mut out = Vec::new();
+        self.root.panes(&mut out);
+        out
+    }
+}
+
+/// Where a panel was laid out: `outer` includes the border, `inner` holds
+/// the input row (if any) and the panes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PanelFrame {
+    pub panel: PanelId,
+    pub outer: Rect,
+    pub inner: Rect,
+    pub input: Option<Rect>,
+    /// The area the panes fill.
+    pub panes: Rect,
+}
+
 #[derive(Clone, Debug)]
 pub struct Layout {
     root: Node,
+    panels: Vec<Panel>,
 }
+
+/// The window area after docking: each dock's panel index and rect, the
+/// tiled tree's area, and the separators beside the docks.
+struct Carved {
+    docks: Vec<(usize, Rect)>,
+    rest: Rect,
+    seps: Vec<(Rect, Axis)>,
+}
+
+/// No hidden panes.
+const NONE: &BTreeSet<PaneId> = &BTreeSet::new();
 
 /// Sizes of `n` children along span `span`, with one separator cell between neighbors.
 fn sizes(n: usize, span: u16) -> Vec<u16> {
@@ -98,28 +226,49 @@ impl Node {
         }
     }
 
-    fn rects(&self, area: Rect, out: &mut Vec<(PaneId, Rect)>) {
+    fn visible(&self, hidden: &BTreeSet<PaneId>) -> bool {
         match self {
-            Node::Leaf(p) => out.push((*p, area)),
+            Node::Leaf(p) => !hidden.contains(p),
+            Node::Split { children, .. } => children.iter().any(|c| c.visible(hidden)),
+        }
+    }
+
+    /// The visible children of a split, each with its area.
+    fn shown<'a>(
+        axis: Axis,
+        children: &'a [Node],
+        area: Rect,
+        hidden: &BTreeSet<PaneId>,
+    ) -> Vec<(&'a Node, Rect)> {
+        let shown: Vec<&Node> = children.iter().filter(|c| c.visible(hidden)).collect();
+        let areas = child_areas(axis, shown.len(), area);
+        shown.into_iter().zip(areas).collect()
+    }
+
+    fn rects(&self, area: Rect, hidden: &BTreeSet<PaneId>, out: &mut Vec<(PaneId, Rect)>) {
+        match self {
+            Node::Leaf(p) => {
+                if !hidden.contains(p) {
+                    out.push((*p, area))
+                }
+            }
             Node::Split { axis, children } => {
-                for (c, a) in children
-                    .iter()
-                    .zip(child_areas(*axis, children.len(), area))
-                {
-                    c.rects(a, out);
+                for (c, a) in Node::shown(*axis, children, area, hidden) {
+                    c.rects(a, hidden, out);
                 }
             }
         }
     }
 
-    fn separators(&self, area: Rect, out: &mut Vec<(Rect, Axis)>) {
+    fn separators(&self, area: Rect, hidden: &BTreeSet<PaneId>, out: &mut Vec<(Rect, Axis)>) {
         let Node::Split { axis, children } = self else {
             return;
         };
-        let areas = child_areas(*axis, children.len(), area);
-        for (i, (c, a)) in children.iter().zip(&areas).enumerate() {
-            c.separators(*a, out);
-            if i + 1 == children.len() {
+        let areas = Node::shown(*axis, children, area, hidden);
+        let n = areas.len();
+        for (i, (c, a)) in areas.iter().enumerate() {
+            c.separators(*a, hidden, out);
+            if i + 1 == n {
                 continue;
             }
             let sep = match axis {
@@ -142,6 +291,25 @@ impl Node {
                 out.push((sep, *axis));
             }
         }
+    }
+
+    fn contains(&self, pane: PaneId) -> bool {
+        match self {
+            Node::Leaf(p) => *p == pane,
+            Node::Split { children, .. } => children.iter().any(|c| c.contains(pane)),
+        }
+    }
+
+    /// Splits `target` (which may be this node), placing `new` after it.
+    fn split_at(&mut self, target: PaneId, new: PaneId, axis: Axis) -> bool {
+        if matches!(self, Node::Leaf(p) if *p == target) {
+            *self = Node::Split {
+                axis,
+                children: vec![Node::Leaf(target), Node::Leaf(new)],
+            };
+            return true;
+        }
+        self.split(target, new, axis)
     }
 
     fn split(&mut self, target: PaneId, new: PaneId, axis: Axis) -> bool {
@@ -205,47 +373,325 @@ impl Layout {
     pub fn new(pane: PaneId) -> Layout {
         Layout {
             root: Node::Leaf(pane),
+            panels: Vec::new(),
         }
     }
 
     /// Splits `target`, placing `new` after it. No-op if `target` is absent.
     pub fn split(&mut self, target: PaneId, new: PaneId, axis: Axis) {
-        if matches!(self.root, Node::Leaf(p) if p == target) {
-            self.root = Node::Split {
-                axis,
-                children: vec![Node::Leaf(target), Node::Leaf(new)],
-            };
-        } else {
-            self.root.split(target, new, axis);
+        if self.root.split_at(target, new, axis) {
+            return;
+        }
+        for p in &mut self.panels {
+            if p.root.split_at(target, new, axis) {
+                return;
+            }
         }
     }
 
-    /// Removes `pane`. Returns false (unchanged) if it is the only pane or absent.
+    /// Removes `pane`. Returns false (unchanged) if it is the only tiled
+    /// pane or absent. A panel losing its last pane is removed.
     pub fn remove(&mut self, pane: PaneId) -> bool {
-        self.root.remove(pane)
+        if self.root.contains(pane) {
+            return self.root.remove(pane);
+        }
+        let Some(i) = self.panels.iter().position(|p| p.root.contains(pane)) else {
+            return false;
+        };
+        let panel = &mut self.panels[i];
+        if matches!(panel.root, Node::Leaf(_)) {
+            self.panels.remove(i);
+            return true;
+        }
+        panel.root.remove(pane);
+        panel.hidden.remove(&pane);
+        if panel.input == Some(pane) {
+            panel.input = None;
+        }
+        true
     }
 
+    /// Every pane: the tiled ones, then each panel's.
     pub fn panes(&self) -> Vec<PaneId> {
+        let mut out = self.tiled_panes();
+        for p in &self.panels {
+            p.root.panes(&mut out);
+        }
+        out
+    }
+
+    /// The panes of the tiled tree only.
+    pub fn tiled_panes(&self) -> Vec<PaneId> {
         let mut out = Vec::new();
         self.root.panes(&mut out);
         out
     }
 
+    pub fn add_panel(&mut self, id: PanelId, spec: PanelSpec, return_focus: Option<PaneId>) {
+        let Some(root) = spec.tree.into_node() else {
+            return;
+        };
+        let float = matches!(spec.place, Place::Float { .. });
+        self.panels.push(Panel {
+            id,
+            place: spec.place,
+            border: spec.border && float,
+            title: spec.title,
+            input: spec.input.filter(|_| float),
+            hidden: BTreeSet::new(),
+            return_focus,
+            root,
+        });
+    }
+
+    pub fn remove_panel(&mut self, id: PanelId) -> Option<Panel> {
+        let i = self.panels.iter().position(|p| p.id == id)?;
+        Some(self.panels.remove(i))
+    }
+
+    pub fn panel(&self, id: PanelId) -> Option<&Panel> {
+        self.panels.iter().find(|p| p.id == id)
+    }
+
+    pub fn panel_mut(&mut self, id: PanelId) -> Option<&mut Panel> {
+        self.panels.iter_mut().find(|p| p.id == id)
+    }
+
+    pub fn panels(&self) -> &[Panel] {
+        &self.panels
+    }
+
+    pub fn panel_of(&self, pane: PaneId) -> Option<PanelId> {
+        self.panels
+            .iter()
+            .find(|p| p.root.contains(pane))
+            .map(|p| p.id)
+    }
+
+    /// Docks carved from `area` in order, then the tiled tree's area, and
+    /// the separators between them.
+    fn carve(&self, area: Rect) -> Carved {
+        let mut rest = area;
+        let mut docks = Vec::new();
+        let mut seps = Vec::new();
+        for (i, p) in self.panels.iter().enumerate() {
+            let Place::Dock { edge, size } = p.place else {
+                continue;
+            };
+            if !p.root.visible(&p.hidden) {
+                continue;
+            }
+            let horizontal = matches!(edge, Edge::Left | Edge::Right);
+            let span = if horizontal { rest.width } else { rest.height };
+            let n = size.resolve(span);
+            let sep = u16::from(n < span);
+            let left = span - n - sep;
+            let (dock, line, next) = match edge {
+                Edge::Left => (
+                    Rect { width: n, ..rest },
+                    Rect {
+                        x: rest.x + n,
+                        width: sep,
+                        ..rest
+                    },
+                    Rect {
+                        x: rest.x + n + sep,
+                        width: left,
+                        ..rest
+                    },
+                ),
+                Edge::Right => (
+                    Rect {
+                        x: rest.x + left + sep,
+                        width: n,
+                        ..rest
+                    },
+                    Rect {
+                        x: rest.x + left,
+                        width: sep,
+                        ..rest
+                    },
+                    Rect {
+                        width: left,
+                        ..rest
+                    },
+                ),
+                Edge::Top => (
+                    Rect { height: n, ..rest },
+                    Rect {
+                        y: rest.y + n,
+                        height: sep,
+                        ..rest
+                    },
+                    Rect {
+                        y: rest.y + n + sep,
+                        height: left,
+                        ..rest
+                    },
+                ),
+                Edge::Bottom => (
+                    Rect {
+                        y: rest.y + left + sep,
+                        height: n,
+                        ..rest
+                    },
+                    Rect {
+                        y: rest.y + left,
+                        height: sep,
+                        ..rest
+                    },
+                    Rect {
+                        height: left,
+                        ..rest
+                    },
+                ),
+            };
+            docks.push((i, dock));
+            if !line.is_empty() {
+                seps.push((line, if horizontal { Axis::Row } else { Axis::Column }));
+            }
+            rest = next;
+        }
+        Carved { docks, rest, seps }
+    }
+
+    /// Where each panel lies: docks first, then floats.
+    pub fn frames(&self, area: Rect) -> Vec<PanelFrame> {
+        let mut out: Vec<PanelFrame> = self
+            .carve(area)
+            .docks
+            .into_iter()
+            .map(|(i, r)| PanelFrame {
+                panel: self.panels[i].id,
+                outer: r,
+                inner: r,
+                input: None,
+                panes: r,
+            })
+            .collect();
+        for p in &self.panels {
+            let Place::Float {
+                width,
+                height,
+                row,
+                col,
+            } = p.place
+            else {
+                continue;
+            };
+            let w = width.resolve(area.width);
+            let h = height.resolve(area.height);
+            let x = col.map_or((area.width - w) / 2, |c| c.resolve(area.width));
+            let y = row.map_or((area.height - h) / 2, |r| r.resolve(area.height));
+            let outer = Rect {
+                x: area.x + x.min(area.width - w),
+                y: area.y + y.min(area.height - h),
+                width: w,
+                height: h,
+            };
+            let inner = if p.border {
+                if w < 2 || h < 2 {
+                    Rect {
+                        width: 0,
+                        height: 0,
+                        ..outer
+                    }
+                } else {
+                    Rect {
+                        x: outer.x + 1,
+                        y: outer.y + 1,
+                        width: w - 2,
+                        height: h - 2,
+                    }
+                }
+            } else {
+                outer
+            };
+            let (input, panes) = match p.input {
+                Some(_) if !inner.is_empty() => {
+                    let skip = inner.height.min(2);
+                    (
+                        Some(Rect { height: 1, ..inner }),
+                        Rect {
+                            y: inner.y + skip,
+                            height: inner.height - skip,
+                            ..inner
+                        },
+                    )
+                }
+                _ => (None, inner),
+            };
+            out.push(PanelFrame {
+                panel: p.id,
+                outer,
+                inner,
+                input,
+                panes,
+            });
+        }
+        out
+    }
+
+    /// Every shown pane's rect in draw order: tiled, docks, floats.
     pub fn rects(&self, area: Rect) -> Vec<(PaneId, Rect)> {
+        self.layered_rects(area)
+            .into_iter()
+            .map(|(p, r, _)| (p, r))
+            .collect()
+    }
+
+    /// `rects` with each pane's float panel (None for tiled and docked).
+    fn layered_rects(&self, area: Rect) -> Vec<(PaneId, Rect, Option<PanelId>)> {
         let mut out = Vec::new();
-        self.root.rects(area, &mut out);
+        self.root.rects(self.carve(area).rest, NONE, &mut out);
+        let mut out: Vec<_> = out.into_iter().map(|(p, r)| (p, r, None)).collect();
+        for f in self.frames(area) {
+            let panel = self.panel(f.panel).expect("framed panel exists");
+            let layer = panel.is_float().then_some(panel.id);
+            out.extend(self.panel_rects(&f).into_iter().map(|(p, r)| (p, r, layer)));
+        }
         out
     }
 
+    /// Separators of the tiled tree, between docks and the rest, and
+    /// inside each dock (floats draw theirs with `panel_separators`).
     pub fn separators(&self, area: Rect) -> Vec<(Rect, Axis)> {
-        let mut out = Vec::new();
-        self.root.separators(area, &mut out);
+        let Carved { rest, seps, .. } = self.carve(area);
+        let mut out = seps;
+        self.root.separators(rest, NONE, &mut out);
+        for f in self.frames(area) {
+            let panel = self.panel(f.panel).expect("framed panel exists");
+            if !panel.is_float() {
+                panel.root.separators(f.panes, &panel.hidden, &mut out);
+            }
+        }
         out
     }
 
+    /// The shown panes of the panel framed by `f`.
+    pub fn panel_rects(&self, f: &PanelFrame) -> Vec<(PaneId, Rect)> {
+        let mut out = Vec::new();
+        if let Some(panel) = self.panel(f.panel) {
+            panel.root.rects(f.panes, &panel.hidden, &mut out);
+        }
+        out.retain(|(_, r)| !r.is_empty());
+        out
+    }
+
+    /// The separators inside the panel framed by `f`.
+    pub fn panel_separators(&self, f: &PanelFrame) -> Vec<(Rect, Axis)> {
+        let mut out = Vec::new();
+        if let Some(panel) = self.panel(f.panel) {
+            panel.root.separators(f.panes, &panel.hidden, &mut out);
+        }
+        out
+    }
+
+    /// The pane next to `from` in `dir`, among the panes of its layer: a
+    /// float's own panes, or the tiled and docked ones.
     pub fn neighbor(&self, area: Rect, from: PaneId, dir: Direction) -> Option<PaneId> {
-        let rects = self.rects(area);
-        let f = rects.iter().find(|(p, _)| *p == from)?.1;
+        let rects = self.layered_rects(area);
+        let &(_, f, layer) = rects.iter().find(|(p, ..)| *p == from)?;
         let horizontal = matches!(dir, Direction::Left | Direction::Right);
         let (f_start, f_end, f_perp_start, f_perp_end) = if horizontal {
             (f.x as u32, f.right(), f.y as u32, f.bottom())
@@ -254,8 +700,8 @@ impl Layout {
         };
         rects
             .iter()
-            .filter(|(p, c)| *p != from && !c.is_empty())
-            .filter_map(|(p, c)| {
+            .filter(|(p, c, l)| *p != from && !c.is_empty() && *l == layer)
+            .filter_map(|(p, c, _)| {
                 let (c_start, c_end, c_perp_start, c_perp_end) = if horizontal {
                     (c.x as u32, c.right(), c.y as u32, c.bottom())
                 } else {
@@ -416,5 +862,168 @@ mod tests {
                 let _ = l.neighbor(a, P1, Direction::Right);
             }
         }
+    }
+
+    const P4: PaneId = PaneId(4);
+    const X: PanelId = PanelId(10);
+    const Y: PanelId = PanelId(11);
+
+    fn r(x: u16, y: u16, width: u16, height: u16) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn dock(edge: Edge, size: Dim, tree: Tree) -> PanelSpec {
+        PanelSpec {
+            place: Place::Dock { edge, size },
+            border: false,
+            title: None,
+            input: None,
+            tree,
+        }
+    }
+
+    fn float(w: f32, h: f32, input: Option<PaneId>, tree: Tree) -> PanelSpec {
+        PanelSpec {
+            place: Place::Float {
+                width: Dim::Frac(w),
+                height: Dim::Frac(h),
+                row: None,
+                col: None,
+            },
+            border: true,
+            title: None,
+            input,
+            tree,
+        }
+    }
+
+    #[test]
+    fn left_dock_carves_with_separator() {
+        let mut l = Layout::new(P1);
+        l.add_panel(X, dock(Edge::Left, Dim::Cells(20), Tree::Pane(P2)), None);
+        assert_eq!(
+            l.rects(A),
+            vec![(P1, r(21, 0, 60, 24)), (P2, r(0, 0, 20, 24))]
+        );
+        assert_eq!(l.separators(A), vec![(r(20, 0, 1, 24), Axis::Row)]);
+        assert_eq!(l.tiled_panes(), vec![P1]);
+        assert_eq!(l.panes(), vec![P1, P2]);
+    }
+
+    #[test]
+    fn docks_carve_in_order() {
+        let mut l = Layout::new(P1);
+        l.add_panel(X, dock(Edge::Left, Dim::Cells(20), Tree::Pane(P2)), None);
+        l.add_panel(Y, dock(Edge::Bottom, Dim::Cells(4), Tree::Pane(P3)), None);
+        assert_eq!(rect_of(&l, P2), r(0, 0, 20, 24));
+        assert_eq!(rect_of(&l, P3), r(21, 20, 60, 4));
+        assert_eq!(rect_of(&l, P1), r(21, 0, 60, 19));
+    }
+
+    #[test]
+    fn centred_float_with_border_and_input() {
+        let area = r(0, 0, 80, 24);
+        let mut l = Layout::new(P1);
+        l.add_panel(X, float(0.5, 0.5, None, Tree::Pane(P2)), None);
+        let f = l.frames(area)[0];
+        assert_eq!(f.outer, r(20, 6, 40, 12));
+        assert_eq!(f.inner, r(21, 7, 38, 10));
+        assert_eq!(f.input, None);
+        l.panel_mut(X).unwrap().input = Some(P2);
+        let f = l.frames(area)[0];
+        assert_eq!(f.input, Some(r(21, 7, 38, 1)));
+        assert_eq!(f.panes, r(21, 9, 38, 8));
+        let rects = l.rects(area);
+        assert_eq!(rects.last(), Some(&(P2, r(21, 9, 38, 8))));
+    }
+
+    #[test]
+    fn float_clamped_and_tiny_area_safe() {
+        let mut l = Layout::new(P1);
+        l.add_panel(
+            X,
+            PanelSpec {
+                place: Place::Float {
+                    width: Dim::Cells(200),
+                    height: Dim::Cells(5),
+                    row: Some(Dim::Cells(22)),
+                    col: None,
+                },
+                border: true,
+                title: None,
+                input: None,
+                tree: Tree::Pane(P2),
+            },
+            None,
+        );
+        assert_eq!(l.frames(A)[0].outer, r(0, 19, 81, 5));
+        let tiny = r(0, 0, 2, 2);
+        assert!(l.rects(tiny).iter().all(|(p, _)| *p != P2));
+        let tiny = r(0, 0, 0, 0);
+        let _ = (l.rects(tiny), l.separators(tiny), l.frames(tiny));
+    }
+
+    #[test]
+    fn hidden_pane_gives_its_space_away() {
+        let mut l = Layout::new(P1);
+        l.add_panel(
+            X,
+            dock(
+                Edge::Bottom,
+                Dim::Cells(10),
+                Tree::Split(Axis::Row, vec![Tree::Pane(P2), Tree::Pane(P3)]),
+            ),
+            None,
+        );
+        assert_eq!(rect_of(&l, P2), r(0, 14, 40, 10));
+        l.panel_mut(X).unwrap().hidden.insert(P3);
+        assert_eq!(rect_of(&l, P2), r(0, 14, 81, 10));
+        assert!(l.rects(A).iter().all(|(p, _)| *p != P3));
+        assert_eq!(l.separators(A), vec![(r(0, 13, 81, 1), Axis::Column)]);
+    }
+
+    #[test]
+    fn neighbor_stays_in_its_layer() {
+        let mut l = Layout::new(P1);
+        l.split(P1, P4, Axis::Row);
+        l.add_panel(
+            X,
+            float(
+                0.8,
+                0.8,
+                None,
+                Tree::Split(Axis::Row, vec![Tree::Pane(P2), Tree::Pane(P3)]),
+            ),
+            None,
+        );
+        assert_eq!(l.neighbor(A, P2, Direction::Right), Some(P3));
+        assert_eq!(l.neighbor(A, P2, Direction::Left), None);
+        assert_eq!(l.neighbor(A, P1, Direction::Right), Some(P4));
+    }
+
+    #[test]
+    fn removing_a_panels_last_pane_removes_it() {
+        let mut l = Layout::new(P1);
+        l.add_panel(
+            X,
+            float(
+                0.8,
+                0.8,
+                Some(P2),
+                Tree::Split(Axis::Row, vec![Tree::Pane(P2), Tree::Pane(P3)]),
+            ),
+            Some(P1),
+        );
+        assert_eq!(l.panel_of(P3), Some(X));
+        assert!(l.remove(P2));
+        assert_eq!(l.panel(X).unwrap().input, None);
+        assert!(l.remove(P3));
+        assert!(l.panel(X).is_none());
+        assert!(!l.remove(P1));
     }
 }

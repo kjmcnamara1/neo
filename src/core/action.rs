@@ -175,6 +175,10 @@ pub enum Action {
     SearchNext,
     SearchPrev,
     SearchSelection,
+    /// `esc` / `:noh`: stop highlighting register `/` matches.
+    ClearSearchHighlight,
+    /// Edit the focused item buffer's query in the filter prompt.
+    FilterItems,
     OpenPrompt(PromptKind),
     /// `ctrl-o`: back to where the last long jump left.
     JumpBackward,
@@ -343,24 +347,31 @@ impl Session {
                 win.focus = new;
             }
             Action::ClosePane { force } => {
+                let panel = win.layout.panel_of(focus);
+                let last = panel.is_none() && win.layout.tiled_panes().len() <= 1;
                 if !force {
-                    let panes = win.layout.panes();
-                    let closing = if panes.len() <= 1 {
+                    let closing = if last {
                         Closing::Window(w)
                     } else {
                         Closing::Pane(w, focus)
                     };
                     self.check_unsaved(closing)?;
                 }
-                let panes = win.layout.panes();
-                if panes.len() <= 1 {
+                if last {
                     self.close_window(w);
                     return Ok(());
                 }
-                let idx = panes.iter().position(|p| *p == focus).unwrap_or(0);
+                // A panel is one unit: closing any of its panes closes it.
+                if let Some(id) = panel {
+                    self.close_panel(w, id);
+                    return Ok(());
+                }
                 let win = self.window_mut(w).expect("window exists");
+                // Focus moves to the previous pane.
+                let siblings = win.layout.tiled_panes();
+                let idx = siblings.iter().position(|p| *p == focus).unwrap_or(0);
                 if win.layout.remove(focus) {
-                    let remaining = win.layout.panes();
+                    let remaining = win.layout.tiled_panes();
                     win.focus = remaining[idx.saturating_sub(1).min(remaining.len() - 1)];
                     self.drop_pane(focus);
                 }
@@ -894,18 +905,42 @@ impl Session {
                 self.registers_mut()
                     .set('/', vec![pattern.clone()])
                     .map_err(|c| failed(format!("invalid register: {c}")))?;
+                self.window_mut(w).expect("window exists").hlsearch = true;
                 self.search(w, &pattern, forward)?;
             }
             Action::SearchNext => {
                 let pattern = self.search_pattern()?;
+                self.window_mut(w).expect("window exists").hlsearch = true;
                 self.search(w, &pattern, true)?;
             }
             Action::SearchPrev => {
                 let pattern = self.search_pattern()?;
+                self.window_mut(w).expect("window exists").hlsearch = true;
                 self.search(w, &pattern, false)?;
             }
+            Action::FilterItems => {
+                let buf = self.focused_buffer(w);
+                let query = self
+                    .buffer(buf)
+                    .and_then(|b| b.items.as_ref())
+                    .map(|l| l.query().to_string())
+                    .ok_or_else(|| failed("not an item buffer"))?;
+                let mut prompt = Prompt::new(PromptKind::Filter);
+                prompt.cursor = query.chars().count();
+                prompt.line = query;
+                self.window_mut(w).expect("window exists").prompt = Some(prompt);
+            }
+            Action::ClearSearchHighlight => {
+                self.window_mut(w).expect("window exists").hlsearch = false;
+            }
             Action::OpenPrompt(kind) => {
-                self.window_mut(w).expect("window exists").prompt = Some(Prompt::new(kind));
+                let origin = matches!(kind, PromptKind::Search { .. }).then(|| {
+                    let pane = self.pane(focus).expect("focused pane exists");
+                    (focus, pane.selection.clone(), pane.scroll)
+                });
+                let win = self.window_mut(w).expect("window exists");
+                win.prompt = Some(Prompt::new(kind));
+                win.search_origin = origin;
             }
             Action::GotoDiagnostic(j) => self.goto_diagnostic(w, j)?,
             Action::JumpBackward => self.jump(w, true)?,
@@ -922,6 +957,7 @@ impl Session {
                 self.registers_mut()
                     .set('/', vec![regex::escape(&text)])
                     .map_err(|c| failed(format!("invalid register: {c}")))?;
+                self.window_mut(w).expect("window exists").hlsearch = true;
             }
         }
         Ok(())
@@ -1110,6 +1146,11 @@ impl Session {
         self.pane_mut(focus).expect("focused pane exists").selection = sel;
     }
 
+    #[cfg(test)]
+    pub(crate) fn focused_height_for_test(&self, w: WindowId) -> usize {
+        self.focused_height(w)
+    }
+
     fn focused_height(&self, w: WindowId) -> usize {
         let win = self.window(w).expect("window exists");
         win.layout
@@ -1273,6 +1314,52 @@ impl Session {
         }
     }
 
+    /// Puts the pane a search prompt started from back to its selection
+    /// and scroll.
+    pub(crate) fn restore_search_origin(&mut self, w: WindowId) {
+        let Some((pane, sel, scroll)) = self.window(w).and_then(|x| x.search_origin.clone()) else {
+            return;
+        };
+        if let Some(p) = self.pane_mut(pane) {
+            p.selection = sel;
+            p.scroll = scroll;
+        }
+    }
+
+    /// While a search prompt is open: searches for its line from where
+    /// the prompt started and selects the match. No match, or a regex
+    /// that doesn't compile yet, leaves the starting selection.
+    pub(crate) fn incsearch(&mut self, w: WindowId) {
+        self.restore_search_origin(w);
+        let Some(win) = self.window(w) else { return };
+        let (Some((pane, sel, _)), Some(prompt)) = (&win.search_origin, &win.prompt) else {
+            return;
+        };
+        let PromptKind::Search { forward } = prompt.kind else {
+            return;
+        };
+        if prompt.line.is_empty() || *pane != win.focus {
+            return;
+        }
+        let v = self.view(w);
+        let primary = sel.primary();
+        let from = if forward {
+            primary.cursor()
+        } else {
+            primary.from()
+        };
+        let Ok(Some((range, _))) = find(&v.text, &prompt.line, from, forward) else {
+            return;
+        };
+        let next = if v.mode == Mode::Extend {
+            sel.clone().push(range)
+        } else {
+            Selection::single(range)
+        };
+        self.set_selection(w, next);
+        self.ensure_cursor_visible(w);
+    }
+
     fn search_pattern(&self) -> Result<String, ActionError> {
         self.registers()
             .get('/')
@@ -1425,6 +1512,68 @@ pub(crate) mod tests {
         f.s.apply(f.w, ScrollLines(7)).unwrap();
         f.s.apply(f.w, SplitPane(Axis::Column)).unwrap();
         assert_eq!(f.scroll(), 7);
+    }
+
+    /// A centred float holding two new panes on the focused buffer.
+    fn open_float(f: &mut Fx) -> (crate::core::ids::PanelId, PaneId, PaneId) {
+        use crate::core::layout::{Dim, PanelSpec, Place, Tree};
+        let buf = f.buffer_of(f.focus());
+        let (a, b) = (f.s.new_pane(buf), f.s.new_pane(buf));
+        let spec = PanelSpec {
+            place: Place::Float {
+                width: Dim::Frac(0.8),
+                height: Dim::Frac(0.8),
+                row: None,
+                col: None,
+            },
+            border: true,
+            title: Some("T".into()),
+            input: None,
+            tree: crate::core::layout::Tree::Split(Axis::Row, vec![Tree::Pane(a), Tree::Pane(b)]),
+        };
+        let id = f.s.open_panel(f.w, spec, a);
+        (id, a, b)
+    }
+
+    #[test]
+    fn closing_float_panes_refocuses_origin() {
+        let mut f = fx(80, 24);
+        let origin = f.focus();
+        let (id, a, b) = open_float(&mut f);
+        assert_eq!(f.focus(), a);
+        f.s.apply(f.w, FocusPane(Direction::Right)).unwrap();
+        assert_eq!(f.focus(), b);
+        f.s.apply(f.w, FocusPane(Direction::Right)).unwrap();
+        assert_eq!(f.focus(), b);
+        // Closing one pane closes the whole panel.
+        f.s.apply(f.w, ClosePane { force: false }).unwrap();
+        assert_eq!(f.focus(), origin);
+        assert!(f.win().layout.panel(id).is_none());
+        assert!(f.s.pane(a).is_none() && f.s.pane(b).is_none());
+        assert!(f.s.window(f.w).is_some());
+    }
+
+    #[test]
+    fn close_panel_drops_panes_and_refocuses() {
+        let mut f = fx(80, 24);
+        let origin = f.focus();
+        let (id, a, _) = open_float(&mut f);
+        // The float's pane rect drives scrolling.
+        assert_eq!(f.s.focused_height_for_test(f.w), 17);
+        f.s.close_panel(f.w, id);
+        assert_eq!(f.focus(), origin);
+        assert!(f.s.pane(a).is_none());
+        assert_eq!(f.win().layout.panes(), vec![origin]);
+    }
+
+    #[test]
+    fn last_tiled_pane_closes_window_despite_panel() {
+        let mut f = fx(80, 24);
+        let origin = f.focus();
+        open_float(&mut f);
+        f.s.window_mut(f.w).unwrap().focus = origin;
+        f.s.apply(f.w, ClosePane { force: false }).unwrap();
+        assert!(f.s.window(f.w).is_none());
     }
 
     #[test]
