@@ -94,6 +94,12 @@ fn matcher() -> Matcher {
     Matcher::new(Config::DEFAULT.match_paths())
 }
 
+/// A source that re-runs with each query instead of being filtered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Live {
+    Grep(crate::finder::WalkOpts),
+}
+
 #[derive(Default)]
 pub struct ItemLayer {
     items: Vec<Item>,
@@ -104,6 +110,7 @@ pub struct ItemLayer {
     pub preview: Option<PaneId>,
     /// A finder is still adding items.
     pub running: bool,
+    pub live: Option<Live>,
     /// What the preview pane shows now (`None`: not set up yet).
     pub(crate) previewed: Option<Option<(Target, Option<ItemPos>)>>,
 }
@@ -168,6 +175,12 @@ impl ItemLayer {
             .then(|| Pattern::parse(query, CaseMatching::Smart, Normalization::Smart));
         let all: Vec<u32> = (0..self.items.len() as u32).collect();
         self.shown = self.matching(&all);
+    }
+
+    /// Records the query of a live source, which filters nothing itself.
+    pub fn set_live_query(&mut self, query: &str) {
+        self.query = query.to_string();
+        self.pattern = None;
     }
 
     /// The items of `idxs` (ascending) that match, in display order.

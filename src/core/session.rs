@@ -193,6 +193,13 @@ pub struct Session {
     install_tool_missing: bool,
     /// Requests not yet taken by the server.
     install_requests: Vec<InstallRequest>,
+    /// Running finders: the item buffer each fills and its cancel flag.
+    pub(crate) finders: BTreeMap<
+        crate::finder::FinderId,
+        (BufferId, std::sync::Arc<std::sync::atomic::AtomicBool>),
+    >,
+    /// Finders not yet taken by the server.
+    pub(crate) finder_spawns: Vec<crate::finder::FinderJob>,
     config_error: Option<String>,
     init_error: Option<String>,
     /// Plugin failures from the last `load_config`/`reload_config`, each
@@ -237,6 +244,8 @@ impl Session {
             installed: BTreeSet::new(),
             install_tool_missing: false,
             install_requests: Vec::new(),
+            finders: BTreeMap::new(),
+            finder_spawns: Vec::new(),
             config_error: None,
             init_error: None,
             runtime_errors: Vec::new(),
@@ -250,7 +259,7 @@ impl Session {
         }
     }
 
-    fn alloc(&mut self) -> u64 {
+    pub(crate) fn alloc(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         id
@@ -1093,6 +1102,7 @@ impl Session {
         if self.buffers.remove(&b).is_none() {
             return;
         }
+        self.cancel_finder(b);
         for s in self.spaces.values_mut() {
             s.buffers.retain(|x| *x != b);
         }

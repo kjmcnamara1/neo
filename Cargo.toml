@@ -7,6 +7,10 @@ edition = "2024"
 anyhow = "1.0.104"
 clap = { version = "4.6.8", features = ["derive"] }
 crossterm = "0.29.0"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
 libloading = "0.9.1"
 mlua = { version = "0.12.2", features = ["luajit", "vendored", "send"] }
 nucleo-matcher = "0.3"

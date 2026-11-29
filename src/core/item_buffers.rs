@@ -3,10 +3,14 @@
 //! keeping every pane on an item buffer at a sensible row.
 
 use crate::core::ids::{BufferId, PaneId, WindowId};
-use crate::core::items::{Item, ItemLayer, ItemPos, Target, pos_char};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::core::items::{Item, ItemLayer, ItemPos, Live, Target, pos_char};
 use crate::core::selection::{Range, Selection};
 use crate::core::session::Session;
 use crate::core::text::last_line;
+use crate::finder::{FinderId, FinderJob, FinderMsg, FinderSpec};
 
 impl Session {
     /// Replaces `buf`'s items (making it an item buffer); panes go to the
@@ -38,9 +42,87 @@ impl Session {
         let Some(layer) = self.buffer_mut(buf).and_then(|b| b.items.as_mut()) else {
             return Err("not an item buffer".to_string());
         };
-        layer.set_query(query);
+        match layer.live.clone() {
+            None => layer.set_query(query),
+            Some(Live::Grep(walk)) => {
+                layer.set_live_query(query);
+                layer.set_items(Vec::new());
+                self.cancel_finder(buf);
+                if !query.is_empty() {
+                    let pattern = query.to_string();
+                    self.start_finder(buf, FinderSpec::Grep { walk, pattern });
+                }
+            }
+        }
         self.refresh_items(buf, true);
         Ok(())
+    }
+
+    /// Queues `spec` to fill `buf` (an item buffer), cancelling the finder
+    /// already filling it.
+    pub(crate) fn start_finder(&mut self, buf: BufferId, spec: FinderSpec) {
+        self.cancel_finder(buf);
+        let Some(layer) = self.buffer_mut(buf).and_then(|b| b.items.as_mut()) else {
+            return;
+        };
+        layer.running = true;
+        let id = FinderId(self.alloc());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.finders.insert(id, (buf, cancel.clone()));
+        self.finder_spawns.push(FinderJob { id, spec, cancel });
+    }
+
+    /// Stops the finder filling `buf`, if any.
+    pub(crate) fn cancel_finder(&mut self, buf: BufferId) {
+        self.finders.retain(|_, (b, cancel)| {
+            let mine = *b == buf;
+            if mine {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            !mine
+        });
+        self.finder_spawns
+            .retain(|j| !j.cancel.load(Ordering::Relaxed));
+        if let Some(layer) = self.buffer_mut(buf).and_then(|b| b.items.as_mut()) {
+            layer.running = false;
+        }
+    }
+
+    /// Finders for the server to run.
+    pub fn take_finder_spawns(&mut self) -> Vec<FinderJob> {
+        std::mem::take(&mut self.finder_spawns)
+    }
+
+    /// What a finder sent. Messages of a finder that was cancelled are
+    /// dropped.
+    pub fn finder_input(&mut self, id: FinderId, msg: FinderMsg) {
+        let Some(&(buf, _)) = self.finders.get(&id) else {
+            return;
+        };
+        match msg {
+            FinderMsg::Items(items) => self.push_items(buf, items),
+            FinderMsg::Done(result) => {
+                self.finders.remove(&id);
+                if let Some(layer) = self.buffer_mut(buf).and_then(|b| b.items.as_mut()) {
+                    layer.running = false;
+                }
+                if let Err(e) = result {
+                    let ws: Vec<WindowId> = self
+                        .windows_iter()
+                        .filter(|w| {
+                            w.layout
+                                .panes()
+                                .iter()
+                                .any(|p| self.pane(*p).is_some_and(|p| p.buffer == buf))
+                        })
+                        .map(|w| w.id)
+                        .collect();
+                    for w in ws {
+                        self.set_message(w, e.clone(), true);
+                    }
+                }
+            }
+        }
     }
 
     /// The rows of `pane`'s item buffer touched by any of its selections,
@@ -358,5 +440,76 @@ mod tests {
         let id = f.win().layout.panel_of(pp).unwrap();
         f.s.close_panel(f.w, id);
         assert!(f.s.buffer(a_buf).is_some());
+    }
+
+    fn walk(f: &Fx) -> crate::finder::WalkOpts {
+        crate::finder::WalkOpts {
+            cwd: f._tmp.path().join("proj"),
+            hidden: false,
+            ignored: false,
+        }
+    }
+
+    #[test]
+    fn finders_queue_append_cancel_and_report() {
+        use crate::finder::{FinderMsg, FinderSpec};
+        use std::sync::atomic::Ordering;
+        let mut f = fx(80, 24);
+        let (list, _, _) = picker(&mut f, Vec::new());
+        f.s.start_finder(list, FinderSpec::Files(walk(&f)));
+        f.s.start_finder(list, FinderSpec::Files(walk(&f)));
+        let jobs = f.s.take_finder_spawns();
+        assert_eq!(jobs.len(), 1, "the first, cancelled job was dropped");
+        let job = &jobs[0];
+        f.s.finder_input(
+            job.id,
+            FinderMsg::Items(vec![Item::plain("a"), Item::plain("b")]),
+        );
+        assert_eq!(f.text(), "a\nb");
+        assert!(f.s.buffer(list).unwrap().items.as_ref().unwrap().running);
+        f.s.finder_input(job.id, FinderMsg::Done(Err("grep: bad".into())));
+        assert_eq!(f.message().unwrap().text, "grep: bad");
+        assert!(!f.s.buffer(list).unwrap().items.as_ref().unwrap().running);
+        // Late messages of an ended finder are dropped.
+        f.s.finder_input(job.id, FinderMsg::Items(vec![Item::plain("c")]));
+        assert_eq!(f.text(), "a\nb");
+        // Removing the buffer cancels its finder.
+        f.s.start_finder(list, FinderSpec::Files(walk(&f)));
+        let job = f.s.take_finder_spawns().pop().unwrap();
+        let id = f.win().layout.panel_of(f.focus()).unwrap();
+        f.s.close_panel(f.w, id);
+        assert!(job.cancel.load(Ordering::Relaxed));
+        assert!(f.s.finders.is_empty());
+    }
+
+    #[test]
+    fn live_grep_reruns_with_each_query() {
+        use crate::core::items::Live;
+        use crate::finder::{FinderMsg, FinderSpec};
+        use std::sync::atomic::Ordering;
+        let mut f = fx(80, 24);
+        let (list, _, _) = picker(&mut f, Vec::new());
+        f.s.buffer_mut(list).unwrap().items.as_mut().unwrap().live = Some(Live::Grep(walk(&f)));
+        f.s.set_item_query(f.w, list, "ne").unwrap();
+        let first = f.s.take_finder_spawns().pop().unwrap();
+        assert_eq!(
+            first.spec,
+            FinderSpec::Grep {
+                walk: walk(&f),
+                pattern: "ne".into()
+            }
+        );
+        f.s.finder_input(first.id, FinderMsg::Items(vec![Item::plain("x:1:1: ne")]));
+        assert_eq!(f.text(), "x:1:1: ne");
+        f.s.set_item_query(f.w, list, "nee").unwrap();
+        assert!(first.cancel.load(Ordering::Relaxed));
+        assert_eq!(f.text(), "", "items cleared for the new query");
+        let second = f.s.take_finder_spawns().pop().unwrap();
+        // Live items aren't filtered by the query text.
+        f.s.finder_input(second.id, FinderMsg::Items(vec![Item::plain("zzz")]));
+        assert_eq!(f.text(), "zzz");
+        f.s.set_item_query(f.w, list, "").unwrap();
+        assert!(f.s.take_finder_spawns().is_empty());
+        assert_eq!(f.text(), "");
     }
 }
