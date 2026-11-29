@@ -1,8 +1,9 @@
 # neo Plan 7: Item Buffers — Design Proposal
 
-Status: **draft with open questions.** I wrote this unattended on
-2026-11-27, after 6b. Nothing in it is built. The questions below need
-the user's answers before a plan is written.
+Status: **decided 2026-11-29.** The user answered the questions below;
+the "Decisions" section at the end records the answers and the design
+that follows from them. 7a is planned in
+`docs/superpowers/plans/2026-11-29-neo-pickers.md`.
 
 ## What the roadmap says
 
@@ -140,3 +141,62 @@ This is not decided; it's here to make the questions concrete.
 
 Fuzzy-scoring parity with fzf, frecency, git status in the file tree,
 image previews.
+
+## Decisions (2026-11-29)
+
+The user's answers, by question:
+
+1. **Editable, like oil.nvim / mini.files.** The file tree is an editable
+   buffer: rename by editing a line, delete a line to delete the file,
+   add a line to create one, then apply with confirmation. Picker lists
+   stay read-only.
+2. **(c) floating overlay for transient pickers, (b) a split for the file
+   tree, and the user decides, as with snacks.nvim layouts.** Layouts are
+   Lua tables (presets plus user-defined), chosen per picker or globally.
+3. **Zed-style multi-file buffer:** excerpts from many files, editable,
+   edits written back to each file.
+4. **`f` is the key.** In an item buffer, `f` opens a filter prompt that
+   hides non-matching items as you type (fuzzy, fzf syntax). `/` stays
+   regex search everywhere, and becomes incremental with every match
+   highlighted.
+5. **Slice order as proposed.** 7a pickers (with incsearch), 7b the file
+   tree, 7c the multi-file buffer; the statusline later.
+6. **Toggleable preview.**
+7. **An option to honour `.gitignore`;** the walker and grep come from
+   ripgrep's library crates (`ignore`, which fd also uses, and
+   `grep-searcher`/`grep-regex`). No shelling out.
+
+And generally: **pickers work like snacks.picker, with a Lua window API
+like snacks.win.**
+
+### The design that follows
+
+- **Rust bones, behaviour in Lua** (as in 5b). Rust owns everything that
+  must be fast or must survive without a Lua call: the layout, item
+  filtering, file walking and grep, LSP lists, preview following.
+  `runtime/lua/neo/picker/` owns sources, layouts, actions and keys.
+- **Panels.** A window's `Layout` gains panels next to its tiled tree. A
+  panel holds its own pane tree and is either docked to an edge (carved
+  from the window area; a sidebar, an ivy strip) or floating (drawn on top,
+  bordered, titled). A float can reserve an input row that shows the
+  filter. Panes in a panel can be hidden (a toggled preview).
+- **Item buffers.** A buffer can carry an `ItemLayer`: items (text,
+  highlight spans, an optional target file or buffer and position), a
+  query, and the shown subset in score order (`nucleo-matcher`). The
+  buffer's text is the shown items, one per line, read-only. Because it
+  is a real buffer in a real pane, motions, `/`, selections and the
+  jumplist all work in a picker list.
+- **Sources.** Lua sets items directly (buffers, diagnostics, anything a
+  user writes), or asks Rust to fill the buffer: files and grep run on
+  background threads and stream batches in; LSP references, symbols and
+  multi-result goto arrive as replies. Live sources (grep, workspace
+  symbols) re-run on each query change instead of filtering.
+- **Preview** is a pane in the picker's panel. Before each render the
+  session points it at the item under the list's cursor; files it loads
+  for that are transient (no LSP, dropped when no longer shown).
+- **Scratch buffers and buffer-local keys** back `neo.win`: Lua creates
+  `nofile` buffers and binds keys on them.
+- **7b (file tree)** will be a docked panel over an editable buffer whose
+  lines carry hidden identities, diffed against the directory on `:w`.
+  **7c (multi-file buffer)** maps excerpt edits through to their source
+  buffers. Both get their own plans after 7a.
