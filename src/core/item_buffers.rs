@@ -423,7 +423,6 @@ mod tests {
         f.s.update_items();
         let a_buf = f.s.pane(pp).unwrap().buffer;
         f.do_(crate::core::action::Action::ClosePane { force: false });
-        f.do_(crate::core::action::Action::ClosePane { force: false });
         assert_eq!(f.focus(), origin);
         assert!(f.s.buffer(list).is_none());
         assert!(f.s.buffer(a_buf).is_none());

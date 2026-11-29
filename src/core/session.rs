@@ -1090,7 +1090,7 @@ impl Session {
         let droppable = self
             .buffers
             .get(&b)
-            .is_some_and(|x| x.path.is_none() || x.transient);
+            .is_some_and(|x| (x.path.is_none() && !x.keep) || x.transient);
         if droppable && !self.panes.values().any(|p| p.buffer == b) {
             self.remove_buffer(b);
         }
@@ -1139,6 +1139,11 @@ impl Session {
         }
         for b in self.buffers.values_mut() {
             b.keymaps = Keymaps::default();
+            b.keep = false;
+        }
+        let ids: Vec<BufferId> = self.buffers.keys().copied().collect();
+        for b in ids {
+            self.drop_if_orphan(b);
         }
     }
 

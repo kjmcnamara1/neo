@@ -92,6 +92,9 @@ pub struct Buffer {
     pub nofile: bool,
     /// Edits are refused.
     pub readonly: bool,
+    /// A pathless buffer that stays when no pane shows it, until
+    /// `neo.buf.delete`.
+    pub keep: bool,
     /// Loaded only to preview it: no language server, dropped once no
     /// pane shows it, until something shows it for real.
     pub transient: bool,
@@ -122,6 +125,7 @@ impl Buffer {
             name: None,
             nofile: false,
             readonly: false,
+            keep: false,
             transient: false,
             keymaps: Keymaps::default(),
             items: None,
@@ -153,6 +157,7 @@ impl Buffer {
             name: None,
             nofile: false,
             readonly: false,
+            keep: false,
             transient: false,
             keymaps: Keymaps::default(),
             items: None,

@@ -361,21 +361,18 @@ impl Session {
                     self.close_window(w);
                     return Ok(());
                 }
+                // A panel is one unit: closing any of its panes closes it.
+                if let Some(id) = panel {
+                    self.close_panel(w, id);
+                    return Ok(());
+                }
                 let win = self.window_mut(w).expect("window exists");
-                // Focus moves to the previous pane of the same tree.
-                let siblings = match panel {
-                    Some(id) => win.layout.panel(id).expect("panel exists").panes(),
-                    None => win.layout.tiled_panes(),
-                };
-                let back = panel.and_then(|id| win.layout.panel(id)?.return_focus);
+                // Focus moves to the previous pane.
+                let siblings = win.layout.tiled_panes();
                 let idx = siblings.iter().position(|p| *p == focus).unwrap_or(0);
                 if win.layout.remove(focus) {
-                    let remaining: Vec<PaneId> =
-                        siblings.into_iter().filter(|p| *p != focus).collect();
-                    win.focus = match remaining.get(idx.saturating_sub(1)) {
-                        Some(p) => *p,
-                        None => Session::fallback_focus(&win.layout, back),
-                    };
+                    let remaining = win.layout.tiled_panes();
+                    win.focus = remaining[idx.saturating_sub(1).min(remaining.len() - 1)];
                     self.drop_pane(focus);
                 }
             }
@@ -1548,8 +1545,7 @@ pub(crate) mod tests {
         assert_eq!(f.focus(), b);
         f.s.apply(f.w, FocusPane(Direction::Right)).unwrap();
         assert_eq!(f.focus(), b);
-        f.s.apply(f.w, ClosePane { force: false }).unwrap();
-        assert_eq!(f.focus(), a);
+        // Closing one pane closes the whole panel.
         f.s.apply(f.w, ClosePane { force: false }).unwrap();
         assert_eq!(f.focus(), origin);
         assert!(f.win().layout.panel(id).is_none());

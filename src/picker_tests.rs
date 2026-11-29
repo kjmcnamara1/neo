@@ -1,0 +1,211 @@
+//! The picker runtime (`runtime/lua/neo/picker/`, `runtime/lua/neo/win.lua`),
+//! driven through keys on a session that loads the repo's system runtime.
+
+use std::path::PathBuf;
+
+use crate::core::action::Action::EvalLua;
+use crate::core::action::tests::{Fx, fx};
+use crate::core::keyparse::parse_keys;
+use crate::core::prompt::PromptKind;
+use crate::finder::FinderMsg;
+
+fn runtime() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime"))
+}
+
+/// A session with the runtime loaded, `a.txt`/`src/b.rs`/`.hidden` in the
+/// project and `a.txt` open.
+fn px() -> Fx {
+    let mut f = fx(100, 30);
+    f.s.set_system_runtime(runtime());
+    let cfg = f._tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    f.s.load_config(cfg);
+    assert!(f.s.runtime_errors.is_empty(), "{:?}", f.s.runtime_errors);
+    let root = f._tmp.path().join("proj");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(root.join("src/b.rs"), "fn b() {}\n").unwrap();
+    std::fs::write(root.join(".hidden"), "h\n").unwrap();
+    f.do_(crate::core::action::Action::OpenFile {
+        path: root.join("a.txt"),
+        force: false,
+    });
+    f
+}
+
+fn lua(f: &mut Fx, code: &str) -> Result<(), String> {
+    f.s.apply(f.w, EvalLua(code.to_string()))
+        .map_err(|e| e.to_string())
+}
+
+fn keys(f: &mut Fx, s: &str) {
+    for k in parse_keys(s).unwrap() {
+        f.s.handle_key(f.w, k);
+    }
+    assert!(f.message().is_none_or(|m| !m.error), "{:?}", f.message());
+}
+
+fn typed(f: &mut Fx, s: &str) {
+    for c in s.chars() {
+        f.s.handle_key(f.w, crate::core::key::Key::char(c));
+    }
+}
+
+/// Runs the queued finders to the end, as the server would.
+fn run_finders(f: &mut Fx) {
+    for job in f.s.take_finder_spawns() {
+        let mut batches = Vec::new();
+        let r = crate::finder::run(&job.spec, &job.cancel, &mut |b| batches.push(b));
+        for b in batches {
+            f.s.finder_input(job.id, FinderMsg::Items(b));
+        }
+        f.s.finder_input(job.id, FinderMsg::Done(r));
+    }
+}
+
+fn shown_rects(f: &Fx) -> usize {
+    let win = f.win();
+    win.layout.rects(win.area()).len()
+}
+
+#[test]
+fn files_picker_filters_previews_and_opens() {
+    let mut f = px();
+    let origin = f.focus();
+    keys(&mut f, "space f");
+    run_finders(&mut f);
+    assert_eq!(f.win().layout.panels().len(), 1);
+    assert_eq!(f.win().prompt.as_ref().unwrap().kind, PromptKind::Filter);
+    let mut rows: Vec<String> = f.text().lines().map(String::from).collect();
+    rows.sort();
+    assert_eq!(rows, ["a.txt", "src/b.rs"]);
+    typed(&mut f, "b.r");
+    assert_eq!(f.text(), "src/b.rs");
+    f.s.update_items();
+    let panel = f.win().layout.panels()[0].clone();
+    let preview = panel.panes().into_iter().find(|p| *p != f.focus()).unwrap();
+    let pb = f.s.pane(preview).unwrap().buffer;
+    assert_eq!(f.s.buffer(pb).unwrap().text.to_string(), "fn b() {}\n");
+    keys(&mut f, "enter");
+    assert!(f.win().layout.panels().is_empty());
+    assert_eq!(f.focus(), origin);
+    assert_eq!(f.text(), "fn b() {}\n");
+}
+
+#[test]
+fn preview_toggles_and_hidden_files_rerun() {
+    let mut f = px();
+    keys(&mut f, "space f");
+    run_finders(&mut f);
+    keys(&mut f, "esc");
+    assert!(f.win().prompt.is_none());
+    let with = shown_rects(&f);
+    keys(&mut f, "alt-p");
+    assert_eq!(shown_rects(&f), with - 1);
+    keys(&mut f, "alt-p");
+    assert_eq!(shown_rects(&f), with);
+    keys(&mut f, "alt-h");
+    run_finders(&mut f);
+    assert!(f.text().lines().any(|l| l == ".hidden"), "{}", f.text());
+    keys(&mut f, "esc");
+    assert!(f.win().layout.panels().is_empty());
+}
+
+#[test]
+fn buffers_picker_switches() {
+    let mut f = px();
+    let root = f._tmp.path().join("proj");
+    f.do_(crate::core::action::Action::OpenFile {
+        path: root.join("src/b.rs"),
+        force: false,
+    });
+    keys(&mut f, "space b");
+    typed(&mut f, "a.txt");
+    keys(&mut f, "enter");
+    assert_eq!(f.text(), "alpha\n");
+}
+
+#[test]
+fn diagnostics_picker_jumps_to_the_range() {
+    use crate::core::diagnostic::{Diagnostic, Severity};
+    let mut f = px();
+    let b = f.buffer_of(f.focus());
+    f.s.buffer_mut(b).unwrap().diagnostics = vec![Diagnostic {
+        range: 2..4,
+        severity: Severity::Warn,
+        message: "bad\nthing".into(),
+        source: None,
+        code: None,
+        client: crate::lsp::ClientId(1),
+    }];
+    keys(&mut f, "space d");
+    assert_eq!(f.text(), "WARN bad thing");
+    keys(&mut f, "enter");
+    assert_eq!(f.text(), "alpha\n");
+    assert_eq!(f.sel().primary().cursor(), 2);
+}
+
+#[test]
+fn setup_changes_the_layout() {
+    let mut f = px();
+    lua(&mut f, "require('neo.picker').setup{ layout = 'ivy' }").unwrap();
+    keys(&mut f, "space f");
+    let panel = &f.win().layout.panels()[0];
+    assert!(!panel.is_float());
+    keys(&mut f, "esc esc");
+    lua(
+        &mut f,
+        "require('neo.picker').pick('files', { layout = 'select' })",
+    )
+    .unwrap();
+    let panel = &f.win().layout.panels()[0];
+    assert!(panel.is_float());
+    assert_eq!(panel.panes().len(), 1, "select has no preview");
+}
+
+#[test]
+fn user_source_with_confirm() {
+    let mut f = px();
+    lua(
+        &mut f,
+        "require('neo.picker').pick{ title = 'Colours',
+           items = { { text = 'red' }, { text = 'blue', hex = '#00f' } },
+           confirm = function(p, item) p:close(); neo.notify(item.hex) end }",
+    )
+    .unwrap();
+    typed(&mut f, "blu");
+    keys(&mut f, "enter");
+    assert_eq!(f.message().unwrap().text, "#00f");
+    assert!(f.win().layout.panels().is_empty());
+}
+
+#[test]
+fn pickers_picker_opens_a_source() {
+    let mut f = px();
+    keys(&mut f, "space p");
+    typed(&mut f, "'buffers");
+    keys(&mut f, "enter");
+    let panel = &f.win().layout.panels()[0];
+    assert_eq!(panel.title.as_deref(), Some("Buffers"));
+}
+
+#[test]
+fn win_wrapper_shows_hides_and_closes() {
+    let mut f = px();
+    lua(
+        &mut f,
+        "W = require('neo.win').new{ text = 'one\\ntwo', title = 'T', width = 20, height = 5 }",
+    )
+    .unwrap();
+    assert_eq!(f.text(), "one\ntwo");
+    let b = f.buffer_of(f.focus());
+    lua(&mut f, "W:hide()").unwrap();
+    assert!(f.win().layout.panels().is_empty());
+    assert!(f.s.buffer(b).is_some(), "hide keeps the buffer");
+    lua(&mut f, "W:toggle()").unwrap();
+    assert_eq!(f.text(), "one\ntwo");
+    keys(&mut f, "q");
+    assert!(f.win().layout.panels().is_empty());
+    assert!(f.s.buffer(b).is_none(), "close deletes it");
+}

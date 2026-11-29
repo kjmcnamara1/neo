@@ -7,6 +7,8 @@ pub mod install;
 pub mod lsp;
 pub mod lua;
 pub mod paths;
+#[cfg(test)]
+mod picker_tests;
 pub mod protocol;
 pub mod render;
 pub mod server;

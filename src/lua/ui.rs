@@ -58,7 +58,9 @@ pub(super) fn install<'s>(
             let name: Option<String> = opts.get("name")?;
             let readonly: Option<bool> = opts.get("readonly")?;
             let lines: Option<Vec<String>> = opts.get("lines")?;
+            let keep: Option<bool> = opts.get("keep")?;
             let id = s.create_scratch(name, readonly.unwrap_or(false));
+            s.buffer_mut(id).expect("just made").keep = keep.unwrap_or(false);
             if let Some(lines) = lines {
                 s.buffer_mut(id)
                     .expect("just made")
@@ -101,6 +103,22 @@ pub(super) fn install<'s>(
                 )?;
             }
             Ok(out)
+        }),
+    )?;
+    buf.set(
+        "delete",
+        run_fn!(|_lua, s, _w, id: u64| {
+            let b = BufferId(id);
+            if s.buffer(b).is_some_and(|x| x.path.is_some()) {
+                return Err(rt(format!(
+                    "buffer {id} has a file; close its panes instead"
+                )));
+            }
+            if s.buffer_shown(b) {
+                return Err(rt(format!("buffer {id} is shown")));
+            }
+            s.remove_buffer(b);
+            Ok(())
         }),
     )?;
     buf.set(
@@ -376,6 +394,10 @@ pub(super) fn install<'s>(
             s.ensure_cursor_visible(w);
             Ok(())
         }),
+    )?;
+    neo.set(
+        "cwd",
+        run_fn!(|_lua, s, w, _args: ()| Ok(space_root(s, w)?.display().to_string())),
     )?;
     neo.set(
         "buffers",
