@@ -15,6 +15,8 @@ pub enum PromptKind {
     Rename,
     /// A regex for `s`, `S`, `K` or `alt-K`.
     Regex(RegexOp),
+    /// The query of the focused item buffer, applied as it is typed.
+    Filter,
 }
 
 /// What a regex prompt does with the selections.
@@ -91,13 +93,16 @@ impl Prompt {
         match self.kind {
             PromptKind::Lua(_) | PromptKind::Rename => self.label.clone(),
             PromptKind::Regex(op) => op.label().to_string(),
+            PromptKind::Filter => "filter: ".to_string(),
             _ => self.prefix().to_string(),
         }
     }
 
     pub fn prefix(&self) -> char {
         match self.kind {
-            PromptKind::Lua(_) | PromptKind::Rename | PromptKind::Regex(_) => ':',
+            PromptKind::Lua(_) | PromptKind::Rename | PromptKind::Regex(_) | PromptKind::Filter => {
+                ':'
+            }
             PromptKind::Command => ':',
             PromptKind::Search { forward: true } => '/',
             PromptKind::Search { forward: false } => '?',

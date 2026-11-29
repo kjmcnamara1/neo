@@ -104,6 +104,9 @@ impl Session {
             });
             return Ok(());
         }
+        if kind == PromptKind::Filter {
+            return self.filter_key(w, key);
+        }
         let id = match kind {
             PromptKind::Lua(id) => Some(id),
             _ => None,
@@ -140,6 +143,7 @@ impl Session {
                         Ok(())
                     }
                     PromptKind::Lua(id) => self.run_lua(w, LuaCall::Prompt(id, s)),
+                    PromptKind::Filter => unreachable!("filter keys go to filter_key"),
                     PromptKind::Rename => self.apply(w, Action::LspRename(s)),
                     PromptKind::Regex(op) => self.apply(w, Action::SelectRegex { op, pattern: s }),
                     PromptKind::Search { forward } => {
@@ -158,6 +162,52 @@ impl Session {
                         self.apply(w, a)
                     }
                 }
+            }
+        }
+    }
+
+    /// A key for the filter prompt: list moves, live query edits, Esc
+    /// (keeps the query) and Enter (then `enter` as in Normal mode, so the
+    /// buffer's own binding confirms).
+    fn filter_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
+        let plain = key.mods == Default::default();
+        let ctrl = key.mods.ctrl && !key.mods.alt;
+        let down = (plain && key.code == KeyCode::Down)
+            || (ctrl && matches!(key.code, KeyCode::Char('n' | 'j')));
+        let up = (plain && key.code == KeyCode::Up)
+            || (ctrl && matches!(key.code, KeyCode::Char('p' | 'k')));
+        if down || up {
+            let m = if down {
+                Motion::LineDown
+            } else {
+                Motion::LineUp
+            };
+            return self.apply(w, Action::Move(m));
+        }
+        let buf = self.focused_buffer(w);
+        let win = self.window_mut(w).expect("window exists");
+        let prompt = win.prompt.as_mut().expect("prompt open");
+        let event = prompt.handle(key);
+        let line = prompt.line.clone();
+        match event {
+            PromptEvent::Pending => {
+                let unchanged = self
+                    .buffer(buf)
+                    .and_then(|b| b.items.as_ref())
+                    .is_some_and(|l| l.query() == line);
+                if unchanged {
+                    return Ok(());
+                }
+                self.set_item_query(w, buf, &line)
+                    .map_err(ActionError::Failed)
+            }
+            PromptEvent::Cancel => {
+                self.window_mut(w).expect("window exists").prompt = None;
+                Ok(())
+            }
+            PromptEvent::Submit(_) => {
+                self.window_mut(w).expect("window exists").prompt = None;
+                self.normal_key(w, key)
             }
         }
     }
@@ -674,6 +724,68 @@ mod tests {
         f.s.buffer_mut(b).unwrap().set_text_untracked(text);
         f.s.show_buffer(f.w, b);
         b
+    }
+
+    fn item_list(f: &mut Fx, texts: &[&str]) -> crate::core::ids::BufferId {
+        use crate::core::bindings::Scope;
+        use crate::core::items::Item;
+        let b = show_scratch(f, "", true);
+        f.s.set_items(b, texts.iter().map(|t| Item::plain(t)).collect());
+        bind_local(f, Scope::Normal, "f", "filter_items");
+        b
+    }
+
+    #[test]
+    fn filter_prompt_filters_live_and_enter_runs_buffer_binding() {
+        use crate::core::bindings::Scope;
+        let mut f = with_text("x");
+        let b = item_list(&mut f, &["foo", "bar", "baz"]);
+        bind_local(&mut f, Scope::Normal, "enter", "select_line");
+        k(&mut f.s, f.w, "fba");
+        assert_eq!(f.text(), "bar\nbaz");
+        press_key(&mut f.s, f.w, Key::ctrl('n'));
+        assert_eq!(cursor_line(&f), 1);
+        press(&mut f.s, f.w, KeyCode::Up);
+        assert_eq!(cursor_line(&f), 0);
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert!(f.win().prompt.is_none());
+        assert_eq!(f.s.buffer(b).unwrap().items.as_ref().unwrap().query(), "ba");
+        // `f` reopens with the query; enter confirms through `enter`.
+        k(&mut f.s, f.w, "fz");
+        assert_eq!(f.text(), "baz");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert!(f.win().prompt.is_none());
+        assert_eq!(f.sel().primary(), Range::new(0, 3));
+    }
+
+    #[test]
+    fn filter_items_needs_an_item_buffer() {
+        let mut f = with_text("x");
+        f.s.apply(f.w, crate::core::action::Action::FilterItems)
+            .unwrap_err();
+        let e =
+            f.s.apply(f.w, crate::core::action::Action::FilterItems)
+                .unwrap_err();
+        assert_eq!(e.to_string(), "not an item buffer");
+    }
+
+    #[test]
+    fn appended_items_keep_the_cursor_row() {
+        use crate::core::items::Item;
+        let mut f = with_text("x");
+        let b = item_list(&mut f, &["a", "b", "c"]);
+        k(&mut f.s, f.w, "jj");
+        f.s.push_items(b, vec![Item::plain("d")]);
+        assert_eq!(cursor_line(&f), 2);
+        assert_eq!(f.text(), "a\nb\nc\nd");
+        assert_eq!(
+            f.s.item_under_cursor(f.focus()).unwrap().text,
+            "c".to_string()
+        );
+        k(&mut f.s, f.w, "xJ");
+        assert_eq!(f.s.item_rows(f.focus()), vec![2]);
+        k(&mut f.s, f.w, "C");
+        assert_eq!(f.s.item_rows(f.focus()), vec![2, 3]);
     }
 
     #[test]

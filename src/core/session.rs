@@ -1152,6 +1152,10 @@ impl Session {
         self.panes.values().any(|p| p.buffer == buf)
     }
 
+    pub(crate) fn windows_iter(&self) -> impl Iterator<Item = &Window> {
+        self.windows.values()
+    }
+
     pub(crate) fn buffers_iter(&self) -> impl Iterator<Item = &Buffer> {
         self.buffers.values()
     }

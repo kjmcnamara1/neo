@@ -98,6 +98,8 @@ pub struct Buffer {
     /// Key bindings tried before the session's while this buffer is
     /// focused.
     pub keymaps: Keymaps,
+    /// Set for an item buffer (a picker list): its text is the shown items.
+    pub items: Option<crate::core::items::ItemLayer>,
 }
 
 impl Buffer {
@@ -122,6 +124,7 @@ impl Buffer {
             readonly: false,
             transient: false,
             keymaps: Keymaps::default(),
+            items: None,
         }
     }
 
@@ -152,6 +155,7 @@ impl Buffer {
             readonly: false,
             transient: false,
             keymaps: Keymaps::default(),
+            items: None,
         })
     }
 

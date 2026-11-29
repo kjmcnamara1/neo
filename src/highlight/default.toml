@@ -25,6 +25,19 @@ fg = "bright_black"
 [FloatTitle]
 bold = true
 
+[PickerMatch]
+fg = "cyan"
+bold = true
+
+[PickerDir]
+fg = "bright_black"
+
+[PickerPos]
+fg = "bright_black"
+
+[PickerKind]
+fg = "magenta"
+
 [NormalFloat]
 link = "Pmenu"
 

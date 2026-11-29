@@ -177,6 +177,8 @@ pub enum Action {
     SearchSelection,
     /// `esc` / `:noh`: stop highlighting register `/` matches.
     ClearSearchHighlight,
+    /// Edit the focused item buffer's query in the filter prompt.
+    FilterItems,
     OpenPrompt(PromptKind),
     /// `ctrl-o`: back to where the last long jump left.
     JumpBackward,
@@ -918,6 +920,18 @@ impl Session {
                 let pattern = self.search_pattern()?;
                 self.window_mut(w).expect("window exists").hlsearch = true;
                 self.search(w, &pattern, false)?;
+            }
+            Action::FilterItems => {
+                let buf = self.focused_buffer(w);
+                let query = self
+                    .buffer(buf)
+                    .and_then(|b| b.items.as_ref())
+                    .map(|l| l.query().to_string())
+                    .ok_or_else(|| failed("not an item buffer"))?;
+                let mut prompt = Prompt::new(PromptKind::Filter);
+                prompt.cursor = query.chars().count();
+                prompt.line = query;
+                self.window_mut(w).expect("window exists").prompt = Some(prompt);
             }
             Action::ClearSearchHighlight => {
                 self.window_mut(w).expect("window exists").hlsearch = false;

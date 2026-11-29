@@ -15,7 +15,7 @@ use crate::core::layout::{Axis, PanelFrame, Rect};
 use crate::core::menu::{MENU_ROWS, Menu, MenuSource};
 use crate::core::mode::Mode;
 use crate::core::popup::{Popup, wrap};
-use crate::core::prompt::Completion;
+use crate::core::prompt::{Completion, PromptKind};
 use crate::core::session::{Pane, Session};
 use crate::core::text::inside_crlf;
 use crate::core::visual::{char_col, layout_line};
@@ -157,9 +157,25 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         Mode::Extend => CursorShape::Underline,
     };
 
+    // A filter prompt for a float's input pane is drawn in its input row.
+    let input_row = floats.iter().find_map(|f| {
+        let panel = win.layout.panel(f.panel)?;
+        (panel.input == Some(win.focus)).then_some(f.input?)
+    });
+    let in_row = match (&win.prompt, input_row) {
+        (Some(p), Some(row)) if p.kind == PromptKind::Filter => Some((p, row)),
+        _ => None,
+    };
+    if let Some((prompt, row)) = in_row {
+        let text = format!("> {}", prompt.line);
+        let col = char_col(&text, 2 + prompt.cursor, tab_width) as u16;
+        cursor = (col < row.width).then_some((row.x + col, row.y));
+        cursor_shape = CursorShape::Bar;
+    }
+
     if win.height >= 1 {
         let y = win.height - 1;
-        if let Some(prompt) = &win.prompt {
+        if let Some(prompt) = win.prompt.as_ref().filter(|_| in_row.is_none()) {
             let prefix = prompt.prefix_text();
             let text = format!("{prefix}{}", prompt.line);
             // Measured on the drawn text: wide label chars and tab stops
@@ -554,6 +570,36 @@ fn draw_float_frame(
         grid.put(o.x, bottom, "╰", border);
         grid.put(right, bottom, "╯", border);
     }
+    if let (Some(input), Some(pane)) = (f.input, panel.input)
+        && let Some(layer) = session
+            .pane(pane)
+            .and_then(|p| session.buffer(p.buffer))
+            .and_then(|b| b.items.as_ref())
+    {
+        let query = match &win.prompt {
+            Some(p) if p.kind == PromptKind::Filter && win.focus == pane => p.line.as_str(),
+            _ => layer.query(),
+        };
+        let count = format!(
+            "{}/{}{}",
+            layer.shown_len(),
+            layer.total(),
+            if layer.running { "…" } else { "" }
+        );
+        let cw = count.chars().count() as u16;
+        grid.put_line(
+            input.x,
+            input.y,
+            input.width,
+            &format!("> {query}"),
+            normal,
+            1,
+        );
+        if input.width > cw + 4 {
+            let dim = normal.overlaid(session.highlights.ui("FloatBorder"));
+            grid.put_line(input.x + input.width - cw, input.y, cw, &count, dim, 1);
+        }
+    }
     if let Some(input) = f.input
         && f.panes.y > input.y + 1
     {
@@ -604,6 +650,55 @@ fn draw_float_frame(
     }
 }
 
+/// The style of each char of the item rows `rows` (which start at the
+/// visible range): Normal, each span's group, then `PickerMatch` over the
+/// chars the query matched.
+fn item_styles(
+    buffer: &Buffer,
+    layer: &crate::core::items::ItemLayer,
+    rows: std::ops::Range<usize>,
+    ns: u32,
+    normal: Style,
+    hl: &Highlights,
+) -> Vec<Style> {
+    let text = &buffer.text;
+    let start = text.line_to_char(rows.start);
+    let end = text.line_to_char(rows.end.min(text.len_lines()));
+    let mut out = vec![normal; end - start];
+    let matched = hl.resolve(ns, "PickerMatch");
+    let mut groups: HashMap<&str, Style> = HashMap::new();
+    let mut m = crate::core::items::ItemLayer::matcher();
+    for row in rows {
+        let Some(item) = layer.item_at_row(row) else {
+            continue;
+        };
+        let base = text.line_to_char(row) - start;
+        let char_of = |byte: u32| {
+            let byte = (byte as usize).min(item.text.len());
+            item.text
+                .char_indices()
+                .take_while(|(i, _)| *i < byte)
+                .count()
+        };
+        for span in &item.spans {
+            let style = *groups
+                .entry(span.group.as_str())
+                .or_insert_with(|| normal.overlaid(hl.resolve(ns, &span.group)));
+            for i in char_of(span.start)..char_of(span.end) {
+                if let Some(slot) = out.get_mut(base + i) {
+                    *slot = style;
+                }
+            }
+        }
+        for i in layer.hits(row, &mut m) {
+            if let Some(slot) = out.get_mut(base + i as usize) {
+                *slot = slot.overlaid(matched);
+            }
+        }
+    }
+    out
+}
+
 /// What every pane of a window is drawn with.
 struct PaneCtx<'a> {
     mode: Mode,
@@ -619,9 +714,7 @@ struct PaneCtx<'a> {
 /// `/` while `hlsearch` is on. None when it doesn't compile.
 fn search_regex(session: &Session, win: &crate::core::session::Window) -> Option<regex::Regex> {
     let pattern = match &win.prompt {
-        Some(p) if matches!(p.kind, crate::core::prompt::PromptKind::Search { .. }) => {
-            p.line.clone()
-        }
+        Some(p) if matches!(p.kind, PromptKind::Search { .. }) => p.line.clone(),
         _ if win.hlsearch => session.registers().get('/')?.first()?.clone(),
         _ => return None,
     };
@@ -656,15 +749,18 @@ fn render_pane(
     let first = pane.scroll.min(lines);
     let last = pane.scroll.saturating_add(rect.height as usize).min(lines);
     let visible = buffer.text.line_to_char(first)..buffer.text.line_to_char(last);
-    let syntax = syntax_styles(
-        buffer,
-        visible.clone(),
-        pane.hl_ns,
-        normal,
-        hl,
-        loader,
-        user_lua,
-    );
+    let syntax = match &buffer.items {
+        Some(layer) => item_styles(buffer, layer, first..last, pane.hl_ns, normal, hl),
+        None => syntax_styles(
+            buffer,
+            visible.clone(),
+            pane.hl_ns,
+            normal,
+            hl,
+            loader,
+            user_lua,
+        ),
+    };
     let diags = diagnostic_marks(buffer, first..last, visible.clone());
     let mut searched = vec![false; if search.is_some() { visible.len() } else { 0 }];
     if let Some(re) = search {
@@ -1027,6 +1123,70 @@ mod tests {
             " ".repeat(10)
         );
         assert_eq!(fr.grid.get(0, 3).symbol, "x");
+    }
+
+    #[test]
+    fn item_rows_draw_spans_and_matches() {
+        use crate::core::items::{Item, Span};
+        let mut f = fx(20, 3, "");
+        let b = f.s.create_scratch(None, true);
+        f.s.show_buffer(f.w, b);
+        let mut item = Item::plain("src/main.rs");
+        item.spans.push(Span {
+            start: 0,
+            end: 4,
+            group: "PickerDir".into(),
+        });
+        f.s.set_items(b, vec![item, Item::plain("zzz")]);
+        f.s.set_item_query(f.w, b, "mai").unwrap();
+        set_sel(&mut f, vec![Range::point(20, 20)], 0);
+        let fr = frame(&f);
+        let dir = f.s.highlights.ui("PickerDir");
+        let hit = f.s.highlights.ui("PickerMatch");
+        assert_eq!(fr.grid.get(1, 0).style, dir);
+        assert_eq!(fr.grid.get(4, 0).style, hit);
+        assert_eq!(fr.grid.get(6, 0).style, hit);
+        assert_eq!(fr.grid.get(7, 0).style, Style::default());
+        assert_eq!(row_of(&fr, 1).trim(), "");
+    }
+
+    #[test]
+    fn float_input_row_shows_query_count_and_prompt_cursor() {
+        use crate::core::items::Item;
+        use crate::core::layout::{Dim, PanelSpec, Place, Tree};
+        let mut f = fx(30, 10, "");
+        let b = f.s.create_scratch(None, true);
+        f.s.set_items(b, ["foo", "bar", "baz"].map(Item::plain).to_vec());
+        let p = f.s.new_pane(b);
+        let spec = PanelSpec {
+            place: Place::Float {
+                width: Dim::Cells(20),
+                height: Dim::Cells(8),
+                row: Some(Dim::Cells(0)),
+                col: Some(Dim::Cells(0)),
+            },
+            border: true,
+            title: Some("Files".into()),
+            input: Some(p),
+            tree: Tree::Pane(p),
+        };
+        f.s.open_panel(f.w, spec, p);
+        f.s.set_item_query(f.w, b, "ba").unwrap();
+        let fr = frame(&f);
+        let input = row_of(&fr, 1);
+        assert!(input.starts_with("│> ba"), "{input}");
+        assert!(input.trim_end().ends_with("2/3│"), "{input}");
+        assert!(row_of(&fr, 2).starts_with("├──"));
+        assert_eq!(
+            row_of(&fr, 3).chars().skip(1).take(3).collect::<String>(),
+            "bar"
+        );
+        f.s.apply(f.w, Action::FilterItems).unwrap();
+        let fr = frame(&f);
+        assert_eq!(fr.cursor, Some((5, 1)));
+        assert_eq!(fr.cursor_shape, CursorShape::Bar);
+        // The bottom row doesn't show the prompt.
+        assert!(!row_of(&fr, 9).contains("filter"));
     }
 
     #[test]
