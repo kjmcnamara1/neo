@@ -45,8 +45,9 @@ M.buffers = {
       if b.modified then
         segs[#segs + 1] = { " [+]", "PickerKind" }
       end
-      if b.path then
-        segs[#segs + 1] = { "  " .. rel(b.path), "PickerDir" }
+      local dir = b.path and rel(b.path):match("^(.*)/[^/]*$")
+      if dir then
+        segs[#segs + 1] = { "  " .. dir, "PickerDir" }
       end
       out[#out + 1] = { segments = segs, buf = b.id, current = b.current }
     end

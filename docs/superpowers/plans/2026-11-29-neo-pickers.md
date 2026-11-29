@@ -595,6 +595,22 @@ runtime/plugin/picker.lua
 - [ ] `cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --check`.
 - [ ] Commit `docs: pickers`.
 
+## Changes made while building
+
+- Panes inside floats draw with `Normal`, not `NormalFloat`: the default
+  `NormalFloat` links `Pmenu` (reverse video), which suits a borderless
+  hover popup but not a full-screen bordered picker.
+- Closing any pane of a panel closes the whole panel (`:q` on a picker
+  list must not leave a lone preview float). `Layout::remove` still
+  removes single panes.
+- Without an input row, the first top pane of a float shows the panel
+  title on the border (unless it has its own); with one, the panel title
+  sits on the border and pane titles on the line under the input.
+- Added for `neo.win`: `neo.buf.create{ keep = true }` (a pathless buffer
+  that survives having no pane), `neo.buf.delete(buf)` and `neo.cwd()`.
+- The multi-result goto fallback (no runtime) shows the Lua error rather
+  than "1 of N locations".
+
 ## Known omissions
 
 - Box children share space equally: no per-child `width`/`height`
