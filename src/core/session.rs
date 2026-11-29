@@ -288,7 +288,6 @@ impl Session {
 
     /// Adds a panel to the window and focuses `focus`; closing it later
     /// refocuses the pane focused now.
-    #[allow(dead_code)] // TODO(7a task 8): neo.win.open
     pub(crate) fn open_panel(&mut self, w: WindowId, spec: PanelSpec, focus: PaneId) -> PanelId {
         let id = PanelId(self.alloc());
         let win = self.windows.get_mut(&w).expect("window exists");
@@ -1103,13 +1102,15 @@ impl Session {
             return;
         }
         self.cancel_finder(b);
+        if let Some(lua) = &self.lua {
+            crate::lua::drop_items(lua, b);
+        }
         for s in self.spaces.values_mut() {
             s.buffers.retain(|x| *x != b);
         }
     }
 
     /// A `nofile` buffer in no space (`neo.buf.create`).
-    #[allow(dead_code)] // TODO(7a task 8): neo.buf.create
     pub(crate) fn create_scratch(&mut self, name: Option<String>, readonly: bool) -> BufferId {
         let id = BufferId(self.alloc());
         let mut b = Buffer::scratch(id);

@@ -5,6 +5,10 @@
 //! callbacks as scoped functions borrowing a `Host` for one call into Lua.
 //! A callback that Lua keeps and calls later fails with a Lua error.
 
+mod ui;
+
+pub(crate) use ui::drop_items;
+
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io;
@@ -215,6 +219,7 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     lua.set_named_registry_value(FNS, lua.create_table()?)?;
     lua.set_named_registry_value(PENDING, lua.create_table()?)?;
     lua.set_named_registry_value(PREDICATES, lua.create_table()?)?;
+    lua.set_named_registry_value(ui::ITEMS, lua.create_table()?)?;
     // The server's stdout is /dev/null; stderr is the session log.
     let print = lua.create_function(|_, args: Variadic<Value>| {
         let parts: mlua::Result<Vec<String>> = args.iter().map(|v| v.to_string()).collect();
@@ -674,6 +679,8 @@ fn with_host<R>(
                 h.changed().inspect_err(|_| h.layer().theme = prev)
             })?,
         )?;
+
+        ui::install(lua, scope, &neo, host)?;
 
         body()
     })

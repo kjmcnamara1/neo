@@ -1,4 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))] // TODO(7a task 8): used by neo.items
 //! The session side of item buffers: setting items, the query, and
 //! keeping every pane on an item buffer at a sensible row.
 
