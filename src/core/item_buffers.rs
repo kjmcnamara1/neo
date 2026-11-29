@@ -34,7 +34,7 @@ impl Session {
     /// Sets `buf`'s query and refilters; panes go to the first row.
     pub(crate) fn set_item_query(
         &mut self,
-        _w: WindowId,
+        w: WindowId,
         buf: BufferId,
         query: &str,
     ) -> Result<(), String> {
@@ -51,6 +51,10 @@ impl Session {
                     let pattern = query.to_string();
                     self.start_finder(buf, FinderSpec::Grep { walk, pattern });
                 }
+            }
+            Some(Live::WorkspaceSymbols(client)) => {
+                layer.set_live_query(query);
+                self.lsp_workspace_symbols(w, buf, client, query);
             }
         }
         self.refresh_items(buf, true);

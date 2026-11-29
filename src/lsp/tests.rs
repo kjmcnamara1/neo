@@ -507,7 +507,7 @@ pub(crate) fn request_id(out: &[(ClientId, Message)], method: &str) -> Id {
         .unwrap_or_else(|| panic!("no {method} in {:?}", methods(out)))
 }
 
-fn loc(uri: &str, line: u32, c0: u32, c1: u32) -> Value {
+pub(crate) fn loc(uri: &str, line: u32, c0: u32, c1: u32) -> Value {
     json!({"uri": uri, "range": {"start": {"line": line, "character": c0}, "end": {"line": line, "character": c1}}})
 }
 
@@ -556,7 +556,9 @@ fn goto_another_file_opens_it_and_ctrl_o_returns() {
     let b = l.f.buffer_of(l.f.focus());
     assert_ne!(b, a);
     assert_eq!(l.f.sel().primary(), Range::new(2, 3));
-    assert_eq!(l.msg(), "1 of 2 locations (a list comes with the picker)");
+    // Without the picker runtime, the first location and the error.
+    assert!(l.msg().starts_with("lua: "), "{}", l.msg());
+    assert!(l.f.s.buffers_iter().all(|b| b.items.is_none()));
     l.f.do_(Action::JumpBackward);
     assert_eq!(l.f.buffer_of(l.f.focus()), a);
 }

@@ -98,6 +98,8 @@ fn matcher() -> Matcher {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Live {
     Grep(crate::finder::WalkOpts),
+    /// `workspace/symbol` from this client.
+    WorkspaceSymbols(crate::lsp::ClientId),
 }
 
 #[derive(Default)]

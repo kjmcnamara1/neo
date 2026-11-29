@@ -7,12 +7,15 @@ pub mod completion;
 pub mod config;
 mod edit;
 pub mod jsonrpc;
+pub mod pick;
 pub mod position;
 mod session;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
 mod tests_editing;
+#[cfg(test)]
+mod tests_pick;
 pub mod uri;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -147,6 +150,13 @@ pub enum Pending {
         w: WindowId,
         buf: BufferId,
         version: i32,
+    },
+    /// Fills the item buffer `list`; `doc` is the buffer asked about.
+    Items {
+        w: WindowId,
+        list: BufferId,
+        doc: BufferId,
+        kind: pick::ItemsKind,
     },
     /// Shown only if the window still has `buf` focused at `version` with
     /// the primary cursor at `cursor`.

@@ -263,6 +263,15 @@ pub(super) fn install<'s>(
         }),
     )?;
     items.set(
+        "lsp",
+        run_fn!(|_lua, s, w, (id, kind): (u64, String)| {
+            let kind = crate::lsp::pick::ItemsKind::from_name(&kind)
+                .ok_or_else(|| rt(format!("unknown list \"{kind}\"")))?;
+            let buf = item_buffer(s, id)?;
+            s.lsp_items(w, buf, kind).map_err(rt)
+        }),
+    )?;
+    items.set(
         "query",
         run_fn!(|_lua, s, w, (id, q): (u64, Option<String>)| {
             let buf = BufferId(id);
