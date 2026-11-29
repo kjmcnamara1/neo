@@ -65,7 +65,7 @@ mod tests {
         let root = Path::new("/");
         let (start, items) = complete_command_line("  wr", root);
         assert_eq!(start, 2);
-        assert_eq!(items, ["write", "write-quit"]);
+        assert_eq!(items, ["write", "write-all", "write-quit"]);
         assert_eq!(complete_command_line("zzz", root).1, Vec::<String>::new());
     }
 

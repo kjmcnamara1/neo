@@ -2,9 +2,20 @@
 
 use crate::core::visual::layout_line;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Popup {
     pub lines: Vec<String>,
+    /// Chars of one line drawn emphasized (the active parameter).
+    pub emphasis: Option<(usize, std::ops::Range<usize>)>,
+}
+
+impl Popup {
+    pub fn new(lines: Vec<String>) -> Popup {
+        Popup {
+            lines,
+            emphasis: None,
+        }
+    }
 }
 
 /// Markdown as plain lines: code fence lines go, runs of blank lines

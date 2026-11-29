@@ -118,9 +118,10 @@ pub(crate) fn params<'a>(msgs: &'a [(ClientId, Message)], method: &str) -> &'a V
         .unwrap_or_else(|| panic!("no {method} in {:?}", methods(msgs)))
 }
 
-const INCREMENTAL: &str = r#"{"textDocumentSync": {"openClose": true, "change": 2, "save": true}}"#;
+pub(crate) const INCREMENTAL: &str =
+    r#"{"textDocumentSync": {"openClose": true, "change": 2, "save": true}}"#;
 
-fn caps(s: &str) -> Value {
+pub(crate) fn caps(s: &str) -> Value {
     serde_json::from_str(s).unwrap()
 }
 
@@ -496,7 +497,7 @@ const GOTO_CAPS: &str =
     r#"{"textDocumentSync": 2, "definitionProvider": true, "typeDefinitionProvider": {}}"#;
 
 /// The id of the last request `method` in `out`.
-fn request_id(out: &[(ClientId, Message)], method: &str) -> Id {
+pub(crate) fn request_id(out: &[(ClientId, Message)], method: &str) -> Id {
     out.iter()
         .rev()
         .find_map(|(_, m)| match m {
@@ -660,11 +661,11 @@ fn stale_or_empty_hover_shows_nothing() {
 const FMT_CAPS: &str = r#"{"textDocumentSync": 2, "documentFormattingProvider": true}"#;
 
 /// An edit replacing line 0's chars `c0..c1` with `text`.
-fn edit(c0: u32, c1: u32, text: &str) -> Value {
+pub(crate) fn edit(c0: u32, c1: u32, text: &str) -> Value {
     json!({"range": {"start": {"line": 0, "character": c0}, "end": {"line": 0, "character": c1}}, "newText": text})
 }
 
-fn on_disk(l: &L, rel: &str) -> String {
+pub(crate) fn on_disk(l: &L, rel: &str) -> String {
     std::fs::read_to_string(l.proj.join(rel)).unwrap()
 }
 
@@ -797,4 +798,99 @@ fn without_format_on_save_writes_happen_at_once() {
             .iter()
             .all(|(_, m)| !matches!(m, Message::Request { .. }))
     );
+}
+
+pub(crate) fn uri_of(l: &L, rel: &str) -> String {
+    super::uri::path_to_uri(&l.proj.join(rel))
+}
+
+/// Sends `workspace/applyEdit` and returns the reply's result.
+fn apply_edit(l: &mut L, id: ClientId, edit: Value) -> Value {
+    l.f.s.take_lsp_outbox();
+    l.input(
+        id,
+        Message::Request {
+            id: Id::Num(77),
+            method: "workspace/applyEdit".into(),
+            params: json!({ "edit": edit }),
+        },
+    );
+    let out = l.f.s.take_lsp_outbox();
+    match &out.last().expect("reply").1 {
+        Message::Response { result: Ok(v), .. } => v.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn workspace_edits_reach_open_and_unopened_files() {
+    let mut l = lfx("");
+    let (id, a) = l.running("a.fk", "one\n", caps(INCREMENTAL));
+    std::fs::write(l.proj.join("b.fk"), "two\n").unwrap();
+    let (ua, ub) = (uri_of(&l, "a.fk"), uri_of(&l, "b.fk"));
+    let r = apply_edit(
+        &mut l,
+        id,
+        json!({"changes": { ua: [edit(0, 3, "ONE")], ub: [edit(0, 0, "2:")] }}),
+    );
+    assert_eq!(r, json!({"applied": true}));
+    assert_eq!(l.f.s.buffer(a).unwrap().text.to_string(), "ONE\n");
+    let b =
+        l.f.s
+            .buffers_iter()
+            .find(|b| b.path.as_deref() == Some(&l.proj.join("b.fk")))
+            .unwrap();
+    assert_eq!(b.text.to_string(), "2:two\n");
+    assert!(b.modified());
+    // It joined the space, so closing the space would ask first.
+    let space = l.f.win().space;
+    assert!(l.f.s.space(space).unwrap().buffers.contains(&b.id));
+    // And `:wa` saves both.
+    l.f.do_(Action::WriteAll);
+    assert_eq!(l.msg(), "wrote 2 buffer(s)");
+    assert_eq!(on_disk(&l, "b.fk"), "2:two\n");
+    assert_eq!(on_disk(&l, "a.fk"), "ONE\n");
+}
+
+#[test]
+fn document_changes_check_versions_and_fail_whole() {
+    let mut l = lfx("");
+    let (id, a) = l.running("a.fk", "abc\n", caps(INCREMENTAL));
+    let ua = uri_of(&l, "a.fk");
+    let doc = |v: i64, e: Value| json!({"textDocument": {"uri": ua, "version": v}, "edits": [e]});
+    // Two edits to one document apply in turn.
+    let r = apply_edit(
+        &mut l,
+        id,
+        json!({"documentChanges": [doc(0, edit(0, 1, "X")), doc(0, edit(1, 1, "Y"))]}),
+    );
+    assert_eq!(r["applied"], true);
+    assert_eq!(l.f.s.buffer(a).unwrap().text.to_string(), "XYbc\n");
+    l.tick();
+    let stale = apply_edit(
+        &mut l,
+        id,
+        json!({"documentChanges": [doc(0, edit(0, 1, "Z"))]}),
+    );
+    assert_eq!(stale["applied"], false);
+    assert!(
+        stale["failureReason"]
+            .as_str()
+            .unwrap()
+            .contains("changed since")
+    );
+    let uc = uri_of(&l, "c.fk");
+    let ops = apply_edit(
+        &mut l,
+        id,
+        json!({"documentChanges": [doc(1, edit(0, 1, "Z")), {"kind": "create", "uri": uc}]}),
+    );
+    assert_eq!(ops["applied"], false);
+    let overlap = apply_edit(
+        &mut l,
+        id,
+        json!({"changes": { ua.clone(): [edit(0, 2, ""), edit(1, 3, "")] }}),
+    );
+    assert_eq!(overlap["applied"], false);
+    assert_eq!(l.f.s.buffer(a).unwrap().text.to_string(), "XYbc\n");
 }

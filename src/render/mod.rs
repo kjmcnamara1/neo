@@ -11,6 +11,7 @@ use crate::core::ids::WindowId;
 use crate::core::keymap::{Binding, Keymap};
 use crate::core::keyparse::key_name;
 use crate::core::layout::{Axis, Rect};
+use crate::core::menu::{MENU_ROWS, Menu, MenuSource};
 use crate::core::mode::Mode;
 use crate::core::popup::{Popup, wrap};
 use crate::core::prompt::Completion;
@@ -101,13 +102,39 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         }
     }
 
-    if let (Some(popup), Some((cx, cy))) = (&win.popup, cursor) {
+    // Hover wins over signature help while both are open.
+    if let (Some(popup), Some((cx, cy))) = (win.popup.as_ref().or(win.signature.as_ref()), cursor) {
+        let float = session.highlights.ui("NormalFloat");
         render_popup(
             &mut grid,
             (win.width, win.height),
             (cx, cy),
             popup,
-            session.highlights.ui("NormalFloat"),
+            (float, float.overlaid(session.highlights.ui("PmenuSel"))),
+        );
+    }
+    if let (Some(menu), Some((cx, cy))) = (&win.menu, cursor) {
+        // A completion menu lines up with the word being completed.
+        let back = match &menu.source {
+            MenuSource::Completion(st) => session
+                .pane(win.focus)
+                .zip(session.buffer(st.buf))
+                .map_or(0, |(p, b)| {
+                    let head = p.selection.primary().head.min(b.text.len_chars());
+                    let word = b.text.slice(st.start.min(head)..head).to_string();
+                    layout_line(&word, 1).iter().map(|g| g.width).sum::<usize>()
+                }),
+            MenuSource::CodeActions(_) => 0,
+        };
+        render_menu(
+            &mut grid,
+            (win.width, win.height),
+            (cx.saturating_sub(back as u16), cy),
+            menu,
+            (
+                session.highlights.ui("Pmenu"),
+                session.highlights.ui("PmenuSel"),
+            ),
         );
     }
 
@@ -198,7 +225,7 @@ fn render_popup(
     (width, height): (u16, u16),
     (cx, cy): (u16, u16),
     popup: &Popup,
-    style: Style,
+    (style, emphasis_style): (Style, Style),
 ) {
     let rows_avail = height.saturating_sub(1) as usize;
     if rows_avail == 0 || width < 3 {
@@ -213,11 +240,18 @@ fn render_popup(
         .max()
         .unwrap_or(0)
         .clamp(1, inner);
-    let mut rows: Vec<String> = popup
-        .lines
-        .iter()
-        .flat_map(|l| wrap(l, content_w))
-        .collect();
+    // Each row with its line and the char offset where it starts there.
+    let mut rows: Vec<String> = Vec::new();
+    let mut origin: Vec<(usize, usize)> = Vec::new();
+    for (li, l) in popup.lines.iter().enumerate() {
+        let mut off = 0;
+        for piece in wrap(l, content_w) {
+            let n = piece.chars().count();
+            rows.push(piece);
+            origin.push((li, off));
+            off += n;
+        }
+    }
     let max_h = (height as usize / 2).max(1);
     let (cy, n) = (cy as usize, rows.len());
     let above = cy.min(max_h);
@@ -241,15 +275,103 @@ fn render_popup(
     let box_w = content_w + 2;
     let x = (cx as usize).min(width as usize - box_w);
     for (i, r) in rows.iter().enumerate() {
-        grid.put_line(
-            x as u16,
-            (top + i) as u16,
-            box_w as u16,
-            &format!(" {r} "),
-            style,
-            1,
-        );
+        let y = (top + i) as u16;
+        grid.put_line(x as u16, y, box_w as u16, &format!(" {r} "), style, 1);
+        let Some((eline, span)) = &popup.emphasis else {
+            continue;
+        };
+        let (line, off) = origin[i];
+        if line != *eline || r == "…" {
+            continue;
+        }
+        for g in layout_line(r, 1) {
+            if span.contains(&(off + g.char_start)) {
+                for c in 0..g.width {
+                    grid.set_style((x + 1 + g.col + c) as u16, y, emphasis_style);
+                }
+            }
+        }
     }
+}
+
+/// A menu next to `(cx, cy)`: below the cursor when its rows fit above
+/// the message line, else above. Rows scroll to keep the selection in
+/// view; text that doesn't fit ends in `…`.
+fn render_menu(
+    grid: &mut Grid,
+    (width, height): (u16, u16),
+    (cx, cy): (u16, u16),
+    menu: &Menu,
+    (style, selected_style): (Style, Style),
+) {
+    let rows_avail = height.saturating_sub(1) as usize;
+    if menu.items.is_empty() || rows_avail == 0 || width < 4 {
+        return;
+    }
+    let cells = |s: &str| layout_line(s, 1).iter().map(|g| g.width).sum::<usize>();
+    let label_w = menu
+        .items
+        .iter()
+        .map(|i| cells(&i.label))
+        .max()
+        .unwrap_or(0);
+    let detail_w = menu
+        .items
+        .iter()
+        .map(|i| cells(&i.detail))
+        .max()
+        .unwrap_or(0);
+    let inner = label_w + if detail_w > 0 { 2 + detail_w } else { 0 };
+    let box_w = (inner + 2).min(width as usize);
+    let n = menu.items.len().min(MENU_ROWS);
+    let cy = cy as usize;
+    let below = rows_avail.saturating_sub(cy + 1);
+    let (top, shown) = if n <= below {
+        (cy + 1, n)
+    } else if cy >= below {
+        (cy - n.min(cy), n.min(cy))
+    } else {
+        (cy + 1, below)
+    };
+    if shown == 0 {
+        return;
+    }
+    let sel = menu.selected.unwrap_or(0);
+    let first = if sel >= shown { sel + 1 - shown } else { 0 };
+    let x = (cx as usize).min(width as usize - box_w);
+    for (i, item) in menu.items.iter().enumerate().skip(first).take(shown) {
+        let pad = label_w - cells(&item.label);
+        let text = if detail_w > 0 {
+            format!(" {}{}  {} ", item.label, " ".repeat(pad), item.detail)
+        } else {
+            format!(" {} ", item.label)
+        };
+        let st = if menu.selected == Some(i) {
+            style.overlaid(selected_style)
+        } else {
+            style
+        };
+        let y = (top + i - first) as u16;
+        grid.put_line(x as u16, y, box_w as u16, &fit(&text, box_w), st, 1);
+    }
+}
+
+/// `s` cut to `width` cells, ending in `…` when cut.
+fn fit(s: &str, width: usize) -> String {
+    let glyphs = layout_line(s, 1);
+    if glyphs.iter().map(|g| g.width).sum::<usize>() <= width {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    for g in glyphs {
+        if g.col + g.width > width.saturating_sub(1) {
+            break;
+        }
+        out.extend(&chars[g.char_start..g.char_end]);
+    }
+    out.push('…');
+    out
 }
 
 /// The keys that may follow the pending prefix, boxed at the bottom right
@@ -628,9 +750,9 @@ mod tests {
     }
 
     fn popup(f: &mut Fx, lines: &[&str]) {
-        f.s.window_mut(f.w).unwrap().popup = Some(crate::core::popup::Popup {
-            lines: lines.iter().map(|l| l.to_string()).collect(),
-        });
+        f.s.window_mut(f.w).unwrap().popup = Some(crate::core::popup::Popup::new(
+            lines.iter().map(|l| l.to_string()).collect(),
+        ));
     }
 
     #[test]
@@ -666,6 +788,61 @@ mod tests {
         let fr = frame(&f);
         assert_eq!(fr.grid.lines()[1], " abcdef ");
         assert_eq!(fr.grid.lines()[2], " ghij   ");
+    }
+
+    fn menu(f: &mut Fx, rows: &[(&str, &str)], selected: Option<usize>) {
+        use crate::core::menu::{Menu, MenuItem, MenuSource};
+        f.s.window_mut(f.w).unwrap().menu = Some(Menu {
+            items: rows
+                .iter()
+                .map(|(l, d)| MenuItem {
+                    label: l.to_string(),
+                    detail: d.to_string(),
+                })
+                .collect(),
+            selected,
+            source: MenuSource::CodeActions(Vec::new()),
+        });
+    }
+
+    #[test]
+    fn menu_below_with_aligned_details() {
+        let mut f = fx(20, 8, "x\n");
+        menu(&mut f, &[("ab", "fn"), ("longer", "var")], Some(1));
+        let fr = frame(&f);
+        assert_eq!(fr.grid.lines()[1], " ab      fn         ");
+        assert_eq!(fr.grid.lines()[2], " longer  var        ");
+        assert!(fr.grid.get(0, 1).style.reverse);
+        assert!(!fr.grid.get(0, 1).style.bold);
+        assert!(fr.grid.get(0, 2).style.bold);
+    }
+
+    #[test]
+    fn menu_above_scrolls_and_cuts() {
+        let mut f = fx(8, 6, "a\nb\nc\nd\ne\n");
+        set_sel(&mut f, vec![Range::new(8, 9)], 0); // line 4, the last row above the message line
+        let rows: Vec<(String, &str)> = (0..6).map(|i| (format!("item{i}xyz"), "")).collect();
+        let refs: Vec<(&str, &str)> = rows.iter().map(|(l, d)| (l.as_str(), *d)).collect();
+        menu(&mut f, &refs, Some(5));
+        let fr = frame(&f);
+        // Four rows fit above the cursor; the selected last row shows.
+        assert_eq!(fr.grid.lines()[0], " item2x…");
+        assert_eq!(fr.grid.lines()[3], " item5x…");
+        assert!(fr.grid.get(1, 3).style.bold);
+    }
+
+    #[test]
+    fn signature_popup_emphasizes_the_parameter() {
+        let mut f = fx(20, 8, "a\nb\nc\n");
+        set_sel(&mut f, vec![Range::new(4, 5)], 0);
+        f.s.window_mut(f.w).unwrap().signature = Some(crate::core::popup::Popup {
+            lines: vec!["f(a, b)".into()],
+            emphasis: Some((0, 5..6)),
+        });
+        let fr = frame(&f);
+        assert!(fr.grid.lines()[1].starts_with(" f(a, b) "));
+        assert!(fr.grid.get(6, 1).style.bold);
+        assert!(!fr.grid.get(3, 1).style.bold);
     }
 
     #[test]

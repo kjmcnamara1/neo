@@ -4,6 +4,7 @@ use crate::core::ids::WindowId;
 use crate::core::key::{Key, KeyCode};
 use crate::core::keymap::{Binding, CharAction, KeyState};
 use crate::core::keyparse::key_name;
+use crate::core::menu::{Menu, MenuKey, MenuSource};
 use crate::core::mode::Mode;
 use crate::core::motion::Motion;
 use crate::core::prompt::{PromptEvent, PromptKind};
@@ -36,10 +37,15 @@ impl Session {
             self.prompt_key(w, key)
         } else if win.keys.awaiting.is_some() {
             self.awaiting_key(w, key)
-        } else if win.mode == Mode::Insert {
-            self.insert_key(w, key)
         } else {
-            self.normal_key(w, key)
+            match self.menu_key(w, key) {
+                Ok(true) => Ok(()),
+                Ok(false) if self.window(w).is_some_and(|x| x.mode == Mode::Insert) => {
+                    self.insert_key(w, key)
+                }
+                Ok(false) => self.normal_key(w, key),
+                Err(e) => Err(e),
+            }
         };
         if let Err(e) = result {
             self.set_message(w, e.to_string(), true);
@@ -89,6 +95,7 @@ impl Session {
                         Ok(())
                     }
                     PromptKind::Lua(id) => self.run_lua(w, LuaCall::Prompt(id, s)),
+                    PromptKind::Rename => self.apply(w, Action::LspRename(s)),
                     PromptKind::Search { forward } => {
                         let a = if s.is_empty() {
                             if forward {
@@ -136,6 +143,51 @@ impl Session {
         self.apply_with(w, action, ctx(count, register))
     }
 
+    /// Gives an open menu the key first. True when the menu used it; a
+    /// key it passes on acts as usual.
+    fn menu_key(&mut self, w: WindowId, key: Key) -> Result<bool, ActionError> {
+        let win = self.window_mut(w).expect("window exists");
+        let Some(menu) = win.menu.as_mut() else {
+            return Ok(false);
+        };
+        match MenuKey::of(&key) {
+            MenuKey::Next => menu.next(),
+            MenuKey::Prev => menu.prev(),
+            MenuKey::Accept => {
+                let Some(row) = menu.selected else {
+                    win.menu = None;
+                    return Ok(false);
+                };
+                let menu = win.menu.take().expect("menu open");
+                self.menu_accept(w, menu, row)?;
+            }
+            MenuKey::Close => win.menu = None,
+            MenuKey::Escape => {
+                win.menu = None;
+                return Ok(false);
+            }
+            MenuKey::Other => {
+                // Completion decides after the key's action; any other menu
+                // just closes.
+                if !matches!(menu.source, MenuSource::Completion(_)) {
+                    win.menu = None;
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn menu_accept(&mut self, w: WindowId, menu: Menu, row: usize) -> Result<(), ActionError> {
+        match menu.source {
+            MenuSource::Completion(st) => self.completion_accept(w, &st, row),
+            MenuSource::CodeActions(list) => match list.into_iter().nth(row) {
+                Some((client, action)) => self.code_action_accept(w, client, action),
+                None => Ok(()),
+            },
+        }
+    }
+
     fn insert_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
         let action = match self.keymaps.mode(Mode::Insert).get(&key) {
             Some(Binding::Action(a)) => a.clone(),
@@ -144,7 +196,9 @@ impl Session {
                 None => return Ok(()),
             },
         };
-        self.apply(w, action)
+        self.apply(w, action.clone())?;
+        self.lsp_after_insert(w, &action);
+        Ok(())
     }
 
     fn normal_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {

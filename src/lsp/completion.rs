@@ -1,0 +1,457 @@
+//! Completion: when to ask, filtering what came back, and inserting the
+//! chosen item.
+
+use serde_json::{Value, json};
+
+use super::position::{LspRange, range_to_chars, text_edits};
+use super::{ClientId, Pending};
+use crate::core::action::{Action, ActionError};
+use crate::core::changeset::Operation;
+use crate::core::edit::{Edit, build};
+use crate::core::ids::{BufferId, WindowId};
+use crate::core::menu::{Menu, MenuItem, MenuSource};
+use crate::core::mode::Mode;
+use crate::core::selection::{Range, Selection};
+use crate::core::session::Session;
+use crate::core::snippet;
+use crate::core::text::{CharClass, char_class};
+
+/// Word chars typed before a completion is asked for unprompted.
+const MIN_PREFIX: usize = 2;
+
+/// A completion menu's data (`MenuSource::Completion`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompletionState {
+    pub client: ClientId,
+    pub buf: BufferId,
+    /// Where the word being completed starts (at the primary cursor).
+    pub start: usize,
+    /// The primary cursor when the items were requested.
+    pub cursor: usize,
+    /// The server's items.
+    pub items: Vec<Value>,
+    /// Indices into `items` of the rows, in order.
+    pub shown: Vec<usize>,
+    /// The server said the list is incomplete: typing asks again.
+    pub incomplete: bool,
+}
+
+/// LSP `CompletionItemKind` short names, from 1.
+const KINDS: [&str; 25] = [
+    "text", "method", "fn", "ctor", "field", "var", "class", "iface", "module", "prop", "unit",
+    "value", "enum", "keyword", "snippet", "color", "file", "ref", "folder", "member", "const",
+    "struct", "event", "op", "type",
+];
+
+fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+/// What an item is matched on.
+fn filter_text(item: &Value) -> &str {
+    str_of(item, "filterText")
+        .or_else(|| str_of(item, "label"))
+        .unwrap_or("")
+}
+
+/// Whether `needle`'s chars appear in order in `hay`.
+fn subsequence(needle: &str, hay: &str) -> bool {
+    let mut hay = hay.chars();
+    needle.chars().all(|c| hay.any(|h| h == c))
+}
+
+/// The rows for `prefix`: prefix matches, then subsequence matches, each
+/// by `sortText` (else label).
+pub fn filter(items: &[Value], prefix: &str) -> Vec<usize> {
+    let p = prefix.to_lowercase();
+    let mut keyed: Vec<(u8, &str, usize)> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| {
+            let ft = filter_text(item).to_lowercase();
+            let group = if ft.starts_with(&p) {
+                0
+            } else if subsequence(&p, &ft) {
+                1
+            } else {
+                return None;
+            };
+            let sort = str_of(item, "sortText")
+                .or_else(|| str_of(item, "label"))
+                .unwrap_or("");
+            Some((group, sort, i))
+        })
+        .collect();
+    keyed.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    keyed.into_iter().map(|(_, _, i)| i).collect()
+}
+
+/// The row text of an item: its label (plus label details) and, as
+/// detail, its kind or else its `detail`.
+fn row(item: &Value) -> MenuItem {
+    let mut label = str_of(item, "label").unwrap_or("").to_string();
+    if let Some(d) = item.get("labelDetails").and_then(|d| str_of(d, "detail")) {
+        label.push_str(d);
+    }
+    let kind = item
+        .get("kind")
+        .and_then(Value::as_u64)
+        .and_then(|k| KINDS.get((k as usize).wrapping_sub(1)));
+    let detail = match kind {
+        Some(k) => k.to_string(),
+        None => str_of(item, "detail")
+            .and_then(|d| d.lines().next())
+            .unwrap_or("")
+            .to_string(),
+    };
+    MenuItem { label, detail }
+}
+
+impl Session {
+    /// The primary cursor (Insert mode: the head) of `w` and where the
+    /// word before it starts.
+    fn word_before_cursor(&self, w: WindowId) -> (usize, usize) {
+        let buf = self.focused_buffer(w);
+        let pane = self
+            .pane(self.focused_pane_id(w))
+            .expect("focused pane exists");
+        let text = &self.buffer(buf).expect("pane buffer exists").text;
+        let head = pane.selection.primary().head.min(text.len_chars());
+        let mut start = head;
+        while start > 0 && char_class(text.char(start - 1)) == CharClass::Word {
+            start -= 1;
+        }
+        (start, head)
+    }
+
+    fn completion_menu(&mut self, w: WindowId) -> Option<&mut CompletionState> {
+        match self.window_mut(w)?.menu.as_mut()?.source {
+            MenuSource::Completion(ref mut st) => Some(st),
+            _ => None,
+        }
+    }
+
+    fn close_completion(&mut self, w: WindowId) {
+        if self.completion_menu(w).is_some() {
+            self.window_mut(w).expect("window exists").menu = None;
+        }
+    }
+
+    /// Called after an Insert-mode key's action ran: asks for, filters
+    /// or closes completions (and signature help, see `actions.rs`).
+    pub(crate) fn lsp_after_insert(&mut self, w: WindowId, action: &Action) {
+        if self.window(w).is_none_or(|win| win.mode != Mode::Insert) {
+            if let Some(win) = self.window_mut(w) {
+                if matches!(
+                    win.menu.as_ref().map(|m| &m.source),
+                    Some(MenuSource::Completion(_))
+                ) {
+                    win.menu = None;
+                }
+                win.signature = None;
+            }
+            return;
+        }
+        match action {
+            Action::InsertChar(c) => {
+                self.completion_on_char(w, *c);
+                self.signature_on_change(w, Some(*c));
+            }
+            Action::DeleteBackward => {
+                self.refilter_completion(w);
+                self.signature_on_change(w, None);
+            }
+            Action::Complete => {}
+            _ => self.close_completion(w),
+        }
+    }
+
+    fn completion_on_char(&mut self, w: WindowId, c: char) {
+        let buf = self.focused_buffer(w);
+        let Ok(id) = self.lsp_client_for(buf, "completionProvider", "completion") else {
+            self.close_completion(w);
+            return;
+        };
+        let triggers = &self.lsp.clients[&id].caps["completionProvider"]["triggerCharacters"];
+        let is_trigger = triggers.as_array().is_some_and(|t| {
+            t.iter()
+                .any(|t| t.as_str() == Some(c.encode_utf8(&mut [0; 4])))
+        });
+        if is_trigger {
+            self.request_completion(w, id, Some(c));
+            return;
+        }
+        if char_class(c) != CharClass::Word {
+            self.close_completion(w);
+            return;
+        }
+        if self.completion_menu(w).is_some() {
+            let incomplete = self.refilter_completion(w);
+            if incomplete {
+                self.request_completion(w, id, None);
+            }
+            return;
+        }
+        let (start, head) = self.word_before_cursor(w);
+        if head - start >= MIN_PREFIX {
+            self.request_completion(w, id, None);
+        }
+    }
+
+    /// `ctrl-x`.
+    pub(crate) fn lsp_complete(&mut self, w: WindowId) -> Result<(), String> {
+        let buf = self.focused_buffer(w);
+        let id = self.lsp_client_for(buf, "completionProvider", "completion")?;
+        self.request_completion(w, id, None);
+        Ok(())
+    }
+
+    fn request_completion(&mut self, w: WindowId, id: ClientId, trigger: Option<char>) {
+        let buf = self.focused_buffer(w);
+        let (start, cursor) = self.word_before_cursor(w);
+        let incomplete = self.completion_menu(w).is_some_and(|st| st.incomplete);
+        let mut params = self.lsp_position_params(w, id);
+        params["context"] = match trigger {
+            Some(c) => json!({ "triggerKind": 2, "triggerCharacter": c.to_string() }),
+            None if incomplete => json!({ "triggerKind": 3 }),
+            None => json!({ "triggerKind": 1 }),
+        };
+        let c = self.lsp.clients.get_mut(&id).expect("client exists");
+        c.request(
+            "textDocument/completion",
+            params,
+            Pending::Completion {
+                w,
+                buf,
+                start,
+                cursor,
+            },
+        );
+    }
+
+    /// A completion reply: shown if the window is still completing the
+    /// same word.
+    pub(crate) fn completion_reply(
+        &mut self,
+        id: ClientId,
+        w: WindowId,
+        buf: BufferId,
+        start: usize,
+        cursor: usize,
+        v: &Value,
+    ) {
+        let live = self
+            .window(w)
+            .is_some_and(|win| win.mode == Mode::Insert && win.prompt.is_none())
+            && self.focused_buffer(w) == buf;
+        if !live || self.word_before_cursor(w).0 != start {
+            return;
+        }
+        let (items, incomplete) = match v {
+            Value::Array(items) => (items.clone(), false),
+            Value::Object(o) => (
+                o.get("items")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                o.get("isIncomplete").and_then(Value::as_bool) == Some(true),
+            ),
+            _ => (Vec::new(), false),
+        };
+        let st = CompletionState {
+            client: id,
+            buf,
+            start,
+            cursor,
+            items,
+            shown: Vec::new(),
+            incomplete,
+        };
+        self.window_mut(w).expect("window exists").menu = Some(Menu {
+            items: Vec::new(),
+            selected: None,
+            source: MenuSource::Completion(Box::new(st)),
+        });
+        self.refilter_completion(w);
+    }
+
+    /// Re-filters an open completion menu by the word typed so far; closes
+    /// it when nothing matches or the cursor left the word. Returns
+    /// whether the list is incomplete (and so worth asking again).
+    fn refilter_completion(&mut self, w: WindowId) -> bool {
+        let (start, head) = self.word_before_cursor(w);
+        let buf = self.focused_buffer(w);
+        let prefix = self
+            .buffer(buf)
+            .map(|b| b.text.slice(start..head).to_string())
+            .unwrap_or_default();
+        let Some(st) = self.completion_menu(w) else {
+            return false;
+        };
+        if st.buf != buf || st.start != start {
+            self.close_completion(w);
+            return false;
+        }
+        st.shown = filter(&st.items, &prefix);
+        let (rows, incomplete): (Vec<MenuItem>, bool) = (
+            st.shown.iter().map(|&i| row(&st.items[i])).collect(),
+            st.incomplete,
+        );
+        let win = self.window_mut(w).expect("window exists");
+        if rows.is_empty() && !incomplete {
+            win.menu = None;
+            return false;
+        }
+        let menu = win.menu.as_mut().expect("menu open");
+        menu.items = rows;
+        menu.selected = None;
+        incomplete
+    }
+
+    /// Inserts row `row` of a completion menu at every cursor, with its
+    /// additional edits, as part of the insert session.
+    pub(crate) fn completion_accept(
+        &mut self,
+        w: WindowId,
+        st: &CompletionState,
+        row: usize,
+    ) -> Result<(), ActionError> {
+        let Some(item) = st.shown.get(row).and_then(|&i| st.items.get(i)) else {
+            return Ok(());
+        };
+        let enc = self
+            .lsp
+            .clients
+            .get(&st.client)
+            .map(|c| c.encoding)
+            .unwrap_or_default();
+        let buf = self.focused_buffer(w);
+        let pane = self
+            .pane(self.focused_pane_id(w))
+            .expect("focused pane exists");
+        let sel = pane.selection.clone();
+        let text = self.buffer(buf).expect("pane buffer exists").text.clone();
+        let len = text.len_chars();
+        let head = sel.primary().head.min(len);
+
+        // How far before and after each cursor the item replaces.
+        let edit = item.get("textEdit");
+        let range = edit.and_then(|e| e.get("range").or_else(|| e.get("insert")));
+        let (before, after, raw) =
+            match range.and_then(|r| serde_json::from_value::<LspRange>(r.clone()).ok()) {
+                Some(r) => {
+                    let span = range_to_chars(&text, r, enc);
+                    let raw = edit.and_then(|e| str_of(e, "newText")).unwrap_or("");
+                    (
+                        head.saturating_sub(span.start),
+                        span.end.saturating_sub(st.cursor),
+                        raw,
+                    )
+                }
+                None => {
+                    let raw = str_of(item, "insertText")
+                        .or_else(|| str_of(item, "label"))
+                        .unwrap_or("");
+                    (head.saturating_sub(st.start), 0, raw)
+                }
+            };
+        let (new, cursor_at) = if item.get("insertTextFormat").and_then(Value::as_u64) == Some(2) {
+            snippet::flatten(raw)
+        } else {
+            (raw.to_string(), raw.chars().count())
+        };
+        let mains: Vec<Edit> = sel
+            .ranges()
+            .iter()
+            .map(|r| {
+                let h = r.head.min(len);
+                (h.saturating_sub(before), (h + after).min(len), new.clone())
+            })
+            .collect();
+
+        // Additional edits (imports…) join the change unless they overlap.
+        let mut extras: Vec<Edit> = Vec::new();
+        let mut skipped = false;
+        if let Some(add) = item.get("additionalTextEdits").filter(|v| v.is_array())
+            && let Ok(cs) = text_edits(&text, add, enc)
+        {
+            let mut pos = 0;
+            let mut pending: Option<(usize, usize, String)> = None;
+            for op in cs.ops() {
+                match op {
+                    Operation::Retain(n) => {
+                        extras.extend(pending.take());
+                        pos += n;
+                    }
+                    Operation::Insert(s) => {
+                        pending
+                            .get_or_insert((pos, pos, String::new()))
+                            .2
+                            .push_str(s);
+                    }
+                    Operation::Delete(n) => {
+                        let e = pending.get_or_insert((pos, pos, String::new()));
+                        e.1 += n;
+                        pos += n;
+                    }
+                }
+            }
+            extras.extend(pending);
+            let overlaps = extras.iter().any(|x| {
+                mains
+                    .iter()
+                    .any(|m| x.0 < m.1.max(m.0 + 1) && m.0 < x.1.max(x.0 + 1))
+            });
+            if overlaps {
+                extras.clear();
+                skipped = true;
+            }
+        }
+        let n = mains.len();
+        let all: Vec<Edit> = mains.into_iter().chain(extras).collect();
+        let (cs, placed) = build(len, &all);
+        let ranges = placed[..n]
+            .iter()
+            .map(|&(s, _)| Range::new(s + cursor_at, s + cursor_at))
+            .collect();
+        let after_sel = Selection::new(ranges, sel.primary_index());
+        self.edit(w, cs, after_sel, Some(w));
+        if skipped {
+            self.set_message(w, "completion: extra edits skipped", true);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_puts_prefix_matches_first() {
+        let items = vec![
+            json!({"label": "xfoo"}),
+            json!({"label": "foobar", "sortText": "b"}),
+            json!({"label": "Food", "sortText": "a"}),
+            json!({"label": "bar"}),
+            json!({"label": "f_o_o", "filterText": "fzoo"}),
+        ];
+        assert_eq!(filter(&items, "fo"), [2, 1, 4, 0]);
+        assert_eq!(filter(&items, ""), [2, 1, 3, 4, 0]);
+    }
+
+    #[test]
+    fn rows_show_kind_or_detail() {
+        assert_eq!(
+            row(&json!({"label": "len", "kind": 2, "labelDetails": {"detail": "()"}})),
+            MenuItem {
+                label: "len()".into(),
+                detail: "method".into()
+            }
+        );
+        assert_eq!(
+            row(&json!({"label": "x", "detail": "i32\nmore"})).detail,
+            "i32"
+        );
+    }
+}
