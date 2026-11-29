@@ -345,25 +345,35 @@ impl Session {
                 win.focus = new;
             }
             Action::ClosePane { force } => {
+                let panel = win.layout.panel_of(focus);
+                let last = panel.is_none() && win.layout.tiled_panes().len() <= 1;
                 if !force {
-                    let panes = win.layout.panes();
-                    let closing = if panes.len() <= 1 {
+                    let closing = if last {
                         Closing::Window(w)
                     } else {
                         Closing::Pane(w, focus)
                     };
                     self.check_unsaved(closing)?;
                 }
-                let panes = win.layout.panes();
-                if panes.len() <= 1 {
+                if last {
                     self.close_window(w);
                     return Ok(());
                 }
-                let idx = panes.iter().position(|p| *p == focus).unwrap_or(0);
                 let win = self.window_mut(w).expect("window exists");
+                // Focus moves to the previous pane of the same tree.
+                let siblings = match panel {
+                    Some(id) => win.layout.panel(id).expect("panel exists").panes(),
+                    None => win.layout.tiled_panes(),
+                };
+                let back = panel.and_then(|id| win.layout.panel(id)?.return_focus);
+                let idx = siblings.iter().position(|p| *p == focus).unwrap_or(0);
                 if win.layout.remove(focus) {
-                    let remaining = win.layout.panes();
-                    win.focus = remaining[idx.saturating_sub(1).min(remaining.len() - 1)];
+                    let remaining: Vec<PaneId> =
+                        siblings.into_iter().filter(|p| *p != focus).collect();
+                    win.focus = match remaining.get(idx.saturating_sub(1)) {
+                        Some(p) => *p,
+                        None => Session::fallback_focus(&win.layout, back),
+                    };
                     self.drop_pane(focus);
                 }
             }
@@ -1125,6 +1135,11 @@ impl Session {
         self.pane_mut(focus).expect("focused pane exists").selection = sel;
     }
 
+    #[cfg(test)]
+    pub(crate) fn focused_height_for_test(&self, w: WindowId) -> usize {
+        self.focused_height(w)
+    }
+
     fn focused_height(&self, w: WindowId) -> usize {
         let win = self.window(w).expect("window exists");
         win.layout
@@ -1486,6 +1501,69 @@ pub(crate) mod tests {
         f.s.apply(f.w, ScrollLines(7)).unwrap();
         f.s.apply(f.w, SplitPane(Axis::Column)).unwrap();
         assert_eq!(f.scroll(), 7);
+    }
+
+    /// A centred float holding two new panes on the focused buffer.
+    fn open_float(f: &mut Fx) -> (crate::core::ids::PanelId, PaneId, PaneId) {
+        use crate::core::layout::{Dim, PanelSpec, Place, Tree};
+        let buf = f.buffer_of(f.focus());
+        let (a, b) = (f.s.new_pane(buf), f.s.new_pane(buf));
+        let spec = PanelSpec {
+            place: Place::Float {
+                width: Dim::Frac(0.8),
+                height: Dim::Frac(0.8),
+                row: None,
+                col: None,
+            },
+            border: true,
+            title: Some("T".into()),
+            input: None,
+            tree: crate::core::layout::Tree::Split(Axis::Row, vec![Tree::Pane(a), Tree::Pane(b)]),
+        };
+        let id = f.s.open_panel(f.w, spec, a);
+        (id, a, b)
+    }
+
+    #[test]
+    fn closing_float_panes_refocuses_origin() {
+        let mut f = fx(80, 24);
+        let origin = f.focus();
+        let (id, a, b) = open_float(&mut f);
+        assert_eq!(f.focus(), a);
+        f.s.apply(f.w, FocusPane(Direction::Right)).unwrap();
+        assert_eq!(f.focus(), b);
+        f.s.apply(f.w, FocusPane(Direction::Right)).unwrap();
+        assert_eq!(f.focus(), b);
+        f.s.apply(f.w, ClosePane { force: false }).unwrap();
+        assert_eq!(f.focus(), a);
+        f.s.apply(f.w, ClosePane { force: false }).unwrap();
+        assert_eq!(f.focus(), origin);
+        assert!(f.win().layout.panel(id).is_none());
+        assert!(f.s.pane(a).is_none() && f.s.pane(b).is_none());
+        assert!(f.s.window(f.w).is_some());
+    }
+
+    #[test]
+    fn close_panel_drops_panes_and_refocuses() {
+        let mut f = fx(80, 24);
+        let origin = f.focus();
+        let (id, a, _) = open_float(&mut f);
+        // The float's pane rect drives scrolling.
+        assert_eq!(f.s.focused_height_for_test(f.w), 17);
+        f.s.close_panel(f.w, id);
+        assert_eq!(f.focus(), origin);
+        assert!(f.s.pane(a).is_none());
+        assert_eq!(f.win().layout.panes(), vec![origin]);
+    }
+
+    #[test]
+    fn last_tiled_pane_closes_window_despite_panel() {
+        let mut f = fx(80, 24);
+        let origin = f.focus();
+        open_float(&mut f);
+        f.s.window_mut(f.w).unwrap().focus = origin;
+        f.s.apply(f.w, ClosePane { force: false }).unwrap();
+        assert!(f.s.window(f.w).is_none());
     }
 
     #[test]

@@ -7,10 +7,11 @@ pub use style::{Color, Style};
 use crate::core::bindings::binding_label;
 use crate::core::buffer::Buffer;
 use crate::core::diagnostic::{Diagnostic, Severity};
+use crate::core::ids::PaneId;
 use crate::core::ids::WindowId;
 use crate::core::keymap::{Binding, Keymap};
 use crate::core::keyparse::key_name;
-use crate::core::layout::{Axis, Rect};
+use crate::core::layout::{Axis, PanelFrame, Rect};
 use crate::core::menu::{MENU_ROWS, Menu, MenuSource};
 use crate::core::mode::Mode;
 use crate::core::popup::{Popup, wrap};
@@ -66,38 +67,43 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         search: search.as_ref(),
     };
 
-    for (pane_id, rect) in win.layout.rects(area) {
-        if rect.width == 0 || rect.height == 0 {
-            continue;
-        }
-        let Some(pane) = session.pane(pane_id) else {
-            continue;
+    let floats: Vec<_> = win
+        .layout
+        .frames(area)
+        .into_iter()
+        .filter(|f| win.layout.panel(f.panel).is_some_and(|p| p.is_float()))
+        .collect();
+    let in_float = |p: PaneId| {
+        win.layout
+            .panel_of(p)
+            .and_then(|id| win.layout.panel(id))
+            .is_some_and(|p| p.is_float())
+    };
+    let mut draw_pane = |grid: &mut Grid, pane_id: PaneId, rect: Rect| {
+        let (Some(pane), true) = (session.pane(pane_id), rect.width > 0 && rect.height > 0) else {
+            return;
         };
         let Some(buffer) = session.buffer(pane.buffer) else {
-            continue;
+            return;
         };
-        let focused = pane_id == win.focus;
-        if let Some(pos) = render_pane(&mut grid, rect, pane, buffer, focused, &ctx) {
+        if let Some(pos) = render_pane(grid, rect, pane, buffer, pane_id == win.focus, &ctx) {
             cursor = Some(pos);
         }
-    }
-
-    let sep_style = session.highlights.ui("WinSeparator");
-    for (rect, axis) in win.layout.separators(area) {
-        let sym = match axis {
-            Axis::Row => "│",
-            Axis::Column => "─",
-        };
-        for dy in 0..rect.height {
-            for dx in 0..rect.width {
-                grid.put(
-                    rect.x.saturating_add(dx),
-                    rect.y.saturating_add(dy),
-                    sym,
-                    sep_style,
-                );
-            }
+    };
+    for (pane_id, rect) in win.layout.rects(area) {
+        if !in_float(pane_id) {
+            draw_pane(&mut grid, pane_id, rect);
         }
+    }
+    let sep_style = session.highlights.ui("WinSeparator");
+    draw_separators(&mut grid, &win.layout.separators(area), sep_style);
+    for f in &floats {
+        draw_float_frame(&mut grid, session, win, f);
+        for (pane_id, rect) in win.layout.panel_rects(f) {
+            draw_pane(&mut grid, pane_id, rect);
+        }
+        let border = session.highlights.ui("FloatBorder");
+        draw_separators(&mut grid, &win.layout.panel_separators(f), border);
     }
 
     // Hover wins over signature help while both are open.
@@ -487,6 +493,117 @@ fn render_which_key(grid: &mut Grid, width: u16, height: u16, map: &Keymap, hl: 
     }
 }
 
+fn draw_separators(grid: &mut Grid, seps: &[(Rect, Axis)], style: Style) {
+    for (rect, axis) in seps {
+        let sym = match axis {
+            Axis::Row => "│",
+            Axis::Column => "─",
+        };
+        for dy in 0..rect.height {
+            for dx in 0..rect.width {
+                grid.put(
+                    rect.x.saturating_add(dx),
+                    rect.y.saturating_add(dy),
+                    sym,
+                    style,
+                );
+            }
+        }
+    }
+}
+
+/// `text` centred in the cells `x..x + width` of row `y`, cut to fit.
+fn put_centred(grid: &mut Grid, x: u16, y: u16, width: u16, text: &str, style: Style) {
+    let text = fit(text, width as usize);
+    let w = layout_line(&text, 1).iter().map(|g| g.width).sum::<usize>() as u16;
+    if w == 0 {
+        return;
+    }
+    let x = x + (width.saturating_sub(w)) / 2;
+    grid.put_line(x, y, w, &text, style, 1);
+}
+
+/// A float's background, border, title, pane titles and input row frame.
+fn draw_float_frame(
+    grid: &mut Grid,
+    session: &Session,
+    win: &crate::core::session::Window,
+    f: &PanelFrame,
+) {
+    let Some(panel) = win.layout.panel(f.panel) else {
+        return;
+    };
+    let normal = session.highlights.ui("Normal");
+    let border = normal.overlaid(session.highlights.ui("FloatBorder"));
+    let o = f.outer;
+    for y in o.y..o.y + o.height {
+        grid.put_line(o.x, y, o.width, "", normal, 1);
+    }
+    if panel.border && o.width >= 2 && o.height >= 2 {
+        let (right, bottom) = (o.x + o.width - 1, o.y + o.height - 1);
+        for x in o.x + 1..right {
+            grid.put(x, o.y, "─", border);
+            grid.put(x, bottom, "─", border);
+        }
+        for y in o.y + 1..bottom {
+            grid.put(o.x, y, "│", border);
+            grid.put(right, y, "│", border);
+        }
+        grid.put(o.x, o.y, "╭", border);
+        grid.put(right, o.y, "╮", border);
+        grid.put(o.x, bottom, "╰", border);
+        grid.put(right, bottom, "╯", border);
+    }
+    if let Some(input) = f.input
+        && f.panes.y > input.y + 1
+    {
+        let y = input.y + 1;
+        for x in f.inner.x..f.inner.x + f.inner.width {
+            grid.put(x, y, "─", border);
+        }
+        if panel.border {
+            grid.put(o.x, y, "├", border);
+            grid.put(o.x + o.width - 1, y, "┤", border);
+        }
+    }
+    // With an input row the panel title sits on the top border and pane
+    // titles on the line under the input; without one, the first pane at
+    // the top takes the panel title unless it has its own.
+    let title = normal.overlaid(session.highlights.ui("FloatTitle"));
+    if f.input.is_some()
+        && panel.border
+        && o.width > 4
+        && let Some(t) = &panel.title
+    {
+        put_centred(grid, o.x + 2, o.y, o.width - 4, &format!(" {t} "), title);
+    }
+    let mut first = f.input.is_none();
+    for (p, r) in win.layout.panel_rects(f) {
+        if r.y != f.panes.y || f.panes.y == o.y {
+            continue;
+        }
+        let own = session.pane(p).and_then(|p| p.title.as_deref());
+        let t = if first {
+            own.or(panel.title.as_deref())
+        } else {
+            own
+        };
+        first = false;
+        if let Some(t) = t
+            && r.width > 2
+        {
+            put_centred(
+                grid,
+                r.x + 1,
+                r.y - 1,
+                r.width - 2,
+                &format!(" {t} "),
+                title,
+            );
+        }
+    }
+}
+
 /// What every pane of a window is drawn with.
 struct PaneCtx<'a> {
     mode: Mode,
@@ -853,6 +970,63 @@ mod tests {
             code: None,
             client: crate::lsp::ClientId(1),
         }
+    }
+
+    fn row_of(fr: &Frame, y: u16) -> String {
+        (0..fr.grid.width)
+            .map(|x| fr.grid.get(x, y).symbol.clone())
+            .collect()
+    }
+
+    #[test]
+    fn float_draws_border_title_and_pane_titles_over_text() {
+        use crate::core::layout::{Dim, PanelSpec, Place, Tree};
+        let mut f = fx(20, 8, "xxxxxxxxxxxxxxxxxxxx\n".repeat(8).as_str());
+        let buf = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        let p = f.s.new_pane(buf);
+        f.s.pane_mut(p).unwrap().title = Some("pv".into());
+        let spec = PanelSpec {
+            place: Place::Float {
+                width: Dim::Cells(12),
+                height: Dim::Cells(4),
+                row: Some(Dim::Cells(2)),
+                col: Some(Dim::Cells(4)),
+            },
+            border: true,
+            title: Some("Files".into()),
+            input: None,
+            tree: Tree::Pane(p),
+        };
+        f.s.open_panel(f.w, spec, p);
+        f.s.apply(
+            f.w,
+            Action::OpenFile {
+                path: f._tmp.path().join("g.txt"),
+                force: true,
+            },
+        )
+        .unwrap();
+        let fr = frame(&f);
+        let border = Style::default().overlaid(f.s.highlights.ui("FloatBorder"));
+        let row = |y: u16| {
+            (0..20)
+                .map(|x| fr.grid.get(x, y).symbol.clone())
+                .collect::<String>()
+        };
+        assert_eq!(fr.grid.get(4, 2).symbol, "╭");
+        assert_eq!(fr.grid.get(15, 2).symbol, "╮");
+        assert_eq!(fr.grid.get(4, 5).symbol, "╰");
+        assert_eq!(fr.grid.get(15, 5).symbol, "╯");
+        assert_eq!(fr.grid.get(4, 3).style, border);
+        assert!(row(2).contains(" pv "), "{}", row(2));
+        f.s.pane_mut(p).unwrap().title = None;
+        assert!(row_of(&frame(&f), 2).contains(" Files "));
+        // The float's pane shows the (empty) new file over the tiled text.
+        assert_eq!(
+            row(3).chars().skip(5).take(10).collect::<String>(),
+            " ".repeat(10)
+        );
+        assert_eq!(fr.grid.get(0, 3).symbol, "x");
     }
 
     #[test]

@@ -8,10 +8,10 @@ use crate::core::action::ActionError;
 use crate::core::bindings::Keymaps;
 use crate::core::buffer::{Buffer, OpenError};
 use crate::core::changeset::ChangeSet;
-use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
+use crate::core::ids::{BufferId, PaneId, PanelId, SpaceId, WindowId};
 use crate::core::jumplist::Jumplist;
 use crate::core::keymap::KeyState;
-use crate::core::layout::Layout;
+use crate::core::layout::{Layout, PanelSpec};
 use crate::core::menu::Menu;
 use crate::core::mode::Mode;
 use crate::core::options::{Options, OptionsLayer};
@@ -124,6 +124,8 @@ pub struct Pane {
     /// The display columns the last vertical move aimed for, valid while
     /// the selection is still the one it left.
     pub sticky: Option<(Selection, Vec<usize>)>,
+    /// Drawn on a float's top border above the pane.
+    pub title: Option<String>,
 }
 
 /// A grammar the server should install in the background. It carries every
@@ -269,9 +271,50 @@ impl Session {
                 jumps: Jumplist::default(),
                 previous: None,
                 sticky: None,
+                title: None,
             },
         );
         id
+    }
+
+    /// Adds a panel to the window and focuses `focus`; closing it later
+    /// refocuses the pane focused now.
+    #[allow(dead_code)] // TODO(7a task 8): neo.win.open
+    pub(crate) fn open_panel(&mut self, w: WindowId, spec: PanelSpec, focus: PaneId) -> PanelId {
+        let id = PanelId(self.alloc());
+        let win = self.windows.get_mut(&w).expect("window exists");
+        let back = win.focus;
+        win.layout.add_panel(id, spec, Some(back));
+        if win.layout.panes().contains(&focus) {
+            win.focus = focus;
+        }
+        id
+    }
+
+    /// Removes the panel and its panes; focus returns where it was before
+    /// the panel opened when it was inside.
+    #[allow(dead_code)] // TODO(7a task 8): neo.win.close
+    pub(crate) fn close_panel(&mut self, w: WindowId, id: PanelId) {
+        let Some(win) = self.windows.get_mut(&w) else {
+            return;
+        };
+        let Some(panel) = win.layout.remove_panel(id) else {
+            return;
+        };
+        let panes = panel.panes();
+        if panes.contains(&win.focus) {
+            win.focus = Self::fallback_focus(&win.layout, panel.return_focus);
+        }
+        for p in panes {
+            self.drop_pane(p);
+        }
+    }
+
+    /// `want` if the layout still holds it, else the first tiled pane.
+    pub(crate) fn fallback_focus(layout: &Layout, want: Option<PaneId>) -> PaneId {
+        let panes = layout.panes();
+        want.filter(|p| panes.contains(p))
+            .unwrap_or_else(|| layout.tiled_panes()[0])
     }
 
     fn unique_space_name(&self, base: &str) -> String {
@@ -1146,7 +1189,7 @@ impl Session {
                 let Some(win) = self.windows.get(&w) else {
                     return Vec::new();
                 };
-                if win.layout.panes().len() <= 1 {
+                if win.layout.panel_of(p).is_none() && win.layout.tiled_panes().len() <= 1 {
                     return self.unsaved_lost_by(Closing::Window(w));
                 }
                 let Some(pane) = self.panes.get(&p) else {

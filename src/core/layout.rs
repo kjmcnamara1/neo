@@ -647,26 +647,41 @@ impl Layout {
         let mut out: Vec<_> = out.into_iter().map(|(p, r)| (p, r, None)).collect();
         for f in self.frames(area) {
             let panel = self.panel(f.panel).expect("framed panel exists");
-            let mut rs = Vec::new();
-            panel.root.rects(f.panes, &panel.hidden, &mut rs);
             let layer = panel.is_float().then_some(panel.id);
-            out.extend(
-                rs.into_iter()
-                    .filter(|(_, r)| !r.is_empty())
-                    .map(|(p, r)| (p, r, layer)),
-            );
+            out.extend(self.panel_rects(&f).into_iter().map(|(p, r)| (p, r, layer)));
         }
         out
     }
 
     /// Separators of the tiled tree, between docks and the rest, and
-    /// inside each panel.
+    /// inside each dock (floats draw theirs with `panel_separators`).
     pub fn separators(&self, area: Rect) -> Vec<(Rect, Axis)> {
         let Carved { rest, seps, .. } = self.carve(area);
         let mut out = seps;
         self.root.separators(rest, NONE, &mut out);
         for f in self.frames(area) {
             let panel = self.panel(f.panel).expect("framed panel exists");
+            if !panel.is_float() {
+                panel.root.separators(f.panes, &panel.hidden, &mut out);
+            }
+        }
+        out
+    }
+
+    /// The shown panes of the panel framed by `f`.
+    pub fn panel_rects(&self, f: &PanelFrame) -> Vec<(PaneId, Rect)> {
+        let mut out = Vec::new();
+        if let Some(panel) = self.panel(f.panel) {
+            panel.root.rects(f.panes, &panel.hidden, &mut out);
+        }
+        out.retain(|(_, r)| !r.is_empty());
+        out
+    }
+
+    /// The separators inside the panel framed by `f`.
+    pub fn panel_separators(&self, f: &PanelFrame) -> Vec<(Rect, Axis)> {
+        let mut out = Vec::new();
+        if let Some(panel) = self.panel(f.panel) {
             panel.root.separators(f.panes, &panel.hidden, &mut out);
         }
         out

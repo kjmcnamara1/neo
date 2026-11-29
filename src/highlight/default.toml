@@ -19,6 +19,12 @@ reverse = true
 [PmenuSel]
 bold = true
 
+[FloatBorder]
+fg = "bright_black"
+
+[FloatTitle]
+bold = true
+
 [NormalFloat]
 link = "Pmenu"
 
