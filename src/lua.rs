@@ -885,6 +885,9 @@ fn build_state(session: &mut Session, init: Option<&str>) -> Result<(Lua, LuaLay
 /// highlight stack (then the whole layer is rejected).
 fn install_state(session: &mut Session, lua: Lua, layer: LuaLayer) -> Result<(), String> {
     session.highlights = session.build_highlights(&session.config, &layer)?;
+    if session.lua.is_some() {
+        session.lua_state_replaced();
+    }
     session.lua = Some(lua);
     session.lua_layer = layer;
     Ok(())

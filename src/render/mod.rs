@@ -211,9 +211,9 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
 
     if win.prompt.is_none()
         && win.keys.awaiting.is_none()
-        && let Some(Binding::Prefix(map)) = session.keymaps.mode(mode).lookup(&win.keys.pending)
+        && let Some(Binding::Prefix(map)) = session.binding_for(w, mode, &win.keys.pending)
     {
-        render_which_key(&mut grid, win.width, win.height, map, &session.highlights);
+        render_which_key(&mut grid, win.width, win.height, &map, &session.highlights);
     }
 
     Frame {

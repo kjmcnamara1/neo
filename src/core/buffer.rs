@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use super::bindings::Keymaps;
 use super::changeset::ChangeSet;
 use super::diagnostic::{self, Diagnostic};
 use super::history::History;
@@ -85,6 +86,18 @@ pub struct Buffer {
     pub lsp_sync: Option<(ropey::Rope, ChangeSet)>,
     /// From language servers, sorted by start; mapped through edits.
     pub diagnostics: Vec<Diagnostic>,
+    /// Shown for a pathless buffer instead of `[scratch]`.
+    pub name: Option<String>,
+    /// Never counts as modified and is never written (`neo.buf.create`).
+    pub nofile: bool,
+    /// Edits are refused.
+    pub readonly: bool,
+    /// Loaded only to preview it: no language server, dropped once no
+    /// pane shows it, until something shows it for real.
+    pub transient: bool,
+    /// Key bindings tried before the session's while this buffer is
+    /// focused.
+    pub keymaps: Keymaps,
 }
 
 impl Buffer {
@@ -104,6 +117,11 @@ impl Buffer {
             save_count: 0,
             lsp_sync: None,
             diagnostics: Vec::new(),
+            name: None,
+            nofile: false,
+            readonly: false,
+            transient: false,
+            keymaps: Keymaps::default(),
         }
     }
 
@@ -129,6 +147,11 @@ impl Buffer {
             save_count: 0,
             lsp_sync: None,
             diagnostics: Vec::new(),
+            name: None,
+            nofile: false,
+            readonly: false,
+            transient: false,
+            keymaps: Keymaps::default(),
         })
     }
 
@@ -152,6 +175,9 @@ impl Buffer {
     }
 
     pub fn modified(&self) -> bool {
+        if self.nofile {
+            return false;
+        }
         match &self.pending {
             Some(_) if self.saved_in_pending => self.version != self.saved_version,
             Some(_) => true,
@@ -164,7 +190,23 @@ impl Buffer {
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| self.name.clone())
             .unwrap_or_else(|| "[scratch]".to_string())
+    }
+
+    /// Replaces the whole text outside history: nothing to undo, the
+    /// buffer counts as saved, and the version moves on.
+    pub fn set_text_untracked(&mut self, text: &str) {
+        self.text = ropey::Rope::from_str(text);
+        self.history = History::new();
+        self.pending = None;
+        self.saved = 0;
+        self.saved_in_pending = false;
+        self.version += 1;
+        self.saved_version = self.version;
+        self.syntax = None;
+        self.lsp_sync = None;
+        self.diagnostics.clear();
     }
 
     /// Apply `changes`. With `group == Some(w)` consecutive edits by `w` merge

@@ -244,9 +244,22 @@ impl Session {
         }
     }
 
+    /// The binding for `keys` in `mode`: the focused buffer's keymap
+    /// first, then the session's.
+    pub(crate) fn binding_for(&self, w: WindowId, mode: Mode, keys: &[Key]) -> Option<Binding> {
+        let buffer = self
+            .window(w)
+            .and_then(|win| self.pane(win.focus))
+            .and_then(|p| self.buffer(p.buffer));
+        if let Some(b) = buffer.and_then(|b| b.keymaps.mode(mode).lookup(keys)) {
+            return Some(b.clone());
+        }
+        self.keymaps.mode(mode).lookup(keys).cloned()
+    }
+
     fn insert_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
-        let action = match self.keymaps.mode(Mode::Insert).get(&key) {
-            Some(Binding::Action(a)) => a.clone(),
+        let action = match self.binding_for(w, Mode::Insert, &[key]) {
+            Some(Binding::Action(a)) => a,
             _ => match plain_char(&key) {
                 Some(c) => Action::InsertChar(c),
                 None => return Ok(()),
@@ -271,7 +284,7 @@ impl Session {
         win.keys.pending.push(key);
         let pending = win.keys.pending.clone();
         let (count, register) = (win.keys.count, win.keys.register);
-        let binding = self.keymaps.mode(mode).lookup(&pending).cloned();
+        let binding = self.binding_for(w, mode, &pending);
         let win = self.window_mut(w).expect("window exists");
         match binding {
             Some(Binding::Prefix(_)) => Ok(()),
@@ -645,6 +658,120 @@ mod tests {
         k(&mut f.s, f.w, "n");
         assert_eq!(f.sel().primary(), Range::new(5, 7));
     }
+    fn bind_local(f: &mut Fx, scope: crate::core::bindings::Scope, keys: &str, name: &str) {
+        let b = f.buffer_of(f.focus());
+        let keys = crate::core::keyparse::parse_keys(keys).unwrap();
+        let binding = crate::core::bindings::binding_by_name(name).unwrap();
+        f.s.buffer_mut(b)
+            .unwrap()
+            .keymaps
+            .bind(scope, &keys, Some(binding));
+    }
+
+    /// Shows a fresh read-only scratch buffer holding `text`.
+    fn show_scratch(f: &mut Fx, text: &str, readonly: bool) -> crate::core::ids::BufferId {
+        let b = f.s.create_scratch(Some("list".into()), readonly);
+        f.s.buffer_mut(b).unwrap().set_text_untracked(text);
+        f.s.show_buffer(f.w, b);
+        b
+    }
+
+    #[test]
+    fn buffer_keymap_wins_in_its_buffer_only() {
+        use crate::core::bindings::Scope;
+        let mut f = with_text("ab\ncd");
+        bind_local(&mut f, Scope::Normal, "q", "select_all");
+        bind_local(&mut f, Scope::Normal, "g x", "move_file_end");
+        k(&mut f.s, f.w, "q");
+        assert_eq!(f.sel().primary(), Range::new(0, 5));
+        k(&mut f.s, f.w, "gx");
+        assert_eq!(cursor_line(&f), 1);
+        k(&mut f.s, f.w, "gg");
+        assert_eq!(cursor_line(&f), 0);
+        // Another buffer: `q` replays a macro again (nothing recorded).
+        show_scratch(&mut f, "zz", false);
+        k(&mut f.s, f.w, "q");
+        assert_eq!(f.sel().primary(), Range::new(0, 1));
+    }
+
+    #[test]
+    fn buffer_keymap_in_insert_mode() {
+        use crate::core::bindings::Scope;
+        let mut f = with_text("ab");
+        bind_local(&mut f, Scope::Insert, "ctrl-n", "insert_newline");
+        k(&mut f.s, f.w, "i");
+        press_key(&mut f.s, f.w, Key::ctrl('n'));
+        assert_eq!(f.text(), "\nab");
+    }
+
+    #[test]
+    fn read_only_buffer_refuses_edits() {
+        let mut f = with_text("x");
+        show_scratch(&mut f, "one\ntwo", true);
+        for keys in ["d", "ihi", "xp"] {
+            k(&mut f.s, f.w, keys);
+            press(&mut f.s, f.w, KeyCode::Esc);
+        }
+        assert_eq!(f.text(), "one\ntwo");
+        k(&mut f.s, f.w, "d");
+        assert_eq!(
+            f.message(),
+            Some(Message {
+                text: "buffer is read-only".into(),
+                error: true
+            })
+        );
+    }
+
+    #[test]
+    fn nofile_buffer_never_blocks_quit_and_has_a_name() {
+        let mut f = with_text("x");
+        f.s.apply(
+            f.w,
+            crate::core::action::Action::SplitPane(crate::core::layout::Axis::Row),
+        )
+        .unwrap();
+        let b = show_scratch(&mut f, "", false);
+        k(&mut f.s, f.w, "ihello");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.s.buffer(b).unwrap().display_name(), "list");
+        assert!(!f.s.buffer(b).unwrap().modified());
+        k(&mut f.s, f.w, ":q");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(panes(&f), 1);
+        assert!(f.s.buffer(b).is_none());
+    }
+
+    #[test]
+    fn lua_state_replaced_closes_panels_and_clears_keymaps() {
+        use crate::core::bindings::Scope;
+        use crate::core::layout::{Dim, PanelSpec, Place, Tree};
+        let mut f = with_text("ab");
+        let origin = f.focus();
+        bind_local(&mut f, Scope::Normal, "q", "select_all");
+        let list = f.s.create_scratch(None, true);
+        let p = f.s.new_pane(list);
+        let spec = PanelSpec {
+            place: Place::Dock {
+                edge: crate::core::layout::Edge::Left,
+                size: Dim::Cells(10),
+            },
+            border: false,
+            title: None,
+            input: None,
+            tree: Tree::Pane(p),
+        };
+        f.s.open_panel(f.w, spec, p);
+        assert_eq!(f.focus(), p);
+        f.s.lua_state_replaced();
+        assert_eq!(f.focus(), origin);
+        assert!(f.win().layout.panels().is_empty());
+        // The list buffer went with its only pane.
+        assert!(f.s.buffer(list).is_none());
+        k(&mut f.s, f.w, "q");
+        assert_eq!(f.sel().primary(), Range::new(0, 1));
+    }
+
     #[test]
     fn incsearch_moves_while_typing_and_esc_restores() {
         let mut f = with_text("abc abd abc");

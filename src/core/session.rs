@@ -293,7 +293,6 @@ impl Session {
 
     /// Removes the panel and its panes; focus returns where it was before
     /// the panel opened when it was inside.
-    #[allow(dead_code)] // TODO(7a task 8): neo.win.close
     pub(crate) fn close_panel(&mut self, w: WindowId, id: PanelId) {
         let Some(win) = self.windows.get_mut(&w) else {
             return;
@@ -1045,14 +1044,11 @@ impl Session {
         if !sp.buffers.contains(&buf) {
             sp.buffers.push(buf);
         }
+        if let Some(b) = self.buffers.get_mut(&buf) {
+            b.transient = false;
+        }
         if old != buf {
-            let old_is_scratch = self.buffers.get(&old).is_some_and(|b| b.path.is_none());
-            if old_is_scratch && !self.panes.values().any(|p| p.buffer == old) {
-                self.buffers.remove(&old);
-                for s in self.spaces.values_mut() {
-                    s.buffers.retain(|b| *b != old);
-                }
-            }
+            self.drop_if_orphan(old);
         }
     }
 
@@ -1067,7 +1063,7 @@ impl Session {
             }
         }
         for b in shown {
-            self.drop_if_orphan_scratch(b);
+            self.drop_if_orphan(b);
         }
         let empty = match self.spaces.get_mut(&win.space) {
             Some(sp) => {
@@ -1081,14 +1077,57 @@ impl Session {
         }
     }
 
-    /// Removes a pathless buffer that no pane shows anymore.
-    fn drop_if_orphan_scratch(&mut self, b: BufferId) {
-        let scratch = self.buffers.get(&b).is_some_and(|x| x.path.is_none());
-        if scratch && !self.panes.values().any(|p| p.buffer == b) {
-            self.buffers.remove(&b);
-            for s in self.spaces.values_mut() {
-                s.buffers.retain(|x| *x != b);
+    /// Removes a pathless or transient buffer that no pane shows anymore.
+    pub(crate) fn drop_if_orphan(&mut self, b: BufferId) {
+        let droppable = self
+            .buffers
+            .get(&b)
+            .is_some_and(|x| x.path.is_none() || x.transient);
+        if droppable && !self.panes.values().any(|p| p.buffer == b) {
+            self.remove_buffer(b);
+        }
+    }
+
+    /// The one way a buffer leaves the session.
+    pub(crate) fn remove_buffer(&mut self, b: BufferId) {
+        if self.buffers.remove(&b).is_none() {
+            return;
+        }
+        for s in self.spaces.values_mut() {
+            s.buffers.retain(|x| *x != b);
+        }
+    }
+
+    /// A `nofile` buffer in no space (`neo.buf.create`).
+    #[allow(dead_code)] // TODO(7a task 8): neo.buf.create
+    pub(crate) fn create_scratch(&mut self, name: Option<String>, readonly: bool) -> BufferId {
+        let id = BufferId(self.alloc());
+        let mut b = Buffer::scratch(id);
+        b.name = name;
+        b.nofile = true;
+        b.readonly = readonly;
+        self.buffers.insert(id, b);
+        id
+    }
+
+    /// The Lua state was replaced: Lua functions bound to keys or panels
+    /// belonged to the old one, so every panel closes and buffer keymaps
+    /// empty.
+    pub(crate) fn lua_state_replaced(&mut self) {
+        let ws: Vec<WindowId> = self.windows.keys().copied().collect();
+        for w in ws {
+            let ids: Vec<PanelId> = self.windows[&w]
+                .layout
+                .panels()
+                .iter()
+                .map(|p| p.id)
+                .collect();
+            for id in ids {
+                self.close_panel(w, id);
             }
+        }
+        for b in self.buffers.values_mut() {
+            b.keymaps = Keymaps::default();
         }
     }
 
@@ -1221,8 +1260,17 @@ impl Session {
             .spaces
             .values()
             .flat_map(|s| s.buffers.iter().copied())
+            .chain(self.panes.values().map(|p| p.buffer))
             .collect();
-        self.buffers.retain(|id, _| keep.contains(id));
+        let gone: Vec<BufferId> = self
+            .buffers
+            .keys()
+            .filter(|id| !keep.contains(id))
+            .copied()
+            .collect();
+        for b in gone {
+            self.remove_buffer(b);
+        }
         if self.spaces.is_empty() {
             self.finished = true;
         }
@@ -1329,6 +1377,10 @@ impl Session {
             return;
         };
         let (buf, before) = (pane.buffer, pane.selection.clone());
+        if self.buffers.get(&buf).is_some_and(|b| b.readonly) {
+            self.set_message(w, "buffer is read-only", true);
+            return;
+        }
         if !changes.is_identity()
             && let Some(b) = self.buffers.get_mut(&buf)
         {
@@ -1344,7 +1396,7 @@ impl Session {
         if changes.is_identity() {
             return;
         }
-        let Some(b) = self.buffers.get(&buf) else {
+        let Some(b) = self.buffers.get(&buf).filter(|b| !b.readonly) else {
             return;
         };
         let before = self.panes.values().find(|p| p.buffer == buf).map_or_else(
@@ -1457,14 +1509,7 @@ impl Session {
         let Some(pane) = self.panes.remove(&id) else {
             return;
         };
-        let b = pane.buffer;
-        let scratch = self.buffers.get(&b).is_some_and(|x| x.path.is_none());
-        if scratch && !self.panes.values().any(|p| p.buffer == b) {
-            self.buffers.remove(&b);
-            for s in self.spaces.values_mut() {
-                s.buffers.retain(|x| *x != b);
-            }
-        }
+        self.drop_if_orphan(pane.buffer);
     }
 }
 
