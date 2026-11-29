@@ -126,6 +126,7 @@ Each buffer has its own undo tree. One insert session, or one normal-mode comman
 | `space r` | rename the symbol everywhere (prompts for the new name) |
 | `space a` | pick a code action (quick fix, refactor…) for the selection |
 | `space h` | select every reference to the symbol in this buffer |
+| `=` | have the language server format the selection (one selection only) |
 | `]d` / `[d` | select the next / previous diagnostic (wrapping), showing its message |
 | `]D` / `[D` | select the last / first diagnostic |
 | `ctrl-o` / `ctrl-i` (`Tab`) | jump back / forward through the pane's jumplist |
@@ -164,6 +165,8 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:format` / `:fmt` | have the language server format the buffer |
 | `:rename <name>` | rename the symbol under the cursor everywhere |
 | `:wa` / `:write-all` | save every modified buffer that has a file |
+| `:reload` | re-read the file from disk, as one undoable change (`:reload!` discards unsaved changes) |
+| `:reload-all` | reload every buffer that has a file, skipping modified ones (`:reload-all!` doesn't skip) |
 | `:lsp-info` | show the buffer's language servers, their state and root |
 | `:lsp-stop [name]` / `:lsp-restart [name]` | stop / restart the buffer's language servers, or every one called `name` |
 | `:set <option> <value>` (or `:set <option>=<value>`) | set an [option](#options) for this terminal only; an invalid value changes nothing |
@@ -242,7 +245,7 @@ Action names:
 
 **Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `close_window` `close_space` `quit_session` `write` `write_quit` `write_all` `detach`
 
-**Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `completion` `rename_symbol` `code_action` `select_references` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
+**Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `format_selections` `completion` `rename_symbol` `code_action` `select_references` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
 
 **Config:** `reload_config`
 
@@ -486,7 +489,7 @@ neo.api.lsp_config("rust-analyzer", { settings = { ["rust-analyzer"] = { cargo =
 
 **Hover** (`space k`) shows the server's documentation for the symbol under the cursor in a popup next to it, as plain text. Any key closes it.
 
-**Completion** asks the server as you type: after a character the server lists as a trigger (such as `.`), and after two characters of a word. The menu below the cursor narrows as you keep typing (items starting with what you typed first, then items containing its letters in order) and closes on a space or punctuation. `ctrl-x` asks right away. Picking an item replaces the word at every cursor, and edits the server attaches (such as an import) go into the same undo step. Snippet items are inserted as plain text, with the cursor where the snippet's final position (`$0`) is.
+**Completion** asks every server of the buffer that completes, as you type: after a character the server lists as a trigger (such as `.`), and after two characters of a word. The menu below the cursor narrows as you keep typing (items starting with what you typed first, then items containing its letters in order) and closes on a space or punctuation. `ctrl-x` asks right away. The selected item's signature and documentation show beside the menu (fetched from the server when it sends them lazily). Picking an item replaces the word at every cursor, and edits the server attaches (such as an import) go into the same undo step. Snippet items are inserted as plain text, with the cursor where the snippet's final position (`$0`) is.
 
 **Signature help** shows the signature of the call you are typing above the cursor, with the current parameter highlighted, once you type `(` (or what the server lists). It follows your typing and closes when you leave Insert mode or the call.
 
@@ -496,9 +499,9 @@ neo.api.lsp_config("rust-analyzer", { settings = { ["rust-analyzer"] = { cargo =
 
 **Select references** (`space h`) selects every occurrence of the symbol in the buffer, as multiple selections.
 
-**Formatting:** `:format` asks the server to format the buffer, as one undo step. With `format_on_save = true`, `:w` and `:wq` format first and write when the server answers (or fails, or exits). If a server never answers, `:w` again writes at once.
+**Formatting:** `:format` asks the server to format the buffer, as one undo step, and `=` formats just the selection. With `format_on_save = true`, `:w` and `:wq` format first and write when the server answers (or fails, or exits). If a server never answers, `:w` again writes at once.
 
-`:lsp-info` shows the focused buffer's servers. A server that exits or fails to start shows `lsp: <name> …` and is not restarted until `:lsp-restart` or `:reload-config`. `:reload-config` doesn't restart running servers, so their new config applies after `:lsp-restart`. Errors and warnings a server reports show on the message line as `lsp: <name>: <message>`. Everything else a server says, including its stderr, goes to the server log. Servers are stopped when the session ends.
+`:lsp-info` shows the focused buffer's servers, and what each is busy with (such as indexing). A server that exits or fails to start shows `lsp: <name> …` and is not restarted until `:lsp-restart` or `:reload-config`. `:reload-config` doesn't restart running servers, so their new config applies after `:lsp-restart`. Errors and warnings a server reports show on the message line as `lsp: <name>: <message>`. Everything else a server says, including its stderr, goes to the server log. Servers are stopped when the session ends.
 
 ## Textobjects
 
@@ -633,15 +636,15 @@ These are known gaps; they are planned for later:
 - Configuration covers only three options, key bindings and highlighting.
 - No `s` split-select, macros or marks. Only language server gotos record jumps. No surround or dot-repeat.
 - Textobject patterns and pairs search only the `n_lines` window around each selection.
-- Language servers: no list of references, all diagnostics or all goto locations (that waits for the picker). Completion asks only the first server that offers it, shows no documentation, and flattens snippets (no tab stops). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. Diagnostics have no sign column, and are plain-underlined (no undercurl). A server that never answers a request isn't timed out.
+- Language servers: no list of references, all diagnostics or all goto locations (that waits for the picker). Completion flattens snippets (no tab stops). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. Diagnostics have no sign column, and are plain-underlined (no undercurl). A server that never answers a request isn't timed out.
 - Highlighting uses only `highlights.scm` and `injections.scm`: no folds, indents, locals or conceal. There is no 256-color fallback for RGB colors (truecolor is assumed), no in-editor install command and no `ensure_installed` list. Parsers stay loaded until the server exits.
 - A custom Lua predicate has no time limit, like `:lua`: an infinite loop in one hangs the server.
 - A file over the parse time limit stays unhighlighted while you edit it. It is retried only after `:reload-config`, or once its size drops below half of what it was when parsing timed out. Injections are re-queried over the whole tree on each update.
 - A capture can't unset an attribute (such as `bold`) that a lower-priority capture set.
 - `; inherits:` names are read only from the files that are used (the base and the `; extends` files). Neovim also reads them from a second base file that it otherwise ignores. An `inherits` modeline without the colon isn't recognized.
 - No buffer list or picker. A file you open replaces the pane's buffer. Closed-over buffers stay in the session, but you can't switch back to them except by `:e` on the path again.
-- No system clipboard, and no reload when a file changes on disk.
-- Motions are char-based rather than grapheme-aware. `j`/`k` don't remember the column.
+- No system clipboard. A file changed on disk isn't reloaded by itself: use `:reload` (or `:reload-all`).
+- Motions are char-based rather than grapheme-aware.
 - Search doesn't highlight all matches and doesn't search incrementally.
 
 ## Development

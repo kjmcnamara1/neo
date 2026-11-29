@@ -31,6 +31,10 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 type ClientId = u64;
 
+/// Events handled before rendering, at most (so a flood can't starve the
+/// screen).
+const MAX_BATCH: usize = 256;
+
 enum Event {
     Connected(ClientId, Sender<ServerMsg>, JoinHandle<()>, UnixStream),
     Msg(ClientId, ClientMsg),
@@ -126,16 +130,27 @@ impl Server {
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
         let mut installs =
             InstallQueue::new(move |req: &InstallRequest| spawn_install(req, installs_tx.clone()));
-        while let Ok(event) = events.recv() {
-            let finished = match &event {
-                Event::InstallDone(lang, _) => Some(lang.clone()),
-                _ => None,
-            };
-            handle_event(&mut session, &mut clients, event);
+        while let Ok(first) = events.recv() {
+            // Everything already queued is handled before one render, so a
+            // burst (a server's progress and diagnostics, pasted keys)
+            // costs one draw.
+            let mut finished = Vec::new();
+            let mut next = Some(first);
+            let mut handled = 0;
+            while let Some(event) = next.take() {
+                if let Event::InstallDone(lang, _) = &event {
+                    finished.push(lang.clone());
+                }
+                handle_event(&mut session, &mut clients, event);
+                handled += 1;
+                if handled < MAX_BATCH && !session.is_finished() {
+                    next = events.try_recv().ok();
+                }
+            }
             if reconcile(&mut session, &mut clients) {
                 break;
             }
-            if let Some(lang) = finished {
+            for lang in finished {
                 installs.finished(&lang);
             }
             for req in session.take_install_requests() {

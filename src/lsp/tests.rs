@@ -908,3 +908,56 @@ fn format_on_save_to_another_path_formats_then_writes_there() {
     // Now a .txt buffer: closed on the server at the next sync.
     assert_eq!(methods(&l.tick()), ["textDocument/didClose"]);
 }
+
+#[test]
+fn equals_formats_the_selection() {
+    use crate::core::selection::Range;
+    let mut l = lfx("");
+    let (id, _) = l.running(
+        "a.fk",
+        "x  =  1\ny  =  2\n",
+        caps(r#"{"textDocumentSync": 2, "documentRangeFormattingProvider": true}"#),
+    );
+    l.f.set_sel(Range::new(8, 15));
+    l.f.do_(Action::FormatSelections);
+    let out = l.f.s.take_lsp_outbox();
+    assert_eq!(
+        params(&out, "textDocument/rangeFormatting")["range"],
+        json!({"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 7}})
+    );
+    let rid = request_id(&out, "textDocument/rangeFormatting");
+    l.input(
+        id,
+        Message::reply(
+            rid,
+            json!([{"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 7}}, "newText": "y = 2"}]),
+        ),
+    );
+    assert_eq!(l.f.text(), "x  =  1\ny = 2\n");
+    let focus = l.f.focus();
+    l.f.s.pane_mut(focus).unwrap().selection =
+        crate::core::selection::Selection::new(vec![Range::new(0, 1), Range::new(8, 9)], 0);
+    let e = l.f.do_err(Action::FormatSelections);
+    assert_eq!(e.to_string(), "format: one selection only");
+    let e = l.f.do_err(Action::Format);
+    assert_eq!(e.to_string(), "no language server supports formatting");
+}
+
+#[test]
+fn lsp_info_shows_work_in_progress() {
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "x", caps(INCREMENTAL));
+    l.input(
+        id,
+        Message::notification(
+            "$/progress",
+            json!({"token": 1, "value": {"kind": "begin", "title": "Indexing", "percentage": 40}}),
+        ),
+    );
+    l.f.do_(Action::LspInfo);
+    assert!(
+        l.msg().starts_with("fake: running, Indexing (40%) ("),
+        "{}",
+        l.msg()
+    );
+}

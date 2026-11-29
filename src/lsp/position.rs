@@ -5,7 +5,7 @@ use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
 use crate::core::changeset::{ChangeSet, Operation};
-use crate::core::text::line_end;
+use crate::core::text::{inside_crlf, line_end};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Encoding {
@@ -106,8 +106,22 @@ pub fn chars_to_range(text: &Rope, r: std::ops::Range<usize>, enc: Encoding) -> 
 
 /// The incremental changes `cs` makes to `old`, in order: each change's
 /// range is in the text left by the changes before it. An insert followed
-/// by a delete (a replacement) is one change.
+/// by a delete (a replacement) is one change. An edge between the `\r`
+/// and `\n` of a CRLF has no LSP position, so such a change is sent as
+/// the whole new text instead.
 pub fn content_changes(old: &Rope, cs: &ChangeSet, enc: Encoding) -> Vec<ContentChange> {
+    incremental_changes(old, cs, enc).unwrap_or_else(|| {
+        let mut new = old.clone();
+        cs.apply(&mut new);
+        vec![ContentChange {
+            range: None,
+            text: new.to_string(),
+        }]
+    })
+}
+
+/// `content_changes`, or `None` when an edge falls inside a CRLF.
+fn incremental_changes(old: &Rope, cs: &ChangeSet, enc: Encoding) -> Option<Vec<ContentChange>> {
     let mut text = old.clone();
     let mut out = Vec::new();
     let mut pos = 0;
@@ -124,6 +138,9 @@ pub fn content_changes(old: &Rope, cs: &ChangeSet, enc: Encoding) -> Vec<Content
                     }
                     _ => 0,
                 };
+                if inside_crlf(&text, pos) || inside_crlf(&text, pos + deleted) {
+                    return None;
+                }
                 out.push(ContentChange {
                     range: Some(chars_to_range(&text, pos..pos + deleted, enc)),
                     text: s.clone(),
@@ -133,6 +150,9 @@ pub fn content_changes(old: &Rope, cs: &ChangeSet, enc: Encoding) -> Vec<Content
                 pos += s.chars().count();
             }
             Operation::Delete(n) => {
+                if inside_crlf(&text, pos) || inside_crlf(&text, pos + n) {
+                    return None;
+                }
                 out.push(ContentChange {
                     range: Some(chars_to_range(&text, pos..pos + n, enc)),
                     text: String::new(),
@@ -141,7 +161,7 @@ pub fn content_changes(old: &Rope, cs: &ChangeSet, enc: Encoding) -> Vec<Content
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// A server's `TextEdit[]` as one change to `text`. Edits are applied
@@ -171,7 +191,9 @@ pub fn text_edits(
         let r = range_to_chars(text, range, enc);
         changes.push((r.start, r.end, new.to_string()));
     }
-    changes.sort_by_key(|c| c.0);
+    // By start, then end: an insert at the start of a replaced range goes
+    // first; equal edits keep the server's order.
+    changes.sort_by_key(|c| (c.0, c.1));
     if changes.windows(2).any(|w| w[0].1 > w[1].0) {
         return Err("overlapping edits".to_string());
     }
@@ -274,5 +296,125 @@ mod tests {
                 .unwrap()
                 .is_identity()
         );
+    }
+
+    #[test]
+    fn an_edge_inside_a_crlf_sends_the_whole_text() {
+        let old = Rope::from("a\r\nb");
+        let cs = ChangeSet::from_changes(4, [(2, 3, None)]);
+        let changes = content_changes(&old, &cs, Encoding::Utf16);
+        assert_eq!(
+            changes,
+            [ContentChange {
+                range: None,
+                text: "a\rb".into()
+            }]
+        );
+    }
+
+    /// A deterministic pseudo-random sequence (no dependency needed).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % n.max(1)
+        }
+    }
+
+    const PIECES: [&str; 9] = ["a", "é", "😀", "\n", "\r\n", "\r", " ", "界", "xyz"];
+
+    fn random_text(r: &mut Lcg, n: usize) -> String {
+        (0..n).map(|_| PIECES[r.next(PIECES.len())]).collect()
+    }
+
+    /// Applies `changes` the way a server does, in `enc`: each range is
+    /// read in the text left by the changes before it.
+    fn replay_in(s: &str, changes: &[ContentChange], enc: Encoding) -> String {
+        let mut t = Rope::from(s);
+        for c in changes {
+            let Some(range) = c.range else {
+                t = Rope::from(c.text.as_str());
+                continue;
+            };
+            let r = range_to_chars(&t, range, enc);
+            t.remove(r.clone());
+            t.insert(r.start, &c.text);
+        }
+        t.to_string()
+    }
+
+    #[test]
+    fn random_changes_replay_in_every_encoding() {
+        let mut r = Lcg(42);
+        for _ in 0..300 {
+            let old = Rope::from(random_text(&mut r, 12));
+            let len = old.len_chars();
+            // Up to three sorted, disjoint edits.
+            let mut cuts: Vec<usize> = (0..r.next(4) * 2).map(|_| r.next(len + 1)).collect();
+            cuts.sort();
+            let edits: Vec<(usize, usize, Option<String>)> = cuts
+                .chunks(2)
+                .map(|c| {
+                    let n = r.next(3);
+                    let text = random_text(&mut r, n);
+                    (c[0], c[1], (!text.is_empty()).then_some(text))
+                })
+                .collect();
+            // A CRLF split by an edit edge is fine: positions are chars.
+            let cs = ChangeSet::from_changes(len, edits);
+            let mut new = old.clone();
+            cs.apply(&mut new);
+            for enc in [Encoding::Utf8, Encoding::Utf16, Encoding::Utf32] {
+                let changes = content_changes(&old, &cs, enc);
+                assert_eq!(
+                    replay_in(&old.to_string(), &changes, enc),
+                    new.to_string(),
+                    "{enc:?} {old:?} {cs:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn random_text_edits_apply_like_strings() {
+        let mut r = Lcg(7);
+        for _ in 0..300 {
+            let text = Rope::from(random_text(&mut r, 10));
+            let len = text.len_chars();
+            let mut cuts: Vec<usize> = (0..r.next(3) * 2).map(|_| r.next(len + 1)).collect();
+            cuts.sort();
+            for enc in [Encoding::Utf8, Encoding::Utf16, Encoding::Utf32] {
+                let edits: Vec<serde_json::Value> = cuts
+                    .chunks(2)
+                    .rev() // servers may send edits in any order
+                    .map(|c| {
+                        serde_json::json!({
+                            "range": chars_to_range(&text, c[0]..c[1], enc),
+                            "newText": "Z",
+                        })
+                    })
+                    .collect();
+                // The expected result, by plain char splicing.
+                let mut want: Vec<char> = text.chars().collect();
+                for c in cuts.chunks(2).rev() {
+                    // An edge inside a CRLF maps to the line end (before
+                    // the `\r`), as servers can't address it.
+                    let a = position_to_char(&text, char_to_position(&text, c[0], enc), enc);
+                    let b = position_to_char(&text, char_to_position(&text, c[1], enc), enc);
+                    want.splice(a..b, ['Z']);
+                }
+                let cs = text_edits(&text, &serde_json::Value::Array(edits), enc).unwrap();
+                let mut got = text.clone();
+                cs.apply(&mut got);
+                assert_eq!(
+                    got.to_string(),
+                    want.iter().collect::<String>(),
+                    "{enc:?} {text:?} {cuts:?}"
+                );
+            }
+        }
     }
 }

@@ -18,15 +18,28 @@ impl Popup {
     }
 }
 
-/// Markdown as plain lines: code fence lines go, runs of blank lines
-/// become one, and blank lines at either end are dropped.
+/// Markdown as plain lines: code fence lines go, heading markers
+/// (`### `) go, a rule (`---`, `***`, `___`) becomes a blank line,
+/// backslash escapes of punctuation are undone, runs of blank lines become
+/// one, and blank lines at either end are dropped. Inline code and
+/// emphasis stay as typed.
 pub fn markdown_to_lines(md: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let mut in_code = false;
     for line in md.lines() {
         let line = line.trim_end();
-        if line.trim_start().starts_with("```") {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
             continue;
         }
+        let line = if in_code {
+            line.to_string()
+        } else if is_rule(trimmed) {
+            String::new()
+        } else {
+            unescape(strip_heading(line))
+        };
         if line.is_empty() && out.last().is_none_or(|l| l.is_empty()) {
             continue;
         }
@@ -34,6 +47,39 @@ pub fn markdown_to_lines(md: &str) -> Vec<String> {
     }
     while out.last().is_some_and(|l| l.is_empty()) {
         out.pop();
+    }
+    out
+}
+
+/// `---`, `***` or `___` (three or more, spaces allowed).
+fn is_rule(line: &str) -> bool {
+    let chars: Vec<char> = line.chars().filter(|c| *c != ' ').collect();
+    chars.len() >= 3 && ['-', '*', '_'].iter().any(|r| chars.iter().all(|c| c == r))
+}
+
+/// `## Title` → `Title` (an ATX heading: 1–6 `#` then a space).
+fn strip_heading(line: &str) -> &str {
+    let hashes = line.chars().take_while(|c| *c == '#').count();
+    match line[hashes..].strip_prefix(' ') {
+        Some(rest) if (1..=6).contains(&hashes) => rest,
+        _ => line,
+    }
+}
+
+/// `\_` → `_` for ASCII punctuation, as markdown renders it.
+fn unescape(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&n) = chars.peek()
+            && n.is_ascii_punctuation()
+        {
+            out.push(n);
+            chars.next();
+            continue;
+        }
+        out.push(c);
     }
     out
 }
@@ -65,7 +111,25 @@ mod tests {
         let md = "\n```rust\nfn foo(x: i32)\n```\n\n\n---\n\nDoes\tthings.\n\n";
         assert_eq!(
             markdown_to_lines(md),
-            ["fn foo(x: i32)", "", "---", "", "Does    things."]
+            ["fn foo(x: i32)", "", "Does    things."]
+        );
+    }
+
+    #[test]
+    fn headings_rules_and_escapes() {
+        let md = "### function `add`\n\n---\n→ `int`\n\nsnake\\_case \\# not a heading\n```c\n# define X\n---\n```\n#nospace";
+        assert_eq!(
+            markdown_to_lines(md),
+            [
+                "function `add`",
+                "",
+                "→ `int`",
+                "",
+                "snake_case # not a heading",
+                "# define X",
+                "---",
+                "#nospace"
+            ]
         );
     }
 

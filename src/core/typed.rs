@@ -25,6 +25,8 @@ pub const COMMANDS: &[&str] = &[
     "quit",
     "quit-all",
     "quit-session",
+    "reload",
+    "reload-all",
     "reload-config",
     "rename",
     "set",
@@ -104,6 +106,8 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
             }])
         }
         "reload-config" => Ok(vec![Action::ReloadConfig]),
+        "reload" => Ok(vec![Action::Reload { force }]),
+        "reload-all" => Ok(vec![Action::ReloadAll { force }]),
         "lua" if args.is_empty() => Err("usage: :lua <code>".to_string()),
         "lua" => Ok(vec![Action::EvalLua(args.to_string())]),
         "earlier" => Ok(vec![Action::Earlier(count()?)]),

@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use super::client::{Client, Doc, State};
 use super::jsonrpc::{Id, METHOD_NOT_FOUND, Message, RpcError};
 use super::position::{
-    ContentChange, LspRange, char_to_position, content_changes, range_to_chars, text_edits,
+    ContentChange, LspRange, char_to_position, chars_to_range, content_changes, range_to_chars,
+    text_edits,
 };
 use super::uri::{path_to_uri, uri_to_path};
 use super::{ClientId, GotoKind, LspIn, ParkedWrite, Pending};
@@ -61,6 +62,7 @@ pub(super) fn initialize_params(c: &Client) -> Value {
                 "typeDefinition": link,
                 "implementation": link,
                 "formatting": { "dynamicRegistration": false },
+                "rangeFormatting": { "dynamicRegistration": false },
                 "completion": {
                     "dynamicRegistration": false,
                     "contextSupport": true,
@@ -68,9 +70,11 @@ pub(super) fn initialize_params(c: &Client) -> Value {
                         "snippetSupport": false,
                         "insertReplaceSupport": true,
                         "labelDetailsSupport": true,
+                        "documentationFormat": ["markdown", "plaintext"],
+                        "resolveSupport": { "properties": ["documentation", "detail"] },
                     },
                 },
-                "rename": { "dynamicRegistration": false, "prepareSupport": false },
+                "rename": { "dynamicRegistration": false, "prepareSupport": true },
                 "documentHighlight": { "dynamicRegistration": false },
                 "codeAction": {
                     "dynamicRegistration": false,
@@ -102,7 +106,7 @@ pub(super) fn initialize_params(c: &Client) -> Value {
                 "workspaceEdit": { "documentChanges": true, "resourceOperations": [] },
                 "didChangeConfiguration": { "dynamicRegistration": false },
             },
-            "window": { "workDoneProgress": true, "showMessage": {} },
+            "window": { "workDoneProgress": true, "showMessage": {}, "showDocument": { "support": true } },
         },
         "trace": "off",
     });
@@ -489,11 +493,25 @@ impl Session {
                 Ok(v) => self.completion_reply(id, w, buf, start, cursor, &v),
                 Err(e) => self.lsp_error(w, &name, "completion", &e),
             },
+            Pending::CompletionResolve { w, idx } => {
+                if let Ok(v) = result {
+                    self.completion_resolved(w, idx, v);
+                }
+            }
             Pending::Signature { w, buf } => {
                 if let Ok(v) = result {
                     self.signature_reply(w, buf, &v);
                 }
             }
+            Pending::PrepareRename {
+                w,
+                buf,
+                version,
+                cursor,
+            } => match result {
+                Ok(v) => self.prepare_rename_reply(id, w, (buf, version, cursor), &v),
+                Err(e) => self.lsp_error(w, &name, "rename", &e),
+            },
             Pending::Rename { w } => match result {
                 Ok(v) => self.rename_reply(id, w, &v),
                 Err(e) => self.lsp_error(w, &name, "rename", &e),
@@ -649,27 +667,53 @@ impl Session {
     pub(crate) fn lsp_format(&mut self, w: WindowId) -> Result<(), String> {
         let buf = self.focused_buffer(w);
         let id = self.lsp_client_for(buf, "documentFormattingProvider", "formatting")?;
-        self.request_format(w, buf, id);
+        self.request_format(w, buf, id, None);
         Ok(())
     }
 
-    /// Asks client `id` (already synced, with `buf` open) to format.
-    fn request_format(&mut self, w: WindowId, buf: BufferId, id: ClientId) {
+    /// `=`: formats the (single) selection.
+    pub(crate) fn lsp_format_selection(&mut self, w: WindowId) -> Result<(), String> {
+        let pane = self
+            .pane(self.focused_pane_id(w))
+            .expect("focused pane exists");
+        if pane.selection.ranges().len() > 1 {
+            return Err("format: one selection only".to_string());
+        }
+        let r = pane.selection.primary();
+        let buf = self.focused_buffer(w);
+        let id = self.lsp_client_for(buf, "documentRangeFormattingProvider", "range formatting")?;
+        self.request_format(w, buf, id, Some(r.from()..r.to()));
+        Ok(())
+    }
+
+    /// Asks client `id` (already synced, with `buf` open) to format the
+    /// whole document, or the chars of `range`.
+    fn request_format(
+        &mut self,
+        w: WindowId,
+        buf: BufferId,
+        id: ClientId,
+        range: Option<std::ops::Range<usize>>,
+    ) {
         let indent = self.window(w).map_or(4, |win| win.options.indent_width);
-        let version = self.buffer(buf).map_or(0, |b| b.version);
+        let Some(b) = self.buffer(buf) else { return };
+        let (version, text) = (b.version, b.text.clone());
         let Some(c) = self.lsp.clients.get_mut(&id) else {
             return;
         };
         let Some(doc) = c.docs.get(&buf) else { return };
-        let params = json!({
+        let mut params = json!({
             "textDocument": { "uri": doc.uri },
             "options": { "tabSize": indent, "insertSpaces": true },
         });
-        c.request(
-            "textDocument/formatting",
-            params,
-            Pending::Format { w, buf, version },
-        );
+        let method = match range {
+            Some(r) => {
+                params["range"] = json!(chars_to_range(&text, r, c.encoding));
+                "textDocument/rangeFormatting"
+            }
+            None => "textDocument/formatting",
+        };
+        c.request(method, params, Pending::Format { w, buf, version });
     }
 
     /// Format on save: if a client of `buf` formats on save, asks it to
@@ -696,7 +740,7 @@ impl Session {
         let Some(client) = client.map(|c| c.id) else {
             return false;
         };
-        self.request_format(w, buf, client);
+        self.request_format(w, buf, client, None);
         self.lsp.parked.insert(
             buf,
             ParkedWrite {
@@ -828,6 +872,7 @@ impl Session {
             "client/registerCapability"
             | "client/unregisterCapability"
             | "window/workDoneProgress/create" => Ok(Value::Null),
+            "window/showDocument" => Ok(json!({ "success": self.show_document(id, params) })),
             "window/showMessageRequest" => {
                 self.lsp_notification(id, "window/showMessage", params.clone());
                 Ok(Value::Null)
@@ -856,6 +901,50 @@ impl Session {
         }
     }
 
+    /// `window/showDocument`: opens the file in a window of the client
+    /// (recording a jump) and selects `selection`. External documents
+    /// (URLs) aren't opened.
+    fn show_document(&mut self, id: ClientId, params: &Value) -> bool {
+        if params.get("external").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        let Some(path) = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .and_then(uri_to_path)
+        else {
+            return false;
+        };
+        let Some(w) = self.client_windows(id).first().copied() else {
+            return false;
+        };
+        self.push_jump(w);
+        let Ok(buf) = self.open_file(w, &path) else {
+            return false;
+        };
+        let enc = self
+            .lsp
+            .clients
+            .get(&id)
+            .map(|c| c.encoding)
+            .unwrap_or_default();
+        if let Some(r) = params
+            .get("selection")
+            .and_then(|r| serde_json::from_value::<LspRange>(r.clone()).ok())
+        {
+            let text = &self.buffer(buf).expect("just opened").text;
+            let (span, len) = (range_to_chars(text, r, enc), text.len_chars());
+            let r = if span.end > span.start {
+                Range::new(span.start, span.end)
+            } else {
+                Range::point(span.start, len)
+            };
+            self.go_to(w, buf, Selection::single(r));
+        }
+        self.ensure_cursor_visible(w);
+        true
+    }
+
     fn lsp_notification(&mut self, id: ClientId, method: &str, params: Value) {
         let name = self
             .lsp
@@ -876,6 +965,11 @@ impl Session {
                 }
             }
             "textDocument/publishDiagnostics" => self.publish_diagnostics(id, &params),
+            "$/progress" => {
+                if let Some(c) = self.lsp.clients.get_mut(&id) {
+                    c.on_progress(&params);
+                }
+            }
             "window/logMessage" => {
                 let text = params.get("message").and_then(Value::as_str).unwrap_or("");
                 eprintln!("lsp {name}: {text}");
@@ -915,16 +1009,25 @@ impl Session {
         let parts: Vec<String> = pairs
             .into_iter()
             .map(|(name, root)| {
-                let state = match self
+                let client = self
                     .lsp
                     .find(&name, &root)
-                    .and_then(|id| self.lsp.clients.get(&id))
-                {
-                    Some(c) if c.state == State::Initializing => "starting",
-                    Some(_) => "running",
-                    None if self.lsp.failed.contains(&(name.clone(), root.clone())) => "failed",
-                    None if self.lsp.stopped.contains(&(name.clone(), root.clone())) => "stopped",
-                    None => "not started",
+                    .and_then(|id| self.lsp.clients.get(&id));
+                let state = match client {
+                    Some(c) if c.state == State::Initializing => "starting".to_string(),
+                    Some(c) if !c.progress.is_empty() => {
+                        let work: Vec<String> =
+                            c.progress.values().map(|p| p.to_string()).collect();
+                        format!("running, {}", work.join(", "))
+                    }
+                    Some(_) => "running".to_string(),
+                    None if self.lsp.failed.contains(&(name.clone(), root.clone())) => {
+                        "failed".to_string()
+                    }
+                    None if self.lsp.stopped.contains(&(name.clone(), root.clone())) => {
+                        "stopped".to_string()
+                    }
+                    None => "not started".to_string(),
                 };
                 format!("{name}: {state} ({})", root.display())
             })

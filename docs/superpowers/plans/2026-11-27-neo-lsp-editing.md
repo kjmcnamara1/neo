@@ -349,15 +349,18 @@ src/render/mod.rs         menu and signature popup rendering
 
 ## Known omissions
 
-- Completion from several servers isn't merged (only the first
-  completion-capable client is asked).
-- No `completionItem/resolve`: documentation isn't shown, and lazily
-  resolved `additionalTextEdits` are missed (servers that want resolve
-  for them are told it isn't supported, so most send them eagerly).
+- ~~Completion from several servers isn't merged.~~ Done in the
+  follow-ups (`2026-11-27-neo-followups.md`): every server is asked and
+  the replies merge.
+- ~~No `completionItem/resolve`.~~ Done in the follow-ups: the
+  documentation shows beside the menu and resolves lazily
+  (`documentation`/`detail` only, so `additionalTextEdits` still come
+  eagerly).
 - Snippets are flattened. There are no tab stops beyond `$0`.
 - No idle-delay trigger: completion requests follow keystrokes directly.
-- `prepareRename` isn't used. Resource operations (create, rename,
-  delete file) in workspace edits aren't supported.
+- ~~`prepareRename` isn't used.~~ Done in the follow-ups. Resource
+  operations (create, rename, delete file) in workspace edits aren't
+  supported.
 - Code action ranges come from the primary selection only.
   `codeAction/resolve` is used only when the action lacks both `edit`
   and `command`.

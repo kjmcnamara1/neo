@@ -186,16 +186,82 @@ impl Session {
     }
 
     /// `space r`: a prompt prefilled with the word under the cursor.
+    /// With a server that offers `prepareRename`, it is asked first (it
+    /// can refuse the position and suggest the name to edit).
     pub(crate) fn rename_prompt(&mut self, w: WindowId) -> Result<(), String> {
         let buf = self.focused_buffer(w);
-        self.lsp_client_for(buf, "renameProvider", "rename")?;
-        let word = self.word_at_cursor(w);
+        let id = self.lsp_client_for(buf, "renameProvider", "rename")?;
+        let prepare =
+            self.lsp.clients[&id].caps["renameProvider"]["prepareProvider"].as_bool() == Some(true);
+        if !prepare {
+            let word = self.word_at_cursor(w);
+            self.open_rename_prompt(w, word);
+            return Ok(());
+        }
+        let params = self.lsp_position_params(w, id);
+        let (version, cursor) = self.cursor_state(w);
+        let c = self.lsp.clients.get_mut(&id).expect("client exists");
+        c.request(
+            "textDocument/prepareRename",
+            params,
+            Pending::PrepareRename {
+                w,
+                buf,
+                version,
+                cursor,
+            },
+        );
+        Ok(())
+    }
+
+    fn open_rename_prompt(&mut self, w: WindowId, name: String) {
         let mut prompt = Prompt::new(PromptKind::Rename);
         prompt.label = "rename: ".to_string();
-        prompt.cursor = word.chars().count();
-        prompt.line = word;
-        self.window_mut(w).expect("window exists").prompt = Some(prompt);
-        Ok(())
+        prompt.cursor = name.chars().count();
+        prompt.line = name;
+        if let Some(win) = self.window_mut(w) {
+            win.prompt = Some(prompt);
+        }
+    }
+
+    /// `null` refuses; a range or `{range, placeholder}` names the text to
+    /// rename; `{defaultBehavior}` means the word under the cursor.
+    pub(crate) fn prepare_rename_reply(
+        &mut self,
+        id: ClientId,
+        w: WindowId,
+        (buf, version, cursor): (BufferId, i32, usize),
+        v: &Value,
+    ) {
+        if self.window(w).is_none()
+            || self.focused_buffer(w) != buf
+            || self.cursor_state(w) != (version, cursor)
+        {
+            return;
+        }
+        if v.is_null() {
+            self.set_message(w, "nothing to rename here", true);
+            return;
+        }
+        let name = if let Some(p) = v.get("placeholder").and_then(Value::as_str) {
+            p.to_string()
+        } else if let Some(r) = v
+            .get("range")
+            .or_else(|| v.get("start").is_some().then_some(v))
+            .and_then(|r| serde_json::from_value::<LspRange>(r.clone()).ok())
+        {
+            let enc = self
+                .lsp
+                .clients
+                .get(&id)
+                .map(|c| c.encoding)
+                .unwrap_or_default();
+            let text = &self.buffer(buf).expect("pane buffer exists").text;
+            text.slice(range_to_chars(text, r, enc)).to_string()
+        } else {
+            self.word_at_cursor(w)
+        };
+        self.open_rename_prompt(w, name);
     }
 
     /// `:rename <name>` (and the prompt's submit).
@@ -380,6 +446,7 @@ impl Session {
                     items: rows,
                     selected,
                     source: MenuSource::CodeActions(items),
+                    doc: None,
                 });
             }
         }

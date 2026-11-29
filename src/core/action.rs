@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
-use crate::core::buffer::{LineEnding, OpenError};
+use crate::core::buffer::{LineEnding, OpenError, ReloadChange};
 use crate::core::changeset::ChangeSet;
 use crate::core::edit;
 use crate::core::ids::{BufferId, PaneId, WindowId};
 use crate::core::layout::{Axis, Direction, Rect};
 use crate::core::mode::Mode;
-use crate::core::motion::{Motion, apply_motion};
+use crate::core::motion::{Motion, apply_motion, apply_vertical, cursor_cols};
 use crate::core::options::Options;
 use crate::core::prompt::{Prompt, PromptKind};
 use crate::core::search::find;
@@ -73,6 +73,15 @@ pub enum Action {
     },
     /// `:write-all`: every modified buffer with a path.
     WriteAll,
+    /// `:reload`: the focused buffer from its file.
+    Reload {
+        force: bool,
+    },
+    /// `:reload-all`: every buffer with a path (modified ones only when
+    /// forced).
+    ReloadAll {
+        force: bool,
+    },
     Move(Motion),
     EnterInsert(InsertPos),
     OpenLine {
@@ -124,6 +133,8 @@ pub enum Action {
     Hover,
     /// `:format`: a language server formats the buffer.
     Format,
+    /// `=`: a language server formats the selection.
+    FormatSelections,
     /// `ctrl-x` in Insert mode: ask for completions now.
     Complete,
     /// `space r`: prompts for a new name for the symbol under the cursor.
@@ -321,6 +332,48 @@ impl Session {
             }
             Action::Format => self.lsp_format(w).map_err(failed)?,
             Action::Complete => self.lsp_complete(w).map_err(failed)?,
+            Action::FormatSelections => self.lsp_format_selection(w).map_err(failed)?,
+            Action::Reload { force } => {
+                let buf = self.focused_buffer(w);
+                let name = self
+                    .buffer(buf)
+                    .map(|b| b.display_name())
+                    .unwrap_or_default();
+                if !force && self.buffer(buf).is_some_and(|b| b.modified()) {
+                    return Err(failed(format!(
+                        "unsaved changes: {name}; add ! to override"
+                    )));
+                }
+                self.reload_buffer(buf).map_err(failed)?;
+                self.set_message(w, format!("reloaded \"{name}\""), false);
+            }
+            Action::ReloadAll { force } => {
+                let bufs: Vec<(BufferId, String, bool)> = self
+                    .buffers_iter()
+                    .filter(|b| b.path.is_some())
+                    .map(|b| (b.id, b.display_name(), b.modified()))
+                    .collect();
+                let (mut done, mut skipped, mut errors) = (0, Vec::new(), Vec::new());
+                for (b, name, modified) in bufs {
+                    if modified && !force {
+                        skipped.push(name);
+                        continue;
+                    }
+                    match self.reload_buffer(b) {
+                        Ok(()) => done += 1,
+                        Err(e) => errors.push(e),
+                    }
+                }
+                let mut msg = format!("reloaded {done}");
+                if !skipped.is_empty() {
+                    msg.push_str(&format!("; skipped modified: {}", skipped.join(", ")));
+                }
+                if errors.is_empty() {
+                    self.set_message(w, msg, false);
+                } else {
+                    self.set_message(w, format!("{msg}; {}", errors.join("; ")), true);
+                }
+            }
             Action::RenamePrompt => self.rename_prompt(w).map_err(failed)?,
             Action::LspRename(name) => self.lsp_rename(w, &name).map_err(failed)?,
             Action::CodeAction => self.lsp_code_action(w).map_err(failed)?,
@@ -575,6 +628,22 @@ impl Session {
         crate::paths::normalize_path(root, p)
     }
 
+    /// Replaces `buf`'s text with its file's, as one undoable change, and
+    /// marks it saved.
+    fn reload_buffer(&mut self, buf: BufferId) -> Result<(), String> {
+        let b = self.buffer(buf).ok_or("buffer is gone")?;
+        let name = b.display_name();
+        match b.reload_change().map_err(|e| format!("{name}: {e}"))? {
+            ReloadChange::Missing => return Err(format!("{name}: file not found")),
+            ReloadChange::Unchanged => {}
+            ReloadChange::Changed(cs) => self.edit_buffer(buf, cs),
+        }
+        if let Some(b) = self.buffer_mut(buf) {
+            b.mark_saved();
+        }
+        Ok(())
+    }
+
     /// Writes the focused buffer, unless format on save parks the write
     /// until the formatting reply; `close` (with its force) then closes
     /// the pane after the write. Returns whether the write was parked. A
@@ -680,17 +749,50 @@ impl Session {
     fn do_move(&mut self, w: WindowId, m: Motion, count: usize) {
         let v = self.view(w);
         let len = v.text.len_chars();
-        let sel = match v.mode {
-            Mode::Insert => {
-                let points = v.sel.transform(|r| Range::point(r.head, len));
-                apply_motion(&v.text, &points, m, count, false).transform(|r| {
-                    let c = r.cursor();
-                    Range::new(c, c)
-                })
-            }
-            mode => apply_motion(&v.text, &v.sel, m, count, mode == Mode::Extend),
+        let insert = v.mode == Mode::Insert;
+        let extend = v.mode == Mode::Extend;
+        // Insert mode moves gaps as one-char points.
+        let base = if insert {
+            v.sel.clone().transform(|r| Range::point(r.head, len))
+        } else {
+            v.sel.clone()
+        };
+        let focus = self.focused_pane_id(w);
+        let vertical = matches!(m, Motion::LineUp | Motion::LineDown);
+        let mut cols = None;
+        let sel = if vertical {
+            let tab_width = self.window_options(w).tab_width;
+            let sticky = self.pane(focus).and_then(|p| match &p.sticky {
+                Some((s, c)) if *s == v.sel && c.len() == base.ranges().len() => Some(c.clone()),
+                _ => None,
+            });
+            let c = sticky.unwrap_or_else(|| cursor_cols(&v.text, &base, tab_width));
+            let moved = apply_vertical(
+                &v.text,
+                &base,
+                m == Motion::LineUp,
+                count,
+                extend,
+                &c,
+                tab_width,
+            );
+            cols = Some(c);
+            moved
+        } else {
+            apply_motion(&v.text, &base, m, count, extend)
+        };
+        let sel = if insert {
+            sel.transform(|r| {
+                let c = r.cursor();
+                Range::new(c, c)
+            })
+        } else {
+            sel
         };
         self.set_selection(w, sel);
+        if let Some(pane) = self.pane_mut(focus) {
+            pane.sticky = cols.map(|c| (pane.selection.clone(), c));
+        }
     }
 
     fn window_options(&self, w: WindowId) -> Options {
@@ -1149,6 +1251,91 @@ pub(crate) mod tests {
         f.do_(InsertChar('Y'));
         assert_eq!(f.text(), "XYhello world");
         assert_eq!(f.selection_of(b).primary(), Range::new(8, 13));
+    }
+
+    #[test]
+    fn vertical_moves_keep_their_column_across_short_lines() {
+        let mut f = fx(80, 24);
+        f.open_text("abcdef\nab\nabcdef\n");
+        f.set_sel(Range::new(4, 5));
+        f.do_(Move(Motion::LineDown));
+        assert_eq!(f.sel().primary().cursor(), 9); // the end of "ab"
+        f.do_(Move(Motion::LineDown));
+        assert_eq!(f.sel().primary().cursor(), 14); // column 4 again
+        // Any other selection change forgets the column.
+        f.do_(Move(Motion::LineUp));
+        f.do_(Move(Motion::CharLeft));
+        f.do_(Move(Motion::LineDown));
+        assert_eq!(f.sel().primary().cursor(), 11); // "b" of line 1 is column 1
+    }
+
+    #[test]
+    fn vertical_moves_use_display_columns() {
+        let mut f = fx(80, 24);
+        f.open_text("\tx\n    y\n");
+        f.set_sel(Range::new(1, 2)); // "x", at display column 4
+        f.do_(Move(Motion::LineDown));
+        assert_eq!(f.sel().primary().cursor(), 7); // "y"
+    }
+
+    #[test]
+    fn reload_takes_the_file_as_one_undo_step() {
+        let mut f = fx(80, 24);
+        f.open_text("one\ntwo\nthree\n");
+        f.do_(SplitPane(Axis::Row));
+        f.set_sel(Range::new(10, 11)); // "h" of "three", in the new pane
+        let p = f._tmp.path().join("f.txt");
+        std::fs::write(&p, "one\n2\nthree\n").unwrap();
+        f.do_(Reload { force: false });
+        assert_eq!(f.text(), "one\n2\nthree\n");
+        assert_eq!(f.sel().primary(), Range::new(8, 9));
+        let b = f.buffer_of(f.focus());
+        assert!(!f.s.buffer(b).unwrap().modified());
+        assert_eq!(f.message().unwrap().text, "reloaded \"f.txt\"");
+        f.do_(Undo);
+        assert_eq!(f.text(), "one\ntwo\nthree\n");
+        assert!(f.s.buffer(b).unwrap().modified());
+        // Modified: refused without `!`.
+        let e = f.do_err(Reload { force: false });
+        assert_eq!(e.to_string(), "unsaved changes: f.txt; add ! to override");
+        f.do_(Reload { force: true });
+        assert_eq!(f.text(), "one\n2\nthree\n");
+        std::fs::remove_file(&p).unwrap();
+        let e = f.do_err(Reload { force: true });
+        assert_eq!(e.to_string(), "f.txt: file not found");
+    }
+
+    #[test]
+    fn reload_all_skips_modified_buffers() {
+        let mut f = fx(80, 24);
+        let (a, b) = (f._tmp.path().join("a.txt"), f._tmp.path().join("b.txt"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        f.do_(OpenFile {
+            path: a.clone(),
+            force: false,
+        });
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('x'));
+        f.do_(ExitInsert);
+        f.do_(OpenFile {
+            path: b.clone(),
+            force: false,
+        });
+        std::fs::write(&a, "A").unwrap();
+        std::fs::write(&b, "B").unwrap();
+        f.do_(ReloadAll { force: false });
+        assert_eq!(
+            f.message().unwrap().text,
+            "reloaded 1; skipped modified: a.txt"
+        );
+        assert_eq!(f.text(), "B");
+        f.do_(ReloadAll { force: true });
+        f.do_(OpenFile {
+            path: a,
+            force: false,
+        });
+        assert_eq!(f.text(), "A");
     }
 
     #[test]

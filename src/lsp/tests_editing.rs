@@ -500,3 +500,202 @@ fn a_server_exiting_ends_its_code_action_round() {
     assert_eq!(l.msg(), "lsp: fake exited (1)");
     assert!(l.f.s.lsp.actions.is_empty());
 }
+
+#[test]
+fn selected_completions_show_their_documentation() {
+    let mut l = lfx("");
+    let (id, _) = l.running(
+        "a.fk",
+        "\n",
+        caps(r#"{"textDocumentSync": 2, "completionProvider": {"resolveProvider": true}}"#),
+    );
+    typed(&mut l, "Aab");
+    let o = out(&mut l);
+    reply(
+        &mut l,
+        id,
+        &o,
+        "textDocument/completion",
+        json!([{"label": "abc", "detail": "fn abc()", "documentation": "Eager."},
+               {"label": "abd", "data": 1}]),
+    );
+    key(&mut l, code(KeyCode::Tab));
+    let doc = l.f.win().menu.as_ref().unwrap().doc.clone().unwrap();
+    assert_eq!(doc.lines, ["fn abc()", "", "Eager."]);
+    // The second has no docs: resolved, then shown.
+    key(&mut l, code(KeyCode::Tab));
+    assert!(l.f.win().menu.as_ref().unwrap().doc.is_none());
+    let o = out(&mut l);
+    assert_eq!(params(&o, "completionItem/resolve")["data"], 1);
+    let rid = request_id(&o, "completionItem/resolve");
+    // Moved on before the reply: stored, not shown.
+    key(&mut l, code(KeyCode::Tab));
+    l.input(
+        id,
+        Message::reply(
+            rid,
+            json!({"label": "abd", "documentation": {"kind": "markdown", "value": "Lazy."}}),
+        ),
+    );
+    let menu = l.f.win().menu.as_ref().unwrap();
+    assert_eq!(menu.doc.as_ref().unwrap().lines, ["fn abc()", "", "Eager."]);
+    key(&mut l, code(KeyCode::Tab));
+    assert_eq!(
+        l.f.win().menu.as_ref().unwrap().doc.as_ref().unwrap().lines,
+        ["Lazy."]
+    );
+    // Already resolved: not asked again.
+    assert!(!methods(&out(&mut l)).contains(&"completionItem/resolve".to_string()));
+}
+
+#[test]
+fn a_refreshed_list_keeps_the_picked_row() {
+    let (mut l, id) = completing("\n");
+    typed(&mut l, "ab");
+    let o = out(&mut l);
+    reply(
+        &mut l,
+        id,
+        &o,
+        "textDocument/completion",
+        json!({"isIncomplete": true, "items": [{"label": "abc"}, {"label": "abd"}]}),
+    );
+    key(&mut l, Key::ctrl('x'));
+    let o = out(&mut l);
+    key(&mut l, code(KeyCode::Tab));
+    key(&mut l, code(KeyCode::Tab));
+    reply(
+        &mut l,
+        id,
+        &o,
+        "textDocument/completion",
+        json!({"isIncomplete": true, "items": [{"label": "abz"}, {"label": "abd"}, {"label": "abc"}]}),
+    );
+    let menu = l.f.win().menu.as_ref().unwrap();
+    assert_eq!(menu.items[menu.selected.unwrap()].label, "abd");
+}
+
+#[test]
+fn prepare_rename_refuses_or_suggests() {
+    let mut l = lfx("");
+    let (id, _) = l.running(
+        "a.fk",
+        "let foo_bar = 1;\n",
+        caps(r#"{"textDocumentSync": 2, "renameProvider": {"prepareProvider": true}}"#),
+    );
+    l.f.set_sel(Range::new(6, 7));
+    l.f.do_(Action::RenamePrompt);
+    assert!(l.f.win().prompt.is_none());
+    let o = out(&mut l);
+    reply(
+        &mut l,
+        id,
+        &o,
+        "textDocument/prepareRename",
+        json!({"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 11}}),
+    );
+    assert_eq!(l.f.win().prompt.as_ref().unwrap().line, "foo_bar");
+    key(&mut l, code(KeyCode::Esc));
+    l.f.do_(Action::RenamePrompt);
+    let o = out(&mut l);
+    reply(&mut l, id, &o, "textDocument/prepareRename", Value::Null);
+    assert!(l.f.win().prompt.is_none());
+    assert_eq!(l.msg(), "nothing to rename here");
+}
+
+#[test]
+fn show_document_opens_and_selects() {
+    let mut l = lfx("");
+    let (id, a) = l.running("a.fk", "x\n", caps(r#"{"textDocumentSync": 2}"#));
+    std::fs::write(l.proj.join("b.fk"), "one\ntwo\n").unwrap();
+    let ub = uri_of(&l, "b.fk");
+    l.input(
+        id,
+        Message::Request {
+            id: super::jsonrpc::Id::Num(5),
+            method: "window/showDocument".into(),
+            params: json!({"uri": ub, "selection": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}}}),
+        },
+    );
+    assert_eq!(l.f.sel().primary(), Range::new(4, 7));
+    let o = out(&mut l);
+    assert_eq!(
+        o.last().unwrap().1,
+        Message::reply(super::jsonrpc::Id::Num(5), json!({"success": true}))
+    );
+    l.f.do_(Action::JumpBackward);
+    assert_eq!(l.f.buffer_of(l.f.focus()), a);
+    l.input(
+        id,
+        Message::Request {
+            id: super::jsonrpc::Id::Num(6),
+            method: "window/showDocument".into(),
+            params: json!({"uri": "https://example.com", "external": true}),
+        },
+    );
+    let o = out(&mut l);
+    assert_eq!(
+        o.last().unwrap().1,
+        Message::reply(super::jsonrpc::Id::Num(6), json!({"success": false}))
+    );
+}
+
+#[test]
+fn completions_from_two_servers_merge() {
+    let mut l = lfx(
+        "[lsp.other]\ncommand = [\"other-ls\"]\nlanguages = [\"fakelang\"]\nroot_markers = [\"root.marker\"]\n",
+    );
+    l.open("a.fk", "\n");
+    l.tick();
+    let ids: Vec<ClientId> = l.spawns().iter().map(|s| s.id).collect();
+    for id in &ids {
+        l.initialize(
+            *id,
+            caps(r#"{"textDocumentSync": 2, "completionProvider": {}}"#),
+        );
+    }
+    l.tick();
+    typed(&mut l, "Aab");
+    let o = out(&mut l);
+    let asked: Vec<ClientId> = o
+        .iter()
+        .filter(|(_, m)| matches!(m, Message::Request { method, .. } if method == "textDocument/completion"))
+        .map(|(c, _)| *c)
+        .collect();
+    assert_eq!(asked, ids);
+    let one: Vec<_> = o.iter().filter(|(c, _)| *c == ids[0]).cloned().collect();
+    let two: Vec<_> = o.iter().filter(|(c, _)| *c == ids[1]).cloned().collect();
+    reply(
+        &mut l,
+        ids[0],
+        &one,
+        "textDocument/completion",
+        items(&["abc"]),
+    );
+    reply(
+        &mut l,
+        ids[1],
+        &two,
+        "textDocument/completion",
+        json!({"isIncomplete": true, "items": [{"label": "abd"}]}),
+    );
+    assert_eq!(labels(&l), ["abc", "abd"]);
+    // Only the incomplete server is asked again; its new items replace
+    // its old ones.
+    typed(&mut l, "d");
+    let o = out(&mut l);
+    let again: Vec<ClientId> = o
+        .iter()
+        .filter(|(_, m)| matches!(m, Message::Request { method, .. } if method == "textDocument/completion"))
+        .map(|(c, _)| *c)
+        .collect();
+    assert_eq!(again, [ids[1]]);
+    reply(
+        &mut l,
+        ids[1],
+        &o,
+        "textDocument/completion",
+        items(&["abdx"]),
+    );
+    assert_eq!(labels(&l), ["abdx"]);
+}

@@ -126,7 +126,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
                 }),
             MenuSource::CodeActions(_) => 0,
         };
-        render_menu(
+        let placed = render_menu(
             &mut grid,
             (win.width, win.height),
             (cx.saturating_sub(back as u16), cy),
@@ -136,6 +136,15 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
                 session.highlights.ui("PmenuSel"),
             ),
         );
+        if let (Some(doc), Some(rect)) = (&menu.doc, placed) {
+            render_menu_doc(
+                &mut grid,
+                (win.width, win.height),
+                rect,
+                doc,
+                session.highlights.ui("NormalFloat"),
+            );
+        }
     }
 
     let mut cursor_shape = match mode {
@@ -322,16 +331,17 @@ fn render_popup(
 /// A menu next to `(cx, cy)`: below the cursor when its rows fit above
 /// the message line, else above. Rows scroll to keep the selection in
 /// view; text that doesn't fit ends in `…`.
+/// Returns where the menu went: `(x, top, width, rows)`.
 fn render_menu(
     grid: &mut Grid,
     (width, height): (u16, u16),
     (cx, cy): (u16, u16),
     menu: &Menu,
     (style, selected_style): (Style, Style),
-) {
+) -> Option<(usize, usize, usize, usize)> {
     let rows_avail = height.saturating_sub(1) as usize;
     if menu.items.is_empty() || rows_avail == 0 || width < 4 {
-        return;
+        return None;
     }
     let cells = |s: &str| layout_line(s, 1).iter().map(|g| g.width).sum::<usize>();
     let label_w = menu
@@ -359,7 +369,7 @@ fn render_menu(
         (cy + 1, below)
     };
     if shown == 0 {
-        return;
+        return None;
     }
     let sel = menu.selected.unwrap_or(0);
     let first = if sel >= shown { sel + 1 - shown } else { 0 };
@@ -378,6 +388,54 @@ fn render_menu(
         };
         let y = (top + i - first) as u16;
         grid.put_line(x as u16, y, box_w as u16, &fit(&text, box_w), st, 1);
+    }
+    Some((x, top, box_w, shown))
+}
+
+/// Narrowest documentation box worth showing beside a menu.
+const MENU_DOC_MIN: usize = 20;
+/// Widest documentation box.
+const MENU_DOC_MAX: usize = 60;
+
+/// The selected row's documentation, boxed to the right of the menu
+/// (`(x, top, width, rows)`), else to its left, at the menu's top; not
+/// shown when neither side has room.
+fn render_menu_doc(
+    grid: &mut Grid,
+    (width, height): (u16, u16),
+    (mx, top, mw, _rows): (usize, usize, usize, usize),
+    doc: &Popup,
+    style: Style,
+) {
+    let width = width as usize;
+    let right = width.saturating_sub(mx + mw);
+    let (x, w) = if right >= MENU_DOC_MIN {
+        (mx + mw, right.min(MENU_DOC_MAX))
+    } else if mx >= MENU_DOC_MIN {
+        let w = mx.min(MENU_DOC_MAX);
+        (mx - w, w)
+    } else {
+        return;
+    };
+    let mut lines: Vec<String> = doc.lines.iter().flat_map(|l| wrap(l, w - 2)).collect();
+    let rows_avail = (height as usize).saturating_sub(1).saturating_sub(top);
+    let h = lines.len().min(rows_avail);
+    if h == 0 {
+        return;
+    }
+    if lines.len() > h {
+        lines.truncate(h);
+        lines[h - 1] = "…".to_string();
+    }
+    for (i, l) in lines.iter().enumerate() {
+        grid.put_line(
+            x as u16,
+            (top + i) as u16,
+            w as u16,
+            &format!(" {l} "),
+            style,
+            1,
+        );
     }
 }
 
@@ -835,6 +893,7 @@ mod tests {
                 .collect(),
             selected,
             source: MenuSource::CodeActions(Vec::new()),
+            doc: None,
         });
     }
 
@@ -848,6 +907,25 @@ mod tests {
         assert!(fr.grid.get(0, 1).style.reverse);
         assert!(!fr.grid.get(0, 1).style.bold);
         assert!(fr.grid.get(0, 2).style.bold);
+    }
+
+    #[test]
+    fn menu_doc_sits_beside_the_menu() {
+        let mut f = fx(40, 8, "x\n");
+        menu(&mut f, &[("ab", "fn")], Some(0));
+        f.s.window_mut(f.w).unwrap().menu.as_mut().unwrap().doc =
+            Some(crate::core::popup::Popup::new(vec![
+                "fn ab()".into(),
+                "Docs.".into(),
+            ]));
+        let fr = frame(&f);
+        // The menu is " ab  fn " (8 wide) at column 0; the docs follow.
+        assert!(
+            fr.grid.lines()[1].starts_with(" ab  fn  fn ab() "),
+            "{:?}",
+            fr.grid.lines()[1]
+        );
+        assert!(fr.grid.lines()[2].starts_with("         Docs."));
     }
 
     #[test]
