@@ -24,13 +24,15 @@ use crate::render::{CursorShape, Grid, render_window};
 
 /// Client-supplied sizes are untrusted; `Grid::new` allocates w*h cells.
 const MAX_DIM: u16 = 1024;
-/// A client that stops reading must not block server shutdown forever.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long shutdown waits for every client to take its last messages
+/// before their sockets are shut down. (Running clients have no write
+/// timeout: a suspended terminal must not be cut off.)
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 type ClientId = u64;
 
 enum Event {
-    Connected(ClientId, Sender<ServerMsg>, JoinHandle<()>),
+    Connected(ClientId, Sender<ServerMsg>, JoinHandle<()>, UnixStream),
     Msg(ClientId, ClientMsg),
     Gone(ClientId),
     /// A background grammar install ended.
@@ -43,6 +45,8 @@ struct Client {
     window: Option<WindowId>,
     tx: Sender<ServerMsg>,
     writer: JoinHandle<()>,
+    /// A handle on the socket, to unblock a stuck writer at shutdown.
+    ctl: UnixStream,
     last: Option<Grid>,
     last_cursor: Option<(u16, u16)>,
     last_cursor_shape: CursorShape,
@@ -178,10 +182,9 @@ fn client_reader(id: ClientId, mut stream: UnixStream, events: Sender<Event>) {
     if handshake(&mut stream).is_err() {
         return;
     }
-    let Ok(mut write_stream) = stream.try_clone() else {
+    let (Ok(mut write_stream), Ok(ctl)) = (stream.try_clone(), stream.try_clone()) else {
         return;
     };
-    let _ = write_stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let (tx, rx): (Sender<ServerMsg>, Receiver<ServerMsg>) = mpsc::channel();
     let writer = thread::spawn(move || {
         for msg in rx {
@@ -192,7 +195,7 @@ fn client_reader(id: ClientId, mut stream: UnixStream, events: Sender<Event>) {
         // Unblocks the reader if the client has not closed its end yet.
         let _ = write_stream.shutdown(std::net::Shutdown::Both);
     });
-    if events.send(Event::Connected(id, tx, writer)).is_err() {
+    if events.send(Event::Connected(id, tx, writer, ctl)).is_err() {
         return;
     }
     // EOF and malformed frames both end the client.
@@ -206,13 +209,14 @@ fn client_reader(id: ClientId, mut stream: UnixStream, events: Sender<Event>) {
 
 fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, event: Event) {
     match event {
-        Event::Connected(id, tx, writer) => {
+        Event::Connected(id, tx, writer, ctl) => {
             clients.insert(
                 id,
                 Client {
                     window: None,
                     tx,
                     writer,
+                    ctl,
                     last: None,
                     last_cursor: None,
                     last_cursor_shape: CursorShape::default(),
@@ -499,14 +503,24 @@ impl Drop for InstallGuard {
     }
 }
 
+/// Tells every client to exit. Writers get `SHUTDOWN_GRACE` in total to
+/// drain; a client that stopped reading then has its socket shut down,
+/// which unblocks its writer.
 fn shutdown(clients: HashMap<ClientId, Client>) {
     let mut writers = Vec::new();
     for (_, c) in clients {
         let _ = c.tx.send(ServerMsg::Exit { error: None });
-        writers.push(c.writer);
+        writers.push((c.writer, c.ctl));
         // c.tx dropped here, which ends the writer once it drains.
     }
-    for w in writers {
+    let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
+    while std::time::Instant::now() < deadline && writers.iter().any(|(w, _)| !w.is_finished()) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    for (w, ctl) in writers {
+        if !w.is_finished() {
+            let _ = ctl.shutdown(std::net::Shutdown::Both);
+        }
         let _ = w.join();
     }
 }

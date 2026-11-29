@@ -57,8 +57,14 @@ pub struct Buffer {
     pub text: ropey::Rope,
     pub line_ending: LineEnding,
     history: History,
-    /// History revision at the last load or write.
+    /// History revision at the last load or write (`usize::MAX`: none,
+    /// when the write happened mid insert session and it went on).
     saved: usize,
+    /// `version` at the last load or write.
+    saved_version: i32,
+    /// The last write happened while an insert session was pending, so
+    /// the saved text has no revision until that session commits.
+    saved_in_pending: bool,
     pending: Option<Pending>,
     /// Syntax trees, when the buffer's language is known.
     pub syntax: Option<Syntax>,
@@ -82,6 +88,8 @@ impl Buffer {
             line_ending: LineEnding::Lf,
             history: History::new(),
             saved: 0,
+            saved_version: 0,
+            saved_in_pending: false,
             pending: None,
             syntax: None,
             version: 0,
@@ -113,6 +121,8 @@ impl Buffer {
             line_ending,
             history: History::new(),
             saved: 0,
+            saved_version: 0,
+            saved_in_pending: false,
             pending: None,
             syntax: None,
             version: 0,
@@ -142,7 +152,11 @@ impl Buffer {
     }
 
     pub fn modified(&self) -> bool {
-        self.pending.is_some() || self.history.current() != self.saved
+        match &self.pending {
+            Some(_) if self.saved_in_pending => self.version != self.saved_version,
+            Some(_) => true,
+            None => self.history.current() != self.saved,
+        }
     }
 
     pub fn display_name(&self) -> String {
@@ -216,6 +230,16 @@ impl Buffer {
         if let Some(p) = self.pending.take() {
             self.history
                 .commit(p.changes, p.inversion, p.before, p.after);
+            if self.saved_in_pending {
+                // The saved text is this revision only if nothing was
+                // typed after the write.
+                self.saved = if self.version == self.saved_version {
+                    self.history.current()
+                } else {
+                    usize::MAX
+                };
+                self.saved_in_pending = false;
+            }
         }
     }
 
@@ -257,10 +281,9 @@ impl Buffer {
             Some(p) => p.to_path_buf(),
             None => self.path.clone().ok_or(WriteError::NoPath)?,
         };
-        self.commit_pending();
 
-        // Write through symlinks: resolve to the real file when it exists.
-        let target = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        // Write through symlinks, even to a dangling one's target.
+        let target = write_target(&candidate);
         let name = target
             .file_name()
             .ok_or(WriteError::NoPath)?
@@ -269,7 +292,12 @@ impl Buffer {
         let tmp = target.with_file_name(format!(".{name}.neo-{}.tmp", std::process::id()));
         self.write_atomic(&target, &tmp)?;
         self.path = Some(candidate);
-        self.saved = self.history.current();
+        // A pending insert session (maybe another window's) stays whole.
+        self.saved_version = self.version;
+        self.saved_in_pending = self.pending.is_some();
+        if !self.saved_in_pending {
+            self.saved = self.history.current();
+        }
         self.save_count = self.save_count.wrapping_add(1);
 
         let ends_nl =
@@ -293,6 +321,9 @@ impl Buffer {
             for chunk in self.text.chunks() {
                 f.write_all(chunk.as_bytes())?;
             }
+            if let Some(m) = &meta {
+                keep_owner_and_xattrs(&f, target, m);
+            }
             f.sync_all()?;
             if let Some(m) = &meta {
                 std::fs::set_permissions(tmp, m.permissions())?;
@@ -301,8 +332,70 @@ impl Buffer {
         })();
         if res.is_err() {
             let _ = std::fs::remove_file(tmp);
+            return res;
+        }
+        // Make the rename itself durable; a failure here loses nothing.
+        if let Some(dir) = target.parent().filter(|d| !d.as_os_str().is_empty())
+            && let Ok(d) = std::fs::File::open(dir)
+        {
+            let _ = d.sync_all();
         }
         res
+    }
+}
+
+/// The file a write to `path` replaces: the canonical path when it
+/// exists, else `path` with its symlinks followed by hand, so a dangling
+/// link's target is created rather than the link replaced.
+fn write_target(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return c;
+    }
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let Ok(t) = std::fs::read_link(&p) else { break };
+                p = if t.is_absolute() {
+                    t
+                } else {
+                    p.parent().unwrap_or(Path::new("/")).join(t)
+                };
+            }
+            _ => break,
+        }
+    }
+    p
+}
+
+/// Gives the new file `f` the replaced file's owner, group and extended
+/// attributes, as far as allowed (a file we can't chown becomes ours).
+fn keep_owner_and_xattrs(f: &std::fs::File, original: &Path, meta: &std::fs::Metadata) {
+    use rustix::fs::{Gid, Uid, XattrFlags};
+    use std::os::unix::fs::MetadataExt;
+    let _ = rustix::fs::fchown(
+        f,
+        Some(Uid::from_raw(meta.uid())),
+        Some(Gid::from_raw(meta.gid())),
+    );
+    let Ok(n) = rustix::fs::listxattr_query(original) else {
+        return;
+    };
+    let mut names = vec![0u8; n];
+    let Ok(n) = rustix::fs::listxattr(original, &mut names[..]) else {
+        return;
+    };
+    for name in names[..n].split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let Ok(name) = std::ffi::CString::new(name) else {
+            continue;
+        };
+        let Ok(len) = rustix::fs::getxattr_query(original, name.as_c_str()) else {
+            continue;
+        };
+        let mut value = vec![0u8; len];
+        if let Ok(len) = rustix::fs::getxattr(original, name.as_c_str(), &mut value[..]) {
+            let _ = rustix::fs::fsetxattr(f, name.as_c_str(), &value[..len], XattrFlags::empty());
+        }
     }
 }
 
@@ -436,6 +529,81 @@ mod tests {
         b.commit_pending();
         b.undo();
         assert_eq!(b.text.to_string(), "");
+    }
+
+    #[test]
+    fn write_through_dangling_symlink_creates_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink("sub/real.txt", &link).unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let mut b = Buffer::open(BufferId(1), &link).unwrap();
+        b.edit(ins(0, 0, "hi"), &sel0(), &sel0(), None);
+        b.write(None).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("sub/real.txt")).unwrap(),
+            "hi"
+        );
+    }
+
+    #[test]
+    fn write_keeps_owner_and_xattrs() {
+        use std::os::unix::fs::MetadataExt;
+        let (_d, p, mut b) = open_with("x");
+        let xattr = rustix::fs::setxattr(&p, "user.neo", b"kept", rustix::fs::XattrFlags::empty());
+        let before = std::fs::metadata(&p).unwrap();
+        b.edit(ins(1, 1, "y"), &sel0(), &sel0(), None);
+        b.write(None).unwrap();
+        let after = std::fs::metadata(&p).unwrap();
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+        if xattr.is_ok() {
+            let mut v = [0u8; 8];
+            let n = rustix::fs::getxattr(&p, "user.neo", &mut v[..]).unwrap();
+            assert_eq!(&v[..n], b"kept");
+        } else {
+            eprintln!("note: filesystem refuses user xattrs; xattr copy not checked");
+        }
+    }
+
+    #[test]
+    fn write_keeps_a_pending_group_whole() {
+        let (_d, p, mut b) = open_with("");
+        let s = sel0();
+        let w1 = Some(WindowId(1));
+        b.edit(ins(0, 0, "a"), &s, &s, w1);
+        b.write(None).unwrap();
+        assert_eq!(b.pending_owner(), Some(WindowId(1)));
+        assert!(!b.modified());
+        b.edit(ins(1, 1, "b"), &s, &s, w1);
+        assert!(b.modified());
+        b.commit_pending();
+        assert!(b.modified());
+        // One revision: one undo removes both chars, and the disk ("a")
+        // matches no revision, so it stays modified.
+        b.undo();
+        assert_eq!(b.text.to_string(), "");
+        assert!(b.modified());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a");
+    }
+
+    #[test]
+    fn write_at_the_end_of_a_group_is_clean_after_commit() {
+        let (_d, _p, mut b) = open_with("");
+        let s = sel0();
+        b.edit(ins(0, 0, "a"), &s, &s, Some(WindowId(1)));
+        b.write(None).unwrap();
+        b.commit_pending();
+        assert!(!b.modified());
+        b.undo();
+        assert!(b.modified());
+        b.redo();
+        assert!(!b.modified());
     }
 
     #[test]

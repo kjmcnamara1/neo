@@ -894,3 +894,17 @@ fn document_changes_check_versions_and_fail_whole() {
     assert_eq!(overlap["applied"], false);
     assert_eq!(l.f.s.buffer(a).unwrap().text.to_string(), "XYbc\n");
 }
+
+#[test]
+fn format_on_save_to_another_path_formats_then_writes_there() {
+    let mut l = lfx("format_on_save = true\n");
+    let (id, _) = l.running("a.fk", "a  b\n", caps(FMT_CAPS));
+    l.f.do_(Action::Write {
+        path: Some(l.proj.join("b.txt")),
+    });
+    let rid = request_id(&l.f.s.take_lsp_outbox(), "textDocument/formatting");
+    l.input(id, Message::reply(rid, json!([edit(1, 3, " ")])));
+    assert_eq!(on_disk(&l, "b.txt"), "a b\n");
+    // Now a .txt buffer: closed on the server at the next sync.
+    assert_eq!(methods(&l.tick()), ["textDocument/didClose"]);
+}

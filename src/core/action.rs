@@ -604,10 +604,12 @@ impl Session {
     ) -> Result<Option<PathBuf>, ActionError> {
         let Some(p) = p else { return Ok(None) };
         let full = self.resolve_path(w, &p);
-        if self
-            .buffers_iter()
-            .any(|b| b.id != buf && b.path.as_deref() == Some(&full))
-        {
+        if self.buffers_iter().any(|b| {
+            b.id != buf
+                && b.path
+                    .as_deref()
+                    .is_some_and(|p| crate::core::session::same_file(p, &full))
+        }) {
             return Err(failed(format!("buffer already open: {}", full.display())));
         }
         Ok(Some(full))
@@ -765,7 +767,8 @@ impl Session {
             Hist::Undo | Hist::Redo => n.max(1),
             Hist::Earlier | Hist::Later => 1,
         };
-        let mut moved = false;
+        let insert = self.window(w).is_some_and(|win| win.mode == Mode::Insert);
+        let mut done = 0;
         for _ in 0..steps {
             let Some(b) = self.buffer_mut(buf) else {
                 return;
@@ -777,10 +780,16 @@ impl Session {
                 Hist::Later => b.later(n),
             };
             let Some((cs, sel)) = step else { break };
+            // Insert mode works on gaps, not one-char selections.
+            let sel = if insert {
+                edit::gaps_at(&sel, |r| r.cursor())
+            } else {
+                sel
+            };
             self.sync_panes(Some(focus), buf, &cs, sel);
-            moved = true;
+            done += 1;
         }
-        if !moved {
+        if done < steps {
             let msg = match kind {
                 Hist::Undo | Hist::Earlier => "already at oldest change",
                 Hist::Redo | Hist::Later => "already at newest change",
@@ -1140,6 +1149,110 @@ pub(crate) mod tests {
         f.do_(InsertChar('Y'));
         assert_eq!(f.text(), "XYhello world");
         assert_eq!(f.selection_of(b).primary(), Range::new(8, 13));
+    }
+
+    #[test]
+    fn earlier_and_later_cross_undo_branches() {
+        let mut f = fx(80, 24);
+        f.open_text("");
+        let typed = |f: &mut Fx, c| {
+            f.do_(EnterInsert(InsertPos::Before));
+            f.do_(InsertChar(c));
+            f.do_(ExitInsert);
+        };
+        typed(&mut f, 'a');
+        let t1 = f.text();
+        typed(&mut f, 'b');
+        let t2 = f.text();
+        f.do_(Undo);
+        typed(&mut f, 'c'); // a branch: "b" is now off the main line
+        let t3 = f.text();
+        assert_ne!(t3, t2);
+        f.do_(Earlier(1));
+        assert_eq!(f.text(), t2);
+        f.do_(Earlier(1));
+        assert_eq!(f.text(), t1);
+        f.do_(Later(2));
+        assert_eq!(f.text(), t3);
+        f.do_(Later(1));
+        assert_eq!(f.message().unwrap().text, "already at newest change");
+    }
+
+    #[test]
+    fn counted_undo_running_out_says_so() {
+        let mut f = fx(80, 24);
+        f.open_text("");
+        for c in ['a', 'b'] {
+            f.do_(EnterInsert(InsertPos::Before));
+            f.do_(InsertChar(c));
+            f.do_(ExitInsert);
+        }
+        f.with(Undo, 5, '"').unwrap();
+        assert_eq!(f.text(), "");
+        assert_eq!(f.message().unwrap().text, "already at oldest change");
+    }
+
+    #[test]
+    fn undo_in_insert_mode_keeps_gaps() {
+        let mut f = fx(80, 24);
+        f.open_text("xy");
+        f.do_(Delete);
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(Undo);
+        assert_eq!(f.text(), "xy");
+        assert!(
+            f.sel().ranges().iter().all(|r| r.is_empty()),
+            "{:?}",
+            f.sel()
+        );
+    }
+
+    #[test]
+    fn a_symlinked_path_is_the_same_buffer() {
+        let mut f = fx(80, 24);
+        let real = f._tmp.path().join("real.txt");
+        std::fs::write(&real, "x").unwrap();
+        let link = f._tmp.path().join("link.txt");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        f.do_(OpenFile {
+            path: real.clone(),
+            force: false,
+        });
+        let b = f.buffer_of(f.focus());
+        f.do_(OpenFile {
+            path: link.clone(),
+            force: false,
+        });
+        assert_eq!(f.buffer_of(f.focus()), b);
+        // `:w link` from another buffer is refused.
+        f.open_text("other");
+        let e = f.do_err(Write { path: Some(link) });
+        assert!(e.to_string().starts_with("buffer already open"), "{e}");
+    }
+
+    #[test]
+    fn another_windows_write_keeps_my_insert_session_whole() {
+        let mut f = fx(80, 24);
+        f.open_text("");
+        let root = f._tmp.path().join("proj");
+        let w2 = f.s.attach(&root, &SpaceRequest::Auto, 80, 24);
+        let p = f._tmp.path().join("f.txt");
+        f.s.apply(
+            w2,
+            OpenFile {
+                path: p,
+                force: false,
+            },
+        )
+        .unwrap();
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('a'));
+        f.s.apply(w2, Write { path: None }).unwrap();
+        f.do_(InsertChar('b'));
+        f.do_(ExitInsert);
+        assert_eq!(f.text(), "ab");
+        f.do_(Undo);
+        assert_eq!(f.text(), "");
     }
 
     #[test]

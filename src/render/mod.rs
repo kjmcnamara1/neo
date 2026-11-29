@@ -149,11 +149,36 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         if let Some(prompt) = &win.prompt {
             let prefix = prompt.prefix_text();
             let text = format!("{prefix}{}", prompt.line);
-            grid.put_line(0, y, win.width, &text, Style::default(), tab_width);
             // Measured on the drawn text: wide label chars and tab stops
             // after the label count as `put_line` lays them out.
             let col = char_col(&text, prefix.chars().count() + prompt.cursor, tab_width);
-            let col = col.min(win.width.saturating_sub(1) as usize) as u16;
+            // Past the right edge, the line scrolls so the cursor sits on
+            // the last cell.
+            let skip = (col + 1).saturating_sub(win.width as usize);
+            if skip == 0 {
+                grid.put_line(0, y, win.width, &text, Style::default(), tab_width);
+            } else {
+                let glyphs = layout_line(&text, tab_width);
+                let shown: String = glyphs
+                    .iter()
+                    .filter(|g| g.col >= skip)
+                    .map(|g| g.symbol.as_str())
+                    .collect();
+                let x = glyphs
+                    .iter()
+                    .find(|g| g.col >= skip)
+                    .map_or(0, |g| g.col - skip);
+                grid.put_line(0, y, win.width, "", Style::default(), 1);
+                grid.put_line(
+                    x as u16,
+                    y,
+                    win.width - x as u16,
+                    &shown,
+                    Style::default(),
+                    1,
+                );
+            }
+            let col = (col - skip).min(win.width.saturating_sub(1) as usize) as u16;
             cursor = (win.width > 0).then_some((col, y));
             cursor_shape = CursorShape::Bar;
             if let Some(c) = &prompt.completion
@@ -462,15 +487,23 @@ fn render_pane(
         let line_end = line_start + line.chars().count();
         let glyphs = layout_line(&line, tab_width);
         grid.put_line(rect.x, y, rect.width, "", normal, tab_width);
+        // The selected ranges touching this row (ranges are sorted and
+        // disjoint), so each glyph checks only those.
+        let first_range = ranges.partition_point(|r| r.to() <= line_start);
+        let row_ranges: Vec<_> = ranges[first_range..]
+            .iter()
+            .take_while(|r| r.from() <= line_end)
+            .filter(|r| !r.is_empty())
+            .collect();
 
         for g in &glyphs {
             if g.col + g.width <= hscroll {
                 continue;
             }
             let (abs_start, abs_end) = (line_start + g.char_start, line_start + g.char_end);
-            let selected = ranges
+            let selected = row_ranges
                 .iter()
-                .any(|r| !r.is_empty() && r.from() < abs_end && abs_start < r.to());
+                .any(|r| r.from() < abs_end && abs_start < r.to());
             let rel = abs_start.checked_sub(visible.start);
             let mut base = rel.and_then(|i| syntax.get(i)).copied().unwrap_or(normal);
             if let Some(sev) = rel.and_then(|i| diags.under.get(i)).copied().flatten() {
@@ -1013,6 +1046,41 @@ mod tests {
         // "界: " is 4 columns; the tab after it runs to column 8.
         assert_eq!(fr.cursor, Some((8, 3)));
         assert_eq!(fr.grid.get(8, 3).symbol, "x");
+    }
+
+    #[test]
+    fn long_prompt_scrolls_to_the_cursor() {
+        let mut f = fx(20, 4, "abc");
+        let line = "e some/long/path/name.txt".to_string(); // 25 chars
+        f.s.window_mut(f.w).unwrap().prompt = Some(Prompt {
+            kind: PromptKind::Command,
+            label: String::new(),
+            cursor: line.chars().count(),
+            line,
+            completion: None,
+        });
+        let fr = frame(&f);
+        // ":" + 25 chars + the cursor cell = 27 columns; 7 scroll away.
+        assert_eq!(fr.grid.lines()[3], "/long/path/name.txt ");
+        assert_eq!(fr.cursor, Some((19, 3)));
+    }
+
+    #[test]
+    fn many_selections_render_like_one_by_one() {
+        let text: String = "abcdefghij\n".repeat(1000);
+        let mut f = fx(12, 30, &text);
+        // Every other char of the first 2,000: 1,000 one-char ranges.
+        let ranges: Vec<Range> = (0..1000).map(|i| Range::new(2 * i, 2 * i + 1)).collect();
+        set_sel(&mut f, ranges, 0);
+        let fr = frame(&f);
+        for row in 0..29u16 {
+            for col in 0..10u16 {
+                let ch = row as usize * 11 + col as usize;
+                let selected = ch < 2000 && ch.is_multiple_of(2);
+                let bg = fr.grid.get(col, row).style.bg;
+                assert_eq!(bg == Color::Indexed(8), selected, "row {row} col {col}");
+            }
+        }
     }
 
     #[test]

@@ -162,7 +162,11 @@ impl Session {
                 self.signature_on_change(w, None);
             }
             Action::Complete => {}
-            _ => self.close_completion(w),
+            _ => {
+                self.close_completion(w);
+                // The cursor may have left the call: ask again while open.
+                self.signature_on_change(w, None);
+            }
         }
     }
 
