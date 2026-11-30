@@ -105,6 +105,8 @@ pub struct Buffer {
     pub items: Option<crate::core::items::ItemLayer>,
     /// Set for an explorer buffer (an editable file tree).
     pub explorer: Option<crate::core::explorer::Explorer>,
+    /// Set for a multibuffer: its text is excerpts of file buffers.
+    pub multi: Option<crate::core::multi::Multi>,
 }
 
 impl Buffer {
@@ -132,6 +134,7 @@ impl Buffer {
             keymaps: Keymaps::default(),
             items: None,
             explorer: None,
+            multi: None,
         }
     }
 
@@ -165,6 +168,7 @@ impl Buffer {
             keymaps: Keymaps::default(),
             items: None,
             explorer: None,
+            multi: None,
         })
     }
 
@@ -270,6 +274,12 @@ impl Buffer {
                 .history
                 .commit(changes, inversion, before.clone(), after.clone()),
         }
+    }
+
+    /// Applies `cs` outside history (a multibuffer following its files).
+    pub fn apply_untracked(&mut self, cs: &ChangeSet) {
+        self.note_change(cs);
+        cs.apply(&mut self.text);
     }
 
     /// Records `cs`, which is about to be applied: the syntax trees, the

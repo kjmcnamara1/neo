@@ -360,6 +360,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         }
         _ => true,
     });
+    session.drop_stale_multis();
     session.update_items();
     session.update_explorer_previews();
     session.update_syntax();

@@ -1117,10 +1117,18 @@ impl Session {
         }
     }
 
-    /// Removes a pathless or transient buffer that no pane shows anymore.
+    /// Removes a pathless or transient buffer that no pane shows anymore
+    /// (a multibuffer stays while a jumplist can go back to it).
     pub(crate) fn drop_if_orphan(&mut self, b: BufferId) {
-        let droppable = self.buffers.get(&b).is_some_and(|x| x.droppable());
-        if droppable && !self.panes.values().any(|p| p.buffer == b) {
+        let Some(x) = self.buffers.get(&b).filter(|x| x.droppable()) else {
+            return;
+        };
+        let multi = x.multi.is_some();
+        if !self
+            .panes
+            .values()
+            .any(|p| p.buffer == b || (multi && p.jumps.contains(b)))
+        {
             self.remove_buffer(b);
         }
     }
@@ -1137,6 +1145,7 @@ impl Session {
         for s in self.spaces.values_mut() {
             s.buffers.retain(|x| *x != b);
         }
+        self.multi_source_reset(b);
     }
 
     /// A `nofile` buffer in no space (`neo.buf.create`).
@@ -1412,7 +1421,8 @@ impl Session {
 
     /// Applies `changes` to the focused pane's buffer and updates every pane
     /// showing it: the focused pane takes `after`, the others have their
-    /// selections mapped through the change.
+    /// selections mapped through the change. A multibuffer passes the
+    /// change on to its files.
     pub(crate) fn edit(
         &mut self,
         w: WindowId,
@@ -1431,18 +1441,32 @@ impl Session {
             self.set_message(w, "buffer is read-only", true);
             return;
         }
+        if self.buffers.get(&buf).is_some_and(|b| b.multi.is_some()) {
+            self.multi_edit(w, buf, changes, after, group);
+            return;
+        }
         if !changes.is_identity()
             && let Some(b) = self.buffers.get_mut(&buf)
         {
             b.edit(changes.clone(), &before, &after, group);
         }
-        self.sync_panes(Some(focus), buf, &changes, after);
+        self.sync_panes(Some((focus, after)), buf, &changes);
     }
 
     /// Applies `changes` to `buf` outside any window (a server's edits):
     /// every pane on it maps its selection, and history records the first
     /// such pane's selection (or the start) around the change.
     pub(crate) fn edit_buffer(&mut self, buf: BufferId, changes: ChangeSet) {
+        self.edit_source(buf, changes, None);
+    }
+
+    /// `edit_buffer`, merging into `group`'s insert session like `edit`.
+    pub(crate) fn edit_source(
+        &mut self,
+        buf: BufferId,
+        changes: ChangeSet,
+        group: Option<WindowId>,
+    ) {
         if changes.is_identity() {
             return;
         }
@@ -1455,19 +1479,19 @@ impl Session {
         );
         let after = changes.map_selection(&before);
         if let Some(b) = self.buffers.get_mut(&buf) {
-            b.edit(changes.clone(), &before, &after, None);
+            b.edit(changes.clone(), &before, &after, group);
         }
-        self.sync_panes(None, buf, &changes, after);
+        self.sync_panes(None, buf, &changes);
     }
 
-    /// After `changes` landed in `buf`: the pane `focus` takes `after`; other
-    /// panes on the buffer map their selection and clamp their scroll.
+    /// After `changes` landed in `buf`: the pane in `focus` takes its
+    /// selection; other panes on the buffer map their selection and clamp
+    /// their scroll, and multibuffers showing `buf` follow.
     pub(crate) fn sync_panes(
         &mut self,
-        focus: Option<PaneId>,
+        focus: Option<(PaneId, Selection)>,
         buf: BufferId,
         changes: &ChangeSet,
-        after: Selection,
     ) {
         let Some(b) = self.buffers.get(&buf) else {
             return;
@@ -1477,14 +1501,18 @@ impl Session {
             pane.jumps.map(buf, changes);
         }
         for pane in self.panes.values_mut().filter(|p| p.buffer == buf) {
-            if Some(pane.id) == focus {
-                pane.selection = crlf_safe(&b.text, after.clone().clamp(len));
-            } else {
-                pane.selection =
-                    crlf_safe(&b.text, changes.map_selection(&pane.selection).clamp(len));
-                pane.scroll = pane.scroll.min(last);
+            match &focus {
+                Some((id, after)) if *id == pane.id => {
+                    pane.selection = crlf_safe(&b.text, after.clone().clamp(len));
+                }
+                _ => {
+                    pane.selection =
+                        crlf_safe(&b.text, changes.map_selection(&pane.selection).clamp(len));
+                    pane.scroll = pane.scroll.min(last);
+                }
             }
         }
+        self.multi_follow(buf, changes);
     }
 
     /// Keeps the focused pane's primary cursor inside the scrolloff band

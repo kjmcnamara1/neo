@@ -209,3 +209,32 @@ fn win_wrapper_shows_hides_and_closes() {
     assert!(f.win().layout.panels().is_empty());
     assert!(f.s.buffer(b).is_none(), "close deletes it");
 }
+
+#[test]
+fn ctrl_q_sends_the_results_to_a_multibuffer() {
+    let mut f = px();
+    keys(&mut f, "space /");
+    typed(&mut f, "ph|fn");
+    run_finders(&mut f);
+    keys(&mut f, "esc ctrl-q");
+    assert!(f.win().layout.panels().is_empty());
+    let text = f.text();
+    let mut excerpts: Vec<&str> = text.split_inclusive('\n').collect();
+    excerpts.sort_unstable();
+    assert_eq!(
+        excerpts,
+        ["a.txt\n", "alpha\n", "fn b() {}\n", "src/b.rs\n"],
+        "{text}"
+    );
+    // Edit both files through it and write them.
+    keys(&mut f, "% s");
+    typed(&mut f, "alpha|fn");
+    keys(&mut f, "enter c x esc");
+    f.do_(crate::core::action::Action::Write { path: None });
+    let root = f._tmp.path().join("proj");
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "x\n");
+    assert_eq!(
+        std::fs::read_to_string(root.join("src/b.rs")).unwrap(),
+        "x b() {}\n"
+    );
+}

@@ -10,6 +10,8 @@ pub mod highlight;
 pub mod install;
 pub mod lsp;
 pub mod lua;
+#[cfg(test)]
+mod multi_tests;
 pub mod paths;
 #[cfg(test)]
 mod picker_tests;

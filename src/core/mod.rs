@@ -22,6 +22,7 @@ pub mod menu;
 pub mod mode;
 pub mod motion;
 pub mod multi;
+pub mod multi_buffers;
 pub mod options;
 pub mod popup;
 pub mod prompt;
