@@ -721,6 +721,7 @@ impl Session {
                     )));
                 }
                 if self.buffer(buf).is_some_and(|b| b.explorer.is_some()) {
+                    self.explorer_drop_walk(buf);
                     self.explorer_render(buf);
                 } else {
                     self.reload_buffer(buf).map_err(failed)?;
@@ -954,10 +955,14 @@ impl Session {
             Action::FilterItems => {
                 let buf = self.focused_buffer(w);
                 let query = self
-                    .buffer(buf)
-                    .and_then(|b| b.items.as_ref())
-                    .map(|l| l.query().to_string())
+                    .filter_query(buf)
                     .ok_or_else(|| failed("not an item buffer"))?;
+                if self
+                    .buffer(buf)
+                    .is_some_and(|b| b.explorer.is_some() && b.modified())
+                {
+                    return Err(failed(crate::core::explorer_buffers::DIRTY));
+                }
                 let mut prompt = Prompt::new(PromptKind::Filter);
                 prompt.cursor = query.chars().count();
                 prompt.line = query;

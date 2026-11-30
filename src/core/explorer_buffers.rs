@@ -13,7 +13,7 @@ use crate::core::selection::{Range, Selection};
 use crate::core::session::{Closing, Session};
 use crate::core::text::{first_non_ws, last_line};
 
-const DIRTY: &str = "explorer: write or undo changes first";
+pub(crate) const DIRTY: &str = "explorer: write or undo changes first";
 
 /// Line `row` of `text` without its line break.
 fn line_at(text: &ropey::Rope, row: usize) -> String {
@@ -77,9 +77,77 @@ impl Session {
         Ok(out)
     }
 
-    /// The tree an explorer shows now.
+    /// The tree an explorer shows now: the listing, or while filtered the
+    /// matching files inside their (open) directories.
     fn explorer_tree(&self, ex: &Explorer) -> Vec<Node> {
-        self.explorer_nodes(&ex.root, &ex.open).unwrap_or_default()
+        match ex.walk.as_ref().filter(|l| !l.query().is_empty()) {
+            Some(walk) => {
+                let paths =
+                    (0..walk.shown_len()).filter_map(|r| match &walk.item_at_row(r)?.target {
+                        Some(crate::core::items::Target::Path(p)) => Some(p.clone()),
+                        _ => None,
+                    });
+                filtered_tree(&ex.root, paths)
+            }
+            None => self.explorer_nodes(&ex.root, &ex.open).unwrap_or_default(),
+        }
+    }
+
+    /// Sets an explorer's filter query (clean only). The first non-empty
+    /// query walks the whole tree in the background.
+    pub(crate) fn explorer_set_query(&mut self, buf: BufferId, query: &str) -> Result<(), String> {
+        let Some(b) = self.buffer(buf) else {
+            return Ok(());
+        };
+        if b.modified() {
+            return Err(DIRTY.into());
+        }
+        let opts = self.explorer_opts;
+        let ex = self
+            .buffer_mut(buf)
+            .and_then(|b| b.explorer.as_mut())
+            .expect("explorer");
+        let start = ex.walk.is_none() && !query.is_empty();
+        if start {
+            ex.walk = Some(crate::core::items::ItemLayer::new());
+        }
+        let cwd = ex.root.clone();
+        if let Some(walk) = ex.walk.as_mut() {
+            walk.set_query(query);
+        }
+        if start {
+            let walk = crate::finder::WalkOpts {
+                cwd,
+                hidden: opts.hidden,
+                ignored: opts.ignored,
+            };
+            self.start_finder(buf, crate::finder::FinderSpec::Files(walk));
+        }
+        self.explorer_render(buf);
+        Ok(())
+    }
+
+    /// Files the filter's walk found; a clean, filtered explorer re-lists.
+    pub(crate) fn explorer_walked(&mut self, buf: BufferId, items: Vec<crate::core::items::Item>) {
+        let Some(b) = self.buffer_mut(buf) else {
+            return;
+        };
+        let clean = !b.modified();
+        let Some(walk) = b.explorer.as_mut().and_then(|e| e.walk.as_mut()) else {
+            return;
+        };
+        walk.push_items(items);
+        if clean && !walk.query().is_empty() {
+            self.explorer_render(buf);
+        }
+    }
+
+    /// Forgets an explorer's filter (and stops its walk).
+    pub(crate) fn explorer_drop_walk(&mut self, buf: BufferId) {
+        self.cancel_finder(buf);
+        if let Some(ex) = self.buffer_mut(buf).and_then(|b| b.explorer.as_mut()) {
+            ex.walk = None;
+        }
     }
 
     /// Lists `buf` from disk, replacing its text and history. Each pane
@@ -177,14 +245,28 @@ impl Session {
             return Ok(());
         };
         if !b.modified() {
+            let filtered = ex.walk.as_ref().is_some_and(|l| !l.query().is_empty());
+            if filtered {
+                // Back to the tree, with this directory unfolded.
+                self.explorer_drop_walk(buf);
+            }
             let ex = self
                 .buffer_mut(buf)
                 .and_then(|b| b.explorer.as_mut())
                 .expect("explorer");
-            if !ex.open.remove(&path) {
+            if filtered {
+                let root = ex.root.clone();
+                for a in path.ancestors().take_while(|a| *a != root) {
+                    ex.open.insert(a.to_path_buf());
+                }
+            } else if !ex.open.remove(&path) {
                 ex.open.insert(path);
             }
             self.explorer_render(buf);
+            if filtered && let Some(r) = row_of_id(&self.buffer(buf).expect("explorer").text, id) {
+                let pane = self.focused_pane_id(w);
+                self.explorer_place(pane, r);
+            }
             return Ok(());
         }
         let text = b.text.clone();
@@ -349,6 +431,7 @@ impl Session {
         let Some(parent) = old.parent().map(Path::to_path_buf) else {
             return Ok(());
         };
+        self.explorer_drop_walk(buf);
         let mut ex = self
             .buffer_mut(buf)
             .and_then(|b| b.explorer.take())
@@ -370,6 +453,14 @@ impl Session {
     /// Sets which entries listings show; clean explorers re-list.
     pub(crate) fn explorer_set_opts(&mut self, opts: crate::core::explorer::ExplorerOpts) {
         self.explorer_opts = opts;
+        let walking: Vec<BufferId> = self
+            .buffers_iter()
+            .filter(|b| b.explorer.as_ref().is_some_and(|e| e.walk.is_some()) && !b.modified())
+            .map(|b| b.id)
+            .collect();
+        for b in walking {
+            self.explorer_drop_walk(b);
+        }
         self.explorer_render_clean();
     }
 
@@ -484,6 +575,50 @@ impl Session {
     }
 }
 
+/// `paths` (files under `root`) as a tree of open directories.
+fn filtered_tree(root: &Path, paths: impl Iterator<Item = PathBuf>) -> Vec<Node> {
+    #[derive(Default)]
+    struct Dir {
+        dirs: std::collections::BTreeMap<PathBuf, Dir>,
+        files: Vec<PathBuf>,
+    }
+    fn nodes(d: Dir) -> Vec<Node> {
+        let mut out: Vec<Node> = d
+            .dirs
+            .into_iter()
+            .map(|(path, sub)| Node {
+                path,
+                dir: true,
+                children: Some(nodes(sub)),
+            })
+            .collect();
+        out.extend(d.files.into_iter().map(|path| Node {
+            path,
+            dir: false,
+            children: None,
+        }));
+        out
+    }
+    let mut top = Dir::default();
+    for path in paths {
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let parts: Vec<_> = rel.components().collect();
+        let Some((_, parents)) = parts.split_last() else {
+            continue;
+        };
+        let mut at = &mut top;
+        let mut dir = root.to_path_buf();
+        for c in parents {
+            dir.push(c);
+            at = at.dirs.entry(dir.clone()).or_default();
+        }
+        at.files.push(path);
+    }
+    nodes(top)
+}
+
 /// File operations waiting for `y` (`Window.confirm`).
 #[derive(Clone, Debug)]
 pub struct Confirm {
@@ -592,8 +727,8 @@ impl Session {
                 .iter()
                 .map(|p| follow(p).unwrap_or_else(|| p.clone()))
                 .collect();
-            ex.walk = None;
         }
+        self.explorer_drop_walk(c.buf);
         self.explorer_render(c.buf);
         self.explorer_render_clean();
         match result {
@@ -1141,5 +1276,70 @@ mod tests {
             path: Some("new.txt".into()),
         });
         assert!(shown(&f, b).contains("  new.txt"), "{}", shown(&f, b));
+    }
+
+    fn run_finders(f: &mut Fx) {
+        use crate::finder::FinderMsg;
+        for job in f.s.take_finder_spawns() {
+            let mut batches = Vec::new();
+            let r = crate::finder::run(&job.spec, &job.cancel, &mut |b| batches.push(b));
+            for b in batches {
+                f.s.finder_input(job.id, FinderMsg::Items(b));
+            }
+            f.s.finder_input(job.id, FinderMsg::Done(r));
+        }
+    }
+
+    #[test]
+    fn filter_shows_matches_with_their_dirs() {
+        let (mut f, b) = setup();
+        keys(&mut f, "f");
+        typ(&mut f, "main");
+        run_finders(&mut f);
+        assert_eq!(shown(&f, b), "  src/\n    main.rs");
+        keys(&mut f, "esc");
+        assert!(f.win().prompt.is_none());
+        // Deleting the shown match deletes only it.
+        goto(&mut f, b, "main.rs");
+        keys(&mut f, "x d");
+        f.do_(Write { path: None });
+        assert_eq!(confirm_lines(&f).unwrap(), ["DELETE  src/main.rs"]);
+        keys(&mut f, "y");
+        let r = root(&f);
+        assert!(!r.join("src/main.rs").exists() && r.join("src/lib.rs").exists());
+        // An empty query restores the tree.
+        keys(&mut f, "f");
+        typ(&mut f, "lib");
+        run_finders(&mut f);
+        assert_eq!(shown(&f, b), "  src/\n    lib.rs");
+        keys(&mut f, "backspace backspace backspace");
+        assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
+    }
+
+    #[test]
+    fn filter_is_refused_when_dirty() {
+        let (mut f, b) = setup();
+        goto(&mut f, b, "README.md");
+        keys(&mut f, "x d");
+        keys(&mut f, "f");
+        assert!(f.win().prompt.is_none());
+        assert_eq!(
+            f.message().unwrap().text,
+            "explorer: write or undo changes first"
+        );
+    }
+
+    #[test]
+    fn enter_on_a_dir_while_filtered_clears_the_query() {
+        let (mut f, b) = setup();
+        keys(&mut f, "f");
+        typ(&mut f, "docs/a");
+        run_finders(&mut f);
+        assert_eq!(shown(&f, b), "  docs/\n    a.md");
+        keys(&mut f, "esc");
+        goto(&mut f, b, "docs");
+        keys(&mut f, "enter");
+        assert_eq!(shown(&f, b), "  docs/\n    a.md\n  src/\n  README.md");
+        assert_eq!(cursor_col(&f).0, row_of(&f, b, "docs"));
     }
 }

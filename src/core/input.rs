@@ -202,14 +202,10 @@ impl Session {
         let line = prompt.line.clone();
         match event {
             PromptEvent::Pending => {
-                let unchanged = self
-                    .buffer(buf)
-                    .and_then(|b| b.items.as_ref())
-                    .is_some_and(|l| l.query() == line);
-                if unchanged {
+                if self.filter_query(buf).is_some_and(|q| q == line) {
                     return Ok(());
                 }
-                self.set_item_query(w, buf, &line)
+                self.set_filter_query(w, buf, &line)
                     .map_err(ActionError::Failed)
             }
             PromptEvent::Cancel => {
