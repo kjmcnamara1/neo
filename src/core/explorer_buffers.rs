@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 
 use crate::core::changeset::ChangeSet;
 use crate::core::explorer::{
-    Explorer, ExplorerOpts, Node, diff, parse_line, root_label, visible_len,
+    Explorer, ExplorerOpts, GUTTER, Node, diff, parse_line, root_label, visible_len,
 };
 use crate::core::ids::{BufferId, PaneId, WindowId};
-use crate::core::layout::Place;
+use crate::core::layout::{Place, Rect};
 use crate::core::mode::Mode;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Closing, Session};
@@ -228,6 +228,34 @@ impl Session {
         for b in bufs {
             self.explorer_render(b);
         }
+    }
+
+    /// The cells `pane` draws around its text: (left, top). An explorer
+    /// has a gutter for its tree.
+    pub fn pane_chrome(&self, _w: WindowId, pane: PaneId) -> (u16, u16) {
+        let explorer = self
+            .pane(pane)
+            .and_then(|p| self.buffer(p.buffer))
+            .is_some_and(|b| b.explorer.is_some());
+        (if explorer { GUTTER } else { 0 }, 0)
+    }
+
+    /// Where `pane`'s text is drawn in window `w`: its rect without chrome.
+    pub fn text_rect(&self, w: WindowId, pane: PaneId) -> Option<Rect> {
+        let win = self.window(w)?;
+        let (_, r) = win
+            .layout
+            .rects(win.area())
+            .into_iter()
+            .find(|(p, _)| *p == pane)?;
+        let (left, top) = self.pane_chrome(w, pane);
+        let (left, top) = (left.min(r.width), top.min(r.height));
+        Some(Rect {
+            x: r.x + left,
+            y: r.y + top,
+            width: r.width - left,
+            height: r.height - top,
+        })
     }
 
     /// The focused buffer, if it is an explorer.
@@ -1210,6 +1238,22 @@ mod tests {
         f.s.explorer_set_opts(o);
         assert!(!opts(&f, b).classify && !opts(&f, other).classify);
         assert!(!opts(&f, b).hidden, "options reset the toggles too");
+    }
+
+    #[test]
+    fn scrolling_counts_the_tree_gutter() {
+        let (mut f, b) = setup();
+        let name = "a".repeat(78);
+        std::fs::write(root(&f).join(&name), "").unwrap();
+        f.s.explorer_render(b);
+        goto(&mut f, b, &name);
+        let at = f.sel().primary().cursor() + 77;
+        let len = f.s.buffer(b).unwrap().text.len_chars();
+        f.set_sel(Range::point(at, len));
+        f.s.ensure_cursor_visible(f.w);
+        let text = f.s.text_rect(f.w, f.focus()).unwrap();
+        assert_eq!(text.width, 78);
+        assert_eq!(f.s.pane(f.focus()).unwrap().hscroll, 2);
     }
 
     #[test]

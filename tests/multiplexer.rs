@@ -619,14 +619,14 @@ fn explorer_renames_a_file_through_the_server() {
     std::fs::write(a.join("README.md"), "hi\n").unwrap();
     let mut c = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["."]);
     let g = c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("README.md")));
-    // An icon and the name, no hidden id.
+    // The last entry's corner, its icon and the name, no hidden id.
     let row = g
         .lines()
         .iter()
         .find(|l| l.contains("README.md"))
         .unwrap()
         .clone();
-    assert_eq!(row.trim_end(), "\u{e73e} README.md");
+    assert_eq!(row.trim_end(), "\u{2570}\u{2574}\u{f00ba} README.md");
     c.send_keys("/README\r");
     c.send_keys("Ax");
     c.send_key(esc());

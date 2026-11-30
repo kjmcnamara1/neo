@@ -1474,12 +1474,7 @@ impl Session {
             return;
         };
         let (focus, mode, options) = (win.focus, win.mode, win.options);
-        let Some((_, rect)) = win
-            .layout
-            .rects(win.area())
-            .into_iter()
-            .find(|(p, _)| *p == focus)
-        else {
+        let Some(rect) = self.text_rect(w, focus) else {
             return;
         };
         let (h, width) = (rect.height as usize, rect.width as usize);

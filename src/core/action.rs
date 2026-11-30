@@ -1207,12 +1207,8 @@ impl Session {
     }
 
     fn focused_height(&self, w: WindowId) -> usize {
-        let win = self.window(w).expect("window exists");
-        win.layout
-            .rects(win.area())
-            .into_iter()
-            .find(|(p, _)| *p == win.focus)
-            .map_or(0, |(_, r)| r.height as usize)
+        let focus = self.window(w).expect("window exists").focus;
+        self.text_rect(w, focus).map_or(0, |r| r.height as usize)
     }
 
     fn do_move(&mut self, w: WindowId, m: Motion, count: usize) {

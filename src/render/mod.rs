@@ -7,6 +7,7 @@ pub use style::{Color, Style};
 use crate::core::bindings::binding_label;
 use crate::core::buffer::Buffer;
 use crate::core::diagnostic::{Diagnostic, Severity};
+use crate::core::explorer::Paint;
 use crate::core::ids::PaneId;
 use crate::core::ids::WindowId;
 use crate::core::keymap::{Binding, Keymap};
@@ -87,7 +88,9 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         let Some(buffer) = session.buffer(pane.buffer) else {
             return;
         };
-        if let Some(pos) = render_pane(grid, rect, pane, buffer, pane_id == win.focus, &ctx) {
+        let chrome = session.pane_chrome(w, pane_id);
+        if let Some(pos) = render_pane(grid, rect, chrome, pane, buffer, pane_id == win.focus, &ctx)
+        {
             cursor = Some(pos);
         }
     };
@@ -794,7 +797,8 @@ fn search_regex(session: &Session, win: &crate::core::session::Window) -> Option
 /// Cursor.
 fn render_pane(
     grid: &mut Grid,
-    rect: Rect,
+    full: Rect,
+    (left, top): (u16, u16),
     pane: &Pane,
     buffer: &Buffer,
     focused: bool,
@@ -809,6 +813,14 @@ fn render_pane(
         search,
         cursorline,
     } = *ctx;
+    let (left, top) = (left.min(full.width), top.min(full.height));
+    // The text's area; chrome (an explorer's tree gutter) is around it.
+    let rect = Rect {
+        x: full.x + left,
+        y: full.y + top,
+        width: full.width - left,
+        height: full.height - top,
+    };
     let normal = hl.resolve(pane.hl_ns, "Normal");
     let lines = buffer.line_count();
     let first = pane.scroll.min(lines);
@@ -844,13 +856,12 @@ fn render_pane(
     });
     let selection = hl.resolve(pane.hl_ns, "Selection");
     let cursor_style = hl.resolve(pane.hl_ns, "Cursor");
-    let explorer_styles =
-        ["Directory", "ExplorerTree", "ExplorerIcon"].map(|g| (g, hl.resolve(pane.hl_ns, g)));
-    let explorer_style = |group: &str| {
-        explorer_styles
-            .iter()
-            .find(|(g, _)| *g == group)
-            .map_or(Style::default(), |(_, s)| *s)
+    let paint_style = |p: Paint| match p {
+        Paint::Group(g) => hl.resolve(pane.hl_ns, g),
+        Paint::Rgb(c) => Style {
+            fg: Color::Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8),
+            ..Style::default()
+        },
     };
     let ranges = pane.selection.ranges();
     let primary = pane.selection.primary_index();
@@ -867,29 +878,30 @@ fn render_pane(
         buffer.text.char_to_line(pos.min(buffer.text.len_chars()))
     });
     let cursorline_style = hl.resolve(pane.hl_ns, "CursorLine");
+    let decors = buffer
+        .explorer
+        .as_ref()
+        .map(|ex| crate::core::explorer::decor_rows(&buffer.text, ex, first..last));
 
     for row in 0..rect.height {
         let idx = pane.scroll.saturating_add(row as usize);
         let y = rect.y + row;
         if idx >= buffer.line_count() {
-            grid.put_line(rect.x, y, rect.width, "", normal, tab_width);
+            grid.put_line(full.x, y, full.width, "", normal, tab_width);
             continue;
         }
         let line = buffer.line(idx);
         let line_start = buffer.text.line_to_char(idx);
         let line_end = line_start + line.chars().count();
         let glyphs = layout_line(&line, tab_width);
-        let decor = buffer
-            .explorer
-            .as_ref()
-            .map(|_| crate::core::explorer::decor(&line, idx == 0));
+        let decor = decors.as_ref().and_then(|d| d.get(idx - first));
         let on_cursor = cursor_row == Some(idx);
         let row_normal = if on_cursor {
             normal.overlaid(cursorline_style)
         } else {
             normal
         };
-        grid.put_line(rect.x, y, rect.width, "", row_normal, tab_width);
+        grid.put_line(full.x, y, full.width, "", row_normal, tab_width);
         // The selected ranges touching this row (ranges are sorted and
         // disjoint), so each glyph checks only those.
         let first_range = ranges.partition_point(|r| r.to() <= line_start);
@@ -900,7 +912,7 @@ fn render_pane(
             .collect();
 
         for g in &glyphs {
-            if decor.as_ref().is_some_and(|d| g.char_start >= d.visible) {
+            if decor.is_some_and(|d| g.char_start >= d.visible) {
                 break;
             }
             if g.col + g.width <= hscroll {
@@ -915,8 +927,10 @@ fn render_pane(
             if let Some(sev) = rel.and_then(|i| diags.under.get(i)).copied().flatten() {
                 base = base.overlaid(underline[sev as usize - 1]);
             }
-            if let Some(group) = decor.as_ref().and_then(|d| d.group_at(g.char_start)) {
-                base = base.overlaid(explorer_style(group));
+            if let Some(d) = decor.filter(|d| d.name.contains(&g.char_start)) {
+                for p in &d.name_paint {
+                    base = base.overlaid(paint_style(*p));
+                }
             }
             if on_cursor {
                 base = base.overlaid(cursorline_style);
@@ -940,11 +954,7 @@ fn render_pane(
             if off + g.width > width {
                 break;
             }
-            let shown = decor
-                .as_ref()
-                .and_then(|d| d.symbol_at(g.char_start))
-                .map(String::from);
-            let symbol = shown.as_deref().unwrap_or(g.symbol.as_str());
+            let symbol = g.symbol.as_str();
             let blank = symbol.chars().all(|c| c == ' ');
             for c in 0..g.width {
                 let sym = if blank {
@@ -955,6 +965,32 @@ fn render_pane(
                     ""
                 };
                 grid.put(rect.x + (off + c) as u16, y, sym, style);
+            }
+        }
+
+        if let Some(d) = decor {
+            let shift = |col: usize| (col + left as usize).checked_sub(hscroll);
+            if let Some((mark, paint)) = d.mark {
+                let col = glyphs
+                    .iter()
+                    .take_while(|g| g.char_start < d.visible)
+                    .last()
+                    .map_or(0, |g| g.col + g.width);
+                if let Some(x) = shift(col).filter(|x| *x < full.width as usize) {
+                    let (x, style) = (full.x + x as u16, grid.get(full.x + x as u16, y).style);
+                    grid.put(x, y, &mark.to_string(), style.overlaid(paint_style(paint)));
+                }
+            }
+            for (i, (ch, paint)) in d.prefix.iter().enumerate() {
+                let Some(x) = i.checked_sub(hscroll).filter(|x| *x < full.width as usize) else {
+                    continue;
+                };
+                let x = full.x + x as u16;
+                let mut style = grid.get(x, y).style;
+                if let Some(p) = paint {
+                    style = style.overlaid(paint_style(*p));
+                }
+                grid.put(x, y, &ch.to_string(), style);
             }
         }
 
@@ -1256,21 +1292,41 @@ mod tests {
                 .unwrap();
         let text = f.s.buffer(b).unwrap().text.to_string();
         assert_eq!(text.lines().count(), 4, "{text}");
-        // Row 2 is "    main.rs /N": a guide, the icon, then the name.
+        // Rows: root, `src/` (open, depth 1), `main.rs` (depth 2), `odd`.
         set_sel(&mut f, vec![Range::point(0, 0)], 0);
         let fr = frame(&f);
         let dir = f.s.highlights.ui("Directory");
         let tree = f.s.highlights.ui("ExplorerTree");
         let cl = f.s.highlights.ui("CursorLine");
-        assert_eq!(fr.grid.get(0, 0).style, dir.overlaid(cl), "root line");
-        assert_eq!(row_of(&fr, 1).trim_end(), "\u{f07c} src/");
-        assert_eq!(fr.grid.get(0, 1).style, dir);
+        let rs = crate::core::explorer::devicon("main.rs").0;
+        assert!(
+            row_of(&fr, 0).starts_with("\u{f07c} /"),
+            "{}",
+            row_of(&fr, 0)
+        );
+        assert_eq!(fr.grid.get(2, 0).style, dir.overlaid(cl), "root line");
+        assert_eq!(row_of(&fr, 1).trim_end(), "\u{251c}\u{2574}\u{f07c} src/");
+        assert_eq!(fr.grid.get(0, 1).style, tree);
         assert_eq!(fr.grid.get(2, 1).style, dir);
-        assert_eq!(row_of(&fr, 2).trim_end(), "\u{2502} \u{e7a8} main.rs");
+        assert_eq!(fr.grid.get(4, 1).style, dir);
+        assert_eq!(
+            row_of(&fr, 2).trim_end(),
+            format!("\u{2502} \u{2570}\u{2574}{rs} main.rs")
+        );
         assert_eq!(fr.grid.get(0, 2).style, tree);
-        assert_eq!(fr.grid.get(4, 2).style, Style::default());
-        assert_eq!(row_of(&fr, 3).trim_end(), "\u{f15b} odd");
-        // A cursor on the name draws as usual.
+        assert!(
+            matches!(fr.grid.get(4, 2).style.fg, Color::Rgb(..)),
+            "devicon colour"
+        );
+        assert_eq!(fr.grid.get(6, 2).style, Style::default());
+        assert_eq!(
+            row_of(&fr, 3).trim_end(),
+            format!(
+                "\u{2570}\u{2574}{} odd",
+                crate::core::explorer::devicon("odd").0
+            )
+        );
+        // A cursor on the name draws past the gutter.
         let t = f.s.buffer(b).unwrap().text.clone();
         let at = t.line_to_char(2) + 4;
         set_sel(
@@ -1281,16 +1337,18 @@ mod tests {
         let fr = frame(&f);
         let (sel, cursor) = (f.s.highlights.ui("Selection"), f.s.highlights.ui("Cursor"));
         assert_eq!(
-            fr.grid.get(4, 2).style,
+            fr.grid.get(6, 2).style,
             Style::default().overlaid(sel).overlaid(cursor)
         );
+        set_sel(&mut f, vec![Range::point(at, t.len_chars())], 0);
+        assert_eq!(frame(&f).cursor, Some((6, 2)));
         // An odd indent draws plain, still without its id.
         f.s.buffer_mut(b)
             .unwrap()
             .set_text_untracked("/r/ /1+\n   odd /9\n  x");
+        set_sel(&mut f, vec![Range::point(0, 0)], 0);
         let fr = frame(&f);
-        assert_eq!(row_of(&fr, 1).trim_end(), "   odd");
-        assert_eq!(row_of(&fr, 2).trim_end(), "\u{f15b} x");
+        assert_eq!(row_of(&fr, 1).trim_end(), "     odd");
     }
 
     #[test]

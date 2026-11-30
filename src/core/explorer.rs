@@ -170,26 +170,9 @@ pub fn root_label(root: &Path) -> String {
     }
 }
 
-/// A nerd-font icon for an entry.
-pub fn icon_for(name: &str, dir: bool, open: bool) -> char {
-    if dir {
-        return if open { '\u{f07c}' } else { '\u{f07b}' };
-    }
-    if matches!(name, ".gitignore" | ".gitmodules" | ".gitattributes") {
-        return '\u{e702}';
-    }
-    match name.rsplit_once('.').map(|(_, e)| e) {
-        Some("rs") => '\u{e7a8}',
-        Some("lua") => '\u{e620}',
-        Some("md") => '\u{e73e}',
-        Some("json") => '\u{e60b}',
-        Some("py") => '\u{e606}',
-        Some("js") => '\u{e74e}',
-        Some("ts") => '\u{e628}',
-        Some("sh") => '\u{f489}',
-        Some("lock") => '\u{f023}',
-        _ => '\u{f15b}',
-    }
+/// A directory's nerd-font folder icon.
+pub fn folder_icon(open: bool) -> &'static str {
+    if open { "\u{f07c}" } else { "\u{f07b}" }
 }
 
 /// nvim-web-devicons' icon and colour for a file `name`: the lowercased
@@ -217,65 +200,176 @@ pub fn devicon(name: &str) -> (&'static str, u32) {
     ("\u{f0f6}", 0x6d8086)
 }
 
-/// How render draws one explorer line: nothing from char `visible` on
-/// (the hidden suffix), `cells` replacing indentation chars (guides and
-/// the icon) with their highlight group, and the name in `Directory`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Decor {
+/// How a decorated cell is coloured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paint {
+    Group(&'static str),
+    /// A foreground colour (`0xRRGGBB`).
+    Rgb(u32),
+}
+
+/// Cells drawn left of an explorer row's text, over its indentation.
+pub const GUTTER: u16 = 2;
+
+/// How render draws one explorer row. The text is drawn `GUTTER` cells
+/// right and only up to char `visible` (the hidden suffix never shows);
+/// `prefix` cells start at the gutter's left edge and cover the
+/// indentation: guides, the row's connector, its icon and a space.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowDecor {
     pub visible: usize,
-    pub cells: Vec<(usize, char, &'static str)>,
-    /// Chars styled `Directory`.
-    pub dir_name: Option<std::ops::Range<usize>>,
+    pub prefix: Vec<(char, Option<Paint>)>,
+    /// Chars of the name (with a directory's `/`).
+    pub name: std::ops::Range<usize>,
+    /// Paints over the name, in order.
+    pub name_paint: Vec<Paint>,
+    /// Drawn one cell after the name (eza's `-F` mark).
+    pub mark: Option<(char, Paint)>,
 }
 
-impl Decor {
-    /// The group of char `i`, if decorated.
-    pub fn group_at(&self, i: usize) -> Option<&'static str> {
-        self.cells
-            .iter()
-            .find(|(c, _, _)| *c == i)
-            .map(|(_, _, g)| *g)
-            .or_else(|| {
-                self.dir_name
-                    .as_ref()
-                    .filter(|r| r.contains(&i))
-                    .map(|_| "Directory")
-            })
+/// Each row's depth (`None`: blank, or indentation that isn't an even
+/// number of spaces).
+fn row_depth(line: &str) -> Option<usize> {
+    if line.trim().is_empty() {
+        return None;
     }
-
-    /// The char drawn instead of char `i`, if any.
-    pub fn symbol_at(&self, i: usize) -> Option<char> {
-        self.cells
-            .iter()
-            .find(|(c, _, _)| *c == i)
-            .map(|(_, s, _)| *s)
-    }
+    parse_line(line)
+        .indent
+        .filter(|n| n % 2 == 0)
+        .map(|n| n / 2)
 }
 
-/// The decoration of an explorer line (`root`: row 0). Lines whose
-/// indentation isn't an even number of spaces only hide their suffix.
-pub fn decor(line: &str, root: bool) -> Decor {
+/// The decoration of `rows` of an explorer's text.
+pub fn decor_rows(
+    text: &ropey::Rope,
+    ex: &Explorer,
+    rows: std::ops::Range<usize>,
+) -> Vec<RowDecor> {
+    let lines = text.len_lines();
+    let end = rows.end.min(lines);
+    if rows.start >= end {
+        return Vec::new();
+    }
+    let line = |r: usize| {
+        text.line(r)
+            .to_string()
+            .trim_end_matches(['\n', '\r'])
+            .to_string()
+    };
+    // `later[k]`: a row after the current one sits at depth `k` before any
+    // shallower row. Found for the last row by looking ahead, then carried
+    // up a row at a time.
+    let mut later: Vec<bool> = Vec::new();
+    let set = |later: &mut Vec<bool>, k: usize, v: bool| {
+        if later.len() <= k {
+            later.resize(k + 1, false);
+        }
+        later[k] = v;
+    };
+    let mut open = usize::MAX;
+    for r in end..lines {
+        let Some(e) = row_depth(&line(r)) else {
+            continue;
+        };
+        if e == 0 {
+            break;
+        }
+        if e <= open {
+            set(&mut later, e, true);
+            open = e - 1;
+        }
+        if open == 0 {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(end - rows.start);
+    let mut next_depth = None;
+    for r in (rows.start..end).rev() {
+        let l = line(r);
+        if let Some(e) = next_depth {
+            // The row below: deeper levels end at it, its own level goes on.
+            later.truncate(e);
+            set(&mut later, e, true);
+        }
+        let depth = row_depth(&l);
+        if depth.is_some() {
+            next_depth = depth;
+        }
+        out.push(row_decor(&l, r == 0, depth, &later, ex));
+    }
+    out.reverse();
+    out
+}
+
+fn row_decor(
+    line: &str,
+    root: bool,
+    depth: Option<usize>,
+    later: &[bool],
+    ex: &Explorer,
+) -> RowDecor {
     let pl = parse_line(line);
-    let mut d = Decor {
+    let mut d = RowDecor {
         visible: pl.visible,
-        cells: Vec::new(),
-        dir_name: None,
+        ..RowDecor::default()
     };
+    let dir = Paint::Group("Directory");
     if root {
-        d.dir_name = Some(0..pl.visible);
+        d.prefix = vec![
+            (folder_icon(true).chars().next().unwrap_or(' '), Some(dir)),
+            (' ', None),
+        ];
+        d.name = 0..pl.visible;
+        d.name_paint = vec![dir];
         return d;
     }
-    let Some(n) = pl.indent.filter(|n| *n >= 2 && n % 2 == 0) else {
+    let Some(depth) = depth.filter(|d| *d >= 1) else {
         return d;
     };
-    for j in 1..n / 2 {
-        d.cells.push((2 * (j - 1), '\u{2502}', "ExplorerTree"));
+    let tree = Some(Paint::Group("ExplorerTree"));
+    let on = |k: usize| later.get(k).copied().unwrap_or(false);
+    for k in 1..depth {
+        d.prefix.push((if on(k) { '\u{2502}' } else { ' ' }, tree));
+        d.prefix.push((' ', None));
     }
-    let group = if pl.dir { "Directory" } else { "ExplorerIcon" };
-    d.cells
-        .push((n - 2, icon_for(pl.name, pl.dir, pl.open), group));
+    d.prefix
+        .push((if on(depth) { '\u{251c}' } else { '\u{2570}' }, tree));
+    d.prefix.push(('\u{2574}', tree));
+    let entry = pl.id.and_then(|id| ex.entries.get(&id));
+    let base = pl.name.rsplit('/').next().unwrap_or(pl.name);
+    let (icon, paint) = if pl.dir {
+        (folder_icon(pl.open), dir)
+    } else {
+        let (i, c) = devicon(base);
+        (i, Paint::Rgb(c))
+    };
+    d.prefix
+        .push((icon.chars().next().unwrap_or(' '), Some(paint)));
+    d.prefix.push((' ', None));
+    d.name = 2 * depth..pl.visible;
+    let (link, exec, ignored) =
+        entry.map_or((false, false, false), |e| (e.link, e.exec, e.ignored));
     if pl.dir {
-        d.dir_name = Some(n..pl.visible);
+        d.name_paint.push(dir);
+    } else if link {
+        d.name_paint.push(Paint::Group("ExplorerLink"));
+    } else if exec {
+        d.name_paint.push(Paint::Group("ExplorerExec"));
+    }
+    if base.starts_with('.') {
+        d.name_paint.push(Paint::Group("ExplorerHidden"));
+    }
+    if ignored {
+        d.name_paint.push(Paint::Group("ExplorerIgnored"));
+    }
+    if ex.opts.classify {
+        d.mark = if link {
+            Some(('@', Paint::Group("ExplorerLink")))
+        } else if exec {
+            Some(('*', Paint::Group("ExplorerExec")))
+        } else {
+            None
+        };
     }
     d
 }
@@ -817,13 +911,69 @@ mod tests {
         assert_eq!(devicon("noext"), ("\u{f0f6}", 0x6d8086));
     }
 
+    /// The prefix symbols of each row of the fixture.
+    fn prefixes(ex: &Explorer, text: &str) -> Vec<String> {
+        let rope = ropey::Rope::from_str(text);
+        decor_rows(&rope, ex, 0..rope.len_lines())
+            .iter()
+            .map(|d| d.prefix.iter().map(|(c, _)| *c).collect::<String>())
+            .collect()
+    }
+
+    #[test]
+    fn decor_draws_connectors_and_last_child_corner() {
+        let (ex, text) = fixture();
+        // /r/ · docs/ · a.md · src/ · lib/ · main.rs · README.md
+        let p = prefixes(&ex, &text);
+        let icon = |s: &str| s.chars().nth_back(1).unwrap();
+        let shape = |s: &str| s.chars().take(s.chars().count() - 2).collect::<String>();
+        assert_eq!(shape(&p[0]), "");
+        assert_eq!(shape(&p[1]), "\u{251c}\u{2574}");
+        assert_eq!(shape(&p[2]), "\u{2502} \u{2570}\u{2574}");
+        assert_eq!(shape(&p[3]), "\u{251c}\u{2574}");
+        assert_eq!(shape(&p[4]), "\u{2502} \u{251c}\u{2574}");
+        assert_eq!(shape(&p[5]), "\u{2502} \u{2570}\u{2574}");
+        assert_eq!(shape(&p[6]), "\u{2570}\u{2574}");
+        assert_eq!(icon(&p[1]), '\u{f07c}');
+        assert_eq!(icon(&p[4]), '\u{f07b}');
+        assert_eq!(icon(&p[5]).to_string(), devicon("main.rs").0);
+        // A window of rows alone draws the same as the whole.
+        let rope = ropey::Rope::from_str(&text);
+        assert_eq!(
+            decor_rows(&rope, &ex, 2..3),
+            decor_rows(&rope, &ex, 0..7)[2..3]
+        );
+        let d = &decor_rows(&rope, &ex, 5..6)[0];
+        assert_eq!((d.name.clone(), d.visible), (4..11, 11));
+        // Odd indentation draws nothing but the text.
+        let odd = ropey::Rope::from_str("/r/ /1+\n   x");
+        assert!(decor_rows(&odd, &ex, 1..2)[0].prefix.is_empty());
+    }
+
+    #[test]
+    fn decor_paints_kinds_and_marks() {
+        let (mut ex, _) = fixture();
+        ex.entries.get_mut(&6).unwrap().exec = true;
+        ex.entries.get_mut(&7).unwrap().link = true;
+        ex.entries.get_mut(&3).unwrap().ignored = true;
+        let text = "/r/ /1+\n  docs/ /2+\n    a.md /3\n  src/ /4+\n    lib/ /5\n    main.rs /6\n  README.md /7\n  .env";
+        let rope = ropey::Rope::from_str(text);
+        let d = decor_rows(&rope, &ex, 0..8);
+        let g = Paint::Group;
+        assert_eq!(d[5].mark, Some(('*', g("ExplorerExec"))));
+        assert_eq!(d[5].name_paint, [g("ExplorerExec")]);
+        assert_eq!(d[6].mark, Some(('@', g("ExplorerLink"))));
+        assert_eq!(d[2].name_paint, [g("ExplorerIgnored")]);
+        assert_eq!(d[7].name_paint, [g("ExplorerHidden")]);
+        assert_eq!(d[1].name_paint, [g("Directory")]);
+        ex.opts.classify = false;
+        assert_eq!(decor_rows(&rope, &ex, 5..6)[0].mark, None);
+    }
+
     #[test]
     fn icons_and_label() {
-        assert_eq!(icon_for("src", true, false), '\u{f07b}');
-        assert_eq!(icon_for("src", true, true), '\u{f07c}');
-        assert_eq!(icon_for("main.rs", false, false), '\u{e7a8}');
-        assert_eq!(icon_for(".gitignore", false, false), '\u{e702}');
-        assert_eq!(icon_for("x.unknown", false, false), '\u{f15b}');
+        assert_eq!(folder_icon(false), "\u{f07b}");
+        assert_eq!(folder_icon(true), "\u{f07c}");
         assert_eq!(root_label(Path::new("/")), "/");
         assert_eq!(root_label(Path::new("/opt/x")), "/opt/x/");
     }
