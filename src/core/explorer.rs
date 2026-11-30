@@ -156,6 +156,69 @@ pub fn icon_for(name: &str, dir: bool, open: bool) -> char {
     }
 }
 
+/// How render draws one explorer line: nothing from char `visible` on
+/// (the hidden suffix), `cells` replacing indentation chars (guides and
+/// the icon) with their highlight group, and the name in `Directory`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decor {
+    pub visible: usize,
+    pub cells: Vec<(usize, char, &'static str)>,
+    /// Chars styled `Directory`.
+    pub dir_name: Option<std::ops::Range<usize>>,
+}
+
+impl Decor {
+    /// The group of char `i`, if decorated.
+    pub fn group_at(&self, i: usize) -> Option<&'static str> {
+        self.cells
+            .iter()
+            .find(|(c, _, _)| *c == i)
+            .map(|(_, _, g)| *g)
+            .or_else(|| {
+                self.dir_name
+                    .as_ref()
+                    .filter(|r| r.contains(&i))
+                    .map(|_| "Directory")
+            })
+    }
+
+    /// The char drawn instead of char `i`, if any.
+    pub fn symbol_at(&self, i: usize) -> Option<char> {
+        self.cells
+            .iter()
+            .find(|(c, _, _)| *c == i)
+            .map(|(_, s, _)| *s)
+    }
+}
+
+/// The decoration of an explorer line (`root`: row 0). Lines whose
+/// indentation isn't an even number of spaces only hide their suffix.
+pub fn decor(line: &str, root: bool) -> Decor {
+    let pl = parse_line(line);
+    let mut d = Decor {
+        visible: pl.visible,
+        cells: Vec::new(),
+        dir_name: None,
+    };
+    if root {
+        d.dir_name = Some(0..pl.visible);
+        return d;
+    }
+    let Some(n) = pl.indent.filter(|n| *n >= 2 && n % 2 == 0) else {
+        return d;
+    };
+    for j in 1..n / 2 {
+        d.cells.push((2 * (j - 1), '\u{2502}', "ExplorerTree"));
+    }
+    let group = if pl.dir { "Directory" } else { "ExplorerIcon" };
+    d.cells
+        .push((n - 2, icon_for(pl.name, pl.dir, pl.open), group));
+    if pl.dir {
+        d.dir_name = Some(n..pl.visible);
+    }
+    d
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())

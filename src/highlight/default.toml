@@ -32,6 +32,15 @@ bold = true
 [PickerDir]
 fg = "bright_black"
 
+[Directory]
+fg = "blue"
+bold = true
+
+[ExplorerTree]
+fg = "bright_black"
+
+[ExplorerIcon]
+
 [PickerPos]
 fg = "bright_black"
 

@@ -779,6 +779,14 @@ fn render_pane(
     });
     let selection = hl.resolve(pane.hl_ns, "Selection");
     let cursor_style = hl.resolve(pane.hl_ns, "Cursor");
+    let explorer_styles =
+        ["Directory", "ExplorerTree", "ExplorerIcon"].map(|g| (g, hl.resolve(pane.hl_ns, g)));
+    let explorer_style = |group: &str| {
+        explorer_styles
+            .iter()
+            .find(|(g, _)| *g == group)
+            .map_or(Style::default(), |(_, s)| *s)
+    };
     let ranges = pane.selection.ranges();
     let primary = pane.selection.primary_index();
     let mut terminal_cursor = None;
@@ -796,6 +804,10 @@ fn render_pane(
         let line_start = buffer.text.line_to_char(idx);
         let line_end = line_start + line.chars().count();
         let glyphs = layout_line(&line, tab_width);
+        let decor = buffer
+            .explorer
+            .as_ref()
+            .map(|_| crate::core::explorer::decor(&line, idx == 0));
         grid.put_line(rect.x, y, rect.width, "", normal, tab_width);
         // The selected ranges touching this row (ranges are sorted and
         // disjoint), so each glyph checks only those.
@@ -807,6 +819,9 @@ fn render_pane(
             .collect();
 
         for g in &glyphs {
+            if decor.as_ref().is_some_and(|d| g.char_start >= d.visible) {
+                break;
+            }
             if g.col + g.width <= hscroll {
                 continue;
             }
@@ -818,6 +833,9 @@ fn render_pane(
             let mut base = rel.and_then(|i| syntax.get(i)).copied().unwrap_or(normal);
             if let Some(sev) = rel.and_then(|i| diags.under.get(i)).copied().flatten() {
                 base = base.overlaid(underline[sev as usize - 1]);
+            }
+            if let Some(group) = decor.as_ref().and_then(|d| d.group_at(g.char_start)) {
+                base = base.overlaid(explorer_style(group));
             }
             if rel.and_then(|i| searched.get(i)).copied().unwrap_or(false) {
                 base = base.overlaid(search_style);
@@ -838,12 +856,17 @@ fn render_pane(
             if off + g.width > width {
                 break;
             }
-            let blank = g.symbol.chars().all(|c| c == ' ');
+            let shown = decor
+                .as_ref()
+                .and_then(|d| d.symbol_at(g.char_start))
+                .map(String::from);
+            let symbol = shown.as_deref().unwrap_or(g.symbol.as_str());
+            let blank = symbol.chars().all(|c| c == ' ');
             for c in 0..g.width {
                 let sym = if blank {
                     " "
                 } else if c == 0 {
-                    g.symbol.as_str()
+                    symbol
                 } else {
                     ""
                 };
@@ -1123,6 +1146,66 @@ mod tests {
             " ".repeat(10)
         );
         assert_eq!(fr.grid.get(0, 3).symbol, "x");
+    }
+
+    #[test]
+    fn explorer_rows_draw_guides_icons_and_hide_ids() {
+        let mut f = fx(30, 6, "");
+        let r = f._tmp.path().join("proj");
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::write(r.join("src/main.rs"), "").unwrap();
+        std::fs::write(r.join("odd"), "").unwrap();
+        f.s.apply(
+            f.w,
+            Action::OpenFile {
+                path: r.join("src"),
+                force: false,
+            },
+        )
+        .unwrap();
+        // Root `/…/proj/src/`, then `main.rs` at depth 1; move the root up
+        // to get `src/` open with `main.rs` at depth 2.
+        f.s.apply(f.w, Action::ExplorerParent).unwrap();
+        let b =
+            f.s.window(f.w)
+                .map(|w| f.s.pane(w.focus).unwrap().buffer)
+                .unwrap();
+        let text = f.s.buffer(b).unwrap().text.to_string();
+        assert_eq!(text.lines().count(), 4, "{text}");
+        // Row 2 is "    main.rs /N": a guide, the icon, then the name.
+        set_sel(&mut f, vec![Range::point(0, 0)], 0);
+        let fr = frame(&f);
+        let dir = f.s.highlights.ui("Directory");
+        let tree = f.s.highlights.ui("ExplorerTree");
+        assert_eq!(fr.grid.get(0, 0).style, dir, "root line");
+        assert_eq!(row_of(&fr, 1).trim_end(), "\u{f07c} src/");
+        assert_eq!(fr.grid.get(0, 1).style, dir);
+        assert_eq!(fr.grid.get(2, 1).style, dir);
+        assert_eq!(row_of(&fr, 2).trim_end(), "\u{2502} \u{e7a8} main.rs");
+        assert_eq!(fr.grid.get(0, 2).style, tree);
+        assert_eq!(fr.grid.get(4, 2).style, Style::default());
+        assert_eq!(row_of(&fr, 3).trim_end(), "\u{f15b} odd");
+        // A cursor on the name draws as usual.
+        let t = f.s.buffer(b).unwrap().text.clone();
+        let at = t.line_to_char(2) + 4;
+        set_sel(
+            &mut f,
+            vec![Range::point(at, t.len_chars()), Range::point(0, 0)],
+            1,
+        );
+        let fr = frame(&f);
+        let (sel, cursor) = (f.s.highlights.ui("Selection"), f.s.highlights.ui("Cursor"));
+        assert_eq!(
+            fr.grid.get(4, 2).style,
+            Style::default().overlaid(sel).overlaid(cursor)
+        );
+        // An odd indent draws plain, still without its id.
+        f.s.buffer_mut(b)
+            .unwrap()
+            .set_text_untracked("/r/ /1+\n   odd /9\n  x");
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 1).trim_end(), "   odd");
+        assert_eq!(row_of(&fr, 2).trim_end(), "\u{f15b} x");
     }
 
     #[test]
