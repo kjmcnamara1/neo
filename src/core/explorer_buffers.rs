@@ -42,23 +42,36 @@ fn indent(line: &str) -> usize {
 }
 
 impl Session {
-    /// The explorer buffer rooted at `root`, made (and listed) if none is.
+    /// The shared explorer buffer rooted at `root`, made (and listed) if
+    /// none is.
     pub(crate) fn open_explorer(&mut self, root: &Path) -> std::io::Result<BufferId> {
+        self.open_explorer_for(root, None)
+    }
+
+    /// The explorer rooted at `root` that `owner` has (`None`: the shared
+    /// one), made if there is none.
+    pub(crate) fn open_explorer_for(
+        &mut self,
+        root: &Path,
+        owner: Option<WindowId>,
+    ) -> std::io::Result<BufferId> {
         if !std::fs::metadata(root).is_ok_and(|m| m.is_dir()) {
             return Err(std::io::Error::other(format!(
                 "not a directory: {}",
                 root.display()
             )));
         }
-        if let Some(b) = self
-            .buffers_iter()
-            .find(|b| b.explorer.as_ref().is_some_and(|e| e.root == root))
-        {
+        if let Some(b) = self.buffers_iter().find(|b| {
+            b.explorer
+                .as_ref()
+                .is_some_and(|e| e.root == root && e.owner == owner)
+        }) {
             return Ok(b.id);
         }
         let id = self.create_scratch(Some(root_label(root)), false);
         let opts = self.explorer_opts;
-        let ex = Explorer::new(root.to_path_buf(), opts, &mut || self.alloc());
+        let mut ex = Explorer::new(root.to_path_buf(), opts, &mut || self.alloc());
+        ex.owner = owner;
         let b = self.buffer_mut(id).expect("just made");
         b.nofile = false;
         b.explorer = Some(ex);

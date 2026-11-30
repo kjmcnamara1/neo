@@ -396,6 +396,7 @@ pub(super) fn install<'s>(
             Ok(())
         }),
     )?;
+    neo.set("window", run_fn!(|_lua, _s, w, _args: ()| Ok(w.0)))?;
     neo.set(
         "cwd",
         run_fn!(|_lua, s, w, _args: ()| Ok(space_root(s, w)?.display().to_string())),
@@ -446,13 +447,20 @@ pub(super) fn install<'s>(
     let explorer = lua.create_table()?;
     explorer.set(
         "open",
-        run_fn!(|_lua, s, w, dir: Option<String>| {
+        run_fn!(|_lua, s, w, (dir, opts): (Option<String>, Option<Table>)| {
             let root = space_root(s, w)?;
             let path = match dir {
                 Some(d) => crate::paths::normalize_path(&root, std::path::Path::new(&d)),
                 None => root,
             };
-            let b = s.open_explorer(&path).map_err(|e| rt(e.to_string()))?;
+            let private = match opts {
+                Some(o) => o.get::<Option<bool>>("private")?.unwrap_or(false),
+                None => false,
+            };
+            let owner = private.then_some(w);
+            let b = s
+                .open_explorer_for(&path, owner)
+                .map_err(|e| rt(e.to_string()))?;
             Ok(b.0)
         }),
     )?;
@@ -1038,5 +1046,14 @@ mod tests {
         );
         let e = lua(&mut f, "neo.explorer.options{ preview = 'side' }").unwrap_err();
         assert!(e.contains("preview must be"), "{e}");
+        // A private explorer is this window's own.
+        let mine = out(&mut f, "out = neo.explorer.open('.', { private = true })");
+        assert_ne!(mine, a);
+        assert_eq!(
+            mine,
+            out(&mut f, "out = neo.explorer.open('.', { private = true })")
+        );
+        assert_eq!(a, out(&mut f, "out = neo.explorer.open('.')"));
+        assert_eq!(out(&mut f, "out = neo.window()"), f.w.0.to_string());
     }
 }

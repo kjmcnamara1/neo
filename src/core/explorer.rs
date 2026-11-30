@@ -85,6 +85,9 @@ pub struct Explorer {
     pub root: PathBuf,
     pub root_id: u64,
     pub opts: ExplorerOpts,
+    /// The window whose own explorer this is (its sidebar); `None`:
+    /// shared, like a file's buffer.
+    pub owner: Option<crate::core::ids::WindowId>,
     /// Every id this explorer assigned, with what it was listed as.
     pub entries: HashMap<u64, Entry>,
     pub by_path: HashMap<PathBuf, u64>,
@@ -457,6 +460,7 @@ impl Explorer {
             root: root.clone(),
             root_id: 0,
             opts,
+            owner: None,
             entries: HashMap::new(),
             by_path: HashMap::new(),
             listed: HashSet::new(),

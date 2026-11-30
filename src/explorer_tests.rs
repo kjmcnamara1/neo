@@ -102,3 +102,44 @@ fn a_float_layout_closes_when_a_file_opens() {
     assert_eq!(f.focus(), origin);
     assert!(f.text().starts_with("alpha"));
 }
+
+#[test]
+fn each_window_has_its_own_sidebar() {
+    use crate::core::session::SpaceRequest;
+    let mut f = ex();
+    let root = f._tmp.path().join("proj");
+    f.s.apply(
+        f.w,
+        EvalLua(r#"require("neo.explorer").setup{ collapse = false, preview = "float" }"#.into()),
+    )
+    .unwrap();
+    assert!(!f.s.explorer_opts.collapse);
+    assert_eq!(
+        f.s.explorer_opts.preview,
+        crate::core::explorer::Preview::Float
+    );
+    let w2 = f.s.attach(&root, &SpaceRequest::Auto, 100, 30);
+    let w1 = f.w;
+    let press = |f: &mut Fx, w, s: &str| {
+        for k in parse_keys(s).unwrap() {
+            f.s.handle_key(w, k);
+        }
+    };
+    press(&mut f, w1, "space e");
+    press(&mut f, w2, "space e");
+    let panels = |f: &Fx, w| f.s.window(w).unwrap().layout.panels().len();
+    assert_eq!((panels(&f, w1), panels(&f, w2)), (1, 1));
+    let tree = |f: &Fx, w| {
+        let win = f.s.window(w).unwrap();
+        f.s.pane(win.focus).unwrap().buffer
+    };
+    assert_ne!(tree(&f, w1), tree(&f, w2), "separate trees");
+    // Folding in one leaves the other alone.
+    press(&mut f, w2, "g g j enter");
+    let text = |f: &Fx, w| f.s.buffer(tree(f, w)).unwrap().text.to_string();
+    assert_ne!(text(&f, w1), text(&f, w2));
+    press(&mut f, w2, "space e");
+    assert_eq!((panels(&f, w1), panels(&f, w2)), (1, 0));
+    press(&mut f, w1, "space e");
+    assert_eq!(panels(&f, w1), 0);
+}

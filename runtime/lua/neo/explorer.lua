@@ -1,14 +1,21 @@
 -- An editable file tree in snacks.explorer's style, over `neo.explorer`:
 --
 --   local explorer = require("neo.explorer")
---   explorer.setup { layout = "sidebar", hidden = false, ignored = false }
+--   explorer.setup {
+--     layout = "sidebar", hidden = false, ignored = false,
+--     classify = true,   -- `*` after executables, `@` after links
+--     collapse = true,   -- `lua/neo/` for a directory holding only one
+--     preview = "main",  -- the file under the cursor: "main", "float" or false
+--   }
 --   explorer.toggle()
 --
 -- The tree is an ordinary buffer: edit names to rename, delete lines to
 -- delete, add lines to create (a trailing `/` makes a directory), paste
 -- yanked lines to copy or move, indent to nest; `:w` lists the file
 -- operations and `y` applies them. `enter` opens the selected files or
--- folds the selected directories, `f` filters, `backspace` goes up.
+-- folds the selected directories, `f` filters (`alt-h`/`alt-i`/`alt-r`
+-- toggle hidden, ignored and regex), `backspace` goes up. Each terminal
+-- window has its own sidebar and tree.
 --
 -- Layouts are the picker's (`require("neo.picker.layouts")`) plus
 -- `config.layouts`: the "list" placeholder becomes the tree; "preview"
@@ -36,14 +43,25 @@ local function merge(dst, src)
   return dst
 end
 
+local OPTIONS = { "hidden", "ignored", "classify", "collapse", "preview" }
+
 function M.setup(opts)
   opts = opts or {}
-  if opts.hidden ~= nil or opts.ignored ~= nil then
-    neo.explorer.options { hidden = opts.hidden, ignored = opts.ignored }
+  local core = {}
+  for _, k in ipairs(OPTIONS) do
+    if opts[k] ~= nil then
+      core[k] = opts[k]
+      opts[k] = nil
+    end
   end
-  opts.hidden, opts.ignored = nil, nil
+  if next(core) then
+    neo.explorer.options(core)
+  end
   merge(M.config, opts)
 end
+
+-- Each window's sidebar: { panel = id, pane = id }.
+M.state = {}
 
 local function layout_of(name)
   if type(name) == "table" then
@@ -88,26 +106,35 @@ end
 function M.open(opts)
   opts = opts or {}
   local file = current_file()
-  local buf = neo.explorer.open(opts.dir)
+  local buf = neo.explorer.open(opts.dir, { private = true })
   local spec = build(layout_of(opts.layout or M.config.layout), buf)
   spec.enter = "list"
   local r = neo.win.open(spec)
-  M.panel, M.pane = r.id, r.panes.list
+  M.state[neo.window()] = { panel = r.id, pane = r.panes.list }
   if file then
-    neo.explorer.reveal(M.pane, file)
+    neo.explorer.reveal(r.panes.list, file)
   end
   return r
 end
 
-function M.close()
-  if M.panel and neo.win.valid(M.panel) then
-    neo.win.close(M.panel)
+-- This window's open sidebar, if any.
+local function current()
+  local s = M.state[neo.window()]
+  if s and neo.win.valid(s.panel) then
+    return s
   end
-  M.panel, M.pane = nil, nil
+end
+
+function M.close()
+  local s = current()
+  if s then
+    neo.win.close(s.panel)
+  end
+  M.state[neo.window()] = nil
 end
 
 function M.toggle(opts)
-  if M.panel and neo.win.valid(M.panel) then
+  if current() then
     M.close()
   else
     M.open(opts)
