@@ -116,6 +116,38 @@ impl ChangeSet {
         ChangeSet::from_ops(ops, len)
     }
 
+    /// The changes as `(from, to, inserted)` in the old text's positions,
+    /// sorted and non-overlapping (the inverse of `from_changes`).
+    pub fn changes(&self) -> Vec<(usize, usize, String)> {
+        let mut out: Vec<(usize, usize, String)> = Vec::new();
+        let mut pos = 0;
+        let mut open = false;
+        for op in &self.ops {
+            match op {
+                Operation::Retain(n) => {
+                    pos += n;
+                    open = false;
+                }
+                Operation::Insert(s) => {
+                    if !open {
+                        out.push((pos, pos, String::new()));
+                        open = true;
+                    }
+                    out.last_mut().expect("just pushed").2.push_str(s);
+                }
+                Operation::Delete(n) => {
+                    if !open {
+                        out.push((pos, pos, String::new()));
+                        open = true;
+                    }
+                    pos += n;
+                    out.last_mut().expect("just pushed").1 = pos;
+                }
+            }
+        }
+        out
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -336,6 +368,22 @@ mod tests {
         c1.compose(c2).apply(&mut b);
         assert_eq!(a, b);
     }
+    #[test]
+    fn changes_round_trip() {
+        let list = vec![
+            (0, 0, "ab".to_string()),
+            (2, 4, String::new()),
+            (6, 7, "é".to_string()),
+        ];
+        let cs = ChangeSet::from_changes(
+            9,
+            list.iter()
+                .map(|(a, b, t)| (*a, *b, (!t.is_empty()).then(|| t.clone()))),
+        );
+        assert_eq!(cs.changes(), list);
+        assert!(ChangeSet::new(5).changes().is_empty());
+    }
+
     #[test]
     fn map_pos_assoc() {
         let cs = ChangeSet::from_changes(5, [(2, 2, Some("xx".into()))]);

@@ -21,6 +21,7 @@ pub mod layout;
 pub mod menu;
 pub mod mode;
 pub mod motion;
+pub mod multi;
 pub mod options;
 pub mod popup;
 pub mod prompt;
