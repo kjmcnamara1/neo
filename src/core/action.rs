@@ -1097,6 +1097,9 @@ impl Session {
         close: Option<bool>,
     ) -> Result<bool, ActionError> {
         let buf = self.focused_buffer(w);
+        if self.buffer(buf).is_some_and(|b| b.explorer.is_some()) {
+            return self.explorer_write(w, buf, close).map_err(failed);
+        }
         let path = self.write_path(w, buf, path)?;
         if self.park_write(w, buf, path.clone(), close) {
             return Ok(true);
@@ -1136,10 +1139,15 @@ impl Session {
         let b = self
             .buffer_mut(buf)
             .ok_or_else(|| failed("buffer is gone"))?;
+        let target = path.clone().or_else(|| b.path.clone());
+        let fresh = target.as_deref().is_some_and(|p| !p.exists());
         let (lines, bytes) = b
             .write(path.as_deref())
             .map_err(|e| failed(e.to_string()))?;
         let name = b.display_name();
+        if fresh && let Some(p) = target {
+            self.explorer_file_created(&p);
+        }
         if let Some(w) = w {
             self.set_message(w, format!("written \"{name}\" {lines}L {bytes}B"), false);
         }

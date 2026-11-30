@@ -100,6 +100,8 @@ pub struct Window {
     /// While a search prompt is open: the pane, selection and scroll it
     /// started from, restored by Esc and before each incremental search.
     pub search_origin: Option<(PaneId, Selection, usize)>,
+    /// Explorer file operations waiting for `y`; the next key decides.
+    pub confirm: Option<crate::core::explorer_buffers::Confirm>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -419,6 +421,7 @@ impl Session {
                 last_find: None,
                 hlsearch: false,
                 search_origin: None,
+                confirm: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },

@@ -64,6 +64,16 @@ impl Session {
             return;
         };
         win.message = None;
+        // A confirmation takes the next key: `y` applies, anything else
+        // cancels.
+        if let Some(c) = win.confirm.take() {
+            if key == Key::char('y') {
+                self.explorer_apply(w, c);
+            } else {
+                self.set_message(w, "explorer: changes not applied", false);
+            }
+            return;
+        }
         // A popup closes on any key; Esc does nothing else.
         if win.popup.take().is_some() && key.code == KeyCode::Esc && key.mods == Default::default()
         {

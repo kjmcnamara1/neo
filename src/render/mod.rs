@@ -225,6 +225,10 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         }
     }
 
+    if let Some(c) = &win.confirm {
+        render_confirm(&mut grid, win.width, win.height, c, &session.highlights);
+    }
+
     if win.prompt.is_none()
         && win.keys.awaiting.is_none()
         && let Some(Binding::Prefix(map)) = session.binding_for(w, mode, &win.keys.pending)
@@ -236,6 +240,63 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         grid,
         cursor,
         cursor_shape,
+    }
+}
+
+/// The explorer's confirmation: a centred box titled with the count,
+/// one row per operation, cut with `… N more`, above the message row.
+fn render_confirm(
+    grid: &mut Grid,
+    width: u16,
+    height: u16,
+    c: &crate::core::explorer_buffers::Confirm,
+    hl: &Highlights,
+) {
+    let avail = height.saturating_sub(1);
+    if width < 6 || avail < 3 {
+        return;
+    }
+    let title = format!(
+        " Apply {}? [y/N] ",
+        crate::core::explorer_buffers::changes(c.ops.len())
+    );
+    let fit_rows = (avail - 2) as usize;
+    let mut rows = c.lines.clone();
+    if rows.len() > fit_rows {
+        let keep = fit_rows - 1;
+        let more = rows.len() - keep;
+        rows.truncate(keep);
+        rows.push(format!("… {more} more"));
+    }
+    let widest = rows
+        .iter()
+        .chain(std::iter::once(&title))
+        .map(|r| r.chars().count())
+        .max()
+        .unwrap_or(0);
+    let w = (widest + 4).min(width as usize) as u16;
+    let h = rows.len() as u16 + 2;
+    let (x, y) = ((width - w) / 2, (avail - h) / 2);
+    let (border, normal) = (hl.ui("FloatBorder"), hl.ui("Normal"));
+    for yy in y..y + h {
+        grid.put_line(x, yy, w, "", normal, 1);
+    }
+    let (right, bottom) = (x + w - 1, y + h - 1);
+    for xx in x + 1..right {
+        grid.put(xx, y, "─", border);
+        grid.put(xx, bottom, "─", border);
+    }
+    for yy in y + 1..bottom {
+        grid.put(x, yy, "│", border);
+        grid.put(right, yy, "│", border);
+    }
+    grid.put(x, y, "╭", border);
+    grid.put(right, y, "╮", border);
+    grid.put(x, bottom, "╰", border);
+    grid.put(right, bottom, "╯", border);
+    put_centred(grid, x + 1, y, w - 2, &title, hl.ui("FloatTitle"));
+    for (i, row) in rows.iter().enumerate() {
+        grid.put_line(x + 2, y + 1 + i as u16, w.saturating_sub(4), row, normal, 1);
     }
 }
 
@@ -1206,6 +1267,53 @@ mod tests {
         let fr = frame(&f);
         assert_eq!(row_of(&fr, 1).trim_end(), "   odd");
         assert_eq!(row_of(&fr, 2).trim_end(), "\u{f15b} x");
+    }
+
+    #[test]
+    fn confirm_box_lists_ops_and_cuts() {
+        use crate::core::explorer_buffers::Confirm;
+        let mut f = fx(40, 8, "text");
+        let set = |f: &mut Fx, n: usize| {
+            let lines: Vec<String> = (0..n).map(|i| format!("DELETE  f{i}")).collect();
+            let ops = (0..n)
+                .map(|i| crate::fsops::Op::Delete(format!("/f{i}").into()))
+                .collect();
+            let buf =
+                f.s.window(f.w)
+                    .map(|w| f.s.pane(w.focus).unwrap().buffer)
+                    .unwrap();
+            f.s.window_mut(f.w).unwrap().confirm = Some(Confirm {
+                buf,
+                ops,
+                lines,
+                close: None,
+            });
+        };
+        set(&mut f, 2);
+        let fr = frame(&f);
+        let rows: Vec<String> = (0..8).map(|y| row_of(&fr, y)).collect();
+        let top = rows
+            .iter()
+            .position(|r| r.contains("Apply 2 changes? [y/N]"))
+            .unwrap();
+        assert!(rows[top].contains('╭') && rows[top].contains('╮'));
+        assert!(rows[top + 1].contains("│ DELETE  f0"), "{rows:?}");
+        assert!(rows[top + 2].contains("DELETE  f1"));
+        assert!(rows[top + 3].contains('╰'));
+        let x = rows[top].find('╭').unwrap();
+        let border = f.s.highlights.ui("FloatBorder");
+        assert_eq!(
+            fr.grid
+                .get(rows[top][..x].chars().count() as u16, top as u16)
+                .style,
+            border
+        );
+        set(&mut f, 20);
+        let fr = frame(&f);
+        let rows: Vec<String> = (0..8).map(|y| row_of(&fr, y)).collect();
+        assert!(rows.iter().any(|r| r.contains("… 16 more")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("DELETE  f3")));
+        assert!(!rows.iter().any(|r| r.contains("DELETE  f4")));
     }
 
     #[test]

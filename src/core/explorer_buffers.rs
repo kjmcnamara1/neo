@@ -484,6 +484,152 @@ impl Session {
     }
 }
 
+/// File operations waiting for `y` (`Window.confirm`).
+#[derive(Clone, Debug)]
+pub struct Confirm {
+    pub buf: BufferId,
+    pub ops: Vec<crate::fsops::Op>,
+    /// One row per operation, as the box shows them.
+    pub lines: Vec<String>,
+    /// `:wq`: close the pane (with this force) after applying.
+    pub close: Option<bool>,
+}
+
+/// `n change` / `n changes`.
+pub fn changes(n: usize) -> String {
+    format!("{n} change{}", if n == 1 { "" } else { "s" })
+}
+
+/// The confirmation rows of `ops`: paths relative to `root`,
+/// directories ending in `/`.
+fn confirm_lines(root: &Path, ops: &[crate::fsops::Op]) -> Vec<String> {
+    use crate::fsops::Op;
+    let rel = |p: &Path, dir: bool| {
+        let r = p.strip_prefix(root).unwrap_or(p).display().to_string();
+        if dir { format!("{r}/") } else { r }
+    };
+    let is_dir = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_dir());
+    ops.iter()
+        .map(|op| match op {
+            Op::Create { path, dir } => format!("CREATE  {}", rel(path, *dir)),
+            Op::Delete(p) => format!("DELETE  {}", rel(p, is_dir(p))),
+            Op::Move(a, b) => format!("MOVE    {} → {}", rel(a, is_dir(a)), rel(b, is_dir(a))),
+            Op::Copy(a, b) => format!("COPY    {} → {}", rel(a, is_dir(a)), rel(b, is_dir(a))),
+        })
+        .collect()
+}
+
+impl Session {
+    /// `:w` in an explorer: the file operations its edits mean, held for
+    /// confirmation. Returns whether something waits (no `:wq` close yet).
+    pub(crate) fn explorer_write(
+        &mut self,
+        w: WindowId,
+        buf: BufferId,
+        close: Option<bool>,
+    ) -> Result<bool, String> {
+        let b = self.buffer(buf).expect("explorer exists");
+        let ex = b.explorer.as_ref().expect("explorer");
+        let ops = diff(&b.text, ex).map_err(|e| format!("explorer: {e}"))?;
+        if ops.is_empty() {
+            self.explorer_render(buf);
+            self.set_message(w, "explorer: no changes", false);
+            return Ok(false);
+        }
+        let lines = confirm_lines(&ex.root, &ops);
+        let win = self.window_mut(w).expect("window exists");
+        win.confirm = Some(Confirm {
+            buf,
+            ops,
+            lines,
+            close,
+        });
+        Ok(true)
+    }
+
+    /// `y` on a confirmation: applies the operations, points open buffers
+    /// at moved files, and re-lists from disk.
+    pub(crate) fn explorer_apply(&mut self, w: WindowId, c: Confirm) {
+        use crate::fsops::Op;
+        let Some(root) = self
+            .buffer(c.buf)
+            .and_then(|b| b.explorer.as_ref())
+            .map(|e| e.root.clone())
+        else {
+            return;
+        };
+        let result = crate::fsops::apply(&root, &c.ops);
+        let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        let moved: Vec<(PathBuf, PathBuf)> = c
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Move(a, b) if !exists(a) && exists(b) => Some((a.clone(), b.clone())),
+                _ => None,
+            })
+            .collect();
+        let follow = |p: &Path| {
+            moved.iter().find_map(|(a, b)| {
+                p.strip_prefix(a).ok().map(|rest| {
+                    if rest.as_os_str().is_empty() {
+                        b.clone()
+                    } else {
+                        b.join(rest)
+                    }
+                })
+            })
+        };
+        let bufs: Vec<(BufferId, PathBuf)> = self
+            .buffers_iter()
+            .filter_map(|b| Some((b.id, follow(b.path.as_deref()?)?)))
+            .collect();
+        for (b, path) in bufs {
+            self.buffer_mut(b).expect("buffer exists").path = Some(path);
+        }
+        if let Some(ex) = self.buffer_mut(c.buf).and_then(|b| b.explorer.as_mut()) {
+            ex.open = ex
+                .open
+                .iter()
+                .map(|p| follow(p).unwrap_or_else(|| p.clone()))
+                .collect();
+            ex.walk = None;
+        }
+        self.explorer_render(c.buf);
+        self.explorer_render_clean();
+        match result {
+            Ok(()) => {
+                let n = c.ops.len();
+                self.set_message(w, format!("explorer: applied {}", changes(n)), false);
+                if let Some(force) = c.close
+                    && let Err(e) = self.apply(w, crate::core::action::Action::ClosePane { force })
+                {
+                    self.set_message(w, e.to_string(), true);
+                }
+            }
+            Err(e) => self.set_message(w, format!("explorer: {e}"), true),
+        }
+    }
+
+    /// A file was written to `path` for the first time: clean explorers
+    /// showing its directory re-list.
+    pub(crate) fn explorer_file_created(&mut self, path: &Path) {
+        let Some(dir) = path.parent() else { return };
+        let bufs: Vec<BufferId> = self
+            .buffers_iter()
+            .filter(|b| !b.modified())
+            .filter(|b| {
+                b.explorer
+                    .as_ref()
+                    .is_some_and(|e| e.root == dir || e.open.contains(dir))
+            })
+            .map(|b| b.id)
+            .collect();
+        for b in bufs {
+            self.explorer_render(b);
+        }
+    }
+}
+
 /// Whether `op` touches `dir` or anything inside it.
 fn op_touches(op: &crate::fsops::Op, dir: &Path) -> bool {
     use crate::fsops::Op;
@@ -877,5 +1023,123 @@ mod tests {
         f.do_(Reload { force: true });
         assert!(shown(&f, b).contains("new.txt"));
         assert!(!modified(&f, b));
+    }
+
+    fn confirm_lines(f: &Fx) -> Option<Vec<String>> {
+        f.win().confirm.as_ref().map(|c| c.lines.clone())
+    }
+
+    fn rename_readme(f: &mut Fx, b: BufferId) {
+        goto(f, b, "README.md");
+        keys(f, "A");
+        for _ in 0.."ME.md".len() {
+            keys(f, "backspace");
+        }
+        typ(f, ".md");
+        keys(f, "esc");
+        assert!(shown(f, b).ends_with("  READ.md"), "{}", shown(f, b));
+    }
+
+    #[test]
+    fn write_confirms_then_applies() {
+        let (mut f, b) = setup();
+        let r = root(&f);
+        let open = f.s.load_buffer(&r.join("README.md"), None).unwrap();
+        rename_readme(&mut f, b);
+        f.do_(Write { path: None });
+        assert_eq!(confirm_lines(&f).unwrap(), ["MOVE    README.md → READ.md"]);
+        keys(&mut f, "n");
+        assert!(f.win().confirm.is_none());
+        assert_eq!(f.message().unwrap().text, "explorer: changes not applied");
+        assert!(r.join("README.md").exists());
+        assert!(modified(&f, b));
+        f.do_(Write { path: None });
+        keys(&mut f, "y");
+        assert!(r.join("READ.md").exists() && !r.join("README.md").exists());
+        assert_eq!(f.message().unwrap().text, "explorer: applied 1 change");
+        assert!(!modified(&f, b));
+        assert_eq!(shown(&f, b), "  docs/\n  src/\n  READ.md");
+        // The open buffer follows the move.
+        assert_eq!(
+            f.s.buffer(open).unwrap().path.as_deref(),
+            Some(r.join("READ.md").as_path())
+        );
+    }
+
+    #[test]
+    fn write_without_changes_or_with_errors() {
+        let (mut f, b) = setup();
+        goto(&mut f, b, "README.md");
+        keys(&mut f, "A");
+        typ(&mut f, "x");
+        keys(&mut f, "esc A backspace esc");
+        assert!(modified(&f, b));
+        f.do_(Write { path: None });
+        assert_eq!(f.message().unwrap().text, "explorer: no changes");
+        assert!(!modified(&f, b));
+        goto(&mut f, b, "README.md");
+        keys(&mut f, "O");
+        typ(&mut f, "README.md");
+        keys(&mut f, "esc");
+        let e = f.do_err(Write { path: None });
+        assert_eq!(e.to_string(), "explorer: line 5: duplicate name");
+        assert!(f.win().confirm.is_none());
+    }
+
+    #[test]
+    fn write_quit_closes_after_yes_only() {
+        let (mut f, b) = setup();
+        let (_, p) = docked(&mut f, b);
+        goto(&mut f, b, "README.md");
+        keys(&mut f, "x d");
+        f.do_(WriteQuit { force: false });
+        keys(&mut f, "n");
+        assert!(f.win().layout.panel_of(p).is_some());
+        f.do_(WriteQuit { force: false });
+        assert_eq!(confirm_lines(&f).unwrap(), ["DELETE  README.md"]);
+        keys(&mut f, "y");
+        assert!(f.win().layout.panels().is_empty());
+        assert!(!root(&f).join("README.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_apply_reports_and_relists() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut f, b) = setup();
+        let r = root(&f);
+        goto(&mut f, b, "docs");
+        keys(&mut f, "enter");
+        let docs = r.join("docs");
+        std::fs::set_permissions(&docs, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(docs.join("probe"), "").is_ok() {
+            eprintln!("note: running with permission overrides; skipping");
+            return;
+        }
+        goto(&mut f, b, "a.md");
+        keys(&mut f, "x d");
+        f.do_(Write { path: None });
+        keys(&mut f, "y");
+        std::fs::set_permissions(&docs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let m = f.message().unwrap();
+        assert!(
+            m.error && m.text.ends_with("(0 of 1 applied)"),
+            "{}",
+            m.text
+        );
+        assert!(shown(&f, b).contains("a.md"));
+        assert!(!modified(&f, b));
+    }
+
+    #[test]
+    fn writing_a_new_file_shows_it_in_clean_explorers() {
+        let (mut f, b) = setup();
+        docked(&mut f, b);
+        let origin = f.win().layout.tiled_panes()[0];
+        f.s.window_mut(f.w).unwrap().focus = origin;
+        f.do_(Write {
+            path: Some("new.txt".into()),
+        });
+        assert!(shown(&f, b).contains("  new.txt"), "{}", shown(&f, b));
     }
 }
