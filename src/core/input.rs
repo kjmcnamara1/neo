@@ -201,7 +201,8 @@ impl Session {
             && let Some(Binding::Action(
                 a @ (Action::ExplorerToggleHidden
                 | Action::ExplorerToggleIgnored
-                | Action::ExplorerToggleRegex),
+                | Action::ExplorerToggleRegex
+                | Action::ExplorerTogglePreview),
             )) = self.keymaps.explorer().lookup(&[key]).cloned()
         {
             return self.apply(w, a);
@@ -220,6 +221,13 @@ impl Session {
             }
             PromptEvent::Cancel => {
                 self.window_mut(w).expect("window exists").prompt = None;
+                // An explorer's filter is cleared with its box.
+                let explorer = self.buffer(buf).is_some_and(|b| b.explorer.is_some());
+                if explorer && self.filter_query(buf).is_some_and(|q| !q.is_empty()) {
+                    return self
+                        .set_filter_query(w, buf, "")
+                        .map_err(ActionError::Failed);
+                }
                 Ok(())
             }
             PromptEvent::Submit(_) => {

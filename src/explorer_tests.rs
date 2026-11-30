@@ -138,8 +138,15 @@ fn each_window_has_its_own_sidebar() {
     press(&mut f, w2, "g g j enter");
     let text = |f: &Fx, w| f.s.buffer(tree(f, w)).unwrap().text.to_string();
     assert_ne!(text(&f, w1), text(&f, w2));
+    let before = (tree(&f, w2), text(&f, w2));
     press(&mut f, w2, "space e");
     assert_eq!((panels(&f, w1), panels(&f, w2)), (1, 0));
+    // Hidden and shown again: the same tree, folds (and filter) kept.
+    press(&mut f, w2, "space e");
+    assert_eq!((tree(&f, w2), text(&f, w2)), before);
     press(&mut f, w1, "space e");
     assert_eq!(panels(&f, w1), 0);
+    // It goes with its window.
+    f.s.close_window(w2);
+    assert!(f.s.buffer(before.0).is_none());
 }

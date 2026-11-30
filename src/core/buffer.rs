@@ -169,10 +169,11 @@ impl Buffer {
     }
 
     /// Dropped from the session once no pane shows it: a pathless buffer
-    /// not kept, a transient one, or a clean explorer.
+    /// not kept, a transient one, or a clean explorer no window owns (a
+    /// window's sidebar tree stays while the window does).
     pub fn droppable(&self) -> bool {
         match &self.explorer {
-            Some(_) => !self.modified(),
+            Some(ex) => !self.modified() && ex.owner.is_none(),
             None => (self.path.is_none() && !self.keep) || self.transient,
         }
     }

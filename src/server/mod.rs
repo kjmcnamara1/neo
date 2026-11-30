@@ -135,12 +135,28 @@ impl Server {
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
         let mut installs =
             InstallQueue::new(move |req: &InstallRequest| spawn_install(req, installs_tx.clone()));
-        while let Ok(first) = events.recv() {
+        loop {
+            // A held-back preview wakes the loop when it is due, with no
+            // event to handle.
+            let first = match session.next_wake() {
+                Some(at) => {
+                    let wait = at.saturating_duration_since(std::time::Instant::now());
+                    match events.recv_timeout(wait) {
+                        Ok(e) => Some(e),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match events.recv() {
+                    Ok(e) => Some(e),
+                    Err(_) => break,
+                },
+            };
             // Everything already queued is handled before one render, so a
             // burst (a server's progress and diagnostics, pasted keys)
             // costs one draw.
             let mut finished = Vec::new();
-            let mut next = Some(first);
+            let mut next = first;
             let mut handled = 0;
             while let Some(event) = next.take() {
                 if let Event::InstallDone(lang, _) = &event {

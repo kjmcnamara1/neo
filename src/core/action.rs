@@ -188,6 +188,10 @@ pub enum Action {
     ExplorerToggleIgnored,
     /// The explorer's filter switches between fuzzy and regex.
     ExplorerToggleRegex,
+    /// Single-directory chains on one line, or not.
+    ExplorerToggleCollapse,
+    /// The explorer's preview off, or back on.
+    ExplorerTogglePreview,
     OpenPrompt(PromptKind),
     /// `ctrl-o`: back to where the last long jump left.
     JumpBackward,
@@ -848,7 +852,14 @@ impl Session {
             }
             Action::DeleteBackward => {
                 let v = self.view(w);
-                let (cs, after) = edit::delete_backward(&v.text, &v.sel);
+                let explorer = self
+                    .buffer(self.focused_buffer(w))
+                    .is_some_and(|b| b.explorer.is_some());
+                // An explorer's indentation is its tree: one level at a time.
+                let (cs, after) = match explorer {
+                    true => edit::delete_indent_backward(&v.text, &v.sel, 2),
+                    false => edit::delete_backward(&v.text, &v.sel),
+                };
                 self.edit(w, cs, after, Some(w));
             }
             Action::DeleteForward => {
@@ -956,6 +967,8 @@ impl Session {
             Action::ExplorerToggleHidden => self.explorer_toggle_opt(w, true).map_err(failed)?,
             Action::ExplorerToggleIgnored => self.explorer_toggle_opt(w, false).map_err(failed)?,
             Action::ExplorerToggleRegex => self.explorer_toggle_regex(w),
+            Action::ExplorerToggleCollapse => self.explorer_toggle_collapse(w).map_err(failed)?,
+            Action::ExplorerTogglePreview => self.explorer_toggle_preview(w),
             Action::FilterItems => {
                 let buf = self.focused_buffer(w);
                 let query = self

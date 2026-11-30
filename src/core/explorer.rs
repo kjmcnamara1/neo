@@ -418,7 +418,8 @@ fn row_decor(
     } else if exec {
         d.name_paint.push(Paint::Group("ExplorerExec"));
     }
-    if base.starts_with('.') {
+    // A collapsed line is hidden when any of its parts is.
+    if pl.name.split('/').any(|part| part.starts_with('.')) {
         d.name_paint.push(Paint::Group("ExplorerHidden"));
     }
     if ignored {

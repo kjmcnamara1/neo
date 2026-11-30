@@ -104,6 +104,8 @@ pub struct Window {
     pub confirm: Option<crate::core::explorer_buffers::Confirm>,
     /// The explorer's preview of the file under its cursor.
     pub explorer_preview: Option<crate::core::explorer_buffers::ExplorerPreview>,
+    /// The preview the cursor last asked for, and when it asked.
+    pub preview_wanted: Option<crate::core::explorer_buffers::PreviewWanted>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -431,6 +433,7 @@ impl Session {
                 search_origin: None,
                 confirm: None,
                 explorer_preview: None,
+                preview_wanted: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },
@@ -1089,6 +1092,14 @@ impl Session {
         for p in win.layout.panes() {
             if let Some(pane) = self.panes.remove(&p) {
                 shown.push(pane.buffer);
+            }
+        }
+        // The window's own explorers go with it (a modified one stays,
+        // shared, like any modified explorer).
+        for b in self.buffers.values_mut() {
+            if let Some(ex) = b.explorer.as_mut().filter(|e| e.owner == Some(w)) {
+                ex.owner = None;
+                shown.push(b.id);
             }
         }
         for b in shown {

@@ -14,8 +14,9 @@
 -- yanked lines to copy or move, indent to nest; `:w` lists the file
 -- operations and `y` applies them. `enter` opens the selected files or
 -- folds the selected directories, `f` filters (`alt-h`/`alt-i`/`alt-r`
--- toggle hidden, ignored and regex), `backspace` goes up. Each terminal
--- window has its own sidebar and tree.
+-- toggle hidden, ignored and regex; `esc` clears it), `alt-z` toggles
+-- collapsing, `alt-p` the preview, `backspace` goes up. Each terminal
+-- window has its own sidebar and tree, kept while the sidebar is hidden.
 --
 -- Layouts are the picker's (`require("neo.picker.layouts")`) plus
 -- `config.layouts`: the "list" placeholder becomes the tree; "preview"

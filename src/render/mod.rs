@@ -1095,7 +1095,9 @@ fn render_pane(
                     continue;
                 };
                 let x = full.x + x as u16;
-                let mut style = grid.get(x, y).style;
+                // The tree is chrome: a selection of the indentation under
+                // it doesn't show.
+                let mut style = row_normal;
                 if let Some(p) = paint {
                     style = style.overlaid(paint_style(*p));
                 }
@@ -1132,7 +1134,9 @@ fn render_pane(
             if pos < line_start || pos > line_end {
                 continue;
             }
-            let rel = pos - line_start;
+            // In an explorer the hidden suffix takes no cells: a cursor in
+            // it (or on the line break) sits just after the name.
+            let rel = decor.map_or(pos - line_start, |d| (pos - line_start).min(d.visible));
             let (col, cw) = glyphs
                 .iter()
                 .find(|g| g.char_start <= rel && rel < g.char_end)
@@ -1451,6 +1455,16 @@ mod tests {
         );
         set_sel(&mut f, vec![Range::point(at, t.len_chars())], 0);
         assert_eq!(frame(&f).cursor, Some((6, 2)));
+        // A whole line selected (`x`) shows like any line's: the name
+        // selected, not the tree, and the cursor on the break just after
+        // the name (not after the hidden id).
+        let (from, to) = (t.line_to_char(2), t.line_to_char(3));
+        set_sel(&mut f, vec![Range::new(from, to)], 0);
+        let fr = frame(&f);
+        let selected = |x: u16| fr.grid.get(x, 2).style.bg == sel.bg;
+        assert!((0..6).all(|x| !selected(x)), "{}", row_of(&fr, 2));
+        assert!((6..13).all(selected));
+        assert_eq!(fr.cursor, Some((13, 2)));
         // Git status: the name's colour and an icon one cell from the edge.
         let ex = f.s.buffer_mut(b).unwrap().explorer.as_mut().unwrap();
         let main = ex.root.join("src/main.rs");
@@ -1528,11 +1542,14 @@ mod tests {
             .unwrap();
         let col = row_of(&fr, row).chars().position(|c| c == 'm').unwrap() as u16;
         assert_eq!(fr.grid.get(col, row).style.fg, m.fg);
-        // Leaving the prompt keeps the box while filtered; clearing hides it.
-        for k in crate::core::keyparse::parse_keys("esc").unwrap() {
+        // Leaving the prompt (as `enter` does) keeps the box while
+        // filtered; `esc` in it clears the filter and hides it.
+        f.s.window_mut(f.w).unwrap().prompt = None;
+        assert!(row_of(&frame(&f), 1).starts_with("│> mai"));
+        for k in crate::core::keyparse::parse_keys("f esc").unwrap() {
             f.s.handle_key(f.w, k);
         }
-        assert!(row_of(&frame(&f), 1).starts_with("│> mai"));
+        assert!(!row_of(&frame(&f), 1).contains("> mai"));
     }
 
     #[test]

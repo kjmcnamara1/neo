@@ -292,7 +292,7 @@ Action names:
 
 **Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `format_selections` `completion` `rename_symbol` `code_action` `select_references` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
 
-**Explorer:** `explorer_open` `explorer_parent` `explorer_toggle_hidden` `explorer_toggle_ignored` `explorer_toggle_regex` `filter_items`
+**Explorer:** `explorer_open` `explorer_parent` `explorer_toggle_hidden` `explorer_toggle_ignored` `explorer_toggle_regex` `explorer_toggle_collapse` `explorer_toggle_preview` `filter_items`
 
 **Config:** `reload_config`
 
@@ -453,7 +453,7 @@ italic = true
 
 All `themes/*.toml` files on the runtime path are scanned. If two share a name, the first in runtime-path order wins. An unknown name is a config error (`config: theme "X" not found`), and the previous config stays. A broken theme file is an error (`theme: <file>: <msg>`) only when it's the selected one or its `name` can't be read.
 
-Without `theme`, neo uses its built-in default theme. It uses only your terminal's own colors: the default foreground and background, the 16 ANSI colors and attributes, never RGB. Its UI groups always sit beneath a selected theme, so a theme without `Selection` still shows selections. Its syntax groups apply only when no theme is selected.
+Without `theme`, neo uses its built-in default theme. It uses only your terminal's own colors: the default foreground and background, the 16 ANSI colors and attributes, never RGB (the one exception is the explorer's dotfiles, in a gray from the 256-color palette, since ANSI white is often the text color itself). Its UI groups always sit beneath a selected theme, so a theme without `Selection` still shows selections. Its syntax groups apply only when no theme is selected.
 
 Groups stack, lowest to highest: the built-in default theme, the selected theme, `config.toml` `[highlight.*]`, then Lua (`neo.api.set_hl(0, …)`). A higher layer replaces a whole group rather than merging keys.
 
@@ -572,18 +572,20 @@ Each line is an entry, indented two spaces per level, with directories ending in
 
 Nothing touches the disk until `:w`. It lists every operation (`CREATE`, `DELETE`, `MOVE`, `COPY`) in a box; `y` applies them, and any other key cancels and keeps your edits. Deletes are permanent. `:wq` closes the explorer after applying. If an operation fails, the ones before it stay done, everything else is put back, and the tree shows what is on disk. Open buffers follow files that moved. `:reload` (`:reload!` with unsaved edits) re-reads the tree from disk.
 
-Each line carries a hidden marker that ties it to the file it was listed from, which is how renames and moves are told apart from deletes plus creates. The cursor stays off the marker. An edit that cuts into it anyway (a delete reaching past a name's end, `J`) turns that line into a new file, which the `:w` box shows before anything happens.
+Each line carries a hidden marker that ties it to the file it was listed from, which is how renames and moves are told apart from deletes plus creates. The cursor stays off the marker, and off the indentation the tree is drawn over (`backspace` at the start of a name removes a whole level). An edit that cuts into it anyway (a delete reaching past a name's end, `J`) turns that line into a new file, which the `:w` box shows before anything happens.
 
 Keys in the explorer, besides the usual ones:
 
 | Key | Action |
 |---|---|
 | `enter` | open the selected files (each selection's lines; the primary one is shown), else fold or unfold the selected directories |
-| `f` | filter: type to show only matching files inside their directories, in a box at the top with the match count; matches are highlighted in the names; `enter` on a directory goes back to the tree with it unfolded |
+| `f` | filter: type to show only matching files inside their directories, in a box at the top with the match count; matches are highlighted in the names. `enter` keeps the filter and acts on the cursor's line (on a directory it goes back to the tree with it unfolded); `esc` clears the filter |
 | `backspace` | move the root up a directory |
 | `alt-h` / `alt-i` / `alt-r` | show or hide dotfiles / gitignored entries; switch the filter between fuzzy and regex (also while typing the filter; the box title shows `h`, `i`, `r` when on) |
+| `alt-z` | put directories holding only a directory on one line, or not |
+| `alt-p` | turn the preview off, or back on (also while typing the filter) |
 
-From a sidebar, files open in the pane you came from; from a float the explorer closes first. While the explorer has focus, the file under the primary cursor is previewed (`preview`): `"main"` shows it in the pane the sidebar came from and puts that pane back as it was when you leave the explorer (or move to a directory), `"float"` shows it in a float beside the explorer, `false` turns it off. An explorer that isn't a sidebar previews in a float. Each terminal window has its own sidebar and tree. Folding with unsaved edits is part of undo; going up, filtering and the toggles wait until the tree is saved or undone. Closing the explorer with unsaved edits keeps them for the next time you open it at that root (quitting asks first).
+From a sidebar, files open in the pane you came from; from a float the explorer closes first. While the explorer has focus, the file under the primary cursor is previewed (`preview`): `"main"` shows it in the pane the sidebar came from and puts that pane back as it was when you leave the explorer (or move to a directory), `"float"` shows it in a float beside the explorer, `false` turns it off. An explorer that isn't a sidebar previews in a float. While the cursor keeps moving (a held key) the preview waits for it to stop. Each terminal window has its own sidebar and tree, kept while the sidebar is hidden (folds, filter, toggles) until the window closes. Folding with unsaved edits is part of undo; going up, filtering and the toggles wait until the tree is saved or undone. Closing the explorer with unsaved edits keeps them for the next time you open it at that root (quitting asks first).
 
 ```lua
 local explorer = require("neo.explorer")

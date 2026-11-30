@@ -54,8 +54,9 @@ bold = true
 [ExplorerLink]
 fg = "cyan"
 
+# A gray from the 256-colour ramp: ANSI white is often the text colour.
 [ExplorerHidden]
-fg = "white"
+fg = 245
 
 [ExplorerIgnored]
 fg = "bright_black"

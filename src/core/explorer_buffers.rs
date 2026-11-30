@@ -68,6 +68,22 @@ impl Session {
         }) {
             return Ok(b.id);
         }
+        if owner.is_some() {
+            // A window keeps one sidebar tree: an older one at another
+            // root goes, unless it is shown or has changes.
+            let old: Vec<BufferId> = self
+                .buffers_iter()
+                .filter(|b| b.explorer.as_ref().is_some_and(|e| e.owner == owner))
+                .filter(|b| !b.modified())
+                .map(|b| b.id)
+                .collect();
+            for b in old {
+                if let Some(ex) = self.buffer_mut(b).and_then(|b| b.explorer.as_mut()) {
+                    ex.owner = None;
+                }
+                self.drop_if_orphan(b);
+            }
+        }
         let id = self.create_scratch(Some(root_label(root)), false);
         let opts = self.explorer_opts;
         let mut ex = Explorer::new(root.to_path_buf(), opts, &mut || self.alloc());
@@ -701,6 +717,25 @@ impl Session {
     /// `alt-h` / `alt-i`: flips showing dotfiles or ignored entries in the
     /// focused explorer.
     pub(crate) fn explorer_toggle_opt(&mut self, w: WindowId, hidden: bool) -> Result<(), String> {
+        self.explorer_relist_with(w, |o| match hidden {
+            true => o.hidden = !o.hidden,
+            false => o.ignored = !o.ignored,
+        })
+    }
+
+    /// `alt-z`: flips putting single-directory chains on one line in the
+    /// focused explorer.
+    pub(crate) fn explorer_toggle_collapse(&mut self, w: WindowId) -> Result<(), String> {
+        self.explorer_relist_with(w, |o| o.collapse = !o.collapse)
+    }
+
+    /// Changes the focused explorer's options with `change` and re-lists
+    /// it (clean only: the listing replaces the text).
+    fn explorer_relist_with(
+        &mut self,
+        w: WindowId,
+        change: impl FnOnce(&mut ExplorerOpts),
+    ) -> Result<(), String> {
         let Some(buf) = self.focused_explorer(w) else {
             return Ok(());
         };
@@ -709,13 +744,30 @@ impl Session {
             return Err(DIRTY.into());
         }
         let mut opts = b.explorer.as_ref().expect("explorer").opts;
-        if hidden {
-            opts.hidden = !opts.hidden;
-        } else {
-            opts.ignored = !opts.ignored;
-        }
+        change(&mut opts);
         self.explorer_set_buffer_opts(buf, opts);
         Ok(())
+    }
+
+    /// `alt-p`: turns the focused explorer's preview off, or back on where
+    /// new explorers preview (the main pane if that is off too).
+    pub(crate) fn explorer_toggle_preview(&mut self, w: WindowId) {
+        use crate::core::explorer::Preview;
+        let Some(buf) = self.focused_explorer(w) else {
+            return;
+        };
+        let on = match self.explorer_opts.preview {
+            Preview::Off => Preview::Main,
+            p => p,
+        };
+        let ex = self
+            .buffer_mut(buf)
+            .and_then(|b| b.explorer.as_mut())
+            .expect("explorer");
+        ex.opts.preview = match ex.opts.preview {
+            Preview::Off => on,
+            _ => Preview::Off,
+        };
     }
 
     /// `alt-r`: the focused explorer's filter switches between fuzzy and
@@ -737,9 +789,10 @@ impl Session {
         }
     }
 
-    /// Moves the focused explorer pane's cursors out of hidden suffixes:
-    /// a cursor (a range of at most one char) past a line's visible end
-    /// goes to its last visible char, or in Insert mode to its end.
+    /// Moves the focused explorer pane's cursors (ranges of at most one
+    /// char) onto names: one past a line's visible end goes to its last
+    /// visible char (in Insert mode to its end), one in the indentation
+    /// (drawn as the tree) to the name's first char.
     pub(crate) fn clamp_explorer_cursors(&mut self, w: WindowId) {
         let Some(win) = self.window(w) else { return };
         let mode = win.mode;
@@ -766,14 +819,18 @@ impl Session {
                 let row = text.char_to_line(pos.min(len));
                 let line = line_at(&text, row);
                 let (start, visible) = (text.line_to_char(row), visible_len(&line));
-                if visible == line.chars().count() {
-                    return r;
-                }
+                let suffix = visible < line.chars().count();
                 let end = start + visible;
+                // A blank line's spaces are all it has.
+                let name = (start + indent(&line)).min(end);
                 let fixed = match mode {
-                    Mode::Insert if r.head > end => Range::new(end, end),
-                    Mode::Normal | Mode::Extend if pos >= end && end > start => {
+                    Mode::Insert if suffix && r.head > end => Range::new(end, end),
+                    Mode::Insert if r.head < name && name < end => Range::new(name, name),
+                    Mode::Normal | Mode::Extend if suffix && pos >= end && end > start => {
                         Range::point(end - 1, len)
+                    }
+                    Mode::Normal | Mode::Extend if pos < name && name < end => {
+                        Range::point(name, len)
                     }
                     _ => r,
                 };
@@ -1112,6 +1169,12 @@ mod tests {
         f.set_sel(Range::point(at, t.len_chars()));
     }
 
+    /// Updates the previews as if the cursor had rested.
+    fn settle(f: &mut Fx) {
+        f.s.window_mut(f.w).unwrap().preview_wanted = None;
+        f.s.update_explorer_previews();
+    }
+
     fn modified(f: &Fx, b: BufferId) -> bool {
         f.s.buffer(b).unwrap().modified()
     }
@@ -1170,7 +1233,7 @@ mod tests {
         f.s.buffer_mut(scratch).unwrap().set_text_untracked("notes");
         f.s.pane_mut(origin).unwrap().scroll = 0;
         goto(&mut f, b, "README.md");
-        f.s.update_explorer_previews();
+        settle(&mut f);
         let shown = f.buffer_of(origin);
         assert_ne!(shown, scratch);
         let sb = f.s.buffer(shown).unwrap();
@@ -1179,7 +1242,7 @@ mod tests {
         assert_eq!(f.focus(), p, "focus stays in the explorer");
         // A directory ends it; the scratch comes back intact.
         goto(&mut f, b, "src");
-        f.s.update_explorer_previews();
+        settle(&mut f);
         assert_eq!(f.buffer_of(origin), scratch);
         assert_eq!(f.s.buffer(scratch).unwrap().text.to_string(), "notes");
         assert!(
@@ -1188,17 +1251,17 @@ mod tests {
         );
         // Leaving the explorer ends it too.
         goto(&mut f, b, "README.md");
-        f.s.update_explorer_previews();
+        settle(&mut f);
         assert_ne!(f.buffer_of(origin), scratch);
         f.s.window_mut(f.w).unwrap().focus = origin;
-        f.s.update_explorer_previews();
+        settle(&mut f);
         assert_eq!(f.buffer_of(origin), scratch);
         // `enter` on the previewed file keeps it open.
         f.s.window_mut(f.w).unwrap().focus = p;
         goto(&mut f, b, "README.md");
-        f.s.update_explorer_previews();
+        settle(&mut f);
         keys(&mut f, "enter");
-        f.s.update_explorer_previews();
+        settle(&mut f);
         assert_eq!(f.focus(), origin);
         let opened = f.s.buffer(f.buffer_of(origin)).unwrap();
         assert!(opened.path.as_ref().unwrap().ends_with("README.md"));
@@ -1214,7 +1277,7 @@ mod tests {
         f.s.explorer_set_opts(o);
         let (origin, p) = docked(&mut f, b);
         goto(&mut f, b, "README.md");
-        f.s.update_explorer_previews();
+        settle(&mut f);
         let Some(super::ExplorerPreview::Float { panel, pane, .. }) =
             f.win().explorer_preview.clone()
         else {
@@ -1229,10 +1292,10 @@ mod tests {
         assert_eq!(f.s.pane(pane).unwrap().title.as_deref(), Some("README.md"));
         // Another file reuses the float.
         goto(&mut f, b, "README.md");
-        f.s.update_explorer_previews();
+        settle(&mut f);
         assert!(f.win().layout.panel(panel).is_some());
         f.s.window_mut(f.w).unwrap().focus = origin;
-        f.s.update_explorer_previews();
+        settle(&mut f);
         assert!(f.win().layout.panel(panel).is_none());
         assert_eq!(f.focus(), origin);
         // Off: nothing.
@@ -1240,7 +1303,7 @@ mod tests {
         o.preview = crate::core::explorer::Preview::Off;
         f.s.explorer_set_opts(o);
         f.s.window_mut(f.w).unwrap().focus = p;
-        f.s.update_explorer_previews();
+        settle(&mut f);
         assert!(f.win().explorer_preview.is_none());
     }
 
@@ -1435,6 +1498,93 @@ mod tests {
         let t = &f.s.buffer(b).unwrap().text;
         let row = row_of(&f, b, "README.md");
         assert_eq!((r.from(), r.to()), (t.line_to_char(row), t.len_chars()));
+    }
+
+    #[test]
+    fn cursors_stay_out_of_the_tree_and_backspace_takes_a_level() {
+        let (mut f, b) = setup();
+        goto(&mut f, b, "src");
+        keys(&mut f, "enter");
+        goto(&mut f, b, "main.rs");
+        keys(&mut f, "h");
+        assert_eq!(cursor_col(&f).1, 4, "the icon isn't a place");
+        keys(&mut f, "g h");
+        assert_eq!(cursor_col(&f).1, 4);
+        keys(&mut f, "i left");
+        let t = f.s.buffer(b).unwrap().text.clone();
+        let row = row_of(&f, b, "main.rs");
+        assert_eq!(f.sel().primary().head - t.line_to_char(row), 4);
+        // Backspace at the name drops a whole level.
+        keys(&mut f, "backspace esc");
+        assert_eq!(
+            shown(&f, b),
+            "  docs/\n  src/\n    lib.rs\n  main.rs\n  README.md"
+        );
+        // A whole line still selects whole.
+        goto(&mut f, b, "lib.rs");
+        keys(&mut f, "x");
+        let t = f.s.buffer(b).unwrap().text.clone();
+        let row = row_of(&f, b, "lib.rs");
+        assert_eq!(f.sel().primary().from(), t.line_to_char(row));
+    }
+
+    #[test]
+    fn collapse_and_preview_toggle_live() {
+        let (mut f, b) = setup();
+        let r = root(&f);
+        std::fs::create_dir_all(r.join("deep/one")).unwrap();
+        f.s.explorer_render(b);
+        assert!(shown(&f, b).starts_with("  deep/one/\n"));
+        keys(&mut f, "alt-z");
+        assert!(
+            shown(&f, b).starts_with("  deep/\n  docs/"),
+            "{}",
+            shown(&f, b)
+        );
+        keys(&mut f, "alt-z");
+        assert!(shown(&f, b).starts_with("  deep/one/\n"));
+        // The preview turns off at once and comes back.
+        let (_, p) = docked(&mut f, b);
+        goto(&mut f, b, "README.md");
+        settle(&mut f);
+        assert!(f.win().explorer_preview.is_some());
+        keys(&mut f, "alt-p");
+        f.s.update_explorer_previews();
+        assert!(f.win().explorer_preview.is_none());
+        assert_eq!(f.focus(), p);
+        keys(&mut f, "alt-p");
+        settle(&mut f);
+        assert!(f.win().explorer_preview.is_some());
+    }
+
+    #[test]
+    fn the_preview_waits_for_a_moving_cursor_to_rest() {
+        use std::time::Duration;
+        let (mut f, b) = setup();
+        let (origin, _) = docked(&mut f, b);
+        goto(&mut f, b, "src");
+        keys(&mut f, "enter");
+        let ms = |n: u64| Duration::from_millis(n);
+        let t0 = std::time::Instant::now() + Duration::from_secs(60);
+        let previewed = |f: &Fx| {
+            let pb = f.buffer_of(origin);
+            let path = f.s.buffer(pb).unwrap().path.clone().unwrap_or_default();
+            path.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        // From rest, the first move shows at once.
+        goto(&mut f, b, "lib.rs");
+        f.s.update_explorer_previews_at(t0);
+        assert_eq!(previewed(&f), "lib.rs");
+        // The next one, soon after, waits until the cursor rests.
+        goto(&mut f, b, "main.rs");
+        f.s.update_explorer_previews_at(t0 + ms(10));
+        assert_eq!(previewed(&f), "lib.rs");
+        assert_eq!(f.s.next_wake(), Some(t0 + ms(10) + super::PREVIEW_REST));
+        f.s.update_explorer_previews_at(t0 + ms(50));
+        assert_eq!(previewed(&f), "lib.rs");
+        f.s.update_explorer_previews_at(t0 + ms(10) + super::PREVIEW_REST);
+        assert_eq!(previewed(&f), "main.rs");
+        assert_eq!(f.s.next_wake(), None);
     }
 
     #[test]
@@ -1728,6 +1878,12 @@ mod tests {
         assert!(shown(&f, b).contains("  new.txt"), "{}", shown(&f, b));
     }
 
+    /// Closes the filter box keeping the filter, as `enter` does before it
+    /// acts on the cursor's line.
+    fn close_filter(f: &mut Fx) {
+        f.s.window_mut(f.w).unwrap().prompt = None;
+    }
+
     fn run_finders(f: &mut Fx) {
         use crate::finder::FinderMsg;
         for job in f.s.take_finder_spawns() {
@@ -1747,8 +1903,7 @@ mod tests {
         typ(&mut f, "main");
         run_finders(&mut f);
         assert_eq!(shown(&f, b), "  src/\n    main.rs");
-        keys(&mut f, "esc");
-        assert!(f.win().prompt.is_none());
+        close_filter(&mut f);
         // Deleting the shown match deletes only it.
         goto(&mut f, b, "main.rs");
         keys(&mut f, "x d");
@@ -1787,6 +1942,27 @@ mod tests {
     }
 
     #[test]
+    fn esc_clears_the_filter_and_enter_keeps_it() {
+        let (mut f, b) = setup();
+        keys(&mut f, "f");
+        typ(&mut f, "main");
+        run_finders(&mut f);
+        keys(&mut f, "esc");
+        assert!(f.win().prompt.is_none());
+        assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
+        assert!(!f.s.explorer_box(f.w, f.focus()));
+        // `enter` keeps it (on the root line it opens nothing).
+        keys(&mut f, "f");
+        typ(&mut f, "main");
+        run_finders(&mut f);
+        f.set_sel(Range::point(0, f.s.buffer(b).unwrap().text.len_chars()));
+        keys(&mut f, "enter");
+        assert!(f.win().prompt.is_none());
+        assert_eq!(shown(&f, b), "  src/\n    main.rs");
+        assert!(f.s.explorer_box(f.w, f.focus()));
+    }
+
+    #[test]
     fn filter_is_refused_when_dirty() {
         let (mut f, b) = setup();
         goto(&mut f, b, "README.md");
@@ -1806,7 +1982,7 @@ mod tests {
         typ(&mut f, "docs/a");
         run_finders(&mut f);
         assert_eq!(shown(&f, b), "  docs/\n    a.md");
-        keys(&mut f, "esc");
+        close_filter(&mut f);
         goto(&mut f, b, "docs");
         keys(&mut f, "enter");
         assert_eq!(shown(&f, b), "  docs/\n    a.md\n  src/\n  README.md");
@@ -1842,44 +2018,120 @@ enum PreviewWant {
     Float(Rect, PathBuf),
 }
 
+/// The preview a window's cursor last asked for (`None`: none), since
+/// `at`.
+#[derive(Clone, Debug)]
+pub struct PreviewWanted {
+    want: Option<PreviewWant>,
+    at: std::time::Instant,
+}
+
+/// How long the cursor rests before the preview follows it, when it moved
+/// less than this after the last change: a held key loads one file, not
+/// each one passed.
+pub const PREVIEW_REST: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// Whether `have` already is the preview `want` asks for.
+fn preview_shown(want: Option<&PreviewWant>, have: Option<&ExplorerPreview>) -> bool {
+    match (want, have) {
+        (None, None) => true,
+        (Some(PreviewWant::Main(t, path)), Some(ExplorerPreview::Main { pane, shown, .. })) => {
+            t == pane && path == shown
+        }
+        (Some(PreviewWant::Float(_, path)), Some(ExplorerPreview::Float { shown, .. })) => {
+            path == shown
+        }
+        _ => false,
+    }
+}
+
 impl Session {
     /// Points each window's explorer preview at the file under the focused
     /// explorer's cursor, or ends it. Run before rendering.
     pub fn update_explorer_previews(&mut self) {
+        self.update_explorer_previews_at(std::time::Instant::now());
+    }
+
+    /// `update_explorer_previews` at `now`. A change follows at once when
+    /// the cursor had rested `PREVIEW_REST`, else once it rests that long
+    /// (`next_wake` says when). Leaving the explorer, or turning its
+    /// preview off, ends the preview at once.
+    pub fn update_explorer_previews_at(&mut self, now: std::time::Instant) {
         let ws: Vec<WindowId> = self.windows_iter().map(|w| w.id).collect();
         for w in ws {
             let want = self.preview_want(w);
             let have = self.window(w).and_then(|x| x.explorer_preview.clone());
-            match (&want, &have) {
-                (None, None) => {}
-                (
-                    Some(PreviewWant::Main(t, path)),
-                    Some(ExplorerPreview::Main { pane, shown, .. }),
-                ) if t == pane => {
-                    if path != shown {
-                        let keep = self.preview_original(w);
-                        self.preview_show(*t, path, keep, false);
-                        self.set_preview_shown(w, path);
-                    }
+            let shown = preview_shown(want.as_ref(), have.as_ref());
+            let win = self.window_mut(w).expect("window exists");
+            let rested = |since: Option<&PreviewWanted>| {
+                since.is_none_or(|s| now.saturating_duration_since(s.at) >= PREVIEW_REST)
+            };
+            let ready = match win.preview_wanted.as_ref() {
+                Some(s) if s.want == want => rested(Some(s)),
+                last => {
+                    let ready = rested(last);
+                    win.preview_wanted = Some(PreviewWanted {
+                        want: want.clone(),
+                        at: now,
+                    });
+                    ready
                 }
-                (
-                    Some(PreviewWant::Float(_, path)),
-                    Some(ExplorerPreview::Float { pane, shown, .. }),
-                ) => {
-                    if path != shown {
-                        self.preview_show(*pane, path, None, true);
-                        self.set_preview_shown(w, path);
-                    }
-                }
-                _ => {
-                    self.end_explorer_preview(w);
-                    match want {
-                        Some(PreviewWant::Main(t, path)) => self.start_main_preview(w, t, path),
-                        Some(PreviewWant::Float(rect, path)) => {
-                            self.start_float_preview(w, rect, path)
-                        }
-                        None => {}
-                    }
+            };
+            // Leaving the explorer (or turning its preview off) can't wait.
+            let leaving = want.is_none() && !self.previewing_explorer(w);
+            if shown || !(ready || leaving) {
+                continue;
+            }
+            self.show_preview_want(w, want, have);
+        }
+    }
+
+    /// When a waiting preview change is due, if one is. Only future times:
+    /// a change already due was tried by the last update.
+    pub fn next_wake(&self) -> Option<std::time::Instant> {
+        let now = std::time::Instant::now();
+        self.windows_iter()
+            .filter_map(|w| {
+                let s = w.preview_wanted.as_ref()?;
+                let shown = preview_shown(s.want.as_ref(), w.explorer_preview.as_ref());
+                let due = s.at + PREVIEW_REST;
+                (!shown && due > now).then_some(due)
+            })
+            .min()
+    }
+
+    /// Whether window `w`'s focus is an explorer with its preview on.
+    fn previewing_explorer(&self, w: WindowId) -> bool {
+        self.focused_explorer(w)
+            .and_then(|b| self.buffer(b)?.explorer.as_ref())
+            .is_some_and(|ex| ex.opts.preview != crate::core::explorer::Preview::Off)
+    }
+
+    /// Makes window `w`'s preview `want` (it shows `have`).
+    fn show_preview_want(
+        &mut self,
+        w: WindowId,
+        want: Option<PreviewWant>,
+        have: Option<ExplorerPreview>,
+    ) {
+        match (&want, &have) {
+            (Some(PreviewWant::Main(t, path)), Some(ExplorerPreview::Main { pane, .. }))
+                if t == pane =>
+            {
+                let keep = self.preview_original(w);
+                self.preview_show(*t, path, keep, false);
+                self.set_preview_shown(w, path);
+            }
+            (Some(PreviewWant::Float(_, path)), Some(ExplorerPreview::Float { pane, .. })) => {
+                self.preview_show(*pane, path, None, true);
+                self.set_preview_shown(w, path);
+            }
+            _ => {
+                self.end_explorer_preview(w);
+                match want {
+                    Some(PreviewWant::Main(t, path)) => self.start_main_preview(w, t, path),
+                    Some(PreviewWant::Float(rect, path)) => self.start_float_preview(w, rect, path),
+                    None => {}
                 }
             }
         }
