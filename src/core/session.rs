@@ -102,6 +102,8 @@ pub struct Window {
     pub search_origin: Option<(PaneId, Selection, usize)>,
     /// Explorer file operations waiting for `y`; the next key decides.
     pub confirm: Option<crate::core::explorer_buffers::Confirm>,
+    /// The explorer's preview of the file under its cursor.
+    pub explorer_preview: Option<crate::core::explorer_buffers::ExplorerPreview>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -428,6 +430,7 @@ impl Session {
                 hlsearch: false,
                 search_origin: None,
                 confirm: None,
+                explorer_preview: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },

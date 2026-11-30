@@ -552,6 +552,9 @@ impl Session {
             }
             None => (pane, None),
         };
+        // What a preview put in the target goes back before the file
+        // opens there (so jumps and unsaved checks see the real buffer).
+        self.end_explorer_preview(w);
         if let Some(names) = self.unsaved_names(Closing::Replace(target)) {
             return Err(format!("unsaved changes: {names}; add ! to override"));
         }
@@ -1146,6 +1149,89 @@ mod tests {
     }
 
     #[test]
+    fn main_preview_shows_the_file_and_restores_the_pane() {
+        let (mut f, b) = setup();
+        let (origin, p) = docked(&mut f, b);
+        // The main pane holds an unsaved scratch.
+        let scratch = f.buffer_of(origin);
+        f.s.buffer_mut(scratch).unwrap().set_text_untracked("notes");
+        f.s.pane_mut(origin).unwrap().scroll = 0;
+        goto(&mut f, b, "README.md");
+        f.s.update_explorer_previews();
+        let shown = f.buffer_of(origin);
+        assert_ne!(shown, scratch);
+        let sb = f.s.buffer(shown).unwrap();
+        assert_eq!(sb.text.to_string(), "hi\n");
+        assert!(sb.transient);
+        assert_eq!(f.focus(), p, "focus stays in the explorer");
+        // A directory ends it; the scratch comes back intact.
+        goto(&mut f, b, "src");
+        f.s.update_explorer_previews();
+        assert_eq!(f.buffer_of(origin), scratch);
+        assert_eq!(f.s.buffer(scratch).unwrap().text.to_string(), "notes");
+        assert!(
+            f.s.buffer(shown).is_none(),
+            "the transient preview is dropped"
+        );
+        // Leaving the explorer ends it too.
+        goto(&mut f, b, "README.md");
+        f.s.update_explorer_previews();
+        assert_ne!(f.buffer_of(origin), scratch);
+        f.s.window_mut(f.w).unwrap().focus = origin;
+        f.s.update_explorer_previews();
+        assert_eq!(f.buffer_of(origin), scratch);
+        // `enter` on the previewed file keeps it open.
+        f.s.window_mut(f.w).unwrap().focus = p;
+        goto(&mut f, b, "README.md");
+        f.s.update_explorer_previews();
+        keys(&mut f, "enter");
+        f.s.update_explorer_previews();
+        assert_eq!(f.focus(), origin);
+        let opened = f.s.buffer(f.buffer_of(origin)).unwrap();
+        assert!(opened.path.as_ref().unwrap().ends_with("README.md"));
+        assert!(!opened.transient);
+        assert!(f.win().explorer_preview.is_none());
+    }
+
+    #[test]
+    fn float_preview_opens_beside_and_closes_on_leave() {
+        let (mut f, b) = setup();
+        let mut o = f.s.explorer_opts;
+        o.preview = crate::core::explorer::Preview::Float;
+        f.s.explorer_set_opts(o);
+        let (origin, p) = docked(&mut f, b);
+        goto(&mut f, b, "README.md");
+        f.s.update_explorer_previews();
+        let Some(super::ExplorerPreview::Float { panel, pane, .. }) =
+            f.win().explorer_preview.clone()
+        else {
+            panic!("no float preview");
+        };
+        assert_eq!(f.focus(), p);
+        let fr = f.win().layout.frames(f.win().area());
+        let outer = fr.iter().find(|x| x.panel == panel).unwrap().outer;
+        assert_eq!(outer.x, 31, "right of the 30-cell dock and its separator");
+        let pb = f.buffer_of(pane);
+        assert_eq!(f.s.buffer(pb).unwrap().text.to_string(), "hi\n");
+        assert_eq!(f.s.pane(pane).unwrap().title.as_deref(), Some("README.md"));
+        // Another file reuses the float.
+        goto(&mut f, b, "README.md");
+        f.s.update_explorer_previews();
+        assert!(f.win().layout.panel(panel).is_some());
+        f.s.window_mut(f.w).unwrap().focus = origin;
+        f.s.update_explorer_previews();
+        assert!(f.win().layout.panel(panel).is_none());
+        assert_eq!(f.focus(), origin);
+        // Off: nothing.
+        let mut o = f.s.explorer_opts;
+        o.preview = crate::core::explorer::Preview::Off;
+        f.s.explorer_set_opts(o);
+        f.s.window_mut(f.w).unwrap().focus = p;
+        f.s.update_explorer_previews();
+        assert!(f.win().explorer_preview.is_none());
+    }
+
+    #[test]
     fn enter_opens_every_selected_file() {
         let (mut f, b) = setup();
         goto(&mut f, b, "src");
@@ -1712,5 +1798,260 @@ mod tests {
         keys(&mut f, "enter");
         assert_eq!(shown(&f, b), "  docs/\n    a.md\n  src/\n  README.md");
         assert_eq!(cursor_col(&f).0, row_of(&f, b, "docs"));
+    }
+}
+
+/// What an explorer's preview changed, to undo when it ends.
+#[derive(Clone, Debug)]
+pub enum ExplorerPreview {
+    /// The panel's return pane shows the file; it showed `buffer` with
+    /// this selection and scroll before.
+    Main {
+        pane: PaneId,
+        buffer: BufferId,
+        selection: Selection,
+        scroll: usize,
+        hscroll: usize,
+        shown: PathBuf,
+    },
+    /// A float of its own beside the explorer.
+    Float {
+        panel: crate::core::ids::PanelId,
+        pane: PaneId,
+        shown: PathBuf,
+    },
+}
+
+/// Where a window's preview should be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreviewWant {
+    Main(PaneId, PathBuf),
+    Float(Rect, PathBuf),
+}
+
+impl Session {
+    /// Points each window's explorer preview at the file under the focused
+    /// explorer's cursor, or ends it. Run before rendering.
+    pub fn update_explorer_previews(&mut self) {
+        let ws: Vec<WindowId> = self.windows_iter().map(|w| w.id).collect();
+        for w in ws {
+            let want = self.preview_want(w);
+            let have = self.window(w).and_then(|x| x.explorer_preview.clone());
+            match (&want, &have) {
+                (None, None) => {}
+                (
+                    Some(PreviewWant::Main(t, path)),
+                    Some(ExplorerPreview::Main { pane, shown, .. }),
+                ) if t == pane => {
+                    if path != shown {
+                        let keep = self.preview_original(w);
+                        self.preview_show(*t, path, keep, false);
+                        self.set_preview_shown(w, path);
+                    }
+                }
+                (
+                    Some(PreviewWant::Float(_, path)),
+                    Some(ExplorerPreview::Float { pane, shown, .. }),
+                ) => {
+                    if path != shown {
+                        self.preview_show(*pane, path, None, true);
+                        self.set_preview_shown(w, path);
+                    }
+                }
+                _ => {
+                    self.end_explorer_preview(w);
+                    match want {
+                        Some(PreviewWant::Main(t, path)) => self.start_main_preview(w, t, path),
+                        Some(PreviewWant::Float(rect, path)) => {
+                            self.start_float_preview(w, rect, path)
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// The preview window `w` should show: its focused explorer's file
+    /// under the primary cursor, where its options say.
+    fn preview_want(&self, w: WindowId) -> Option<PreviewWant> {
+        let win = self.window(w)?;
+        let pane = win.focus;
+        let p = self.pane(pane)?;
+        let b = self.buffer(p.buffer)?;
+        let ex = b.explorer.as_ref()?;
+        if ex.opts.preview == crate::core::explorer::Preview::Off {
+            return None;
+        }
+        let cursor = p.selection.primary().cursor().min(b.text.len_chars());
+        let row = b.text.char_to_line(cursor);
+        let id = parse_line(&line_at(&b.text, row)).id?;
+        let e = ex.entries.get(&id).filter(|e| !e.dir && row > 0)?;
+        let path = e.path.clone();
+        let main = (ex.opts.preview == crate::core::explorer::Preview::Main)
+            .then(|| win.layout.panel_of(pane))
+            .flatten()
+            .and_then(|id| win.layout.panel(id))
+            .and_then(|panel| panel.return_focus)
+            .filter(|t| win.layout.panel_of(*t).is_none() && win.layout.panes().contains(t));
+        if let Some(t) = main {
+            return Some(PreviewWant::Main(t, path));
+        }
+        let area = win.area();
+        let (_, r) = win
+            .layout
+            .rects(area)
+            .into_iter()
+            .find(|(p, _)| *p == pane)?;
+        let right = (area.x + area.width).saturating_sub(r.x + r.width);
+        let rect = if right >= 21 {
+            Rect {
+                x: r.x + r.width + 1,
+                y: r.y,
+                width: right - 1,
+                height: r.height,
+            }
+        } else {
+            let half = r.width / 2;
+            Rect {
+                x: r.x + half,
+                y: r.y,
+                width: r.width - half,
+                height: r.height,
+            }
+        };
+        (rect.width >= 3 && rect.height >= 3).then_some(PreviewWant::Float(
+            Rect {
+                x: rect.x - area.x,
+                y: rect.y - area.y,
+                ..rect
+            },
+            path,
+        ))
+    }
+
+    fn preview_original(&self, w: WindowId) -> Option<BufferId> {
+        match self.window(w)?.explorer_preview.as_ref()? {
+            ExplorerPreview::Main { buffer, .. } => Some(*buffer),
+            ExplorerPreview::Float { .. } => None,
+        }
+    }
+
+    fn set_preview_shown(&mut self, w: WindowId, path: &Path) {
+        if let Some(ExplorerPreview::Main { shown, .. } | ExplorerPreview::Float { shown, .. }) =
+            self.window_mut(w).and_then(|x| x.explorer_preview.as_mut())
+        {
+            *shown = path.to_path_buf();
+        }
+    }
+
+    /// Shows `path` in `pane` from its top (a file loaded for it is
+    /// transient; one that can't load shows its error). The buffer it
+    /// replaces is dropped if orphaned, unless it is `keep`.
+    fn preview_show(&mut self, pane: PaneId, path: &Path, keep: Option<BufferId>, titled: bool) {
+        let fresh = self.buffer_for_file(path).is_none();
+        let buf = match self.load_buffer(path, None) {
+            Ok(b) => {
+                if fresh {
+                    self.buffer_mut(b).expect("just loaded").transient = true;
+                }
+                b
+            }
+            Err(e) => {
+                let b = self.create_scratch(None, true);
+                self.buffer_mut(b)
+                    .expect("just made")
+                    .set_text_untracked(&format!("{}: {e}", path.display()));
+                b
+            }
+        };
+        let title = self.buffer(buf).map(|b| b.display_name());
+        let len = self.buffer(buf).map_or(0, |b| b.text.len_chars());
+        let Some(p) = self.pane_mut(pane) else { return };
+        let old = std::mem::replace(&mut p.buffer, buf);
+        p.selection = Selection::single(Range::point(0, len));
+        p.sticky = None;
+        p.scroll = 0;
+        p.hscroll = 0;
+        if titled {
+            p.title = title;
+        }
+        if old != buf && Some(old) != keep {
+            self.drop_if_orphan(old);
+        }
+    }
+
+    fn start_main_preview(&mut self, w: WindowId, pane: PaneId, path: PathBuf) {
+        let Some(p) = self.pane(pane) else { return };
+        let saved = ExplorerPreview::Main {
+            pane,
+            buffer: p.buffer,
+            selection: p.selection.clone(),
+            scroll: p.scroll,
+            hscroll: p.hscroll,
+            shown: path.clone(),
+        };
+        let keep = Some(p.buffer);
+        self.window_mut(w).expect("window exists").explorer_preview = Some(saved);
+        self.preview_show(pane, &path, keep, false);
+    }
+
+    fn start_float_preview(&mut self, w: WindowId, r: Rect, path: PathBuf) {
+        let scratch = self.create_scratch(None, true);
+        let pane = self.new_pane(scratch);
+        let focus = self.window(w).expect("window exists").focus;
+        let spec = crate::core::layout::PanelSpec {
+            place: Place::Float {
+                width: crate::core::layout::Dim::Cells(r.width),
+                height: crate::core::layout::Dim::Cells(r.height),
+                row: Some(crate::core::layout::Dim::Cells(r.y)),
+                col: Some(crate::core::layout::Dim::Cells(r.x)),
+            },
+            border: true,
+            title: None,
+            input: None,
+            tree: crate::core::layout::Tree::Pane(pane),
+        };
+        let panel = self.open_panel(w, spec, focus);
+        self.window_mut(w).expect("window exists").explorer_preview =
+            Some(ExplorerPreview::Float {
+                panel,
+                pane,
+                shown: path.clone(),
+            });
+        self.preview_show(pane, &path, None, true);
+    }
+
+    /// Ends window `w`'s explorer preview: the main pane gets back what it
+    /// showed (unless something else replaced the preview there), a float
+    /// closes.
+    pub(crate) fn end_explorer_preview(&mut self, w: WindowId) {
+        let Some(prev) = self.window_mut(w).and_then(|x| x.explorer_preview.take()) else {
+            return;
+        };
+        match prev {
+            ExplorerPreview::Main {
+                pane,
+                buffer,
+                selection,
+                scroll,
+                hscroll,
+                ..
+            } => {
+                if self.buffer(buffer).is_none() {
+                    return;
+                }
+                let Some(p) = self.pane_mut(pane) else { return };
+                let cur = std::mem::replace(&mut p.buffer, buffer);
+                p.selection = selection;
+                p.scroll = scroll;
+                p.hscroll = hscroll;
+                p.sticky = None;
+                if cur != buffer {
+                    self.drop_if_orphan(cur);
+                }
+            }
+            ExplorerPreview::Float { panel, .. } => self.close_panel(w, panel),
+        }
     }
 }
