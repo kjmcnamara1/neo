@@ -211,6 +211,23 @@ fn win_wrapper_shows_hides_and_closes() {
 }
 
 #[test]
+fn alt_enter_works_from_the_picker_input_too() {
+    let mut f = px();
+    keys(&mut f, "space /");
+    typed(&mut f, "alpha");
+    run_finders(&mut f);
+    keys(&mut f, "alt-enter");
+    assert!(f.win().layout.panels().is_empty());
+    assert_eq!(f.text(), "a.txt\nalpha\n");
+    // ctrl-q does nothing in a picker now.
+    keys(&mut f, "space /");
+    typed(&mut f, "alpha");
+    run_finders(&mut f);
+    keys(&mut f, "esc ctrl-q");
+    assert!(!f.win().layout.panels().is_empty());
+}
+
+#[test]
 fn alt_enter_sends_the_results_to_a_multibuffer() {
     let mut f = px();
     keys(&mut f, "space /");
