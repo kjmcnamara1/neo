@@ -451,6 +451,17 @@ pub fn diff(text: &ropey::Rope, ex: &Explorer) -> Result<Vec<Op>, String> {
         copies.extend(rest.into_iter().map(|p| Op::Copy(orig.clone(), p.clone())));
     }
     ops.extend(copies);
+    // A child line that followed its moved (or copied) directory needs
+    // no operation of its own.
+    let implied = |op: &Op| {
+        ops.iter().any(|other| match (op, other) {
+            (Op::Move(o, n), Op::Move(ao, an)) | (Op::Copy(o, n), Op::Copy(ao, an)) => {
+                o != ao && o.strip_prefix(ao).is_ok_and(|rest| *n == an.join(rest))
+            }
+            _ => false,
+        })
+    };
+    let mut ops: Vec<Op> = ops.iter().filter(|op| !implied(op)).cloned().collect();
     ops.extend(creates);
     Ok(ops)
 }
@@ -739,5 +750,20 @@ mod tests {
         assert_eq!(icon_for("x.unknown", false, false), '\u{f15b}');
         assert_eq!(root_label(Path::new("/")), "/");
         assert_eq!(root_label(Path::new("/opt/x")), "/opt/x/");
+    }
+
+    #[test]
+    fn renaming_an_open_dir_moves_only_the_dir() {
+        let (ex, text) = fixture();
+        let t = text.replace("  docs/ /2+", "  doc/ /2+");
+        assert_eq!(ops(&ex, &t), Ok(vec![Op::Move(p("docs"), p("doc"))]));
+        // Yanking an open dir with its children and pasting copies the dir once.
+        let t = edit(&text, |l| {
+            l.push("  docs/ /2+".into());
+            l.push("    a.md /3".into());
+            let r = l.len() - 2;
+            l[r] = "  docs2/ /2+".into();
+        });
+        assert_eq!(ops(&ex, &t), Ok(vec![Op::Copy(p("docs"), p("docs2"))]));
     }
 }

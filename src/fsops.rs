@@ -215,16 +215,23 @@ impl Run<'_> {
                 });
             }
         }
-        for op in ops {
-            if let Op::Move(src, dst) = op {
-                let at = self.stage_path()?;
-                self.io("moving", src, std::fs::rename(src, &at))?;
-                self.staged.push(Staged {
-                    at,
-                    from: Some(src.clone()),
-                    to: dst.clone(),
-                });
-            }
+        // Deepest sources first, so a child leaves before its parent moves.
+        let mut moves: Vec<(&PathBuf, &PathBuf)> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Move(src, dst) => Some((src, dst)),
+                _ => None,
+            })
+            .collect();
+        moves.sort_by_key(|(src, _)| std::cmp::Reverse(src.components().count()));
+        for (src, dst) in moves {
+            let at = self.stage_path()?;
+            self.io("moving", src, std::fs::rename(src, &at))?;
+            self.staged.push(Staged {
+                at,
+                from: Some(src.clone()),
+                to: dst.clone(),
+            });
         }
         for p in late {
             self.delete(p, &deletes)?;
@@ -284,7 +291,8 @@ impl Run<'_> {
     /// are free, staged copies are dropped. Returns the message, naming
     /// the staging directory when something is left in it.
     fn unstage(&mut self, msg: String) -> String {
-        for s in std::mem::take(&mut self.staged) {
+        let staged = std::mem::take(&mut self.staged);
+        for s in staged.into_iter().filter(|s| !s.at.as_os_str().is_empty()) {
             let back = match &s.from {
                 Some(from) if !exists(from) => std::fs::rename(&s.at, from).is_ok(),
                 Some(_) => false,
@@ -513,6 +521,49 @@ mod tests {
         assert!(e.to_string().ends_with("(1 of 2 applied)"), "{e}");
         assert_eq!(read(r, "a.txt"), "A");
         assert!(!r.join("b.txt").exists());
+        assert!(
+            !names(r).iter().any(|n| n.starts_with(".neo-apply")),
+            "{:?}",
+            names(r)
+        );
+    }
+
+    #[test]
+    fn a_child_moves_out_of_a_renamed_dir() {
+        let t = tree();
+        let r = t.path();
+        let ops = [
+            Op::Move(r.join("d"), r.join("e")),
+            Op::Move(r.join("d/x.rs"), r.join("x.rs")),
+        ];
+        apply(r, &ops).unwrap();
+        assert_eq!(read(r, "x.rs"), "X");
+        assert_eq!(read(r, "e/keep"), "K");
+        assert!(!r.join("e/x.rs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_later_failure_keeps_what_was_placed() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tree();
+        let r = t.path();
+        let ro = r.join("ro");
+        fs::create_dir(&ro).unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::write(ro.join("probe"), "").is_ok() {
+            return;
+        }
+        let ops = [
+            Op::Move(r.join("a.txt"), r.join("c.txt")),
+            Op::Move(r.join("b.txt"), ro.join("sub/b.txt")),
+        ];
+        let e = apply(r, &ops).unwrap_err();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(e.done, 1, "{e}");
+        assert!(!e.msg.contains("staged"), "{e}");
+        assert_eq!(read(r, "c.txt"), "A");
+        assert_eq!(read(r, "b.txt"), "B");
         assert!(
             !names(r).iter().any(|n| n.starts_with(".neo-apply")),
             "{:?}",
