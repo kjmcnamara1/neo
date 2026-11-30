@@ -981,6 +981,12 @@ fn render_pane(
                     grid.put(x, y, &mark.to_string(), style.overlaid(paint_style(paint)));
                 }
             }
+            if let Some((icon, paint)) = d.right.filter(|_| full.width >= 4) {
+                // One cell in from the edge.
+                let x = full.x + full.width - 2;
+                let style = grid.get(x, y).style.overlaid(paint_style(paint));
+                grid.put(x, y, &icon.to_string(), style);
+            }
             for (i, (ch, paint)) in d.prefix.iter().enumerate() {
                 let Some(x) = i.checked_sub(hscroll).filter(|x| *x < full.width as usize) else {
                     continue;
@@ -1342,6 +1348,16 @@ mod tests {
         );
         set_sel(&mut f, vec![Range::point(at, t.len_chars())], 0);
         assert_eq!(frame(&f).cursor, Some((6, 2)));
+        // Git status: the name's colour and an icon one cell from the edge.
+        let ex = f.s.buffer_mut(b).unwrap().explorer.as_mut().unwrap();
+        let main = ex.root.join("src/main.rs");
+        ex.git.insert(main, crate::git::GitStatus::Modified);
+        let fr = frame(&f);
+        let modified = f.s.highlights.ui("ExplorerGitModified");
+        assert_eq!(fr.grid.get(28, 2).symbol, "○");
+        assert_eq!(fr.grid.get(28, 2).style.fg, modified.fg);
+        assert_eq!(fr.grid.get(7, 2).style.fg, modified.fg);
+        assert_eq!(fr.grid.get(28, 1).symbol, "○", "src/ holds it");
         // An odd indent draws plain, still without its id.
         f.s.buffer_mut(b)
             .unwrap()

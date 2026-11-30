@@ -723,6 +723,7 @@ impl Session {
                 if self.buffer(buf).is_some_and(|b| b.explorer.is_some()) {
                     self.explorer_drop_walk(buf);
                     self.explorer_render(buf);
+                    self.explorer_refresh_git(buf);
                 } else {
                     self.reload_buffer(buf).map_err(failed)?;
                 }
@@ -1150,6 +1151,9 @@ impl Session {
             .write(path.as_deref())
             .map_err(|e| failed(e.to_string()))?;
         let name = b.display_name();
+        if let Some(p) = &target {
+            self.explorer_path_changed(p);
+        }
         if fresh && let Some(p) = target {
             self.explorer_file_created(&p);
         }

@@ -57,6 +57,28 @@ fg = "white"
 [ExplorerIgnored]
 fg = "bright_black"
 
+[ExplorerGitUnmerged]
+fg = "red"
+bold = true
+
+[ExplorerGitDeleted]
+fg = "red"
+
+[ExplorerGitModified]
+fg = "yellow"
+
+[ExplorerGitRenamed]
+fg = "blue"
+
+[ExplorerGitAdded]
+fg = "green"
+
+[ExplorerGitStaged]
+fg = "cyan"
+
+[ExplorerGitUntracked]
+fg = "magenta"
+
 [PickerPos]
 fg = "bright_black"
 

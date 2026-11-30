@@ -45,6 +45,8 @@ enum Event {
     Lsp(lsp_model::ClientId, LspIn),
     /// A finder sent items or ended.
     Finder(crate::finder::FinderId, crate::finder::FinderMsg),
+    /// A `git status` run ended.
+    Git(u64, crate::git::GitResult),
 }
 
 struct Client {
@@ -162,6 +164,12 @@ impl Server {
             for job in session.take_finder_spawns() {
                 spawn_finder(job, finders_tx.clone());
             }
+            for job in session.take_git_spawns() {
+                let tx = finders_tx.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(Event::Git(job.id, crate::git::status(&job.dir)));
+                });
+            }
             drain_lsp(&mut session, &mut procs);
         }
         // Unlink first: a client told "done" must not find the dying server.
@@ -272,6 +280,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
         Event::InstallDone(lang, outcome) => session.install_finished(&lang, outcome),
         Event::Lsp(id, input) => session.lsp_input(id, input),
         Event::Finder(id, msg) => session.finder_input(id, msg),
+        Event::Git(id, result) => session.git_done(id, result),
         Event::Msg(id, msg) => {
             let Some(client) = clients.get_mut(&id) else {
                 return;

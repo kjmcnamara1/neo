@@ -60,6 +60,7 @@ impl Session {
         b.nofile = false;
         b.explorer = Some(ex);
         self.explorer_render(id);
+        self.explorer_refresh_git(id);
         Ok(id)
     }
 
@@ -293,6 +294,59 @@ impl Session {
         })
     }
 
+    /// Queues a `git status` for explorer `buf`'s root (replacing a
+    /// pending one).
+    pub(crate) fn explorer_refresh_git(&mut self, buf: BufferId) {
+        let Some(root) = self
+            .buffer(buf)
+            .and_then(|b| b.explorer.as_ref())
+            .map(|e| e.root.clone())
+        else {
+            return;
+        };
+        self.git_jobs.retain(|_, b| *b != buf);
+        let id = self.alloc();
+        self.git_jobs.insert(id, buf);
+        self.git_spawns.push(crate::git::GitJob { id, dir: root });
+    }
+
+    /// `git status` runs for the server.
+    pub fn take_git_spawns(&mut self) -> Vec<crate::git::GitJob> {
+        let jobs = std::mem::take(&mut self.git_spawns);
+        jobs.into_iter()
+            .filter(|j| self.git_jobs.contains_key(&j.id))
+            .collect()
+    }
+
+    /// A `git status` ended; a failure keeps the old status.
+    pub fn git_done(&mut self, id: u64, result: crate::git::GitResult) {
+        let Some(buf) = self.git_jobs.remove(&id) else {
+            return;
+        };
+        if let (Ok(map), Some(ex)) = (
+            result,
+            self.buffer_mut(buf).and_then(|b| b.explorer.as_mut()),
+        ) {
+            ex.git = map;
+        }
+    }
+
+    /// Refreshes the git status of every explorer whose root holds `path`.
+    pub(crate) fn explorer_path_changed(&mut self, path: &Path) {
+        let bufs: Vec<BufferId> = self
+            .buffers_iter()
+            .filter(|b| {
+                b.explorer
+                    .as_ref()
+                    .is_some_and(|e| path.starts_with(&e.root))
+            })
+            .map(|b| b.id)
+            .collect();
+        for b in bufs {
+            self.explorer_refresh_git(b);
+        }
+    }
+
     /// The focused buffer, if it is an explorer.
     fn focused_explorer(&self, w: WindowId) -> Option<BufferId> {
         let b = self.focused_buffer(w);
@@ -517,6 +571,7 @@ impl Session {
         let old_id = ex.by_path.get(&old).copied();
         self.buffer_mut(buf).expect("buffer exists").explorer = Some(ex);
         self.explorer_render(buf);
+        self.explorer_refresh_git(buf);
         let text = self.buffer(buf).expect("buffer exists").text.clone();
         if let Some(row) = old_id.and_then(|id| row_of_id(&text, id)) {
             let pane = self.focused_pane_id(w);
@@ -872,6 +927,7 @@ impl Session {
         self.explorer_drop_walk(c.buf);
         self.explorer_render(c.buf);
         self.explorer_render_clean();
+        self.explorer_path_changed(&root);
         match result {
             Ok(()) => {
                 let n = c.ops.len();
@@ -1408,6 +1464,43 @@ mod tests {
         std::fs::create_dir_all(r.join("p/q")).unwrap();
         f.s.explorer_set_opts(o);
         assert!(shown(&f, b).contains("  p/\n  src/"), "{}", shown(&f, b));
+    }
+
+    #[test]
+    fn git_status_is_queued_and_the_latest_kept() {
+        use crate::git::GitStatus;
+        let (mut f, b) = setup();
+        let r = root(&f);
+        let jobs = f.s.take_git_spawns();
+        assert_eq!(jobs.len(), 1, "opening queues one");
+        assert_eq!(jobs[0].dir, r);
+        // A write under the root asks again; the older result is dropped.
+        f.s.explorer_path_changed(&r.join("src/main.rs"));
+        let newer = f.s.take_git_spawns();
+        assert_eq!(newer.len(), 1);
+        let map = |s| std::collections::HashMap::from([(r.join("README.md"), s)]);
+        f.s.git_done(jobs[0].id, Ok(map(GitStatus::Added)));
+        let ex = |f: &Fx| {
+            f.s.buffer(b)
+                .unwrap()
+                .explorer
+                .as_ref()
+                .unwrap()
+                .git
+                .clone()
+        };
+        assert!(ex(&f).is_empty());
+        f.s.git_done(newer[0].id, Ok(map(GitStatus::Modified)));
+        assert_eq!(ex(&f)[&r.join("README.md")], GitStatus::Modified);
+        // A failure keeps what was known.
+        f.s.explorer_refresh_git(b);
+        let j = f.s.take_git_spawns();
+        f.s.git_done(j[0].id, Err("git: boom".into()));
+        assert_eq!(ex(&f).len(), 1);
+        assert!(f.message().is_none());
+        // Paths outside the root ask nothing.
+        f.s.explorer_path_changed(std::path::Path::new("/elsewhere/x"));
+        assert!(f.s.take_git_spawns().is_empty());
     }
 
     #[test]

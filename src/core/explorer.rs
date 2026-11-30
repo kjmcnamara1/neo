@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::items::ItemLayer;
 use crate::fsops::Op;
+use crate::git::GitStatus;
 
 /// What an id was listed as (the flags as of its last listing).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -97,6 +98,8 @@ pub struct Explorer {
     pub chains: HashMap<u64, Vec<u64>>,
     /// The whole tree's files, filtered by the query (`f`).
     pub walk: Option<ItemLayer>,
+    /// Git status of changed paths (from the last `git status`).
+    pub git: HashMap<PathBuf, GitStatus>,
 }
 
 /// One line of explorer text.
@@ -238,6 +241,8 @@ pub struct RowDecor {
     pub name_paint: Vec<Paint>,
     /// Drawn one cell after the name (eza's `-F` mark).
     pub mark: Option<(char, Paint)>,
+    /// Drawn at the pane's right edge (the git status icon).
+    pub right: Option<(char, Paint)>,
 }
 
 /// Each row's depth (`None`: blank, or indentation that isn't an even
@@ -375,6 +380,10 @@ fn row_decor(
     if ignored {
         d.name_paint.push(Paint::Group("ExplorerIgnored"));
     }
+    if let Some(st) = entry.and_then(|e| ex.git_of(&e.path, e.dir)) {
+        d.name_paint.push(Paint::Group(st.group()));
+        d.right = Some((st.icon(), Paint::Group(st.group())));
+    }
     if ex.opts.classify {
         d.mark = if link {
             Some(('@', Paint::Group("ExplorerLink")))
@@ -413,6 +422,7 @@ impl Explorer {
             open: BTreeSet::new(),
             chains: HashMap::new(),
             walk: None,
+            git: HashMap::new(),
         };
         ex.root_id = ex.id_for(&root, true, alloc);
         ex
@@ -436,6 +446,27 @@ impl Explorer {
         );
         self.by_path.insert(path.to_path_buf(), id);
         id
+    }
+
+    /// `path`'s git status: its own, an untracked ancestor's, or for a
+    /// directory its most important descendant's.
+    pub fn git_of(&self, path: &Path, dir: bool) -> Option<GitStatus> {
+        let own = self.git.get(path).copied();
+        let above = path
+            .ancestors()
+            .skip(1)
+            .any(|a| self.git.get(a) == Some(&GitStatus::Untracked))
+            .then_some(GitStatus::Untracked);
+        let below = dir
+            .then(|| {
+                self.git
+                    .iter()
+                    .filter(|(p, _)| p.starts_with(path) && *p != path)
+                    .map(|(_, s)| *s)
+                    .min()
+            })
+            .flatten();
+        [own, above, below].into_iter().flatten().min()
     }
 
     /// The root line.
@@ -1012,6 +1043,26 @@ mod tests {
         assert_eq!(d[1].name_paint, [g("Directory")]);
         ex.opts.classify = false;
         assert_eq!(decor_rows(&rope, &ex, 5..6)[0].mark, None);
+        // Git status: own, a directory's most important descendant, and
+        // everything under an untracked directory.
+        ex.git.insert(p("src/main.rs"), GitStatus::Staged);
+        ex.git.insert(p("src/lib/x.rs"), GitStatus::Modified);
+        ex.git.insert(p("docs"), GitStatus::Untracked);
+        let d = decor_rows(&rope, &ex, 0..8);
+        let git = |s: GitStatus| Some((s.icon(), g(s.group())));
+        assert_eq!(d[5].right, git(GitStatus::Staged));
+        assert_eq!(d[5].name_paint.last(), Some(&g("ExplorerGitStaged")));
+        assert_eq!(
+            d[3].right,
+            git(GitStatus::Modified),
+            "src/ shows lib's change"
+        );
+        assert_eq!(
+            d[2].right,
+            git(GitStatus::Untracked),
+            "inside untracked docs/"
+        );
+        assert_eq!(d[6].right, None);
     }
 
     /// `a/b/c/` collapsed (open, holding `f.rs`) and `z.md`.

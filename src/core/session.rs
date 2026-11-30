@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -215,8 +215,12 @@ pub struct Session {
     /// Nonzero while a macro replays (keys aren't recorded then, and a
     /// macro can't replay another).
     pub(crate) replaying: usize,
-    /// Which entries explorer listings show.
+    /// The options new explorers start with.
     pub(crate) explorer_opts: crate::core::explorer::ExplorerOpts,
+    /// Git status runs not yet taken by the server, and the explorer
+    /// each one is for.
+    pub(crate) git_spawns: Vec<crate::git::GitJob>,
+    pub(crate) git_jobs: HashMap<u64, BufferId>,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -258,6 +262,8 @@ impl Session {
             lsp: crate::lsp::Lsp::default(),
             replaying: 0,
             explorer_opts: Default::default(),
+            git_spawns: Vec::new(),
+            git_jobs: HashMap::new(),
             next_id: 1,
             detach_seq: 0,
             finished: false,
