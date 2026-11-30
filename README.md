@@ -295,7 +295,7 @@ Action names:
 
 **Multibuffers:** `open_excerpt`
 
-**Explorer:** `explorer_open` `explorer_parent` `explorer_toggle_hidden` `explorer_toggle_ignored` `explorer_toggle_regex` `explorer_toggle_collapse` `explorer_toggle_preview` `filter_items`
+**Explorer:** `explorer_open` `explorer_multibuffer` `explorer_parent` `explorer_toggle_hidden` `explorer_toggle_ignored` `explorer_toggle_regex` `explorer_toggle_collapse` `explorer_toggle_preview` `filter_items`
 
 **Config:** `reload_config`
 
@@ -584,6 +584,7 @@ Keys in the explorer, besides the usual ones:
 | Key | Action |
 |---|---|
 | `enter` | open the selected files (each selection's lines; the primary one is shown), else fold or unfold the selected directories |
+| `alt-enter` | open the selected files, whole, in a [multibuffer](#multibuffers) |
 | `f` | filter: type to show only matching files inside their directories, in a box at the top with the match count; matches are highlighted in the names. `enter` keeps the filter and acts on the cursor's line (on a directory it goes back to the tree with it unfolded); `esc` clears the filter |
 | `backspace` | move the root up a directory |
 | `alt-h` / `alt-i` / `alt-r` | show or hide dotfiles / gitignored entries; switch the filter between fuzzy and regex (also while typing the filter; the box title shows `h`, `i`, `r` when on) |
@@ -611,7 +612,7 @@ Layouts are the picker's (`"list"` becomes the tree; a `"preview"` is left out).
 
 ## Multibuffers
 
-A multibuffer shows excerpts of many files in one buffer, as in Zed: each file's excerpts sit under a header with its path, separated by a `╌` rule, with the line numbers of the file in a gutter. `alt-enter` in a picker makes one from its results (grep, references, diagnostics, symbols, files), and `neo.multibuffer.open` from Lua. Each location shows with two lines of context; nearby ones merge.
+A multibuffer shows excerpts of many files in one buffer, as in Zed: each file's excerpts sit under a header with its path, separated by a `╌` rule, with the line numbers of the file in a gutter. `alt-enter` in a picker makes one from its results (grep, references, diagnostics, symbols, files), `alt-enter` in the explorer from the selected files, and `neo.multibuffer.open` from Lua. Each location shows with two lines of context; nearby ones merge.
 
 It is edited like any buffer: every motion, selection and multi-cursor works across files, and each edit goes straight into the file's own buffer (its undo history, its language server, its highlighting). Edits made elsewhere show up in the multibuffer at once, and a line added right after an excerpt joins it. Headers can't be edited. `u` / `U` undo and redo the multibuffer's own edits, in every file they touched, as long as those files haven't changed since. `:w` writes every changed file in it. `alt-enter` opens the file of the excerpt under the cursor at the same place; `ctrl-o` comes back. Closing a multibuffer loses nothing: its edits are in the files' buffers.
 

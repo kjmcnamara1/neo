@@ -9,8 +9,10 @@ use crate::core::explorer::{
     Explorer, ExplorerOpts, GUTTER, Node, diff, parse_line, root_label, visible_len,
 };
 use crate::core::ids::{BufferId, PaneId, WindowId};
+use crate::core::items::Target;
 use crate::core::layout::{Place, Rect};
 use crate::core::mode::Mode;
+use crate::core::multi_buffers::Location;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Closing, Session};
 use crate::core::text::{first_non_ws, last_line};
@@ -532,8 +534,10 @@ impl Session {
     }
 
     /// `enter`: opens the selected files (the primary one shown), else
-    /// folds or unfolds the selected directories.
-    pub(crate) fn explorer_open(&mut self, w: WindowId) -> Result<(), String> {
+    /// folds or unfolds the selected directories. With `multi`
+    /// (`alt-enter`), the selected files open whole in a multibuffer
+    /// instead, and directories are left alone.
+    pub(crate) fn explorer_open(&mut self, w: WindowId, multi: bool) -> Result<(), String> {
         let Some(buf) = self.focused_explorer(w) else {
             return Ok(());
         };
@@ -555,6 +559,9 @@ impl Session {
                 None if !pl.name.is_empty() => new.push(pl.name.to_string()),
                 None => {}
             }
+        }
+        if files.is_empty() && multi {
+            return Err("explorer: no files selected".into());
         }
         if files.is_empty() {
             if dirs.is_empty()
@@ -596,6 +603,17 @@ impl Session {
             self.close_panel(w, id);
         }
         self.window_mut(w).expect("window exists").focus = target;
+        if multi {
+            let locs: Vec<Location> = files
+                .into_iter()
+                .map(|(_, path)| Location {
+                    target: Target::Path(path),
+                    rows: None,
+                })
+                .collect();
+            self.open_multi(w, None, &locs, 0)?;
+            return Ok(());
+        }
         let space = self.window(w).expect("window exists").space;
         for (_, path) in &files {
             if *path != primary {
@@ -1310,6 +1328,41 @@ mod tests {
         f.s.window_mut(f.w).unwrap().focus = p;
         settle(&mut f);
         assert!(f.win().explorer_preview.is_none());
+    }
+
+    #[test]
+    fn alt_enter_opens_the_selected_files_in_a_multibuffer() {
+        let (mut f, b) = setup();
+        goto(&mut f, b, "src");
+        keys(&mut f, "enter");
+        let (origin, p) = docked(&mut f, b);
+        let t = f.s.buffer(b).unwrap().text.clone();
+        let readme = row_of(&f, b, "README.md");
+        let main = row_of(&f, b, "main.rs");
+        let src = row_of(&f, b, "src");
+        let at = |r: usize| t.line_to_char(r) + 2;
+        // A directory is left alone; only files go in.
+        f.s.pane_mut(p).unwrap().selection = Selection::new(
+            vec![
+                Range::point(at(src), t.len_chars()),
+                Range::point(at(main) + 2, t.len_chars()),
+                Range::point(at(readme), t.len_chars()),
+            ],
+            0,
+        );
+        keys(&mut f, "alt-enter");
+        assert_eq!(f.message().map(|m| m.text), None);
+        assert_eq!(f.focus(), origin);
+        let m = f.buffer_of(origin);
+        assert!(f.s.buffer(m).unwrap().multi.is_some());
+        assert_eq!(f.text(), "src/main.rs\nfn main() {}\nREADME.md\nhi\n");
+        assert!(f.win().layout.panel_of(p).is_some(), "the dock stays");
+        // Nothing but directories: refused.
+        f.s.window_mut(f.w).unwrap().focus = p;
+        f.s.pane_mut(p).unwrap().selection =
+            Selection::new(vec![Range::point(at(src), t.len_chars())], 0);
+        keys(&mut f, "alt-enter");
+        assert_eq!(f.message().unwrap().text, "explorer: no files selected");
     }
 
     #[test]

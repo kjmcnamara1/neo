@@ -240,6 +240,8 @@ ordinary file buffers in the space, so closing it loses nothing.
 - Keys moved after review: `open_excerpt` is `alt-enter` (plain `enter`
   stays free in ordinary buffers) and the picker's `multibuffer` action
   is `alt-enter` instead of `ctrl-q`.
+- The explorer's `alt-enter` (`explorer_multibuffer`) opens the selected
+  files, whole, in a multibuffer.
 
 ## Known omissions
 

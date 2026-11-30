@@ -186,6 +186,8 @@ pub enum Action {
     /// Explorer `enter`: opens the selected files, else folds or unfolds
     /// the selected directories.
     ExplorerOpen,
+    /// Explorer `alt-enter`: the selected files, whole, in a multibuffer.
+    ExplorerMultibuffer,
     /// The explorer's root moves up a directory.
     ExplorerParent,
     ExplorerToggleHidden,
@@ -964,7 +966,8 @@ impl Session {
                 self.window_mut(w).expect("window exists").hlsearch = true;
                 self.search(w, &pattern, false)?;
             }
-            Action::ExplorerOpen => self.explorer_open(w).map_err(failed)?,
+            Action::ExplorerOpen => self.explorer_open(w, false).map_err(failed)?,
+            Action::ExplorerMultibuffer => self.explorer_open(w, true).map_err(failed)?,
             Action::ExplorerParent => self.explorer_parent(w).map_err(failed)?,
             Action::ExplorerToggleHidden => self.explorer_toggle_opt(w, true).map_err(failed)?,
             Action::ExplorerToggleIgnored => self.explorer_toggle_opt(w, false).map_err(failed)?,
