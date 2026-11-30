@@ -6,6 +6,7 @@ pub mod complete;
 pub mod diagnostic;
 pub mod edit;
 pub mod explorer;
+pub mod explorer_buffers;
 pub mod history;
 pub mod ids;
 pub mod input;

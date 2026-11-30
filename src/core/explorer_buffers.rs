@@ -1,0 +1,881 @@
+//! The session side of the explorer: listing, folding, opening files and
+//! keeping cursors out of the hidden suffixes.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use crate::core::changeset::ChangeSet;
+use crate::core::explorer::{Explorer, Node, diff, parse_line, root_label, visible_len};
+use crate::core::ids::{BufferId, PaneId, WindowId};
+use crate::core::layout::Place;
+use crate::core::mode::Mode;
+use crate::core::selection::{Range, Selection};
+use crate::core::session::{Closing, Session};
+use crate::core::text::{first_non_ws, last_line};
+
+const DIRTY: &str = "explorer: write or undo changes first";
+
+/// Line `row` of `text` without its line break.
+fn line_at(text: &ropey::Rope, row: usize) -> String {
+    if row >= text.len_lines() {
+        return String::new();
+    }
+    text.line(row)
+        .to_string()
+        .trim_end_matches(['\n', '\r'])
+        .to_string()
+}
+
+/// The row whose line carries `id`.
+fn row_of_id(text: &ropey::Rope, id: u64) -> Option<usize> {
+    (0..text.len_lines()).find(|&r| parse_line(&line_at(text, r)).id == Some(id))
+}
+
+/// The leading spaces of a line, as a depth (two per level).
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+impl Session {
+    /// The explorer buffer rooted at `root`, made (and listed) if none is.
+    pub(crate) fn open_explorer(&mut self, root: &Path) -> std::io::Result<BufferId> {
+        if !std::fs::metadata(root)?.is_dir() {
+            return Err(std::io::Error::other(format!(
+                "not a directory: {}",
+                root.display()
+            )));
+        }
+        if let Some(b) = self
+            .buffers_iter()
+            .find(|b| b.explorer.as_ref().is_some_and(|e| e.root == root))
+        {
+            return Ok(b.id);
+        }
+        let id = self.create_scratch(Some(root_label(root)), false);
+        let ex = Explorer::new(root.to_path_buf(), &mut || self.alloc());
+        let b = self.buffer_mut(id).expect("just made");
+        b.nofile = false;
+        b.explorer = Some(ex);
+        self.explorer_render(id);
+        Ok(id)
+    }
+
+    /// `dir`'s entries, with the directories in `open` listed inside.
+    fn explorer_nodes(&self, dir: &Path, open: &BTreeSet<PathBuf>) -> std::io::Result<Vec<Node>> {
+        let opts = self.explorer_opts;
+        let mut out = Vec::new();
+        for (name, is_dir) in crate::finder::list_dir(dir, opts.hidden, opts.ignored)? {
+            let path = dir.join(name);
+            let children = (is_dir && open.contains(&path))
+                .then(|| self.explorer_nodes(&path, open).unwrap_or_default());
+            out.push(Node {
+                path,
+                dir: is_dir,
+                children,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The tree an explorer shows now.
+    fn explorer_tree(&self, ex: &Explorer) -> Vec<Node> {
+        self.explorer_nodes(&ex.root, &ex.open).unwrap_or_default()
+    }
+
+    /// Lists `buf` from disk, replacing its text and history. Each pane
+    /// keeps its cursor on the same entry, else the same row.
+    pub(crate) fn explorer_render(&mut self, buf: BufferId) {
+        let Some(b) = self.buffer(buf) else { return };
+        let Some(ex) = b.explorer.as_ref() else {
+            return;
+        };
+        let tree = self.explorer_tree(ex);
+        let old = b.text.clone();
+        let marks: Vec<(PaneId, usize, Option<u64>)> = self
+            .panes_on(buf)
+            .into_iter()
+            .map(|p| {
+                let cursor = self
+                    .pane(p)
+                    .expect("pane exists")
+                    .selection
+                    .primary()
+                    .cursor();
+                let row = old.char_to_line(cursor.min(old.len_chars()));
+                (p, row, parse_line(&line_at(&old, row)).id)
+            })
+            .collect();
+        let mut ex = self
+            .buffer_mut(buf)
+            .and_then(|b| b.explorer.take())
+            .expect("explorer");
+        let text = ex.render_text(&tree, &mut || self.alloc());
+        let b = self.buffer_mut(buf).expect("buffer exists");
+        b.name = Some(root_label(&ex.root));
+        b.explorer = Some(ex);
+        b.set_text_untracked(&text);
+        let new = b.text.clone();
+        for (p, row, id) in marks {
+            let row = id
+                .and_then(|id| row_of_id(&new, id))
+                .unwrap_or(row.min(last_line(&new)));
+            self.explorer_place(p, row);
+        }
+    }
+
+    /// Puts `pane`'s cursor on the first char of `row`'s name.
+    fn explorer_place(&mut self, pane: PaneId, row: usize) {
+        let Some(p) = self.pane(pane) else { return };
+        let Some(b) = self.buffer(p.buffer) else {
+            return;
+        };
+        let text = b.text.clone();
+        let row = row.min(last_line(&text));
+        let at = first_non_ws(&text, row);
+        let p = self.pane_mut(pane).expect("pane exists");
+        p.selection = Selection::single(Range::point(at, text.len_chars()));
+        p.sticky = None;
+        p.scroll = p.scroll.min(last_line(&text));
+    }
+
+    /// Re-lists every clean explorer buffer.
+    fn explorer_render_clean(&mut self) {
+        let bufs: Vec<BufferId> = self
+            .buffers_iter()
+            .filter(|b| b.explorer.is_some() && !b.modified())
+            .map(|b| b.id)
+            .collect();
+        for b in bufs {
+            self.explorer_render(b);
+        }
+    }
+
+    /// The focused buffer, if it is an explorer.
+    fn focused_explorer(&self, w: WindowId) -> Option<BufferId> {
+        let b = self.focused_buffer(w);
+        self.buffer(b)?.explorer.as_ref()?;
+        Some(b)
+    }
+
+    /// Unfolds or folds the directory on `row` of the focused explorer.
+    /// A clean buffer re-lists; a dirty one changes its text as an edit.
+    pub(crate) fn explorer_toggle(&mut self, w: WindowId, row: usize) -> Result<(), String> {
+        let Some(buf) = self.focused_explorer(w) else {
+            return Ok(());
+        };
+        let b = self.buffer(buf).expect("explorer exists");
+        let ex = b.explorer.as_ref().expect("explorer");
+        let line = line_at(&b.text, row);
+        let pl = parse_line(&line);
+        if row == 0 || !pl.dir {
+            return Ok(());
+        }
+        let Some(id) = pl.id else {
+            return Err(format!("explorer: {} isn't created yet; :w first", pl.name));
+        };
+        let Some(path) = ex.entries.get(&id).map(|e| e.path.clone()) else {
+            return Ok(());
+        };
+        if !b.modified() {
+            let ex = self
+                .buffer_mut(buf)
+                .and_then(|b| b.explorer.as_mut())
+                .expect("explorer");
+            if !ex.open.remove(&path) {
+                ex.open.insert(path);
+            }
+            self.explorer_render(buf);
+            return Ok(());
+        }
+        let text = b.text.clone();
+        let start = text.line_to_char(row);
+        let end = start + line.chars().count();
+        let depth = indent(&line) / 2;
+        let change = if pl.open {
+            let ops = diff(&text, ex).map_err(|e| format!("explorer: {e}"))?;
+            if ops.iter().any(|op| op_touches(op, &path)) {
+                return Err(format!("explorer: {} has unsaved changes", pl.name));
+            }
+            let mut last = row;
+            for r in row + 1..text.len_lines() {
+                let l = line_at(&text, r);
+                if !l.trim().is_empty() && indent(&l) <= indent(&line) {
+                    break;
+                }
+                last = r;
+            }
+            let to = text.line_to_char(last) + line_at(&text, last).chars().count();
+            (end - 1, to, None)
+        } else {
+            let children = self
+                .explorer_nodes(&path, &ex.open)
+                .map_err(|e| format!("explorer: {e}"))?;
+            let mut ex = self
+                .buffer_mut(buf)
+                .and_then(|b| b.explorer.take())
+                .expect("explorer");
+            let mut lines = String::from("+");
+            ex.render_nodes(&children, depth + 1, &mut || self.alloc(), &mut lines);
+            self.buffer_mut(buf).expect("buffer exists").explorer = Some(ex);
+            (end, end, Some(lines))
+        };
+        let ex = self
+            .buffer_mut(buf)
+            .and_then(|b| b.explorer.as_mut())
+            .expect("explorer");
+        if pl.open {
+            ex.open.remove(&path);
+        } else {
+            ex.open.insert(path);
+        }
+        let cs = ChangeSet::from_changes(text.len_chars(), [change]);
+        let pane = self.focused_pane_id(w);
+        let sel = self.pane(pane).expect("pane exists").selection.clone();
+        let after = cs.map_selection(&sel);
+        self.edit(w, cs, after, None);
+        Ok(())
+    }
+
+    /// The rows of `pane`'s buffer touched by any selection, ascending.
+    fn selected_rows(&self, pane: PaneId) -> Vec<usize> {
+        let p = self.pane(pane).expect("pane exists");
+        let text = &self.buffer(p.buffer).expect("buffer exists").text;
+        let len = text.len_chars();
+        let mut rows: Vec<usize> = p
+            .selection
+            .ranges()
+            .iter()
+            .flat_map(|r| {
+                let first = text.char_to_line(r.from().min(len));
+                let last = text.char_to_line(r.to().saturating_sub(1).max(r.from()).min(len));
+                first..=last
+            })
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+
+    /// `enter`: opens the selected files (the primary one shown), else
+    /// folds or unfolds the selected directories.
+    pub(crate) fn explorer_open(&mut self, w: WindowId) -> Result<(), String> {
+        let Some(buf) = self.focused_explorer(w) else {
+            return Ok(());
+        };
+        let pane = self.focused_pane_id(w);
+        let rows = self.selected_rows(pane);
+        let b = self.buffer(buf).expect("explorer exists");
+        let ex = b.explorer.as_ref().expect("explorer");
+        let primary_row = {
+            let c = self.pane(pane).expect("pane").selection.primary().cursor();
+            b.text.char_to_line(c.min(b.text.len_chars()))
+        };
+        let (mut files, mut dirs, mut new) = (Vec::new(), Vec::new(), Vec::new());
+        for &row in rows.iter().filter(|r| **r > 0) {
+            let line = line_at(&b.text, row);
+            let pl = parse_line(&line);
+            match pl.id.and_then(|id| ex.entries.get(&id)) {
+                Some(e) if e.dir => dirs.push(row),
+                Some(e) => files.push((row, e.path.clone())),
+                None if !pl.name.is_empty() => new.push(pl.name.to_string()),
+                None => {}
+            }
+        }
+        if files.is_empty() {
+            if dirs.is_empty()
+                && let Some(name) = new.first()
+            {
+                return Err(format!("explorer: {name} isn't created yet; :w first"));
+            }
+            for row in dirs.into_iter().rev() {
+                self.explorer_toggle(w, row)?;
+            }
+            return Ok(());
+        }
+        let primary = files
+            .iter()
+            .find(|(r, _)| *r == primary_row)
+            .unwrap_or(&files[0])
+            .1
+            .clone();
+        let win = self.window(w).expect("window exists");
+        let (target, float) = match win.layout.panel_of(pane) {
+            Some(id) => {
+                let panel = win.layout.panel(id).expect("panel exists");
+                let float = matches!(panel.place, Place::Float { .. });
+                let back = panel
+                    .return_focus
+                    .filter(|p| win.layout.panel_of(*p).is_none());
+                let target = back.unwrap_or_else(|| win.layout.tiled_panes()[0]);
+                (target, float.then_some(id))
+            }
+            None => (pane, None),
+        };
+        if let Some(names) = self.unsaved_names(Closing::Replace(target)) {
+            return Err(format!("unsaved changes: {names}; add ! to override"));
+        }
+        if let Some(id) = float {
+            self.close_panel(w, id);
+        }
+        self.window_mut(w).expect("window exists").focus = target;
+        let space = self.window(w).expect("window exists").space;
+        for (_, path) in &files {
+            if *path != primary {
+                self.load_buffer(path, Some(space))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+        }
+        self.push_jump(w);
+        self.open_file(w, &primary)
+            .map_err(|e| format!("{}: {e}", primary.display()))?;
+        if files.len() > 1 {
+            self.set_message(w, format!("opened {} files", files.len()), false);
+        }
+        Ok(())
+    }
+
+    /// `backspace`: the root moves up a directory, the old root unfolded
+    /// under it with the cursor on it.
+    pub(crate) fn explorer_parent(&mut self, w: WindowId) -> Result<(), String> {
+        let Some(buf) = self.focused_explorer(w) else {
+            return Ok(());
+        };
+        let b = self.buffer(buf).expect("explorer exists");
+        if b.modified() {
+            return Err(DIRTY.into());
+        }
+        let ex = b.explorer.as_ref().expect("explorer");
+        let old = ex.root.clone();
+        let Some(parent) = old.parent().map(Path::to_path_buf) else {
+            return Ok(());
+        };
+        let mut ex = self
+            .buffer_mut(buf)
+            .and_then(|b| b.explorer.take())
+            .expect("explorer");
+        ex.root_id = ex.id_for(&parent, true, &mut || self.alloc());
+        ex.root = parent;
+        ex.open.insert(old.clone());
+        let old_id = ex.by_path.get(&old).copied();
+        self.buffer_mut(buf).expect("buffer exists").explorer = Some(ex);
+        self.explorer_render(buf);
+        let text = self.buffer(buf).expect("buffer exists").text.clone();
+        if let Some(row) = old_id.and_then(|id| row_of_id(&text, id)) {
+            let pane = self.focused_pane_id(w);
+            self.explorer_place(pane, row);
+        }
+        Ok(())
+    }
+
+    /// Sets which entries listings show; clean explorers re-list.
+    pub(crate) fn explorer_set_opts(&mut self, opts: crate::core::explorer::ExplorerOpts) {
+        self.explorer_opts = opts;
+        self.explorer_render_clean();
+    }
+
+    /// `alt-h` / `alt-i`: flips showing dotfiles or ignored entries.
+    pub(crate) fn explorer_toggle_opt(&mut self, w: WindowId, hidden: bool) -> Result<(), String> {
+        let Some(buf) = self.focused_explorer(w) else {
+            return Ok(());
+        };
+        if self.buffer(buf).is_some_and(|b| b.modified()) {
+            return Err(DIRTY.into());
+        }
+        let mut opts = self.explorer_opts;
+        if hidden {
+            opts.hidden = !opts.hidden;
+        } else {
+            opts.ignored = !opts.ignored;
+        }
+        self.explorer_set_opts(opts);
+        Ok(())
+    }
+
+    /// Moves the focused explorer pane's cursors out of hidden suffixes:
+    /// a cursor (a range of at most one char) past a line's visible end
+    /// goes to its last visible char, or in Insert mode to its end.
+    pub(crate) fn clamp_explorer_cursors(&mut self, w: WindowId) {
+        let Some(win) = self.window(w) else { return };
+        let mode = win.mode;
+        let Some(buf) = self.focused_explorer(w) else {
+            return;
+        };
+        let pane = win.focus;
+        let text = self.buffer(buf).expect("explorer exists").text.clone();
+        let sel = self.pane(pane).expect("pane exists").selection.clone();
+        let len = text.len_chars();
+        let mut changed = false;
+        let ranges: Vec<Range> = sel
+            .ranges()
+            .iter()
+            .map(|&r| {
+                if r.len() > 1 {
+                    return r;
+                }
+                let pos = if mode == Mode::Insert {
+                    r.head
+                } else {
+                    r.cursor()
+                };
+                let row = text.char_to_line(pos.min(len));
+                let line = line_at(&text, row);
+                let (start, visible) = (text.line_to_char(row), visible_len(&line));
+                if visible == line.chars().count() {
+                    return r;
+                }
+                let end = start + visible;
+                let fixed = match mode {
+                    Mode::Insert if r.head > end => Range::new(end, end),
+                    Mode::Normal | Mode::Extend if pos >= end && end > start => {
+                        Range::point(end - 1, len)
+                    }
+                    _ => r,
+                };
+                changed |= fixed != r;
+                fixed
+            })
+            .collect();
+        if changed {
+            let p = self.pane_mut(pane).expect("pane exists");
+            p.selection = Selection::new(ranges, sel.primary_index());
+        }
+    }
+
+    /// For insert `enter` in an explorer: a cursor at a name's visible
+    /// end moves past the hidden suffix, so the suffix stays on its line.
+    pub(crate) fn explorer_newline_sel(&self, buf: BufferId, sel: &Selection) -> Selection {
+        let Some(b) = self.buffer(buf).filter(|b| b.explorer.is_some()) else {
+            return sel.clone();
+        };
+        let text = &b.text;
+        let ranges = sel
+            .ranges()
+            .iter()
+            .map(|&r| {
+                let row = text.char_to_line(r.head.min(text.len_chars()));
+                let line = line_at(text, row);
+                let start = text.line_to_char(row);
+                let (visible, all) = (visible_len(&line), line.chars().count());
+                if r.is_empty() && visible < all && r.head == start + visible {
+                    Range::new(start + all, start + all)
+                } else {
+                    r
+                }
+            })
+            .collect();
+        Selection::new(ranges, sel.primary_index())
+    }
+
+    /// For `o` in an explorer: whether each range's line is an open
+    /// directory, whose new line below becomes a child.
+    pub(crate) fn explorer_open_dirs(&self, buf: BufferId, sel: &Selection) -> Vec<bool> {
+        let Some(b) = self.buffer(buf).filter(|b| b.explorer.is_some()) else {
+            return vec![false; sel.ranges().len()];
+        };
+        sel.ranges()
+            .iter()
+            .map(|r| {
+                let row = b.text.char_to_line(r.cursor().min(b.text.len_chars()));
+                let line = line_at(&b.text, row);
+                let pl = parse_line(&line);
+                pl.dir && pl.open
+            })
+            .collect()
+    }
+}
+
+/// Whether `op` touches `dir` or anything inside it.
+fn op_touches(op: &crate::fsops::Op, dir: &Path) -> bool {
+    use crate::fsops::Op;
+    match op {
+        Op::Create { path, .. } | Op::Delete(path) => path.starts_with(dir),
+        Op::Move(a, b) | Op::Copy(a, b) => a.starts_with(dir) || b.starts_with(dir),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::action::Action::*;
+    use crate::core::action::tests::{Fx, fx};
+    use crate::core::explorer::parse_line;
+    use crate::core::ids::{BufferId, PaneId};
+    use crate::core::keyparse::parse_keys;
+    use crate::core::layout::{Dim, Edge, PanelSpec, Place, Tree};
+    use crate::core::mode::Mode;
+    use crate::core::selection::{Range, Selection};
+    use std::path::PathBuf;
+
+    fn root(f: &Fx) -> PathBuf {
+        f._tmp.path().join("proj")
+    }
+
+    /// A project: `docs/a.md`, `src/{main,lib}.rs`, `README.md`,
+    /// `.hidden`, and the explorer on it in the focused pane.
+    fn setup() -> (Fx, BufferId) {
+        let f = fx(80, 24);
+        let r = root(&f);
+        std::fs::create_dir_all(r.join("src")).unwrap();
+        std::fs::create_dir_all(r.join("docs")).unwrap();
+        std::fs::write(r.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(r.join("src/lib.rs"), "").unwrap();
+        std::fs::write(r.join("docs/a.md"), "").unwrap();
+        std::fs::write(r.join("README.md"), "hi\n").unwrap();
+        std::fs::write(r.join(".hidden"), "").unwrap();
+        let mut f = f;
+        f.do_(OpenFile {
+            path: r,
+            force: false,
+        });
+        let b = f.buffer_of(f.focus());
+        (f, b)
+    }
+
+    fn keys(f: &mut Fx, s: &str) {
+        for k in parse_keys(s).unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+    }
+
+    fn typ(f: &mut Fx, s: &str) {
+        for c in s.chars() {
+            f.s.handle_key(f.w, crate::core::key::Key::char(c));
+        }
+    }
+
+    /// The text as the user sees it: suffixes cut, root line dropped.
+    fn shown(f: &Fx, b: BufferId) -> String {
+        let text = f.s.buffer(b).unwrap().text.to_string();
+        let lines: Vec<String> = text
+            .lines()
+            .skip(1)
+            .map(|l| l.chars().take(parse_line(l).visible).collect())
+            .collect();
+        lines.join("\n")
+    }
+
+    fn row_of(f: &Fx, b: BufferId, name: &str) -> usize {
+        let text = f.s.buffer(b).unwrap().text.to_string();
+        text.lines()
+            .position(|l| parse_line(l).name == name)
+            .unwrap_or_else(|| panic!("no {name} in {text}"))
+    }
+
+    /// Puts the focused pane's cursor on `name`'s first char.
+    fn goto(f: &mut Fx, b: BufferId, name: &str) {
+        let row = row_of(f, b, name);
+        let t = f.s.buffer(b).unwrap().text.clone();
+        let line = t.line(row).to_string();
+        let at = t.line_to_char(row) + line.len() - line.trim_start().len();
+        f.set_sel(Range::point(at, t.len_chars()));
+    }
+
+    fn modified(f: &Fx, b: BufferId) -> bool {
+        f.s.buffer(b).unwrap().modified()
+    }
+
+    fn cursor_col(f: &Fx) -> (usize, usize) {
+        let b = f.buffer_of(f.focus());
+        let t = &f.s.buffer(b).unwrap().text;
+        let c = f.sel().primary().cursor();
+        let row = t.char_to_line(c);
+        (row, c - t.line_to_char(row))
+    }
+
+    #[test]
+    fn open_folds_and_unfolds() {
+        let (mut f, b) = setup();
+        assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
+        assert!(!modified(&f, b));
+        goto(&mut f, b, "src");
+        keys(&mut f, "enter");
+        assert_eq!(
+            shown(&f, b),
+            "  docs/\n  src/\n    lib.rs\n    main.rs\n  README.md"
+        );
+        assert!(!modified(&f, b));
+        assert_eq!(cursor_col(&f).0, row_of(&f, b, "src"));
+        keys(&mut f, "enter");
+        assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
+    }
+
+    /// The explorer in a 30-cell left dock, the file pane as origin.
+    fn docked(f: &mut Fx, b: BufferId) -> (PaneId, PaneId) {
+        let origin = f.focus();
+        let p = f.s.new_pane(b);
+        let scratch = f.s.create_scratch(None, false);
+        f.s.show_buffer(f.w, scratch);
+        let spec = PanelSpec {
+            place: Place::Dock {
+                edge: Edge::Left,
+                size: Dim::Cells(30),
+            },
+            border: false,
+            title: None,
+            input: None,
+            tree: Tree::Pane(p),
+        };
+        f.s.open_panel(f.w, spec, p);
+        (origin, p)
+    }
+
+    #[test]
+    fn enter_opens_every_selected_file() {
+        let (mut f, b) = setup();
+        goto(&mut f, b, "src");
+        keys(&mut f, "enter");
+        let (origin, p) = docked(&mut f, b);
+        let t = f.s.buffer(b).unwrap().text.clone();
+        let (lib, main) = (row_of(&f, b, "lib.rs"), row_of(&f, b, "main.rs"));
+        let at = |r: usize| t.line_to_char(r) + 4;
+        f.s.pane_mut(p).unwrap().selection = Selection::new(
+            vec![
+                Range::point(at(lib), t.len_chars()),
+                Range::point(at(main), t.len_chars()),
+            ],
+            1,
+        );
+        keys(&mut f, "enter");
+        assert_eq!(f.focus(), origin);
+        let shownb = f.buffer_of(origin);
+        assert!(
+            f.s.buffer(shownb)
+                .unwrap()
+                .path
+                .as_ref()
+                .unwrap()
+                .ends_with("src/main.rs")
+        );
+        assert!(
+            f.s.buffers_iter()
+                .any(|x| x.path.as_ref().is_some_and(|p| p.ends_with("src/lib.rs")))
+        );
+        assert!(f.win().layout.panel_of(p).is_some(), "the dock stays");
+        assert_eq!(f.message().unwrap().text, "opened 2 files");
+    }
+
+    #[test]
+    fn enter_from_a_float_closes_it() {
+        let (mut f, b) = setup();
+        let origin = f.focus();
+        let p = f.s.new_pane(b);
+        let scratch = f.s.create_scratch(None, false);
+        f.s.show_buffer(f.w, scratch);
+        let spec = PanelSpec {
+            place: Place::Float {
+                width: Dim::Frac(0.5),
+                height: Dim::Frac(0.5),
+                row: None,
+                col: None,
+            },
+            border: true,
+            title: None,
+            input: None,
+            tree: Tree::Pane(p),
+        };
+        f.s.open_panel(f.w, spec, p);
+        goto(&mut f, b, "README.md");
+        keys(&mut f, "enter");
+        assert!(f.win().layout.panels().is_empty());
+        assert_eq!(f.focus(), origin);
+        let shownb = f.buffer_of(origin);
+        assert!(
+            f.s.buffer(shownb)
+                .unwrap()
+                .path
+                .as_ref()
+                .unwrap()
+                .ends_with("README.md")
+        );
+    }
+
+    #[test]
+    fn backspace_moves_the_root_up() {
+        let (mut f, b) = setup();
+        goto(&mut f, b, "src");
+        keys(&mut f, "enter");
+        goto(&mut f, b, "main.rs");
+        keys(&mut f, "enter");
+        // Now in main.rs; back to the explorer on src/.
+        f.do_(OpenFile {
+            path: root(&f).join("src"),
+            force: false,
+        });
+        let s = f.buffer_of(f.focus());
+        assert_eq!(shown(&f, s), "  lib.rs\n  main.rs");
+        keys(&mut f, "backspace");
+        assert_eq!(
+            shown(&f, s),
+            "  docs/\n  src/\n    lib.rs\n    main.rs\n  README.md"
+        );
+        assert_eq!(cursor_col(&f).0, row_of(&f, s, "src"));
+        // Dirty: refused.
+        goto(&mut f, s, "README.md");
+        keys(&mut f, "x d");
+        keys(&mut f, "backspace");
+        assert_eq!(
+            f.message().unwrap().text,
+            "explorer: write or undo changes first"
+        );
+    }
+
+    #[test]
+    fn dirty_expand_is_undoable_and_deletes_nothing() {
+        let (mut f, b) = setup();
+        goto(&mut f, b, "README.md");
+        keys(&mut f, "x d");
+        assert!(modified(&f, b));
+        goto(&mut f, b, "src");
+        keys(&mut f, "enter");
+        assert_eq!(shown(&f, b), "  docs/\n  src/\n    lib.rs\n    main.rs");
+        keys(&mut f, "u");
+        assert_eq!(shown(&f, b), "  docs/\n  src/");
+        let ex = f.s.buffer(b).unwrap().explorer.as_ref().unwrap();
+        let ops = crate::core::explorer::diff(&f.s.buffer(b).unwrap().text, ex).unwrap();
+        assert_eq!(
+            ops,
+            vec![crate::fsops::Op::Delete(root(&f).join("README.md"))]
+        );
+        // Folding a subtree with a renamed child is refused.
+        keys(&mut f, "U");
+        goto(&mut f, b, "lib.rs");
+        keys(&mut f, "A");
+        typ(&mut f, "x");
+        keys(&mut f, "esc");
+        goto(&mut f, b, "src");
+        keys(&mut f, "enter");
+        assert_eq!(
+            f.message().unwrap().text,
+            "explorer: src has unsaved changes"
+        );
+        assert!(shown(&f, b).contains("lib.rsx"));
+    }
+
+    #[test]
+    fn open_line_newline_and_indent_respect_the_tree() {
+        let (mut f, b) = setup();
+        goto(&mut f, b, "src");
+        keys(&mut f, "enter");
+        // A dirty buffer for the rest: `o` on the open dir adds a child.
+        goto(&mut f, b, "src");
+        keys(&mut f, "o");
+        typ(&mut f, "new.rs");
+        keys(&mut f, "esc");
+        assert_eq!(
+            shown(&f, b),
+            "  docs/\n  src/\n    new.rs\n    lib.rs\n    main.rs\n  README.md"
+        );
+        goto(&mut f, b, "README.md");
+        keys(&mut f, "o");
+        typ(&mut f, "b.txt");
+        keys(&mut f, "esc");
+        assert!(shown(&f, b).ends_with("  README.md\n  b.txt"));
+        // Insert enter at a name's end keeps the suffix on its line.
+        goto(&mut f, b, "docs");
+        keys(&mut f, "A enter");
+        typ(&mut f, "c.txt");
+        keys(&mut f, "esc");
+        let docs = row_of(&f, b, "docs");
+        let text = f.s.buffer(b).unwrap().text.to_string();
+        let line = text.lines().nth(docs).unwrap();
+        assert!(parse_line(line).id.is_some(), "{line}");
+        assert_eq!(text.lines().nth(docs + 1).unwrap(), "  c.txt");
+        // `>` indents one level.
+        goto(&mut f, b, "c.txt");
+        keys(&mut f, ">");
+        let text = f.s.buffer(b).unwrap().text.to_string();
+        assert_eq!(text.lines().nth(docs + 1).unwrap(), "    c.txt");
+    }
+
+    #[test]
+    fn cursors_stay_out_of_the_suffix() {
+        let (mut f, b) = setup();
+        goto(&mut f, b, "README.md");
+        keys(&mut f, "g l");
+        assert_eq!(cursor_col(&f).1, "  README.md".len() - 1);
+        keys(&mut f, "A");
+        assert_eq!(f.mode(), Mode::Insert);
+        assert_eq!(
+            f.sel().primary().head
+                - f.s
+                    .buffer(b)
+                    .unwrap()
+                    .text
+                    .line_to_char(row_of(&f, b, "README.md")),
+            11
+        );
+        keys(&mut f, "esc");
+        keys(&mut f, "x");
+        let r = f.sel().primary();
+        let t = &f.s.buffer(b).unwrap().text;
+        let row = row_of(&f, b, "README.md");
+        assert_eq!((r.from(), r.to()), (t.line_to_char(row), t.len_chars()));
+    }
+
+    #[test]
+    fn explorer_keys_bind_only_in_explorer_buffers() {
+        let (mut f, b) = setup();
+        f.do_(EvalLua(r#"neo.keys.explorer["g x"] = "select_all""#.into()));
+        goto(&mut f, b, "src");
+        keys(&mut f, "g x");
+        assert_eq!(
+            f.sel().primary().len(),
+            f.s.buffer(b).unwrap().text.len_chars()
+        );
+        f.open_text("abc\ndef");
+        keys(&mut f, "g x");
+        assert_eq!(f.sel().primary().len(), 1);
+    }
+
+    #[test]
+    fn hidden_toggle_relists_clean_explorers() {
+        let (mut f, b) = setup();
+        keys(&mut f, "alt-h");
+        assert_eq!(
+            shown(&f, b),
+            "  .git/\n  docs/\n  src/\n  .hidden\n  README.md"
+        );
+        keys(&mut f, "alt-h");
+        assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
+    }
+
+    #[test]
+    fn modified_explorers_survive_their_panel() {
+        let (mut f, b) = setup();
+        docked(&mut f, b);
+        // The tiled pane shows a scratch now; the explorer is only docked.
+        goto(&mut f, b, "README.md");
+        keys(&mut f, "x d");
+        f.do_(ClosePane { force: false });
+        assert!(f.s.buffer(b).is_some(), "kept with its edits");
+        let again = f.s.open_explorer(&root(&f)).unwrap();
+        assert_eq!(again, b);
+        assert!(!shown(&f, b).contains("README"));
+        let e = f.do_err(QuitSession { force: false });
+        assert!(e.to_string().contains("unsaved changes"), "{e}");
+    }
+
+    #[test]
+    fn clean_explorers_are_dropped_with_their_pane() {
+        let (mut f, b) = setup();
+        f.open_text("x");
+        assert!(f.s.buffer(b).is_none());
+    }
+
+    #[test]
+    fn reload_relists_and_needs_force_when_modified() {
+        let (mut f, b) = setup();
+        std::fs::write(root(&f).join("new.txt"), "").unwrap();
+        f.do_(Reload { force: false });
+        assert!(shown(&f, b).ends_with("  new.txt\n  README.md"));
+        goto(&mut f, b, "new.txt");
+        keys(&mut f, "x d");
+        assert!(
+            f.do_err(Reload { force: false })
+                .to_string()
+                .contains("unsaved")
+        );
+        f.do_(Reload { force: true });
+        assert!(shown(&f, b).contains("new.txt"));
+        assert!(!modified(&f, b));
+    }
+}

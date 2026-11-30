@@ -136,7 +136,7 @@ impl Config {
             .find(|t| !SCOPES.iter().any(|(n, _)| n == t))
         {
             return Err(format!(
-                "keys.{bad}: unknown table (expected normal, extend or insert)"
+                "keys.{bad}: unknown table (expected normal, extend, insert or explorer)"
             ));
         }
         let mut keys = Vec::new();

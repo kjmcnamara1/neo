@@ -103,6 +103,8 @@ pub struct Buffer {
     pub keymaps: Keymaps,
     /// Set for an item buffer (a picker list): its text is the shown items.
     pub items: Option<crate::core::items::ItemLayer>,
+    /// Set for an explorer buffer (an editable file tree).
+    pub explorer: Option<crate::core::explorer::Explorer>,
 }
 
 impl Buffer {
@@ -129,6 +131,7 @@ impl Buffer {
             transient: false,
             keymaps: Keymaps::default(),
             items: None,
+            explorer: None,
         }
     }
 
@@ -161,7 +164,17 @@ impl Buffer {
             transient: false,
             keymaps: Keymaps::default(),
             items: None,
+            explorer: None,
         })
+    }
+
+    /// Dropped from the session once no pane shows it: a pathless buffer
+    /// not kept, a transient one, or a clean explorer.
+    pub fn droppable(&self) -> bool {
+        match &self.explorer {
+            Some(_) => !self.modified(),
+            None => (self.path.is_none() && !self.keep) || self.transient,
+        }
     }
 
     pub fn line_count(&self) -> usize {

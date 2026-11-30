@@ -179,6 +179,13 @@ pub enum Action {
     ClearSearchHighlight,
     /// Edit the focused item buffer's query in the filter prompt.
     FilterItems,
+    /// Explorer `enter`: opens the selected files, else folds or unfolds
+    /// the selected directories.
+    ExplorerOpen,
+    /// The explorer's root moves up a directory.
+    ExplorerParent,
+    ExplorerToggleHidden,
+    ExplorerToggleIgnored,
     OpenPrompt(PromptKind),
     /// `ctrl-o`: back to where the last long jump left.
     JumpBackward,
@@ -713,7 +720,11 @@ impl Session {
                         "unsaved changes: {name}; add ! to override"
                     )));
                 }
-                self.reload_buffer(buf).map_err(failed)?;
+                if self.buffer(buf).is_some_and(|b| b.explorer.is_some()) {
+                    self.explorer_render(buf);
+                } else {
+                    self.reload_buffer(buf).map_err(failed)?;
+                }
                 self.set_message(w, format!("reloaded \"{name}\""), false);
             }
             Action::ReloadAll { force } => {
@@ -774,8 +785,25 @@ impl Session {
             }
             Action::OpenLine { below } => {
                 let v = self.view(w);
+                let children = match below {
+                    true => self.explorer_open_dirs(self.focused_buffer(w), &v.sel),
+                    false => Vec::new(),
+                };
                 let (cs, after) = edit::open_line(&v.text, &v.sel, below, v.le);
-                self.edit(w, cs, after, Some(w));
+                self.edit(w, cs, after.clone(), Some(w));
+                if children.contains(&true) {
+                    // A new line under an open explorer directory is its child.
+                    let len = self.view(w).text.len_chars();
+                    let changes = after
+                        .ranges()
+                        .iter()
+                        .zip(&children)
+                        .filter(|(_, c)| **c)
+                        .map(|(r, _)| (r.head, r.head, Some("  ".to_string())));
+                    let cs = ChangeSet::from_changes(len, changes);
+                    let after = cs.map_selection(&after);
+                    self.edit(w, cs, after, Some(w));
+                }
                 self.set_mode(w, Mode::Insert);
             }
             Action::ExitInsert => {
@@ -810,7 +838,8 @@ impl Session {
             }
             Action::InsertNewline => {
                 let v = self.view(w);
-                let (cs, after) = edit::insert_newline(&v.text, &v.sel, v.le);
+                let sel = self.explorer_newline_sel(self.focused_buffer(w), &v.sel);
+                let (cs, after) = edit::insert_newline(&v.text, &sel, v.le);
                 self.edit(w, cs, after, Some(w));
             }
             Action::DeleteBackward => {
@@ -853,13 +882,13 @@ impl Session {
                 self.edit(w, cs, after, None);
             }
             Action::Indent => {
-                let width = self.window_options(w).indent_width;
+                let width = self.indent_width(w);
                 self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
                     edit::indent(t, s, width)
                 })
             }
             Action::Unindent => {
-                let width = self.window_options(w).indent_width;
+                let width = self.indent_width(w);
                 self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
                     edit::unindent(t, s, width)
                 })
@@ -918,6 +947,10 @@ impl Session {
                 self.window_mut(w).expect("window exists").hlsearch = true;
                 self.search(w, &pattern, false)?;
             }
+            Action::ExplorerOpen => self.explorer_open(w).map_err(failed)?,
+            Action::ExplorerParent => self.explorer_parent(w).map_err(failed)?,
+            Action::ExplorerToggleHidden => self.explorer_toggle_opt(w, true).map_err(failed)?,
+            Action::ExplorerToggleIgnored => self.explorer_toggle_opt(w, false).map_err(failed)?,
             Action::FilterItems => {
                 let buf = self.focused_buffer(w);
                 let query = self
@@ -1111,6 +1144,15 @@ impl Session {
             self.set_message(w, format!("written \"{name}\" {lines}L {bytes}B"), false);
         }
         Ok(())
+    }
+
+    /// `>`/`<` width: the option, or one level (2) in an explorer.
+    fn indent_width(&self, w: WindowId) -> usize {
+        let buf = self.focused_buffer(w);
+        match self.buffer(buf).is_some_and(|b| b.explorer.is_some()) {
+            true => 2,
+            false => self.window_options(w).indent_width,
+        }
     }
 
     pub(crate) fn focused_pane_id(&self, w: WindowId) -> PaneId {
@@ -1645,15 +1687,24 @@ pub(crate) mod tests {
         f.open_lines(3);
         let b = f.buffer_of(f.focus());
         assert!(f.s.buffer(b).unwrap().path.is_some());
-        let dir = f._tmp.path().to_path_buf();
+        let bad = f._tmp.path().join("bad");
+        std::fs::write(&bad, b"\xff\xfe").unwrap();
         let r = f.s.apply(
             f.w,
             OpenFile {
-                path: dir,
+                path: bad,
                 force: false,
             },
         );
-        assert!(matches!(r, Err(ActionError::Open(OpenError::IsDirectory))));
+        assert!(matches!(r, Err(ActionError::Open(OpenError::InvalidUtf8))));
+        // A directory opens its explorer.
+        let dir = f._tmp.path().to_path_buf();
+        f.do_(OpenFile {
+            path: dir,
+            force: false,
+        });
+        let b = f.buffer_of(f.focus());
+        assert!(f.s.buffer(b).unwrap().explorer.is_some());
     }
 
     #[test]

@@ -411,8 +411,8 @@ fn hello_open_error_shown_as_message() {
     let tmp = tempfile::tempdir().unwrap();
     let (sock, _h) = start(tmp.path());
     let a = proj(tmp.path(), "a");
-    // A directory cannot be opened as a buffer.
-    std::fs::create_dir(a.join("d")).unwrap();
+    // A file that isn't UTF-8 cannot be opened as a buffer.
+    std::fs::write(a.join("d"), b"\xff\xfe").unwrap();
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["d"]);
     c1.expect_draw_until(|g| g.lines()[23].starts_with("open d:"));
 }
@@ -430,7 +430,7 @@ fn hello_open_error_keeps_config_error() {
     server.session_mut().load_config(tmp.path().to_path_buf());
     let _h = std::thread::spawn(move || server.run());
     let a = proj(tmp.path(), "a");
-    std::fs::create_dir(a.join("d")).unwrap();
+    std::fs::write(a.join("d"), b"\xff\xfe").unwrap();
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["d"]);
     c1.expect_draw_until(|g| {
         let l = &g.lines()[23];

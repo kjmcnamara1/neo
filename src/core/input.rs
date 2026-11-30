@@ -30,6 +30,7 @@ impl Session {
         let recording = win.recording.is_some();
         let was_insert = win.mode == Mode::Insert;
         self.handle_key_inner(w, key);
+        self.clamp_explorer_cursors(w);
         if self.replaying > 0 {
             return;
         }
@@ -302,6 +303,12 @@ impl Session {
             .and_then(|win| self.pane(win.focus))
             .and_then(|p| self.buffer(p.buffer));
         if let Some(b) = buffer.and_then(|b| b.keymaps.mode(mode).lookup(keys)) {
+            return Some(b.clone());
+        }
+        if mode != Mode::Insert
+            && buffer.is_some_and(|b| b.explorer.is_some())
+            && let Some(b) = self.keymaps.explorer().lookup(keys)
+        {
             return Some(b.clone());
         }
         self.keymaps.mode(mode).lookup(keys).cloned()

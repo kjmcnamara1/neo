@@ -213,6 +213,8 @@ pub struct Session {
     /// Nonzero while a macro replays (keys aren't recorded then, and a
     /// macro can't replay another).
     pub(crate) replaying: usize,
+    /// Which entries explorer listings show.
+    pub(crate) explorer_opts: crate::core::explorer::ExplorerOpts,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -253,6 +255,7 @@ impl Session {
             system_runtime: None,
             lsp: crate::lsp::Lsp::default(),
             replaying: 0,
+            explorer_opts: Default::default(),
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -998,9 +1001,15 @@ impl Session {
         }
     }
 
+    /// Shows the file at `path` in the focused pane; a directory shows its
+    /// explorer.
     pub fn open_file(&mut self, w: WindowId, path: &Path) -> Result<BufferId, OpenError> {
         assert!(self.windows.contains_key(&w), "open_file: unknown window");
-        let buf = self.load_buffer(path, None)?;
+        let buf = if path.is_dir() {
+            self.open_explorer(path)?
+        } else {
+            self.load_buffer(path, None)?
+        };
         self.show_buffer(w, buf);
         Ok(buf)
     }
@@ -1087,10 +1096,7 @@ impl Session {
 
     /// Removes a pathless or transient buffer that no pane shows anymore.
     pub(crate) fn drop_if_orphan(&mut self, b: BufferId) {
-        let droppable = self
-            .buffers
-            .get(&b)
-            .is_some_and(|x| (x.path.is_none() && !x.keep) || x.transient);
+        let droppable = self.buffers.get(&b).is_some_and(|x| x.droppable());
         if droppable && !self.panes.values().any(|p| p.buffer == b) {
             self.remove_buffer(b);
         }
@@ -1179,7 +1185,8 @@ impl Session {
     /// Modified buffers that closing `closing` would drop from the session.
     pub(crate) fn unsaved_lost_by(&self, closing: Closing) -> Vec<BufferId> {
         let modified = |id: &BufferId| self.buffers.get(id).is_some_and(|b| b.modified());
-        let pathless = |id: &BufferId| self.buffers.get(id).is_some_and(|b| b.path.is_none());
+        // Lost when no pane shows it (a modified explorer survives).
+        let pathless = |id: &BufferId| self.buffers.get(id).is_some_and(|b| b.droppable());
         match closing {
             Closing::Session => self
                 .buffers
@@ -1730,7 +1737,9 @@ mod tests {
         let mut s = Session::new("t");
         let w = s.attach(&root, &Auto, 80, 24);
         let before = focused_buffer(&s, w);
-        assert!(s.open_file(w, tmp.path()).is_err());
+        let bad = tmp.path().join("bad");
+        std::fs::write(&bad, b"\xff\xfe").unwrap();
+        assert!(s.open_file(w, &bad).is_err());
         assert_eq!(focused_buffer(&s, w), before);
         assert!(s.buffer(before).is_some());
     }
