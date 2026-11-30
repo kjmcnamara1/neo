@@ -1,0 +1,680 @@
+//! The explorer: an editable file tree. Each line is an entry, indented
+//! two spaces per level, with a hidden suffix ` /<id>[+]` tying it to the
+//! entry it was listed from (`+`: an open directory). Lines the user
+//! types have no suffix and are new. `diff` turns the edited text into
+//! file operations.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::core::items::ItemLayer;
+use crate::fsops::Op;
+
+/// What an id was listed as.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub dir: bool,
+}
+
+/// Which entries listings show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExplorerOpts {
+    /// Dotfiles.
+    pub hidden: bool,
+    /// Entries `.gitignore` and friends would hide.
+    pub ignored: bool,
+}
+
+/// A directory listing to render: `children` is `Some` for an open
+/// directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub path: PathBuf,
+    pub dir: bool,
+    pub children: Option<Vec<Node>>,
+}
+
+pub struct Explorer {
+    pub root: PathBuf,
+    pub root_id: u64,
+    /// Every id this explorer assigned, with what it was listed as.
+    pub entries: HashMap<u64, Entry>,
+    pub by_path: HashMap<PathBuf, u64>,
+    /// Ids written into the text since the last render. Only these can
+    /// be deleted by removing their line.
+    pub listed: HashSet<u64>,
+    /// Expanded directories.
+    pub open: BTreeSet<PathBuf>,
+    /// The whole tree's files, filtered by the query (`f`).
+    pub walk: Option<ItemLayer>,
+}
+
+/// One line of explorer text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedLine<'a> {
+    pub id: Option<u64>,
+    pub open: bool,
+    /// Leading spaces; `None` when the indentation holds a tab.
+    pub indent: Option<usize>,
+    /// The name without its trailing `/`.
+    pub name: &'a str,
+    pub dir: bool,
+    /// Chars before the hidden suffix.
+    pub visible: usize,
+}
+
+/// The byte where the hidden suffix ` /<digits>[+]` starts, if any.
+fn suffix_start(line: &str) -> Option<usize> {
+    let body = line.strip_suffix('+').unwrap_or(line);
+    let digits = body.len() - body.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 {
+        return None;
+    }
+    let start = body.len() - digits;
+    body[..start].strip_suffix(" /").map(|s| s.len())
+}
+
+pub fn parse_line(line: &str) -> ParsedLine<'_> {
+    let (body, id, open) = match suffix_start(line) {
+        Some(at) => {
+            let tail = &line[at + 2..];
+            let open = tail.ends_with('+');
+            let id = tail.trim_end_matches('+').parse().ok();
+            (&line[..at], id, open)
+        }
+        None => (line, None, false),
+    };
+    let lead = body.len() - body.trim_start_matches([' ', '\t']).len();
+    let indent = (!body[..lead].contains('\t')).then_some(lead);
+    let mut name = &body[lead..];
+    if id.is_none() {
+        name = name.trim_end();
+    }
+    let dir = name.ends_with('/');
+    ParsedLine {
+        id,
+        open,
+        indent,
+        name: name.strip_suffix('/').unwrap_or(name),
+        dir,
+        visible: body.chars().count(),
+    }
+}
+
+/// Chars of `line` before its hidden suffix.
+pub fn visible_len(line: &str) -> usize {
+    match suffix_start(line) {
+        Some(at) => line[..at].chars().count(),
+        None => line.chars().count(),
+    }
+}
+
+pub fn format_line(depth: usize, name: &str, dir: bool, id: u64, open: bool) -> String {
+    format!(
+        "{}{name}{} /{id}{}",
+        "  ".repeat(depth),
+        if dir { "/" } else { "" },
+        if open { "+" } else { "" }
+    )
+}
+
+/// The root's label: its path with `$HOME` as `~`, ending in `/`.
+pub fn root_label(root: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let shown = match home.as_deref().and_then(|h| root.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => root.display().to_string(),
+    };
+    if shown.ends_with('/') {
+        shown
+    } else {
+        format!("{shown}/")
+    }
+}
+
+/// A nerd-font icon for an entry.
+pub fn icon_for(name: &str, dir: bool, open: bool) -> char {
+    if dir {
+        return if open { '\u{f07c}' } else { '\u{f07b}' };
+    }
+    if matches!(name, ".gitignore" | ".gitmodules" | ".gitattributes") {
+        return '\u{e702}';
+    }
+    match name.rsplit_once('.').map(|(_, e)| e) {
+        Some("rs") => '\u{e7a8}',
+        Some("lua") => '\u{e620}',
+        Some("md") => '\u{e73e}',
+        Some("json") => '\u{e60b}',
+        Some("py") => '\u{e606}',
+        Some("js") => '\u{e74e}',
+        Some("ts") => '\u{e628}',
+        Some("sh") => '\u{f489}',
+        Some("lock") => '\u{f023}',
+        _ => '\u{f15b}',
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Directories first, then by lowercased name, then by name.
+pub fn sort_nodes(nodes: &mut [Node]) {
+    nodes.sort_by_cached_key(|n| {
+        let name = file_name(&n.path);
+        (!n.dir, name.to_lowercase(), name)
+    });
+}
+
+impl Explorer {
+    pub fn new(root: PathBuf, alloc: &mut dyn FnMut() -> u64) -> Explorer {
+        let mut ex = Explorer {
+            root: root.clone(),
+            root_id: 0,
+            entries: HashMap::new(),
+            by_path: HashMap::new(),
+            listed: HashSet::new(),
+            open: BTreeSet::new(),
+            walk: None,
+        };
+        ex.root_id = ex.id_for(&root, true, alloc);
+        ex
+    }
+
+    /// The id of `path` listed as `dir`, reusing one this explorer gave it.
+    pub fn id_for(&mut self, path: &Path, dir: bool, alloc: &mut dyn FnMut() -> u64) -> u64 {
+        if let Some(&id) = self.by_path.get(path)
+            && self.entries.get(&id).is_some_and(|e| e.dir == dir)
+        {
+            return id;
+        }
+        let id = alloc();
+        self.entries.insert(
+            id,
+            Entry {
+                path: path.to_path_buf(),
+                dir,
+            },
+        );
+        self.by_path.insert(path.to_path_buf(), id);
+        id
+    }
+
+    /// The root line.
+    pub fn root_line(&self) -> String {
+        format!("{} /{}+", root_label(&self.root), self.root_id)
+    }
+
+    /// The text for `tree` (the root's children), sorted directories
+    /// first; `listed` becomes what it shows.
+    pub fn render_text(&mut self, tree: &[Node], alloc: &mut dyn FnMut() -> u64) -> String {
+        self.listed.clear();
+        self.listed.insert(self.root_id);
+        let mut out = self.root_line();
+        self.render_nodes(tree, 1, alloc, &mut out);
+        out
+    }
+
+    /// Lines for `nodes` at `depth`, each after a `\n`.
+    pub fn render_nodes(
+        &mut self,
+        nodes: &[Node],
+        depth: usize,
+        alloc: &mut dyn FnMut() -> u64,
+        out: &mut String,
+    ) {
+        let mut nodes = nodes.to_vec();
+        sort_nodes(&mut nodes);
+        for n in &nodes {
+            let id = self.id_for(&n.path, n.dir, alloc);
+            self.listed.insert(id);
+            out.push('\n');
+            out.push_str(&format_line(
+                depth,
+                &file_name(&n.path),
+                n.dir,
+                id,
+                n.children.is_some(),
+            ));
+            if let Some(children) = &n.children {
+                self.render_nodes(children, depth + 1, alloc, out);
+            }
+        }
+    }
+}
+
+/// Whether `name` holds what looks like an entry marker (` /<digit>`),
+/// left behind by an edit that broke a line's suffix.
+fn damaged(name: &str) -> bool {
+    name.match_indices(" /")
+        .any(|(i, _)| name[i + 2..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The file operations that make the disk look like `text`. Errors are
+/// `line N: <msg>`.
+pub fn diff(text: &ropey::Rope, ex: &Explorer) -> Result<Vec<Op>, String> {
+    // Present ids: their paths in text order, and whether a line shows
+    // them open (the one at the original path, else the first).
+    let mut occurrences: Vec<(u64, Vec<PathBuf>)> = Vec::new();
+    let mut slot: HashMap<u64, usize> = HashMap::new();
+    let mut open_of: HashMap<u64, bool> = HashMap::new();
+    let mut creates = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut stack: Vec<(usize, PathBuf, bool)> = vec![(0, ex.root.clone(), true)];
+    let mut root_seen = false;
+    for (row, line) in text.lines().enumerate() {
+        let line = line.to_string();
+        let line = line.trim_end_matches(['\n', '\r']);
+        let err = |msg: &str| Err(format!("line {}: {msg}", row + 1));
+        if !root_seen {
+            if line != ex.root_line() {
+                return err("the root line can't change");
+            }
+            root_seen = true;
+            continue;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let pl = parse_line(line);
+        let Some(indent) = pl.indent.filter(|i| i % 2 == 0) else {
+            return err("bad indentation");
+        };
+        if indent == 0 {
+            return err("outside the root");
+        }
+        if damaged(pl.name) {
+            return err("damaged entry marker");
+        }
+        let parts: Vec<&str> = pl.name.split('/').collect();
+        if parts
+            .iter()
+            .any(|c| c.is_empty() || *c == "." || *c == ".." || c.contains('\0'))
+        {
+            return err("bad name");
+        }
+        let depth = indent / 2;
+        while stack.last().is_some_and(|(d, _, _)| *d >= depth) {
+            stack.pop();
+        }
+        let Some((d, parent, true)) = stack.last() else {
+            return err("no parent directory");
+        };
+        if *d != depth - 1 {
+            return err("no parent directory");
+        }
+        let path = parts.iter().fold(parent.clone(), |p, c| p.join(c));
+        if let Some(id) = pl.id {
+            if id == ex.root_id {
+                return err("the root can't appear twice");
+            }
+            let Some(entry) = ex.entries.get(&id) else {
+                return err("unknown entry (pasted from elsewhere?)");
+            };
+            if entry.dir != pl.dir {
+                return err(if entry.dir {
+                    "can't turn a directory into a file"
+                } else {
+                    "can't turn a file into a directory"
+                });
+            }
+        }
+        if !seen.insert(path.clone()) {
+            return err("duplicate name");
+        }
+        stack.push((depth, path.clone(), pl.dir));
+        match pl.id {
+            Some(id) => {
+                let i = *slot.entry(id).or_insert_with(|| {
+                    occurrences.push((id, Vec::new()));
+                    occurrences.len() - 1
+                });
+                if occurrences[i].1.is_empty() || path == ex.entries[&id].path {
+                    open_of.insert(id, pl.open);
+                }
+                occurrences[i].1.push(path);
+            }
+            None => creates.push(Op::Create { path, dir: pl.dir }),
+        }
+    }
+    if !root_seen {
+        return Err("line 1: the root line can't change".into());
+    }
+    let present = |id: &u64| slot.contains_key(id) || *id == ex.root_id;
+    let mut deletes: Vec<&PathBuf> = Vec::new();
+    for id in &ex.listed {
+        if present(id) {
+            continue;
+        }
+        let Some(entry) = ex.entries.get(id) else {
+            continue;
+        };
+        let mut keep = false;
+        for a in entry.path.ancestors().skip(1) {
+            if !a.starts_with(&ex.root) {
+                break;
+            }
+            let Some(aid) = ex.by_path.get(a) else {
+                continue;
+            };
+            if present(aid) {
+                // Folded away when its nearest shown ancestor is closed.
+                keep = *aid != ex.root_id && !open_of.get(aid).copied().unwrap_or(true);
+                break;
+            }
+            if ex.listed.contains(aid) {
+                // Covered by the ancestor's own delete (or fold).
+                keep = true;
+                break;
+            }
+        }
+        if !keep {
+            deletes.push(&entry.path);
+        }
+    }
+    deletes.sort();
+    let mut ops: Vec<Op> = deletes.into_iter().map(|p| Op::Delete(p.clone())).collect();
+    let mut copies = Vec::new();
+    for (id, paths) in occurrences {
+        let orig = &ex.entries[&id].path;
+        let mut rest: Vec<&PathBuf> = paths.iter().filter(|p| *p != orig).collect();
+        if rest.len() == paths.len() {
+            ops.push(Op::Move(orig.clone(), rest.remove(0).clone()));
+        }
+        copies.extend(rest.into_iter().map(|p| Op::Copy(orig.clone(), p.clone())));
+    }
+    ops.extend(copies);
+    ops.extend(creates);
+    Ok(ops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOT: &str = "/r";
+
+    fn p(s: &str) -> PathBuf {
+        if s.is_empty() {
+            PathBuf::from(ROOT)
+        } else {
+            Path::new(ROOT).join(s)
+        }
+    }
+
+    fn file(s: &str) -> Node {
+        Node {
+            path: p(s),
+            dir: false,
+            children: None,
+        }
+    }
+
+    fn dir(s: &str, children: Option<Vec<Node>>) -> Node {
+        Node {
+            path: p(s),
+            dir: true,
+            children,
+        }
+    }
+
+    /// An explorer over `/r` with `src/` open (`main.rs`, `lib/` folded
+    /// with listed child `lib/x.rs` from an earlier render), `docs/` open
+    /// (`a.md`) and `README.md`; ids 1.. in render order.
+    fn fixture() -> (Explorer, String) {
+        let mut n = 0;
+        let mut alloc = move || {
+            n += 1;
+            n
+        };
+        let mut ex = Explorer::new(p(""), &mut alloc);
+        let tree = vec![
+            file("README.md"),
+            dir("src", Some(vec![file("src/main.rs"), dir("src/lib", None)])),
+            dir("docs", Some(vec![file("docs/a.md")])),
+        ];
+        let text = ex.render_text(&tree, &mut alloc);
+        (ex, text)
+    }
+
+    fn ops(ex: &Explorer, text: &str) -> Result<Vec<Op>, String> {
+        diff(&ropey::Rope::from_str(text), ex)
+    }
+
+    /// The fixture text with `f` applied to its lines.
+    fn edit(text: &str, f: impl FnOnce(&mut Vec<String>)) -> String {
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        f(&mut lines);
+        lines.join("\n")
+    }
+
+    fn row(text: &str, name: &str) -> usize {
+        text.lines()
+            .position(|l| parse_line(l).name == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    #[test]
+    fn lines_round_trip() {
+        let l = format_line(2, "my file+.rs", false, 42, false);
+        assert_eq!(l, "    my file+.rs /42");
+        let pl = parse_line(&l);
+        assert_eq!(
+            pl,
+            ParsedLine {
+                id: Some(42),
+                open: false,
+                indent: Some(4),
+                name: "my file+.rs",
+                dir: false,
+                visible: 15,
+            }
+        );
+        let l = format_line(1, "src", true, 7, true);
+        assert_eq!(l, "  src/ /7+");
+        let pl = parse_line(&l);
+        assert!(pl.dir && pl.open && pl.name == "src" && pl.visible == 6);
+        let new = parse_line("  new.rs  ");
+        assert_eq!((new.id, new.name, new.dir), (None, "new.rs", false));
+        assert_eq!(parse_line("\tx").indent, None);
+        assert_eq!(visible_len("  a.rs /3"), 6);
+        assert_eq!(visible_len("  a.rs"), 6);
+    }
+
+    #[test]
+    fn render_sorts_dirs_first_and_lists() {
+        let (ex, text) = fixture();
+        assert_eq!(
+            text,
+            "/r/ /1+\n  docs/ /2+\n    a.md /3\n  src/ /4+\n    lib/ /5\n    main.rs /6\n  README.md /7"
+        );
+        assert_eq!(ex.listed.len(), 7);
+        assert_eq!(
+            ex.entries[&6],
+            Entry {
+                path: p("src/main.rs"),
+                dir: false
+            }
+        );
+    }
+
+    #[test]
+    fn unchanged_text_has_no_ops() {
+        let (ex, text) = fixture();
+        assert_eq!(ops(&ex, &text), Ok(vec![]));
+    }
+
+    #[test]
+    fn rename_delete_and_folded_delete() {
+        let (ex, text) = fixture();
+        let t = text.replace("main.rs /6", "app.rs /6");
+        assert_eq!(
+            ops(&ex, &t),
+            Ok(vec![Op::Move(p("src/main.rs"), p("src/app.rs"))])
+        );
+        let t = edit(&text, |l| {
+            l.remove(row(&text, "README.md"));
+        });
+        assert_eq!(ops(&ex, &t), Ok(vec![Op::Delete(p("README.md"))]));
+        let t = edit(&text, |l| {
+            l.remove(row(&text, "lib"));
+        });
+        assert_eq!(ops(&ex, &t), Ok(vec![Op::Delete(p("src/lib"))]));
+    }
+
+    #[test]
+    fn deleting_an_open_dir_line_reparents_its_children() {
+        let (ex, text) = fixture();
+        let t = edit(&text, |l| {
+            l.remove(row(&text, "src"));
+        });
+        // lib/ and main.rs now sit under docs/ by indentation.
+        assert_eq!(
+            ops(&ex, &t),
+            Ok(vec![
+                Op::Delete(p("src")),
+                Op::Move(p("src/lib"), p("docs/lib")),
+                Op::Move(p("src/main.rs"), p("docs/main.rs")),
+            ])
+        );
+        let t = edit(&text, |l| {
+            l.remove(row(&text, "docs"));
+            l.insert(1, "  first.txt".into());
+        });
+        assert_eq!(ops(&ex, &t), Err("line 3: no parent directory".into()));
+    }
+
+    #[test]
+    fn paste_copies_and_cut_paste_moves() {
+        let (ex, text) = fixture();
+        let readme = text
+            .lines()
+            .nth(row(&text, "README.md"))
+            .unwrap()
+            .to_string();
+        let t = edit(&text, |l| {
+            l.insert(row(&text, "a.md") + 1, format!("  {readme}"))
+        });
+        assert_eq!(
+            ops(&ex, &t),
+            Ok(vec![Op::Copy(p("README.md"), p("docs/README.md"))])
+        );
+        let t = edit(&text, |l| {
+            l.remove(row(&text, "README.md"));
+            l.insert(row(&text, "a.md") + 1, format!("  {readme}"));
+        });
+        assert_eq!(
+            ops(&ex, &t),
+            Ok(vec![Op::Move(p("README.md"), p("docs/README.md"))])
+        );
+        // Indented under the folded lib/: moves into it.
+        let t = edit(&text, |l| {
+            l.remove(row(&text, "README.md"));
+            l.insert(row(&text, "lib") + 1, format!("    {readme}"));
+        });
+        assert_eq!(
+            ops(&ex, &t),
+            Ok(vec![Op::Move(p("README.md"), p("src/lib/README.md"))])
+        );
+    }
+
+    #[test]
+    fn new_lines_create() {
+        let (ex, text) = fixture();
+        let t = edit(&text, |l| {
+            l.push("  new.rs".into());
+            l.push("  lib/".into());
+            l.push("    inner.rs".into());
+            l.push("  a/b/c.rs".into());
+        });
+        assert_eq!(
+            ops(&ex, &t),
+            Ok(vec![
+                Op::Create {
+                    path: p("new.rs"),
+                    dir: false
+                },
+                Op::Create {
+                    path: p("lib"),
+                    dir: true
+                },
+                Op::Create {
+                    path: p("lib/inner.rs"),
+                    dir: false
+                },
+                Op::Create {
+                    path: p("a/b/c.rs"),
+                    dir: false
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn folded_children_are_not_deleted() {
+        let (mut ex, text) = fixture();
+        // src/lib/x.rs was listed (lib/ open earlier), then lib/ folded.
+        let mut n = 100;
+        let id = ex.id_for(&p("src/lib/x.rs"), false, &mut || {
+            n += 1;
+            n
+        });
+        ex.listed.insert(id);
+        assert_eq!(ops(&ex, &text), Ok(vec![]));
+        // Folding docs/ (its `+` gone and a.md's line with it).
+        let t = edit(&text, |l| {
+            let r = row(&text, "docs");
+            l[r] = "  docs/ /2".into();
+            l.remove(r + 1);
+        });
+        assert_eq!(ops(&ex, &t), Ok(vec![]));
+    }
+
+    #[test]
+    fn errors_name_the_line() {
+        let (ex, text) = fixture();
+        let err = |f: &dyn Fn(&mut Vec<String>)| ops(&ex, &edit(&text, |l| f(l))).unwrap_err();
+        assert_eq!(err(&|l| l.push("   odd".into())), "line 8: bad indentation");
+        assert_eq!(err(&|l| l.push("top".into())), "line 8: outside the root");
+        assert_eq!(
+            err(&|l| l[0] = "/x/ /1+".into()),
+            "line 1: the root line can't change"
+        );
+        assert_eq!(
+            err(&|l| l.push("  README.md".into())),
+            "line 8: duplicate name"
+        );
+        assert_eq!(err(&|l| l.push("  ../x".into())), "line 8: bad name");
+        assert_eq!(
+            err(&|l| l.push("  y /999".into())),
+            "line 8: unknown entry (pasted from elsewhere?)"
+        );
+        assert_eq!(
+            err(&|l| l[6] = "  README.md/ /7".into()),
+            "line 7: can't turn a file into a directory"
+        );
+        // `J` joining a.md and src/.
+        assert_eq!(
+            err(&|l| {
+                let next = l.remove(3);
+                l[2] = format!("{} {}", l[2], next.trim_start());
+            }),
+            "line 3: damaged entry marker"
+        );
+    }
+
+    #[test]
+    fn icons_and_label() {
+        assert_eq!(icon_for("src", true, false), '\u{f07b}');
+        assert_eq!(icon_for("src", true, true), '\u{f07c}');
+        assert_eq!(icon_for("main.rs", false, false), '\u{e7a8}');
+        assert_eq!(icon_for(".gitignore", false, false), '\u{e702}');
+        assert_eq!(icon_for("x.unknown", false, false), '\u{f15b}');
+        assert_eq!(root_label(Path::new("/")), "/");
+        assert_eq!(root_label(Path::new("/opt/x")), "/opt/x/");
+    }
+}
