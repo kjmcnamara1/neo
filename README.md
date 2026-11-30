@@ -79,6 +79,8 @@ Any motion can take a count prefix, e.g. `3w`.
 | `ga` | show the buffer this pane showed before |
 | `ctrl-z` | suspend neo to the shell (`fg` resumes; the window stays in the server) |
 
+neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (its "disambiguate" level), so keys a legacy terminal encoding loses still arrive: `ctrl-i` apart from `tab`, `alt-enter` through multiplexers such as tuios. Terminals without it ignore the request.
+
 **Selection**
 
 | Key | Action |
