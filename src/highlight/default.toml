@@ -3,6 +3,9 @@ name = "default"
 [Selection]
 bg = "bright_black"
 
+[CursorLine]
+bg = "black"
+
 [Search]
 bg = "yellow"
 fg = "black"

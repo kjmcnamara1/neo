@@ -65,6 +65,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         loader: &session.syntax,
         user_lua: session.lua.as_ref(),
         search: search.as_ref(),
+        cursorline: win.options.cursorline,
     };
 
     let floats: Vec<_> = win
@@ -769,6 +770,8 @@ struct PaneCtx<'a> {
     user_lua: Option<&'a mlua::Lua>,
     /// The search pattern whose matches are highlighted.
     search: Option<&'a regex::Regex>,
+    /// Highlight the primary cursor's row (explorer panes always do).
+    cursorline: bool,
 }
 
 /// The pattern to highlight: the open search prompt's line, else register
@@ -804,6 +807,7 @@ fn render_pane(
         loader,
         user_lua,
         search,
+        cursorline,
     } = *ctx;
     let normal = hl.resolve(pane.hl_ns, "Normal");
     let lines = buffer.line_count();
@@ -853,6 +857,16 @@ fn render_pane(
     let mut terminal_cursor = None;
     let hscroll = pane.hscroll;
     let width = rect.width as usize;
+    let cursor_row = (cursorline || buffer.explorer.is_some()).then(|| {
+        let r = &ranges[primary];
+        let pos = if mode == Mode::Insert {
+            r.head
+        } else {
+            r.cursor()
+        };
+        buffer.text.char_to_line(pos.min(buffer.text.len_chars()))
+    });
+    let cursorline_style = hl.resolve(pane.hl_ns, "CursorLine");
 
     for row in 0..rect.height {
         let idx = pane.scroll.saturating_add(row as usize);
@@ -869,7 +883,13 @@ fn render_pane(
             .explorer
             .as_ref()
             .map(|_| crate::core::explorer::decor(&line, idx == 0));
-        grid.put_line(rect.x, y, rect.width, "", normal, tab_width);
+        let on_cursor = cursor_row == Some(idx);
+        let row_normal = if on_cursor {
+            normal.overlaid(cursorline_style)
+        } else {
+            normal
+        };
+        grid.put_line(rect.x, y, rect.width, "", row_normal, tab_width);
         // The selected ranges touching this row (ranges are sorted and
         // disjoint), so each glyph checks only those.
         let first_range = ranges.partition_point(|r| r.to() <= line_start);
@@ -897,6 +917,9 @@ fn render_pane(
             }
             if let Some(group) = decor.as_ref().and_then(|d| d.group_at(g.char_start)) {
                 base = base.overlaid(explorer_style(group));
+            }
+            if on_cursor {
+                base = base.overlaid(cursorline_style);
             }
             if rel.and_then(|i| searched.get(i)).copied().unwrap_or(false) {
                 base = base.overlaid(search_style);
@@ -1238,7 +1261,8 @@ mod tests {
         let fr = frame(&f);
         let dir = f.s.highlights.ui("Directory");
         let tree = f.s.highlights.ui("ExplorerTree");
-        assert_eq!(fr.grid.get(0, 0).style, dir, "root line");
+        let cl = f.s.highlights.ui("CursorLine");
+        assert_eq!(fr.grid.get(0, 0).style, dir.overlaid(cl), "root line");
         assert_eq!(row_of(&fr, 1).trim_end(), "\u{f07c} src/");
         assert_eq!(fr.grid.get(0, 1).style, dir);
         assert_eq!(fr.grid.get(2, 1).style, dir);
@@ -1400,6 +1424,28 @@ mod tests {
         assert_ne!(fr.grid.get(4, 0).style, search);
         f.s.apply(f.w, Action::ClearSearchHighlight).unwrap();
         assert_ne!(frame(&f).grid.get(2, 0).style, search);
+    }
+
+    #[test]
+    fn cursorline_paints_the_primary_row() {
+        let mut f = fx(10, 3, "ab\ncd\n");
+        let bg = f.s.highlights.ui("CursorLine").bg;
+        assert_ne!(bg, Color::Reset);
+        set_sel(&mut f, vec![Range::point(3, 6)], 0);
+        assert_ne!(frame(&f).grid.get(5, 1).style.bg, bg, "off by default");
+        f.s.apply(
+            f.w,
+            Action::SetOption {
+                name: "cursorline".into(),
+                value: "true".into(),
+            },
+        )
+        .unwrap();
+        let fr = frame(&f);
+        for x in [1, 5, 9] {
+            assert_eq!(fr.grid.get(x, 1).style.bg, bg, "col {x}");
+        }
+        assert_ne!(fr.grid.get(0, 0).style.bg, bg);
     }
 
     #[test]

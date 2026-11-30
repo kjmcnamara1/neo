@@ -101,6 +101,8 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
             let usage = || "usage: :set <option> <value>".to_string();
             let (n, v) = match args.split_once('=') {
                 Some((n, v)) => (n.trim(), v.trim()),
+                // `:set cursorline` turns an on/off option on.
+                None if crate::core::options::is_bool_option(args) => (args, "true"),
                 None => args.split_once(char::is_whitespace).ok_or_else(usage)?,
             };
             let v = v.trim();
@@ -176,6 +178,7 @@ mod tests {
         assert_eq!(parse("set tab_width 2").unwrap(), set("tab_width", "2"));
         assert_eq!(parse("set tab_width=2").unwrap(), set("tab_width", "2"));
         assert_eq!(parse("set  tab_width = 2").unwrap(), set("tab_width", "2"));
+        assert_eq!(parse("set cursorline").unwrap(), set("cursorline", "true"));
         for bad in ["set", "set tab_width", "set a b c", "set =2", "set a="] {
             assert_eq!(
                 parse(bad).unwrap_err(),

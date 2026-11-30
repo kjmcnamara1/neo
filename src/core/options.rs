@@ -7,8 +7,21 @@ const OPTION_TABLE: [(&str, usize, usize); 3] = [
     ("scrolloff", 0, 50),
 ];
 
+/// The on/off options.
+const BOOL_OPTIONS: [&str; 1] = ["cursorline"];
+
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 3] = [OPTION_TABLE[0].0, OPTION_TABLE[1].0, OPTION_TABLE[2].0];
+pub const OPTION_NAMES: [&str; 4] = [
+    OPTION_TABLE[0].0,
+    OPTION_TABLE[1].0,
+    OPTION_TABLE[2].0,
+    BOOL_OPTIONS[0],
+];
+
+/// Whether `name` is an on/off option (`:set name` turns it on).
+pub fn is_bool_option(name: &str) -> bool {
+    BOOL_OPTIONS.contains(&name)
+}
 
 /// Resolved editor options for one window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +29,8 @@ pub struct Options {
     pub tab_width: usize,
     pub indent_width: usize,
     pub scrolloff: usize,
+    /// Highlight the primary cursor's line.
+    pub cursorline: bool,
 }
 
 impl Default for Options {
@@ -24,6 +39,7 @@ impl Default for Options {
             tab_width: 4,
             indent_width: 4,
             scrolloff: 5,
+            cursorline: false,
         }
     }
 }
@@ -35,6 +51,7 @@ pub struct OptionsLayer {
     pub tab_width: Option<usize>,
     pub indent_width: Option<usize>,
     pub scrolloff: Option<usize>,
+    pub cursorline: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -58,6 +75,15 @@ impl OptionsLayer {
     /// Sets one option by name from text. A failed call leaves the layer
     /// unchanged.
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+        if name == "cursorline" {
+            let on = match value.trim() {
+                "true" | "on" | "1" => true,
+                "false" | "off" | "0" => false,
+                _ => return Err(format!("invalid value for {name}: {value}")),
+            };
+            self.cursorline = Some(on);
+            return Ok(());
+        }
         let &(_, min, max) = OPTION_TABLE
             .iter()
             .find(|(n, ..)| *n == name)
@@ -73,6 +99,10 @@ impl OptionsLayer {
 
     /// Removes one option by name, so lower layers show through.
     pub fn clear(&mut self, name: &str) -> Result<(), String> {
+        if name == "cursorline" {
+            self.cursorline = None;
+            return Ok(());
+        }
         *self
             .slot(name)
             .ok_or_else(|| format!("unknown option: {name}"))? = None;
@@ -98,6 +128,7 @@ impl Options {
             "tab_width" => Some(self.tab_width),
             "indent_width" => Some(self.indent_width),
             "scrolloff" => Some(self.scrolloff),
+            "cursorline" => Some(self.cursorline as usize),
             _ => None,
         }
     }
@@ -109,6 +140,7 @@ impl Options {
             o.tab_width = l.tab_width.unwrap_or(o.tab_width);
             o.indent_width = l.indent_width.unwrap_or(o.indent_width);
             o.scrolloff = l.scrolloff.unwrap_or(o.scrolloff);
+            o.cursorline = l.cursorline.unwrap_or(o.cursorline);
         }
         o
     }
@@ -151,6 +183,22 @@ mod tests {
             assert_eq!(l.set(n, v), Err(e.to_string()));
         }
         assert_eq!(l, OptionsLayer::default());
+    }
+
+    #[test]
+    fn bool_option_parses() {
+        let mut l = OptionsLayer::default();
+        l.set("cursorline", "on").unwrap();
+        assert_eq!(l.cursorline, Some(true));
+        assert_eq!(
+            l.set("cursorline", "2"),
+            Err("invalid value for cursorline: 2".to_string())
+        );
+        let o = Options::resolve(&[&l]);
+        assert!(o.cursorline);
+        assert_eq!(o.get("cursorline"), Some(1));
+        l.clear("cursorline").unwrap();
+        assert!(!Options::resolve(&[&l]).cursorline);
     }
 
     #[test]
