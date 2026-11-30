@@ -39,7 +39,7 @@ fn indent(line: &str) -> usize {
 impl Session {
     /// The explorer buffer rooted at `root`, made (and listed) if none is.
     pub(crate) fn open_explorer(&mut self, root: &Path) -> std::io::Result<BufferId> {
-        if !std::fs::metadata(root)?.is_dir() {
+        if !std::fs::metadata(root).is_ok_and(|m| m.is_dir()) {
             return Err(std::io::Error::other(format!(
                 "not a directory: {}",
                 root.display()
@@ -448,6 +448,37 @@ impl Session {
             self.explorer_place(pane, row);
         }
         Ok(())
+    }
+
+    /// Puts `pane`'s cursor on `path` in its explorer. A clean explorer
+    /// unfolds the directories leading there first.
+    pub(crate) fn explorer_reveal(&mut self, pane: PaneId, path: &Path) {
+        let Some(buf) = self.pane(pane).map(|p| p.buffer) else {
+            return;
+        };
+        let Some(b) = self.buffer(buf) else { return };
+        let Some(ex) = b.explorer.as_ref() else {
+            return;
+        };
+        let root = ex.root.clone();
+        if !path.starts_with(&root) || path == root {
+            return;
+        }
+        if !b.modified() {
+            let ex = self
+                .buffer_mut(buf)
+                .and_then(|b| b.explorer.as_mut())
+                .expect("explorer");
+            for a in path.ancestors().skip(1).take_while(|a| *a != root) {
+                ex.open.insert(a.to_path_buf());
+            }
+            self.explorer_render(buf);
+        }
+        let b = self.buffer(buf).expect("explorer exists");
+        let ex = b.explorer.as_ref().expect("explorer");
+        if let Some(row) = ex.by_path.get(path).and_then(|id| row_of_id(&b.text, *id)) {
+            self.explorer_place(pane, row);
+        }
     }
 
     /// Sets which entries listings show; clean explorers re-list.

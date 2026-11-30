@@ -441,6 +441,53 @@ pub(super) fn install<'s>(
             Ok(out)
         }),
     )?;
+
+    let explorer = lua.create_table()?;
+    explorer.set(
+        "open",
+        run_fn!(|_lua, s, w, dir: Option<String>| {
+            let root = space_root(s, w)?;
+            let path = match dir {
+                Some(d) => crate::paths::normalize_path(&root, std::path::Path::new(&d)),
+                None => root,
+            };
+            let b = s.open_explorer(&path).map_err(|e| rt(e.to_string()))?;
+            Ok(b.0)
+        }),
+    )?;
+    explorer.set(
+        "reveal",
+        run_fn!(|_lua, s, w, (pane, path): (u64, String)| {
+            let root = space_root(s, w)?;
+            let path = crate::paths::normalize_path(&root, std::path::Path::new(&path));
+            let pane = pane_or_focus(s, w, Some(pane))?;
+            s.explorer_reveal(pane, &path);
+            if s.window(w).is_some_and(|x| x.focus == pane) {
+                s.ensure_cursor_visible(w);
+            }
+            Ok(())
+        }),
+    )?;
+    explorer.set(
+        "options",
+        run_fn!(|lua, s, _w, opts: Option<Table>| {
+            if let Some(t) = opts {
+                let mut o = s.explorer_opts;
+                if let Some(h) = t.get::<Option<bool>>("hidden")? {
+                    o.hidden = h;
+                }
+                if let Some(i) = t.get::<Option<bool>>("ignored")? {
+                    o.ignored = i;
+                }
+                s.explorer_set_opts(o);
+            }
+            let out = lua.create_table()?;
+            out.set("hidden", s.explorer_opts.hidden)?;
+            out.set("ignored", s.explorer_opts.ignored)?;
+            Ok(out)
+        }),
+    )?;
+    neo.set("explorer", explorer)?;
     Ok(())
 }
 
@@ -927,5 +974,33 @@ mod tests {
             err(&mut f, "neo.win.focus(999)"),
             "lua: no pane 999 in this window"
         );
+    }
+
+    #[test]
+    fn explorer_open_reveal_and_options() {
+        let mut f = fx(80, 24);
+        let root = f._tmp.path().join("proj");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/x.rs"), "").unwrap();
+        std::fs::write(root.join(".dot"), "").unwrap();
+        let a = out(&mut f, "out = neo.explorer.open()");
+        assert_eq!(a, out(&mut f, "out = neo.explorer.open('.')"));
+        let e = lua(&mut f, "neo.explorer.open('nope')").unwrap_err();
+        assert!(e.contains("not a directory"), "{e}");
+        lua(
+            &mut f,
+            &format!("neo.open({a}); neo.explorer.reveal(neo.win.current(), 'src/x.rs')"),
+        )
+        .unwrap();
+        let line = |f: &Fx| {
+            let t = f.text();
+            let row = t[..f.sel().primary().cursor()].matches('\n').count();
+            t.lines().nth(row).unwrap().to_string()
+        };
+        assert!(line(&f).starts_with("    x.rs /"), "{}", f.text());
+        assert_eq!(out(&mut f, "out = neo.explorer.options().hidden"), "false");
+        lua(&mut f, "neo.explorer.options{ hidden = true }").unwrap();
+        assert_eq!(out(&mut f, "out = neo.explorer.options().hidden"), "true");
+        assert!(f.text().contains("  .dot /"), "{}", f.text());
     }
 }

@@ -1,6 +1,8 @@
 pub mod client;
 pub mod config;
 pub mod core;
+#[cfg(test)]
+mod explorer_tests;
 pub mod finder;
 pub mod fsops;
 pub mod highlight;
