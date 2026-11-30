@@ -64,19 +64,53 @@ impl Session {
     }
 
     /// `dir`'s entries, with the directories in `open` listed inside.
-    /// Everything inside an ignored directory is ignored.
+    /// Everything inside an ignored directory is ignored. With
+    /// `opts.collapse`, a directory holding only a directory becomes one
+    /// line with it.
     fn explorer_nodes(
         opts: ExplorerOpts,
         dir: &Path,
         open: &BTreeSet<PathBuf>,
         ignored: bool,
     ) -> std::io::Result<Vec<Node>> {
+        let entries = crate::finder::list_dir(dir, opts.hidden, opts.ignored)?;
+        Ok(Self::nodes_of(opts, dir, entries, open, ignored))
+    }
+
+    /// The nodes of `dir`, which holds `entries`.
+    fn nodes_of(
+        opts: ExplorerOpts,
+        dir: &Path,
+        entries: Vec<crate::finder::Listed>,
+        open: &BTreeSet<PathBuf>,
+        ignored: bool,
+    ) -> Vec<Node> {
+        let list =
+            |d: &Path| crate::finder::list_dir(d, opts.hidden, opts.ignored).unwrap_or_default();
         let mut out = Vec::new();
-        for l in crate::finder::list_dir(dir, opts.hidden, opts.ignored)? {
-            let path = dir.join(&l.name);
-            let ignored = ignored || l.ignored;
-            let children = (l.dir && open.contains(&path))
-                .then(|| Self::explorer_nodes(opts, &path, open, ignored).unwrap_or_default());
+        for mut l in entries {
+            let mut path = dir.join(&l.name);
+            let mut ignored = ignored || l.ignored;
+            let mut chain = Vec::new();
+            let mut inside = None;
+            if l.dir && (opts.collapse || open.contains(&path)) {
+                let mut entries = list(&path);
+                while opts.collapse && entries.len() == 1 && entries[0].dir {
+                    let next = entries.pop().expect("one entry");
+                    let deeper = path.join(&next.name);
+                    chain.push(std::mem::replace(&mut path, deeper));
+                    ignored |= next.ignored;
+                    l = next;
+                    entries = list(&path);
+                }
+                inside = Some(entries);
+            }
+            let children = match inside {
+                Some(entries) if open.contains(&path) => {
+                    Some(Self::nodes_of(opts, &path, entries, open, ignored))
+                }
+                _ => None,
+            };
             out.push(Node {
                 path,
                 dir: l.dir,
@@ -84,9 +118,10 @@ impl Session {
                 exec: l.exec,
                 ignored,
                 children,
+                chain,
             });
         }
-        Ok(out)
+        out
     }
 
     /// The tree an explorer shows now: the listing, or while filtered the
@@ -1336,6 +1371,43 @@ mod tests {
             f.s.buffer(open).unwrap().path.as_deref(),
             Some(r.join("READ.md").as_path())
         );
+    }
+
+    #[test]
+    fn single_child_dirs_collapse_unfold_and_flatten() {
+        let (mut f, b) = setup();
+        let r = root(&f);
+        std::fs::create_dir_all(r.join("deep/one/two")).unwrap();
+        std::fs::write(r.join("deep/one/two/x.rs"), "").unwrap();
+        f.s.explorer_render(b);
+        assert_eq!(
+            shown(&f, b),
+            "  deep/one/two/\n  docs/\n  src/\n  README.md"
+        );
+        goto(&mut f, b, "deep/one/two");
+        f.do_(ExplorerOpen);
+        assert_eq!(
+            shown(&f, b),
+            "  deep/one/two/\n    x.rs\n  docs/\n  src/\n  README.md"
+        );
+        // Renamed to its last part: the file moves up, `deep/` goes.
+        goto(&mut f, b, "deep/one/two");
+        let at = f.sel().primary().cursor();
+        f.set_sel(Range::new(at, at + "deep/one/".len()));
+        keys(&mut f, "d");
+        assert!(shown(&f, b).starts_with("  two/\n"), "{}", shown(&f, b));
+        f.do_(Write { path: None });
+        assert_eq!(
+            confirm_lines(&f).unwrap(),
+            ["DELETE  deep/", "MOVE    deep/one/two/ → two/"]
+        );
+        keys(&mut f, "y");
+        assert!(r.join("two/x.rs").exists() && !r.join("deep").exists());
+        let mut o = f.s.explorer_opts;
+        o.collapse = false;
+        std::fs::create_dir_all(r.join("p/q")).unwrap();
+        f.s.explorer_set_opts(o);
+        assert!(shown(&f, b).contains("  p/\n  src/"), "{}", shown(&f, b));
     }
 
     #[test]

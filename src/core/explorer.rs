@@ -68,6 +68,16 @@ pub struct Node {
     pub exec: bool,
     pub ignored: bool,
     pub children: Option<Vec<Node>>,
+    /// Directories collapsed into this line, top first: each held only
+    /// the next (and the last only `path`).
+    pub chain: Vec<PathBuf>,
+}
+
+impl Node {
+    /// The path this line starts at: its chain's top, else its own.
+    pub fn top(&self) -> &Path {
+        self.chain.first().unwrap_or(&self.path)
+    }
 }
 
 pub struct Explorer {
@@ -82,6 +92,9 @@ pub struct Explorer {
     pub listed: HashSet<u64>,
     /// Expanded directories.
     pub open: BTreeSet<PathBuf>,
+    /// A collapsed line's id → the ids of the directories collapsed into
+    /// it, top first (listed like the rest).
+    pub chains: HashMap<u64, Vec<u64>>,
     /// The whole tree's files, filtered by the query (`f`).
     pub walk: Option<ItemLayer>,
 }
@@ -383,7 +396,7 @@ fn file_name(path: &Path) -> String {
 /// Directories first, then by lowercased name, then by name.
 pub fn sort_nodes(nodes: &mut [Node]) {
     nodes.sort_by_cached_key(|n| {
-        let name = file_name(&n.path);
+        let name = file_name(n.top());
         (!n.dir, name.to_lowercase(), name)
     });
 }
@@ -398,6 +411,7 @@ impl Explorer {
             by_path: HashMap::new(),
             listed: HashSet::new(),
             open: BTreeSet::new(),
+            chains: HashMap::new(),
             walk: None,
         };
         ex.root_id = ex.id_for(&root, true, alloc);
@@ -433,6 +447,7 @@ impl Explorer {
     /// first; `listed` becomes what it shows.
     pub fn render_text(&mut self, tree: &[Node], alloc: &mut dyn FnMut() -> u64) -> String {
         self.listed.clear();
+        self.chains.clear();
         self.listed.insert(self.root_id);
         let mut out = self.root_line();
         self.render_nodes(tree, 1, alloc, &mut out);
@@ -454,14 +469,25 @@ impl Explorer {
             self.listed.insert(id);
             let e = self.entries.get_mut(&id).expect("id_for made it");
             (e.link, e.exec, e.ignored) = (n.link, n.exec, n.ignored);
+            let mut name = file_name(&n.path);
+            if !n.chain.is_empty() {
+                let ids: Vec<u64> = n
+                    .chain
+                    .iter()
+                    .map(|c| self.id_for(c, true, alloc))
+                    .collect();
+                self.listed.extend(&ids);
+                self.chains.insert(id, ids);
+                let parent = n.top().parent().unwrap_or(Path::new(""));
+                name = n
+                    .path
+                    .strip_prefix(parent)
+                    .unwrap_or(&n.path)
+                    .to_string_lossy()
+                    .into_owned();
+            }
             out.push('\n');
-            out.push_str(&format_line(
-                depth,
-                &file_name(&n.path),
-                n.dir,
-                id,
-                n.children.is_some(),
-            ));
+            out.push_str(&format_line(depth, &name, n.dir, id, n.children.is_some()));
             if let Some(children) = &n.children {
                 self.render_nodes(children, depth + 1, alloc, out);
             }
@@ -547,6 +573,24 @@ pub fn diff(text: &ropey::Rope, ex: &Explorer) -> Result<Vec<Op>, String> {
         }
         if !seen.insert(path.clone()) {
             return err("duplicate name");
+        }
+        // A collapsed line keeping its number of directories stands for
+        // each of them, so a component's rename moves that directory.
+        let chain = pl.id.and_then(|id| ex.chains.get(&id));
+        if let Some(chain) = chain.filter(|c| c.len() + 1 == parts.len()) {
+            let mut at = parent.clone();
+            for (cid, part) in chain.iter().zip(&parts) {
+                at = at.join(part);
+                if !seen.insert(at.clone()) {
+                    return err("duplicate name");
+                }
+                let i = *slot.entry(*cid).or_insert_with(|| {
+                    occurrences.push((*cid, Vec::new()));
+                    occurrences.len() - 1
+                });
+                open_of.insert(*cid, true);
+                occurrences[i].1.push(at.clone());
+            }
         }
         stack.push((depth, path.clone(), pl.dir));
         match pl.id {
@@ -968,6 +1012,73 @@ mod tests {
         assert_eq!(d[1].name_paint, [g("Directory")]);
         ex.opts.classify = false;
         assert_eq!(decor_rows(&rope, &ex, 5..6)[0].mark, None);
+    }
+
+    /// `a/b/c/` collapsed (open, holding `f.rs`) and `z.md`.
+    fn collapsed() -> (Explorer, String) {
+        let mut n = 0;
+        let mut alloc = move || {
+            n += 1;
+            n
+        };
+        let mut ex = Explorer::new(p(""), ExplorerOpts::default(), &mut alloc);
+        let mut c = dir("a/b/c", Some(vec![file("a/b/c/f.rs")]));
+        c.chain = vec![p("a"), p("a/b")];
+        let text = ex.render_text(&[file("z.md"), c], &mut alloc);
+        (ex, text)
+    }
+
+    #[test]
+    fn collapsed_chains_render_as_one_line() {
+        let (ex, text) = collapsed();
+        let id = |path: &str| ex.by_path[&p(path)];
+        let c = id("a/b/c");
+        assert_eq!(
+            text,
+            format!(
+                "/r/ /1+\n  a/b/c/ /{c}+\n    f.rs /{}\n  z.md /{}",
+                id("a/b/c/f.rs"),
+                id("z.md")
+            )
+        );
+        assert_eq!(ex.chains[&c], [id("a"), id("a/b")]);
+        assert!(ex.listed.contains(&id("a")) && ex.listed.contains(&id("a/b")));
+        assert_eq!(ops(&ex, &text), Ok(vec![]));
+    }
+
+    #[test]
+    fn collapsed_lines_rename_delete_and_flatten() {
+        let (ex, text) = collapsed();
+        let row = row(&text, "a/b/c");
+        let set = |name: &str| {
+            edit(&text, |l| {
+                let tail = &l[row][l[row].find(" /").unwrap()..];
+                l[row] = format!("  {name}{tail}");
+            })
+        };
+        assert_eq!(
+            ops(&ex, &set("a/x/c/")),
+            Ok(vec![Op::Move(p("a/b"), p("a/x"))])
+        );
+        assert_eq!(
+            ops(&ex, &set("a/b/d/")),
+            Ok(vec![Op::Move(p("a/b/c"), p("a/b/d"))])
+        );
+        assert_eq!(
+            ops(&ex, &set("c/")),
+            Ok(vec![Op::Delete(p("a")), Op::Move(p("a/b/c"), p("c"))])
+        );
+        let gone = edit(&text, |l| {
+            l.remove(row + 1);
+            l.remove(row);
+        });
+        assert_eq!(ops(&ex, &gone), Ok(vec![Op::Delete(p("a"))]));
+        // A copy of the line copies the chain's top.
+        let copied = edit(&text, |l| {
+            let line = l[row].replace("a/b/c/", "q/b/c/");
+            l.push(line);
+        });
+        assert_eq!(ops(&ex, &copied), Ok(vec![Op::Copy(p("a"), p("q"))]));
     }
 
     #[test]
