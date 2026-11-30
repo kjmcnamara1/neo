@@ -602,7 +602,23 @@ on explorer buffers).
 
 ## Changes made while building
 
-(Filled in while building.)
+- Ids are `u64` (`Session::alloc`'s type), not `u32`.
+- `Buffer::droppable()` is the one rule for both dropping an unshown
+  buffer and `unsaved_lost_by`'s "lost" check: a pathless buffer that
+  isn't `keep`, a transient one, or a clean explorer. A modified `keep`
+  scratch therefore no longer blocks closing its pane (it isn't dropped).
+- The filter is dropped, not kept, after an apply, `:reload`, a
+  hidden/ignored toggle or a root change (each needs a fresh walk).
+- Opening a directory used to fail with `is a directory`. Three tests
+  that relied on that (`open_file_action_and_error`,
+  `open_file_error_leaves_pane_unchanged`, and two multiplexer hello
+  tests) now use a file that isn't UTF-8.
+- Acceptance: no terminal multiplexer was available to drive a real
+  terminal. Instead, `explorer_renames_a_file_through_the_server`
+  (`tests/multiplexer.rs`) runs the real server and protocol through a
+  rename, `:w` and `y`, and a rendered frame of a docked explorer with
+  the confirm box was checked by eye. The nerd-font look still needs a
+  look in a real terminal.
 
 ## Known omissions
 

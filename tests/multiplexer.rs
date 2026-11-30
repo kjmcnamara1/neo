@@ -608,3 +608,35 @@ fn mode_change_alone_redraws_the_cursor_shape() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn explorer_renames_a_file_through_the_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, _h) = start(tmp.path());
+    let a = proj(tmp.path(), "a");
+    std::fs::create_dir_all(a.join("src")).unwrap();
+    std::fs::write(a.join("src/main.rs"), "").unwrap();
+    std::fs::write(a.join("README.md"), "hi\n").unwrap();
+    let mut c = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["."]);
+    let g = c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("README.md")));
+    // An icon and the name, no hidden id.
+    let row = g
+        .lines()
+        .iter()
+        .find(|l| l.contains("README.md"))
+        .unwrap()
+        .clone();
+    assert_eq!(row.trim_end(), "\u{e73e} README.md");
+    c.send_keys("/README\r");
+    c.send_keys("Ax");
+    c.send_key(esc());
+    c.send_keys(":w\r");
+    c.expect_draw_until(|g| {
+        g.lines()
+            .iter()
+            .any(|l| l.contains("MOVE    README.md → README.mdx"))
+    });
+    c.send_keys("y");
+    c.expect_draw_until(|g| g.lines()[23].contains("applied 1 change"));
+    assert!(a.join("README.mdx").exists() && !a.join("README.md").exists());
+}

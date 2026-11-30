@@ -200,3 +200,13 @@ like snacks.win.**
   lines carry hidden identities, diffed against the directory on `:w`.
   **7c (multi-file buffer)** maps excerpt edits through to their source
   buffers. Both get their own plans after 7a.
+
+### 7b refined (2026-11-29)
+
+Asked about the tree's shape, the user chose **an expandable tree like
+snacks.explorer, edited like a normal buffer as in mini.files**: folders
+fold open and closed in place, `o` creates (a trailing `/` makes a
+directory), `x d` deletes, `enter` opens every selected file, indentation
+nests, `f` filters, `/` searches, multiple selections work. `:w` lists
+every operation and asks `y`/`n`; deletes are permanent. Planned and
+built in `docs/superpowers/plans/2026-11-29-neo-explorer.md`.

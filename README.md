@@ -156,6 +156,7 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 | `space s` / `space S` | symbols in this buffer / the workspace |
 | `gr` | references to the symbol under the cursor |
 | `space p` | the list of pickers |
+| `space e` | toggle the file explorer (see [Explorer](#explorer)) |
 
 **Language servers** (see [Language servers](#language-servers))
 
@@ -197,7 +198,7 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:wq` / `:x` | save, then close the pane |
 | `:q` / `:quit` | close the pane |
 | `:qa` / `:quit-all` | quit the session (stops the server) |
-| `:e <path>` / `:edit` / `:o` / `:open` | open a file in the current pane |
+| `:e <path>` / `:edit` / `:o` / `:open` | open a file in the current pane (a directory opens its [explorer](#explorer)) |
 | `:vs [path]` / `:vsplit` | vertical split, optionally opening `path` |
 | `:sp [path]` / `:split` | horizontal split, optionally opening `path` |
 | `:close-space` | close this space |
@@ -270,7 +271,7 @@ Each entry maps a key string to an action name, a `:command` (including `:lua <c
 
 A key string is a whitespace-separated sequence, e.g. `"g g"` or `"ctrl-w v"`. Each token is optional `ctrl-`, `alt-` and `shift-` prefixes (case-insensitive, any order) followed by a single character or a key name. Names (case-insensitive): `enter` `esc` `backspace` `tab` `backtab` `delete` `up` `down` `left` `right` `home` `end` `pageup` `pagedown` `space` and `f1` to `f24`. `shift-<letter>` is the uppercase letter (`"shift-g"` is `"G"`), and `shift-` on a non-letter character is an error. `shift-tab` and `backtab` are the same key.
 
-`[keys.normal]` rebinds Normal and Extend together. Use `[keys.extend]` to change only Extend; it is applied afterwards, so it wins. Binding a key that is a prefix of other bindings (or vice versa) replaces the old tree there.
+`[keys.normal]` rebinds Normal and Extend together. Use `[keys.extend]` to change only Extend; it is applied afterwards, so it wins. `[keys.explorer]` binds Normal and Extend keys in [explorer](#explorer) buffers only, tried before the others there. Binding a key that is a prefix of other bindings (or vice versa) replaces the old tree there.
 
 Action names:
 
@@ -289,6 +290,8 @@ Action names:
 **Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `close_window` `close_space` `quit_session` `write` `write_quit` `write_all` `detach`
 
 **Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `format_selections` `completion` `rename_symbol` `code_action` `select_references` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
+
+**Explorer:** `explorer_open` `explorer_parent` `explorer_toggle_hidden` `explorer_toggle_ignored` `filter_items`
 
 **Config:** `reload_config`
 
@@ -547,8 +550,52 @@ The functions underneath (like the plugin API, they need a window):
 | `neo.items.preview(buf, pane)` | preview the item under the cursor in `pane` |
 | `neo.open(path_or_buf, pos?)` | open it in the focused pane at `pos`, recording a jump |
 | `neo.buffers()` / `neo.diagnostics_all()` / `neo.cwd()` | the space's buffers / every buffer's diagnostics / the space root |
+| `neo.explorer.open(dir?)` | the [explorer](#explorer) buffer for `dir` (default: the space root), made if needed; not shown |
+| `neo.explorer.reveal(pane, path)` | put `pane`'s cursor on `path` in its explorer, unfolding the way there (when it has no unsaved edits) |
+| `neo.explorer.options(opts?)` | get, or set with `{ hidden?, ignored? }`, which entries explorers list |
 
 `filter_items` (an action for key bindings) opens the filter prompt of an item buffer.
+
+## Explorer
+
+The explorer is a file tree in [snacks.nvim](https://github.com/folke/snacks.nvim)'s explorer style that you edit like any buffer, as in [mini.files](https://github.com/echasnovski/mini.files). `space e` toggles it in a sidebar, with the cursor on the current file; `:e <dir>` (or `neo <dir>`) opens it in the current pane.
+
+Each line is an entry, indented two spaces per level, with directories ending in `/`. Folders fold in place: `enter` on a directory unfolds or folds it. Everything else is ordinary editing, with every motion, `/`, multiple selections, macros and undo:
+
+- **Rename:** edit a name (`A`, `miw c`, …).
+- **Delete:** delete its line (`x d`). Deleting a folded directory's line deletes the directory and everything in it.
+- **Create:** add a line (`o`, or `O` above). A name ending in `/` makes a directory, and `a/b/c.rs` makes the directories on the way. `o` on an unfolded directory adds a line inside it.
+- **Move:** cut a line (`x d`) and paste it elsewhere. Its indentation decides the directory, so `>` / `<` move entries in and out of directories. A line pasted indented under a folded directory moves into it.
+- **Copy:** yank a line and paste it, then rename the copy.
+
+Nothing touches the disk until `:w`. It lists every operation (`CREATE`, `DELETE`, `MOVE`, `COPY`) in a box; `y` applies them, and any other key cancels and keeps your edits. Deletes are permanent. `:wq` closes the explorer after applying. If an operation fails, the ones before it stay done, everything else is put back, and the tree shows what is on disk. Open buffers follow files that moved. `:reload` (`:reload!` with unsaved edits) re-reads the tree from disk.
+
+Each line carries a hidden marker that ties it to the file it was listed from, which is how renames and moves are told apart from deletes plus creates. The cursor stays off the marker. An edit that cuts into it anyway (a delete reaching past a name's end, `J`) turns that line into a new file, which the `:w` box shows before anything happens.
+
+Keys in the explorer, besides the usual ones:
+
+| Key | Action |
+|---|---|
+| `enter` | open the selected files (each selection's lines; the primary one is shown), else fold or unfold the selected directories |
+| `f` | filter: type to show only matching files (fuzzy) inside their directories; `enter` on a directory goes back to the tree with it unfolded |
+| `backspace` | move the root up a directory |
+| `alt-h` / `alt-i` | show or hide dotfiles / gitignored entries |
+
+From a sidebar, files open in the pane you came from; from a float the explorer closes first. Folding with unsaved edits is part of undo; going up, filtering and the toggles wait until the tree is saved or undone. Closing the explorer with unsaved edits keeps them for the next time you open it at that root (quitting asks first).
+
+```lua
+local explorer = require("neo.explorer")
+explorer.setup {
+  layout = "sidebar",        -- any picker layout: sidebar, select, ivy, default, …
+  hidden = false,            -- list dotfiles
+  ignored = false,           -- list what .gitignore hides
+  layouts = { right = { dock = "right", size = 35, "list" } },
+}
+neo.keys.normal["space E"] = function() explorer.open { layout = "select", dir = "src" } end
+neo.keys.explorer["l"] = "explorer_open"
+```
+
+Layouts are the picker's (`"list"` becomes the tree; a `"preview"` is left out). `explorer.toggle(opts)`, `explorer.open(opts)` and `explorer.close()` take `{ dir?, layout? }`.
 
 ## Language servers
 
@@ -750,7 +797,8 @@ These are known gaps; they are planned for later:
 - A capture can't unset an attribute (such as `bold`) that a lower-priority capture set.
 - `; inherits:` names are read only from the files that are used (the base and the `; extends` files). Neovim also reads them from a second base file that it otherwise ignores. An `inherits` modeline without the colon isn't recognized.
 - A file you open replaces the pane's buffer. Replaced buffers stay in the session; `gn` / `gp` and the buffers picker reach them.
-- Pickers: panes in a box share its space equally (no per-pane sizes); confirm opens only the item under the cursor; no frecency, history or resume; previews show files and buffers only. `:reload-config` closes open pickers. No file tree or multi-file buffer yet.
+- Pickers: panes in a box share its space equally (no per-pane sizes); confirm opens only the item under the cursor; no frecency, history or resume; previews show files and buffers only. `:reload-config` closes open pickers. No multi-file buffer yet.
+- Explorer: no trash (deletes are permanent), git status or file watching (changes made outside neo show after `:reload`, an apply or a write from neo). Moving across filesystems fails and is reported. Buffers of deleted files stay open. `:wa` doesn't write explorer buffers.
 - No system clipboard. A file changed on disk isn't reloaded by itself: use `:reload` (or `:reload-all`).
 - Motions are char-based rather than grapheme-aware.
 
