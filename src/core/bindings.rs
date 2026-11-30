@@ -16,16 +16,20 @@ pub enum Scope {
     Normal,
     Extend,
     Insert,
+    /// Normal and Extend keys in explorer buffers, tried before the
+    /// session's.
+    Explorer,
 }
 
 /// One key override: `None` removes the binding.
 pub type KeyEntry = (Scope, Vec<Key>, Option<Binding>);
 
 /// Config table names in application order (`extend` after `normal`).
-pub const SCOPES: [(&str, Scope); 3] = [
+pub const SCOPES: [(&str, Scope); 4] = [
     ("normal", Scope::Normal),
     ("extend", Scope::Extend),
     ("insert", Scope::Insert),
+    ("explorer", Scope::Explorer),
 ];
 
 impl Scope {
@@ -130,6 +134,13 @@ pub const ACTION_NAMES: &[&str] = &[
     "search_selection",
     "clear_search_highlight",
     "filter_items",
+    "explorer_open",
+    "explorer_parent",
+    "explorer_toggle_hidden",
+    "explorer_toggle_ignored",
+    "explorer_toggle_regex",
+    "explorer_toggle_collapse",
+    "explorer_toggle_preview",
     "command_prompt",
     "page_down",
     "page_up",
@@ -302,6 +313,13 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "search_selection" => act(Action::SearchSelection),
         "clear_search_highlight" => act(Action::ClearSearchHighlight),
         "filter_items" => act(Action::FilterItems),
+        "explorer_open" => act(Action::ExplorerOpen),
+        "explorer_parent" => act(Action::ExplorerParent),
+        "explorer_toggle_hidden" => act(Action::ExplorerToggleHidden),
+        "explorer_toggle_ignored" => act(Action::ExplorerToggleIgnored),
+        "explorer_toggle_regex" => act(Action::ExplorerToggleRegex),
+        "explorer_toggle_collapse" => act(Action::ExplorerToggleCollapse),
+        "explorer_toggle_preview" => act(Action::ExplorerTogglePreview),
         "command_prompt" => act(Action::OpenPrompt(PromptKind::Command)),
         "page_down" => act(Action::ScrollPage { down: true }),
         "page_up" => act(Action::ScrollPage { down: false }),
@@ -504,6 +522,14 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Normal, "[ D", "goto_first_diagnostic"),
     (Scope::Insert, "esc", "exit_insert"),
     (Scope::Insert, "enter", "insert_newline"),
+    (Scope::Explorer, "enter", "explorer_open"),
+    (Scope::Explorer, "f", "filter_items"),
+    (Scope::Explorer, "backspace", "explorer_parent"),
+    (Scope::Explorer, "alt-h", "explorer_toggle_hidden"),
+    (Scope::Explorer, "alt-i", "explorer_toggle_ignored"),
+    (Scope::Explorer, "alt-r", "explorer_toggle_regex"),
+    (Scope::Explorer, "alt-z", "explorer_toggle_collapse"),
+    (Scope::Explorer, "alt-p", "explorer_toggle_preview"),
     (Scope::Insert, "tab", "insert_tab"),
     (Scope::Insert, "backspace", "delete_backward"),
     (Scope::Insert, "delete", "delete_forward"),
@@ -524,6 +550,7 @@ pub struct Keymaps {
     normal: Keymap,
     insert: Keymap,
     extend: Keymap,
+    explorer: Keymap,
 }
 
 impl Keymaps {
@@ -549,6 +576,7 @@ impl Keymaps {
             Scope::Normal => &mut [&mut self.normal, &mut self.extend],
             Scope::Extend => &mut [&mut self.extend],
             Scope::Insert => &mut [&mut self.insert],
+            Scope::Explorer => &mut [&mut self.explorer],
         };
         for m in maps {
             match &b {
@@ -556,6 +584,11 @@ impl Keymaps {
                 None => m.unbind(keys),
             }
         }
+    }
+
+    /// Normal and Extend keys of explorer buffers.
+    pub fn explorer(&self) -> &Keymap {
+        &self.explorer
     }
 
     pub fn mode(&self, mode: Mode) -> &Keymap {

@@ -411,8 +411,8 @@ fn hello_open_error_shown_as_message() {
     let tmp = tempfile::tempdir().unwrap();
     let (sock, _h) = start(tmp.path());
     let a = proj(tmp.path(), "a");
-    // A directory cannot be opened as a buffer.
-    std::fs::create_dir(a.join("d")).unwrap();
+    // A file that isn't UTF-8 cannot be opened as a buffer.
+    std::fs::write(a.join("d"), b"\xff\xfe").unwrap();
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["d"]);
     c1.expect_draw_until(|g| g.lines()[23].starts_with("open d:"));
 }
@@ -430,7 +430,7 @@ fn hello_open_error_keeps_config_error() {
     server.session_mut().load_config(tmp.path().to_path_buf());
     let _h = std::thread::spawn(move || server.run());
     let a = proj(tmp.path(), "a");
-    std::fs::create_dir(a.join("d")).unwrap();
+    std::fs::write(a.join("d"), b"\xff\xfe").unwrap();
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["d"]);
     c1.expect_draw_until(|g| {
         let l = &g.lines()[23];
@@ -607,4 +607,36 @@ fn mode_change_alone_redraws_the_cursor_shape() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn explorer_renames_a_file_through_the_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, _h) = start(tmp.path());
+    let a = proj(tmp.path(), "a");
+    std::fs::create_dir_all(a.join("src")).unwrap();
+    std::fs::write(a.join("src/main.rs"), "").unwrap();
+    std::fs::write(a.join("README.md"), "hi\n").unwrap();
+    let mut c = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["."]);
+    let g = c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("README.md")));
+    // The last entry's corner, its icon and the name, no hidden id.
+    let row = g
+        .lines()
+        .iter()
+        .find(|l| l.contains("README.md"))
+        .unwrap()
+        .clone();
+    assert_eq!(row.trim_end(), "\u{2570}\u{2574}\u{f00ba} README.md");
+    c.send_keys("/README\r");
+    c.send_keys("Ax");
+    c.send_key(esc());
+    c.send_keys(":w\r");
+    c.expect_draw_until(|g| {
+        g.lines()
+            .iter()
+            .any(|l| l.contains("MOVE    README.md → README.mdx"))
+    });
+    c.send_keys("y");
+    c.expect_draw_until(|g| g.lines()[23].contains("applied 1 change"));
+    assert!(a.join("README.mdx").exists() && !a.join("README.md").exists());
 }

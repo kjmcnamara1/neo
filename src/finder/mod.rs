@@ -96,17 +96,86 @@ pub fn run(
     result
 }
 
-/// The files of a walk: every non-directory entry, `.git/` excluded.
-fn walk(opts: &WalkOpts) -> impl Iterator<Item = PathBuf> {
-    let ignore = !opts.ignored;
-    ignore::WalkBuilder::new(&opts.cwd)
-        .hidden(!opts.hidden)
+/// A walker over `dir` honouring the hidden/ignored toggles.
+fn builder(dir: &Path, hidden: bool, ignored: bool) -> ignore::WalkBuilder {
+    let ignore = !ignored;
+    let mut b = ignore::WalkBuilder::new(dir);
+    b.hidden(!hidden)
         .ignore(ignore)
         .git_ignore(ignore)
         .git_global(ignore)
         .git_exclude(ignore)
         .parents(ignore)
-        .require_git(false)
+        .require_git(false);
+    b
+}
+
+/// One entry of a directory listing.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Listed {
+    pub name: String,
+    /// A directory, or a symlink to one.
+    pub dir: bool,
+    pub link: bool,
+    /// A file someone may execute.
+    pub exec: bool,
+    /// Hidden by the ignore rules (only marked when `ignored` lists them).
+    pub ignored: bool,
+}
+
+/// The entries directly inside `dir`, unsorted.
+pub fn list_dir(dir: &Path, hidden: bool, ignored: bool) -> std::io::Result<Vec<Listed>> {
+    std::fs::read_dir(dir)?;
+    let names = |ignored: bool| {
+        builder(dir, hidden, ignored)
+            .max_depth(Some(1))
+            .build()
+            .filter_map(Result::ok)
+            .filter(|e| e.depth() > 0)
+    };
+    let kept: std::collections::HashSet<std::ffi::OsString> = if ignored {
+        names(false).map(|e| e.file_name().to_os_string()).collect()
+    } else {
+        Default::default()
+    };
+    Ok(names(ignored)
+        .map(|entry| Listed {
+            ignored: ignored && !kept.contains(entry.file_name()),
+            ..list_entry(entry.path())
+        })
+        .collect())
+}
+
+/// What `path` is, as a listing shows it (never marked ignored).
+pub fn list_entry(path: &Path) -> Listed {
+    let meta = std::fs::metadata(path).ok();
+    let dir = meta.as_ref().is_some_and(|m| m.is_dir());
+    Listed {
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        dir,
+        link: std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()),
+        exec: !dir && meta.as_ref().is_some_and(executable),
+        ignored: false,
+    }
+}
+
+#[cfg(unix)]
+fn executable(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    m.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// The files of a walk: every non-directory entry, `.git/` excluded.
+fn walk(opts: &WalkOpts) -> impl Iterator<Item = PathBuf> {
+    builder(&opts.cwd, opts.hidden, opts.ignored)
         .filter_entry(|e| e.file_name() != ".git")
         .build()
         .filter_map(Result::ok)
@@ -232,6 +301,68 @@ mod tests {
         });
         let e = r.unwrap_err();
         assert!(e.starts_with("grep: ") && !e.contains('\n'), "{e}");
+    }
+
+    #[test]
+    fn list_dir_lists_one_level_with_toggles() {
+        let t = tree();
+        let sorted = |v: Vec<Listed>| {
+            let mut v: Vec<(String, bool)> = v.into_iter().map(|l| (l.name, l.dir)).collect();
+            v.sort();
+            v
+        };
+        let got = sorted(list_dir(t.path(), false, false).unwrap());
+        assert_eq!(
+            got,
+            [
+                ("b.txt".to_string(), false),
+                ("bin".to_string(), false),
+                ("src".to_string(), true)
+            ]
+        );
+        let got = sorted(list_dir(t.path(), true, true).unwrap());
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                ".git",
+                ".gitignore",
+                ".hidden",
+                "b.txt",
+                "bin",
+                "src",
+                "target"
+            ]
+        );
+        // A subdirectory still honours the parent's `.gitignore`.
+        std::fs::write(t.path().join("src/.gitignore"), "gen.rs\n").unwrap();
+        std::fs::write(t.path().join("src/gen.rs"), "").unwrap();
+        let got = sorted(list_dir(&t.path().join("src"), false, false).unwrap());
+        assert_eq!(got, [("a.rs".to_string(), false)]);
+        assert!(list_dir(&t.path().join("nope"), false, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_dir_marks_links_execs_and_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tree();
+        let r = t.path();
+        std::fs::set_permissions(r.join("bin"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(r.join("src"), r.join("ln")).unwrap();
+        let get = |ignored: bool| {
+            let mut v = list_dir(r, false, ignored).unwrap();
+            v.sort();
+            v
+        };
+        let all = get(true);
+        let find = |n: &str| all.iter().find(|l| l.name == n).unwrap().clone();
+        assert!(find("bin").exec && !find("b.txt").exec);
+        assert!(!find("src").exec, "directories aren't executables");
+        let ln = find("ln");
+        assert!(ln.link && ln.dir);
+        assert!(find("target").ignored && !find("src").ignored);
+        assert!(get(false).iter().all(|l| !l.ignored && l.name != "target"));
     }
 
     #[test]

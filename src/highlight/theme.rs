@@ -154,11 +154,13 @@ bg = "#3e4451"
     }
 
     #[test]
-    fn default_theme_is_ansi_only() {
+    fn default_theme_is_ansi_and_grays() {
         let t = default_theme();
         let ok = |c: &Option<Color>| match c {
             None | Some(Color::Reset) => true,
-            Some(Color::Indexed(n)) => *n <= 15,
+            // The 16 ANSI colours, or the 256-colour gray ramp (which
+            // terminal themes leave alone).
+            Some(Color::Indexed(n)) => *n <= 15 || *n >= 232,
             Some(Color::Rgb(..)) => false,
         };
         for (k, g) in &t.groups {

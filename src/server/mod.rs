@@ -45,6 +45,8 @@ enum Event {
     Lsp(lsp_model::ClientId, LspIn),
     /// A finder sent items or ended.
     Finder(crate::finder::FinderId, crate::finder::FinderMsg),
+    /// A `git status` run ended.
+    Git(u64, crate::git::GitResult),
 }
 
 struct Client {
@@ -133,12 +135,28 @@ impl Server {
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
         let mut installs =
             InstallQueue::new(move |req: &InstallRequest| spawn_install(req, installs_tx.clone()));
-        while let Ok(first) = events.recv() {
+        loop {
+            // A held-back preview wakes the loop when it is due, with no
+            // event to handle.
+            let first = match session.next_wake() {
+                Some(at) => {
+                    let wait = at.saturating_duration_since(std::time::Instant::now());
+                    match events.recv_timeout(wait) {
+                        Ok(e) => Some(e),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match events.recv() {
+                    Ok(e) => Some(e),
+                    Err(_) => break,
+                },
+            };
             // Everything already queued is handled before one render, so a
             // burst (a server's progress and diagnostics, pasted keys)
             // costs one draw.
             let mut finished = Vec::new();
-            let mut next = Some(first);
+            let mut next = first;
             let mut handled = 0;
             while let Some(event) = next.take() {
                 if let Event::InstallDone(lang, _) = &event {
@@ -161,6 +179,12 @@ impl Server {
             }
             for job in session.take_finder_spawns() {
                 spawn_finder(job, finders_tx.clone());
+            }
+            for job in session.take_git_spawns() {
+                let tx = finders_tx.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(Event::Git(job.id, crate::git::status(&job.dir)));
+                });
             }
             drain_lsp(&mut session, &mut procs);
         }
@@ -272,6 +296,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
         Event::InstallDone(lang, outcome) => session.install_finished(&lang, outcome),
         Event::Lsp(id, input) => session.lsp_input(id, input),
         Event::Finder(id, msg) => session.finder_input(id, msg),
+        Event::Git(id, result) => session.git_done(id, result),
         Event::Msg(id, msg) => {
             let Some(client) = clients.get_mut(&id) else {
                 return;
@@ -336,6 +361,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         _ => true,
     });
     session.update_items();
+    session.update_explorer_previews();
     session.update_syntax();
     session.update_lsp();
     for client in clients.values_mut() {

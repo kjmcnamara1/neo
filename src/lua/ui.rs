@@ -8,6 +8,7 @@ use mlua::{Lua, Table, Value};
 
 use super::{FNS, Host, rt};
 use crate::core::bindings::{Scope, binding_by_name};
+use crate::core::explorer::Preview;
 use crate::core::ids::{BufferId, PaneId, PanelId, WindowId};
 use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line, pos_char};
 use crate::core::keymap::Binding;
@@ -395,6 +396,7 @@ pub(super) fn install<'s>(
             Ok(())
         }),
     )?;
+    neo.set("window", run_fn!(|_lua, _s, w, _args: ()| Ok(w.0)))?;
     neo.set(
         "cwd",
         run_fn!(|_lua, s, w, _args: ()| Ok(space_root(s, w)?.display().to_string())),
@@ -441,6 +443,80 @@ pub(super) fn install<'s>(
             Ok(out)
         }),
     )?;
+
+    let explorer = lua.create_table()?;
+    explorer.set(
+        "open",
+        run_fn!(|_lua, s, w, (dir, opts): (Option<String>, Option<Table>)| {
+            let root = space_root(s, w)?;
+            let path = match dir {
+                Some(d) => crate::paths::normalize_path(&root, std::path::Path::new(&d)),
+                None => root,
+            };
+            let private = match opts {
+                Some(o) => o.get::<Option<bool>>("private")?.unwrap_or(false),
+                None => false,
+            };
+            let owner = private.then_some(w);
+            let b = s
+                .open_explorer_for(&path, owner)
+                .map_err(|e| rt(e.to_string()))?;
+            Ok(b.0)
+        }),
+    )?;
+    explorer.set(
+        "reveal",
+        run_fn!(|_lua, s, w, (pane, path): (u64, String)| {
+            let root = space_root(s, w)?;
+            let path = crate::paths::normalize_path(&root, std::path::Path::new(&path));
+            let pane = pane_or_focus(s, w, Some(pane))?;
+            s.explorer_reveal(pane, &path);
+            if s.window(w).is_some_and(|x| x.focus == pane) {
+                s.ensure_cursor_visible(w);
+            }
+            Ok(())
+        }),
+    )?;
+    explorer.set(
+        "options",
+        run_fn!(|lua, s, _w, opts: Option<Table>| {
+            if let Some(t) = opts {
+                let mut o = s.explorer_opts;
+                if let Some(c) = t.get::<Option<bool>>("classify")? {
+                    o.classify = c;
+                }
+                if let Some(c) = t.get::<Option<bool>>("collapse")? {
+                    o.collapse = c;
+                }
+                match t.get::<Value>("preview")? {
+                    Value::Nil => {}
+                    Value::Boolean(false) => o.preview = Preview::Off,
+                    Value::String(m) if m.to_str()? == "main" => o.preview = Preview::Main,
+                    Value::String(m) if m.to_str()? == "float" => o.preview = Preview::Float,
+                    _ => return Err(rt("preview must be \"main\", \"float\" or false")),
+                }
+                if let Some(h) = t.get::<Option<bool>>("hidden")? {
+                    o.hidden = h;
+                }
+                if let Some(i) = t.get::<Option<bool>>("ignored")? {
+                    o.ignored = i;
+                }
+                s.explorer_set_opts(o);
+            }
+            let out = lua.create_table()?;
+            out.set("hidden", s.explorer_opts.hidden)?;
+            out.set("ignored", s.explorer_opts.ignored)?;
+            out.set("classify", s.explorer_opts.classify)?;
+            out.set("collapse", s.explorer_opts.collapse)?;
+            match s.explorer_opts.preview {
+                Preview::Main => out.set("preview", "main")?,
+                Preview::Float => out.set("preview", "float")?,
+                Preview::Off => out.set("preview", false)?,
+            }
+            Ok(out)
+        }),
+    )?;
+    neo.set("explorer", explorer)?;
     Ok(())
 }
 
@@ -927,5 +1003,57 @@ mod tests {
             err(&mut f, "neo.win.focus(999)"),
             "lua: no pane 999 in this window"
         );
+    }
+
+    #[test]
+    fn explorer_open_reveal_and_options() {
+        let mut f = fx(80, 24);
+        let root = f._tmp.path().join("proj");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/x.rs"), "").unwrap();
+        std::fs::write(root.join(".dot"), "").unwrap();
+        let a = out(&mut f, "out = neo.explorer.open()");
+        assert_eq!(a, out(&mut f, "out = neo.explorer.open('.')"));
+        let e = lua(&mut f, "neo.explorer.open('nope')").unwrap_err();
+        assert!(e.contains("not a directory"), "{e}");
+        lua(
+            &mut f,
+            &format!("neo.open({a}); neo.explorer.reveal(neo.win.current(), 'src/x.rs')"),
+        )
+        .unwrap();
+        let line = |f: &Fx| {
+            let t = f.text();
+            let row = t[..f.sel().primary().cursor()].matches('\n').count();
+            t.lines().nth(row).unwrap().to_string()
+        };
+        assert!(line(&f).starts_with("    x.rs /"), "{}", f.text());
+        assert_eq!(out(&mut f, "out = neo.explorer.options().hidden"), "false");
+        lua(&mut f, "neo.explorer.options{ hidden = true }").unwrap();
+        assert_eq!(out(&mut f, "out = neo.explorer.options().hidden"), "true");
+        assert!(f.text().contains("  .dot /"), "{}", f.text());
+        assert_eq!(out(&mut f, "out = neo.explorer.options().preview"), "main");
+        lua(
+            &mut f,
+            "neo.explorer.options{ classify = false, collapse = false, preview = 'float' }",
+        )
+        .unwrap();
+        let o = "local o = neo.explorer.options(); out = tostring(o.classify) .. tostring(o.collapse) .. o.preview";
+        assert_eq!(out(&mut f, o), "falsefalsefloat");
+        lua(&mut f, "neo.explorer.options{ preview = false }").unwrap();
+        assert_eq!(
+            out(&mut f, "out = tostring(neo.explorer.options().preview)"),
+            "false"
+        );
+        let e = lua(&mut f, "neo.explorer.options{ preview = 'side' }").unwrap_err();
+        assert!(e.contains("preview must be"), "{e}");
+        // A private explorer is this window's own.
+        let mine = out(&mut f, "out = neo.explorer.open('.', { private = true })");
+        assert_ne!(mine, a);
+        assert_eq!(
+            mine,
+            out(&mut f, "out = neo.explorer.open('.', { private = true })")
+        );
+        assert_eq!(a, out(&mut f, "out = neo.explorer.open('.')"));
+        assert_eq!(out(&mut f, "out = neo.window()"), f.w.0.to_string());
     }
 }

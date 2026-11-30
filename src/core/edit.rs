@@ -101,13 +101,34 @@ fn delete_gaps(
     (cs, selection_from(ranges, sel))
 }
 
+/// The char (or CRLF) before `pos`.
+fn char_before(t: &Rope, pos: usize) -> (usize, usize) {
+    if pos >= 2 && t.char(pos - 2) == '\r' && t.char(pos - 1) == '\n' {
+        (pos - 2, pos)
+    } else {
+        (pos.saturating_sub(1), pos)
+    }
+}
+
 pub fn delete_backward(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
+    delete_gaps(text, sel, char_before)
+}
+
+/// Like `delete_backward`, except that inside a line's leading spaces it
+/// deletes back to the previous multiple of `width` (a whole level).
+pub fn delete_indent_backward(
+    text: &Rope,
+    sel: &Selection,
+    width: usize,
+) -> (ChangeSet, Selection) {
+    let width = width.max(1);
     delete_gaps(text, sel, |t, pos| {
-        if pos >= 2 && t.char(pos - 2) == '\r' && t.char(pos - 1) == '\n' {
-            (pos - 2, pos)
-        } else {
-            (pos.saturating_sub(1), pos)
+        let start = line_start(t, t.char_to_line(pos));
+        let col = pos - start;
+        if col == 0 || (start..pos).any(|i| t.char(i) != ' ') {
+            return char_before(t, pos);
         }
+        (start + (col - 1) / width * width, pos)
     })
 }
 
@@ -537,6 +558,15 @@ mod tests {
         let t = Rope::from("a\r\nb");
         assert_eq!(apply(&t, &delete_backward(&t, &gaps(&[3])).0), "ab");
         assert!(delete_backward(&t, &gaps(&[0])).0.is_identity());
+    }
+    #[test]
+    fn backspace_in_indentation_takes_a_level() {
+        let t = Rope::from("x\n    a\n   b\n  c d");
+        let del = |at: usize| apply(&t, &delete_indent_backward(&t, &gaps(&[at]), 2).0);
+        assert_eq!(del(6), "x\n  a\n   b\n  c d", "at the name: one level");
+        assert_eq!(del(11), "x\n    a\n  b\n  c d", "odd: back to even");
+        assert_eq!(del(17), "x\n    a\n   b\n  cd", "after the name: one char");
+        assert_eq!(del(2), "x    a\n   b\n  c d", "line start: the break");
     }
     #[test]
     fn delete_selection_points() {

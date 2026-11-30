@@ -3,6 +3,9 @@ name = "default"
 [Selection]
 bg = "bright_black"
 
+[CursorLine]
+bg = "black"
+
 [Search]
 bg = "yellow"
 fg = "black"
@@ -31,6 +34,54 @@ bold = true
 
 [PickerDir]
 fg = "bright_black"
+
+[Directory]
+fg = "blue"
+bold = true
+
+[ExplorerTree]
+fg = "bright_black"
+
+[ExplorerIcon]
+
+[ExplorerPrompt]
+fg = "red"
+
+[ExplorerExec]
+fg = "green"
+bold = true
+
+[ExplorerLink]
+fg = "cyan"
+
+# A gray from the 256-colour ramp: ANSI white is often the text colour.
+[ExplorerHidden]
+fg = 245
+
+[ExplorerIgnored]
+fg = "bright_black"
+
+[ExplorerGitUnmerged]
+fg = "red"
+bold = true
+
+[ExplorerGitDeleted]
+fg = "red"
+
+[ExplorerGitModified]
+fg = "yellow"
+
+[ExplorerGitRenamed]
+fg = "blue"
+
+[ExplorerGitAdded]
+fg = "green"
+
+[ExplorerGitStaged]
+fg = "cyan"
+
+[ExplorerGitUntracked]
+fg = "magenta"
 
 [PickerPos]
 fg = "bright_black"

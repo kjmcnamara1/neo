@@ -30,6 +30,7 @@ impl Session {
         let recording = win.recording.is_some();
         let was_insert = win.mode == Mode::Insert;
         self.handle_key_inner(w, key);
+        self.clamp_explorer_cursors(w);
         if self.replaying > 0 {
             return;
         }
@@ -63,6 +64,16 @@ impl Session {
             return;
         };
         win.message = None;
+        // A confirmation takes the next key: `y` applies, anything else
+        // cancels.
+        if let Some(c) = win.confirm.take() {
+            if key == Key::char('y') {
+                self.explorer_apply(w, c);
+            } else {
+                self.set_message(w, "explorer: changes not applied", false);
+            }
+            return;
+        }
         // A popup closes on any key; Esc does nothing else.
         if win.popup.take().is_some() && key.code == KeyCode::Esc && key.mods == Default::default()
         {
@@ -185,24 +196,38 @@ impl Session {
             return self.apply(w, Action::Move(m));
         }
         let buf = self.focused_buffer(w);
+        // An explorer's filter toggles work while typing.
+        if self.buffer(buf).is_some_and(|b| b.explorer.is_some())
+            && let Some(Binding::Action(
+                a @ (Action::ExplorerToggleHidden
+                | Action::ExplorerToggleIgnored
+                | Action::ExplorerToggleRegex
+                | Action::ExplorerTogglePreview),
+            )) = self.keymaps.explorer().lookup(&[key]).cloned()
+        {
+            return self.apply(w, a);
+        }
         let win = self.window_mut(w).expect("window exists");
         let prompt = win.prompt.as_mut().expect("prompt open");
         let event = prompt.handle(key);
         let line = prompt.line.clone();
         match event {
             PromptEvent::Pending => {
-                let unchanged = self
-                    .buffer(buf)
-                    .and_then(|b| b.items.as_ref())
-                    .is_some_and(|l| l.query() == line);
-                if unchanged {
+                if self.filter_query(buf).is_some_and(|q| q == line) {
                     return Ok(());
                 }
-                self.set_item_query(w, buf, &line)
+                self.set_filter_query(w, buf, &line)
                     .map_err(ActionError::Failed)
             }
             PromptEvent::Cancel => {
                 self.window_mut(w).expect("window exists").prompt = None;
+                // An explorer's filter is cleared with its box.
+                let explorer = self.buffer(buf).is_some_and(|b| b.explorer.is_some());
+                if explorer && self.filter_query(buf).is_some_and(|q| !q.is_empty()) {
+                    return self
+                        .set_filter_query(w, buf, "")
+                        .map_err(ActionError::Failed);
+                }
                 Ok(())
             }
             PromptEvent::Submit(_) => {
@@ -302,6 +327,12 @@ impl Session {
             .and_then(|win| self.pane(win.focus))
             .and_then(|p| self.buffer(p.buffer));
         if let Some(b) = buffer.and_then(|b| b.keymaps.mode(mode).lookup(keys)) {
+            return Some(b.clone());
+        }
+        if mode != Mode::Insert
+            && buffer.is_some_and(|b| b.explorer.is_some())
+            && let Some(b) = self.keymaps.explorer().lookup(keys)
+        {
             return Some(b.clone());
         }
         self.keymaps.mode(mode).lookup(keys).cloned()

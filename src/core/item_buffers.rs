@@ -65,7 +65,7 @@ impl Session {
     /// already filling it.
     pub(crate) fn start_finder(&mut self, buf: BufferId, spec: FinderSpec) {
         self.cancel_finder(buf);
-        let Some(layer) = self.buffer_mut(buf).and_then(|b| b.items.as_mut()) else {
+        let Some(layer) = self.finder_layer(buf) else {
             return;
         };
         layer.running = true;
@@ -86,9 +86,41 @@ impl Session {
         });
         self.finder_spawns
             .retain(|j| !j.cancel.load(Ordering::Relaxed));
-        if let Some(layer) = self.buffer_mut(buf).and_then(|b| b.items.as_mut()) {
+        if let Some(layer) = self.finder_layer(buf) {
             layer.running = false;
         }
+    }
+
+    /// The layer a finder fills for `buf`: its items, or an explorer's
+    /// walk.
+    fn finder_layer(&mut self, buf: BufferId) -> Option<&mut ItemLayer> {
+        let b = self.buffer_mut(buf)?;
+        match &mut b.explorer {
+            Some(ex) => ex.walk.as_mut(),
+            None => b.items.as_mut(),
+        }
+    }
+
+    /// The query of `buf`'s filter: an item buffer's, or an explorer's.
+    pub(crate) fn filter_query(&self, buf: BufferId) -> Option<String> {
+        let b = self.buffer(buf)?;
+        match &b.explorer {
+            Some(ex) => Some(ex.walk.as_ref().map_or("", |l| l.query()).to_string()),
+            None => b.items.as_ref().map(|l| l.query().to_string()),
+        }
+    }
+
+    /// Sets the filter query of an item buffer or an explorer.
+    pub(crate) fn set_filter_query(
+        &mut self,
+        w: WindowId,
+        buf: BufferId,
+        query: &str,
+    ) -> Result<(), String> {
+        if self.buffer(buf).is_some_and(|b| b.explorer.is_some()) {
+            return self.explorer_set_query(buf, query);
+        }
+        self.set_item_query(w, buf, query)
     }
 
     /// Finders for the server to run.
@@ -103,10 +135,13 @@ impl Session {
             return;
         };
         match msg {
+            FinderMsg::Items(items) if self.buffer(buf).is_some_and(|b| b.explorer.is_some()) => {
+                self.explorer_walked(buf, items)
+            }
             FinderMsg::Items(items) => self.push_items(buf, items),
             FinderMsg::Done(result) => {
                 self.finders.remove(&id);
-                if let Some(layer) = self.buffer_mut(buf).and_then(|b| b.items.as_mut()) {
+                if let Some(layer) = self.finder_layer(buf) {
                     layer.running = false;
                 }
                 if let Err(e) = result {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -100,6 +100,12 @@ pub struct Window {
     /// While a search prompt is open: the pane, selection and scroll it
     /// started from, restored by Esc and before each incremental search.
     pub search_origin: Option<(PaneId, Selection, usize)>,
+    /// Explorer file operations waiting for `y`; the next key decides.
+    pub confirm: Option<crate::core::explorer_buffers::Confirm>,
+    /// The explorer's preview of the file under its cursor.
+    pub explorer_preview: Option<crate::core::explorer_buffers::ExplorerPreview>,
+    /// The preview the cursor last asked for, and when it asked.
+    pub preview_wanted: Option<crate::core::explorer_buffers::PreviewWanted>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -213,6 +219,12 @@ pub struct Session {
     /// Nonzero while a macro replays (keys aren't recorded then, and a
     /// macro can't replay another).
     pub(crate) replaying: usize,
+    /// The options new explorers start with.
+    pub(crate) explorer_opts: crate::core::explorer::ExplorerOpts,
+    /// Git status runs not yet taken by the server, and the explorer
+    /// each one is for.
+    pub(crate) git_spawns: Vec<crate::git::GitJob>,
+    pub(crate) git_jobs: HashMap<u64, BufferId>,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -253,6 +265,9 @@ impl Session {
             system_runtime: None,
             lsp: crate::lsp::Lsp::default(),
             replaying: 0,
+            explorer_opts: Default::default(),
+            git_spawns: Vec::new(),
+            git_jobs: HashMap::new(),
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -416,6 +431,9 @@ impl Session {
                 last_find: None,
                 hlsearch: false,
                 search_origin: None,
+                confirm: None,
+                explorer_preview: None,
+                preview_wanted: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },
@@ -998,9 +1016,15 @@ impl Session {
         }
     }
 
+    /// Shows the file at `path` in the focused pane; a directory shows its
+    /// explorer.
     pub fn open_file(&mut self, w: WindowId, path: &Path) -> Result<BufferId, OpenError> {
         assert!(self.windows.contains_key(&w), "open_file: unknown window");
-        let buf = self.load_buffer(path, None)?;
+        let buf = if path.is_dir() {
+            self.open_explorer(path)?
+        } else {
+            self.load_buffer(path, None)?
+        };
         self.show_buffer(w, buf);
         Ok(buf)
     }
@@ -1070,6 +1094,14 @@ impl Session {
                 shown.push(pane.buffer);
             }
         }
+        // The window's own explorers go with it (a modified one stays,
+        // shared, like any modified explorer).
+        for b in self.buffers.values_mut() {
+            if let Some(ex) = b.explorer.as_mut().filter(|e| e.owner == Some(w)) {
+                ex.owner = None;
+                shown.push(b.id);
+            }
+        }
         for b in shown {
             self.drop_if_orphan(b);
         }
@@ -1087,10 +1119,7 @@ impl Session {
 
     /// Removes a pathless or transient buffer that no pane shows anymore.
     pub(crate) fn drop_if_orphan(&mut self, b: BufferId) {
-        let droppable = self
-            .buffers
-            .get(&b)
-            .is_some_and(|x| (x.path.is_none() && !x.keep) || x.transient);
+        let droppable = self.buffers.get(&b).is_some_and(|x| x.droppable());
         if droppable && !self.panes.values().any(|p| p.buffer == b) {
             self.remove_buffer(b);
         }
@@ -1179,7 +1208,8 @@ impl Session {
     /// Modified buffers that closing `closing` would drop from the session.
     pub(crate) fn unsaved_lost_by(&self, closing: Closing) -> Vec<BufferId> {
         let modified = |id: &BufferId| self.buffers.get(id).is_some_and(|b| b.modified());
-        let pathless = |id: &BufferId| self.buffers.get(id).is_some_and(|b| b.path.is_none());
+        // Lost when no pane shows it (a modified explorer survives).
+        let pathless = |id: &BufferId| self.buffers.get(id).is_some_and(|b| b.droppable());
         match closing {
             Closing::Session => self
                 .buffers
@@ -1464,12 +1494,7 @@ impl Session {
             return;
         };
         let (focus, mode, options) = (win.focus, win.mode, win.options);
-        let Some((_, rect)) = win
-            .layout
-            .rects(win.area())
-            .into_iter()
-            .find(|(p, _)| *p == focus)
-        else {
+        let Some(rect) = self.text_rect(w, focus) else {
             return;
         };
         let (h, width) = (rect.height as usize, rect.width as usize);
@@ -1730,7 +1755,9 @@ mod tests {
         let mut s = Session::new("t");
         let w = s.attach(&root, &Auto, 80, 24);
         let before = focused_buffer(&s, w);
-        assert!(s.open_file(w, tmp.path()).is_err());
+        let bad = tmp.path().join("bad");
+        std::fs::write(&bad, b"\xff\xfe").unwrap();
+        assert!(s.open_file(w, &bad).is_err());
         assert_eq!(focused_buffer(&s, w), before);
         assert!(s.buffer(before).is_some());
     }
