@@ -172,6 +172,7 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 | `]d` / `[d` | select the next / previous diagnostic (wrapping), showing its message |
 | `]D` / `[D` | select the last / first diagnostic |
 | `ctrl-o` / `ctrl-i` (`Tab`) | jump back / forward through the pane's jumplist |
+| `Enter` | in a [multibuffer](#multibuffers): open the excerpt under the cursor in its file |
 
 **Windows and panes**
 
@@ -291,6 +292,8 @@ Action names:
 **Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `close_window` `close_space` `quit_session` `write` `write_quit` `write_all` `detach`
 
 **Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `format_selections` `completion` `rename_symbol` `code_action` `select_references` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
+
+**Multibuffers:** `open_excerpt`
 
 **Explorer:** `explorer_open` `explorer_parent` `explorer_toggle_hidden` `explorer_toggle_ignored` `explorer_toggle_regex` `explorer_toggle_collapse` `explorer_toggle_preview` `filter_items`
 
@@ -496,7 +499,7 @@ A picker lists items (files, grep results, buffers, diagnostics, symbols, refere
 
 - Typing filters the list (fuzzy, with fzf's syntax: `'exact`, `^prefix`, `suffix$`, `!not`). For live sources (grep, workspace symbols) the text is the query instead.
 - `ctrl-n` / `ctrl-p` (or the arrows) move; `Enter` opens the item under the cursor; `Esc` leaves the prompt for the list.
-- In the list, Normal-mode keys work (motions, `/`, selections), and: `Enter` opens, `Esc` / `q` close, `f` / `i` filter again, `alt-p` toggles the preview, `alt-h` / `alt-i` toggle hidden / gitignored files (files and grep), `ctrl-v` / `ctrl-s` open in a vertical / horizontal split.
+- In the list, Normal-mode keys work (motions, `/`, selections), and: `Enter` opens, `Esc` / `q` close, `f` / `i` filter again, `alt-p` toggles the preview, `alt-h` / `alt-i` toggle hidden / gitignored files (files and grep), `ctrl-v` / `ctrl-s` open in a vertical / horizontal split, `ctrl-q` puts the selected items (or, with one selected, every shown item) in a [multibuffer](#multibuffers).
 
 The preview pane shows the item under the cursor. Files are loaded only for the preview (no language server) and dropped when you move on, unless you open them.
 
@@ -548,6 +551,8 @@ The functions underneath (like the plugin API, they need a window):
 | `neo.items.lsp(buf, kind)` | fill it from the language server: `"references"`, `"document_symbols"`, `"workspace_symbols"` (live), `"definition"`, `"declaration"`, `"type_definition"`, `"implementation"` |
 | `neo.items.query(buf[, q])` / `neo.items.count(buf)` | get or set the filter / the shown and total counts and whether a finder runs |
 | `neo.items.current(pane?)` / `neo.items.selected(pane?)` | the item under the cursor / the items on every selected row |
+| `neo.items.shown(buf)` | every shown item, in order |
+| `neo.multibuffer.open(spec)` | a [multibuffer](#multibuffers), shown in the focused pane as a jump: `{ title?, context? = 2, locations = { { file? \| buf?, pos?, end_pos? }, … } }` (`pos`/`end_pos` as items have them; without `pos`, the whole file). Returns its buffer id |
 | `neo.items.preview(buf, pane)` | preview the item under the cursor in `pane` |
 | `neo.open(path_or_buf, pos?)` | open it in the focused pane at `pos`, recording a jump |
 | `neo.buffers()` / `neo.diagnostics_all()` / `neo.cwd()` | the space's buffers / every buffer's diagnostics / the space root |
@@ -603,6 +608,12 @@ neo.keys.explorer["l"] = "explorer_open"
 ```
 
 Layouts are the picker's (`"list"` becomes the tree; a `"preview"` is left out). `explorer.toggle(opts)`, `explorer.open(opts)` and `explorer.close()` take `{ dir?, layout? }`.
+
+## Multibuffers
+
+A multibuffer shows excerpts of many files in one buffer, as in Zed: each file's excerpts sit under a header with its path, separated by a `╌` rule, with the line numbers of the file in a gutter. `ctrl-q` in a picker makes one from its results (grep, references, diagnostics, symbols, files), and `neo.multibuffer.open` from Lua. Each location shows with two lines of context; nearby ones merge.
+
+It is edited like any buffer: every motion, selection and multi-cursor works across files, and each edit goes straight into the file's own buffer (its undo history, its language server, its highlighting). Edits made elsewhere show up in the multibuffer at once, and a line added right after an excerpt joins it. Headers can't be edited. `u` / `U` undo and redo the multibuffer's own edits, in every file they touched, as long as those files haven't changed since. `:w` writes every changed file in it. `Enter` opens the file of the excerpt under the cursor at the same place; `ctrl-o` comes back. Closing a multibuffer loses nothing: its edits are in the files' buffers.
 
 ## Language servers
 
@@ -804,8 +815,9 @@ These are known gaps; they are planned for later:
 - A capture can't unset an attribute (such as `bold`) that a lower-priority capture set.
 - `; inherits:` names are read only from the files that are used (the base and the `; extends` files). Neovim also reads them from a second base file that it otherwise ignores. An `inherits` modeline without the colon isn't recognized.
 - A file you open replaces the pane's buffer. Replaced buffers stay in the session; `gn` / `gp` and the buffers picker reach them.
-- Pickers: panes in a box share its space equally (no per-pane sizes); confirm opens only the item under the cursor; no frecency, history or resume; previews show files and buffers only. `:reload-config` closes open pickers. No multi-file buffer yet.
+- Pickers: panes in a box share its space equally (no per-pane sizes); confirm opens only the item under the cursor; no frecency, history or resume; previews show files and buffers only. `:reload-config` closes open pickers.
 - Explorer: no trash (deletes are permanent) and no file watching (changes made outside neo, git status included, show after `:reload`, an apply or a write from neo). Filtered views don't collapse directories or gray ignored files. Moving across filesystems fails and is reported. Buffers of deleted files stay open. `:wa` doesn't write explorer buffers.
+- Multibuffers: language server features (hover, goto, completion, rename, code actions) and textobjects don't work inside one; `Enter` opens the file first. Excerpts can't be expanded in place. `alt-u` / `alt-U` don't work there. A file renamed with `:w <path>` keeps its old header. `:w` there doesn't format on save, like `:wa`.
 - No system clipboard. A file changed on disk isn't reloaded by itself: use `:reload` (or `:reload-all`).
 - Motions are char-based rather than grapheme-aware.
 

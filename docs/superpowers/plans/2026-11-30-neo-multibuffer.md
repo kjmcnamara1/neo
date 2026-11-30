@@ -183,47 +183,60 @@ ordinary file buffers in the space, so closing it loses nothing.
 
 ### Task 1: The pure model
 
-- [ ] `ChangeSet::changes()` with a test.
-- [ ] `core/multi.rs`: excerpt layout, `render` (text from sources),
+- [x] `ChangeSet::changes()` with a test.
+- [x] `core/multi.rs`: excerpt layout, `render` (text from sources),
   `translate` (every rule above), `follow_excerpt` (new range and the
   trimmed replacement), `locate` (multibuffer char → source); unit
   tests for each rule, CRLF and the no-final-newline file.
 
 ### Task 2: Multibuffers in the session
 
-- [ ] `Buffer.multi`, `apply_untracked`; `open_multi` (grouping,
+- [x] `Buffer.multi`, `apply_untracked`; `open_multi` (grouping,
   context, merging, labels, loading); `multi_edit` from `Session::edit`;
   `edit_buffer` takes a group; the `sync_panes` follow hook; rebuild on
   source removal; jumplist-aware dropping.
-- [ ] Tests: open from two files, edit in the multibuffer reaches the
+- [x] Tests: open from two files, edit in the multibuffer reaches the
   file buffers, edit in a file pane reaches the multibuffer, header
   edits refused, multi-cursor edits across files, insert session.
 
 ### Task 3: Undo, redo, leaving Insert
 
-- [ ] `multi_history`, `ExitInsert` on a multibuffer, the version check,
+- [x] `multi_history`, `ExitInsert` on a multibuffer, the version check,
   refusing earlier/later. Tests.
 
 ### Task 4: Write and open
 
-- [ ] `:w`/`:wq` write the modified sources; `open_excerpt` on `enter`;
+- [x] `:w`/`:wq` write the modified sources; `open_excerpt` on `enter`;
   `ctrl-o` comes back. Tests.
 
 ### Task 5: Drawing
 
-- [ ] Source syntax and diagnostics, the line-number gutter, headers
+- [x] Source syntax and diagnostics, the line-number gutter, headers
   and separators, highlight groups. Render tests.
 
 ### Task 6: Lua and the picker
 
-- [ ] `neo.multibuffer.open`, `neo.items.shown`, `set_lines` refusal,
+- [x] `neo.multibuffer.open`, `neo.items.shown`, `set_lines` refusal,
   the picker's `multibuffer` action on `ctrl-q`. Tests (grep picker →
   `ctrl-q` → edit → `:w`).
 
 ### Task 7: Docs and acceptance
 
-- [ ] README (Multibuffers section, keys, Lua API, limitations),
+- [x] README (Multibuffers section, keys, Lua API, limitations),
   CLAUDE.md architecture entry, Known omissions; full test, clippy, fmt.
+
+## Changes made while building
+
+- `open_multi` skips locations that aren't file buffers (a buffers
+  picker's scratch entries) instead of refusing them; it fails only when
+  nothing is left (`nothing to show`).
+- Jumplists forget entries silently, so `drop_stale_multis` runs in the
+  server's `reconcile` (before every render) to drop multibuffers no pane
+  shows and no jumplist holds.
+- `:w` from a multibuffer and `:wa` share `write_modified`.
+- `diagnostic_marks` takes text and a diagnostic list, so a multibuffer
+  passes its sources' diagnostics mapped into its positions
+  (`multi_diagnostics`).
 
 ## Known omissions
 
@@ -241,3 +254,6 @@ ordinary file buffers in the space, so closing it loses nothing.
   keeps its old label.
 - `:w` from a multibuffer doesn't run format-on-save (like `:wa`).
 - A multibuffer isn't saved across server restarts.
+- A source replaced outside history (`neo.buf.set_lines`) keeps each
+  excerpt's old span (in whole lines): a whole-file excerpt doesn't grow
+  with it.
