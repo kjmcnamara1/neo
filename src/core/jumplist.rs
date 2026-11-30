@@ -60,6 +60,11 @@ impl Jumplist {
         }
     }
 
+    /// Whether an entry is in `buf`.
+    pub fn contains(&self, buf: BufferId) -> bool {
+        self.entries.iter().any(|(b, _)| *b == buf)
+    }
+
     /// Drops the entries whose buffer `keep` rejects.
     pub fn retain(&mut self, keep: impl Fn(BufferId) -> bool) {
         let before = self.entries[..self.idx]

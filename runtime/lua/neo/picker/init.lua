@@ -32,6 +32,7 @@ M.config = {
     ["alt-i"] = "toggle_ignored",
     ["ctrl-v"] = "confirm_vsplit",
     ["ctrl-s"] = "confirm_split",
+    ["alt-enter"] = "multibuffer",
   },
 }
 
@@ -123,6 +124,23 @@ end
 
 M.actions.confirm_vsplit = confirm_in("vsplit")
 M.actions.confirm_split = confirm_in("split")
+
+-- The selected items (when several are), else every shown item, as
+-- excerpts of one multibuffer.
+function M.actions.multibuffer(p)
+  local items = p:selected()
+  if #items < 2 then
+    items = neo.items.shown(p.buf)
+  end
+  local locations = {}
+  for _, item in ipairs(items) do
+    if item.file or item.buf then
+      locations[#locations + 1] = { file = item.file, buf = item.buf, pos = item.pos, end_pos = item.end_pos }
+    end
+  end
+  p:close()
+  neo.multibuffer.open { title = p.opts.title, locations = locations }
+end
 
 -- Opens an item's buffer or file at its position.
 function M.open_item(item)

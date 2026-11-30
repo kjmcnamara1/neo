@@ -15,6 +15,7 @@ use crate::core::keyparse::key_name;
 use crate::core::layout::{Axis, PanelFrame, Rect};
 use crate::core::menu::{MENU_ROWS, Menu, MenuSource};
 use crate::core::mode::Mode;
+use crate::core::multi::{Multi, Row};
 use crate::core::popup::{Popup, wrap};
 use crate::core::prompt::{Completion, PromptKind};
 use crate::core::session::{Pane, Session};
@@ -60,6 +61,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
     let tab_width = win.options.tab_width;
     let search = search_regex(session, win);
     let ctx = PaneCtx {
+        session,
         mode,
         tab_width,
         hl: &session.highlights,
@@ -865,6 +867,7 @@ fn item_styles(
 
 /// What every pane of a window is drawn with.
 struct PaneCtx<'a> {
+    session: &'a Session,
     mode: Mode,
     tab_width: usize,
     hl: &'a Highlights,
@@ -904,6 +907,7 @@ fn render_pane(
     ctx: &PaneCtx,
 ) -> Option<(u16, u16)> {
     let PaneCtx {
+        session,
         mode,
         tab_width,
         hl,
@@ -925,9 +929,12 @@ fn render_pane(
     let first = pane.scroll.min(lines);
     let last = pane.scroll.saturating_add(rect.height as usize).min(lines);
     let visible = buffer.text.line_to_char(first)..buffer.text.line_to_char(last);
-    let syntax = match &buffer.items {
-        Some(layer) => item_styles(buffer, layer, first..last, pane.hl_ns, normal, hl),
-        None => syntax_styles(
+    let syntax = match (&buffer.items, &buffer.multi) {
+        (Some(layer), _) => item_styles(buffer, layer, first..last, pane.hl_ns, normal, hl),
+        (None, Some(multi)) => {
+            multi_styles(session, multi, visible.clone(), pane.hl_ns, normal, hl)
+        }
+        (None, None) => syntax_styles(
             buffer,
             visible.clone(),
             pane.hl_ns,
@@ -937,7 +944,22 @@ fn render_pane(
             user_lua,
         ),
     };
-    let diags = diagnostic_marks(buffer, first..last, visible.clone());
+    let multi_diags;
+    let diagnostics = match &buffer.multi {
+        Some(_) => {
+            multi_diags = session.multi_diagnostics(buffer.id, visible.clone());
+            &multi_diags[..]
+        }
+        None => &buffer.diagnostics[..],
+    };
+    let diags = diagnostic_marks(&buffer.text, diagnostics, first..last, visible.clone());
+    let multi_rows = buffer.multi.as_ref().map(|m| {
+        m.rows(&buffer.text, first..last, |b| {
+            session.buffer(b).map(|x| &x.text)
+        })
+    });
+    let line_nr = normal.overlaid(hl.resolve(pane.hl_ns, "LineNr"));
+    let separator = normal.overlaid(hl.resolve(pane.hl_ns, "MultiSeparator"));
     let mut searched = vec![false; if search.is_some() { visible.len() } else { 0 }];
     if let Some(re) = search {
         for r in crate::core::search::matches_in(&buffer.text, re, visible.clone()) {
@@ -1105,6 +1127,23 @@ fn render_pane(
             }
         }
 
+        match multi_rows.as_ref().and_then(|r| r.get(idx - first)) {
+            Some(Row::Line(n)) if left > 0 => {
+                let w = left as usize - 1;
+                let style = line_nr.overlaid(if on_cursor {
+                    cursorline_style
+                } else {
+                    Style::default()
+                });
+                grid.put_line(full.x, y, left, &format!("{n:>w$} "), style, tab_width);
+            }
+            Some(Row::Header { separator: true }) => {
+                let rule = "╌".repeat(rect.width as usize);
+                grid.put_line(rect.x, y, rect.width, &rule, separator, tab_width);
+            }
+            _ => {}
+        }
+
         if let Some(d) = diags.eol.get(&idx) {
             // One cell after the line's last cell.
             let col = glyphs.last().map_or(0, |g| g.col + g.width) + 1;
@@ -1182,15 +1221,16 @@ struct DiagMarks<'a> {
 
 /// `lines` and `visible` (chars) cover the same text. An empty
 /// diagnostic underlines the char it sits on.
-fn diagnostic_marks(
-    buffer: &Buffer,
+fn diagnostic_marks<'a>(
+    text: &ropey::Rope,
+    diagnostics: &'a [Diagnostic],
     lines: std::ops::Range<usize>,
     visible: std::ops::Range<usize>,
-) -> DiagMarks<'_> {
+) -> DiagMarks<'a> {
     let mut under = vec![None; visible.len()];
     let mut eol: HashMap<usize, &Diagnostic> = HashMap::new();
-    let len = buffer.text.len_chars();
-    for d in &buffer.diagnostics {
+    let len = text.len_chars();
+    for d in diagnostics {
         let start = d.range.start.min(len);
         let end = d.range.end.min(len).max(start + 1);
         if start >= visible.end {
@@ -1199,7 +1239,7 @@ fn diagnostic_marks(
         if end <= visible.start {
             continue;
         }
-        let line = buffer.text.char_to_line(start);
+        let line = text.char_to_line(start);
         if lines.contains(&line) {
             let e = eol.entry(line).or_insert(d);
             if d.severity < e.severity {
@@ -1215,6 +1255,45 @@ fn diagnostic_marks(
         }
     }
     DiagMarks { under, eol }
+}
+
+/// The style of each char in `visible` of a multibuffer: headers in
+/// `MultiHeader`, each excerpt's text as its file's syntax draws it.
+fn multi_styles(
+    session: &Session,
+    multi: &Multi,
+    visible: std::ops::Range<usize>,
+    ns: u32,
+    normal: Style,
+    hl: &Highlights,
+) -> Vec<Style> {
+    let mut styles = vec![normal; visible.len()];
+    let header = normal.overlaid(hl.resolve(ns, "MultiHeader"));
+    for (e, p) in multi.excerpts.iter().zip(multi.places()) {
+        let clip = |a: usize, z: usize| (a.max(visible.start), z.min(visible.end));
+        let (a, z) = clip(p.hs, p.ms);
+        if a < z {
+            styles[a - visible.start..z - visible.start].fill(header);
+        }
+        let (a, z) = clip(p.ms, p.me);
+        let Some(src) = session.buffer(e.buf).filter(|_| a < z) else {
+            continue;
+        };
+        let len = src.text.len_chars();
+        let from = (e.start + a - p.ms).min(len);
+        let to = (e.start + z - p.ms).min(len);
+        let st = syntax_styles(
+            src,
+            from..to,
+            ns,
+            normal,
+            hl,
+            &session.syntax,
+            session.lua.as_ref(),
+        );
+        styles[a - visible.start..a - visible.start + st.len()].copy_from_slice(&st);
+    }
+    styles
 }
 
 /// The style of each char in `visible`: Normal, then every covering span's
@@ -1725,6 +1804,33 @@ mod tests {
     }
 
     #[test]
+    fn multibuffer_draws_headers_line_numbers_and_file_diagnostics() {
+        use crate::core::items::Target;
+        use crate::core::multi_buffers::Location;
+        let mut f = fx(12, 6, "");
+        let path = f._tmp.path().join("proj/g.txt");
+        std::fs::write(&path, "x0\nx1\nx2\nx3\n").unwrap();
+        let loc = |row| Location {
+            target: Target::Path(path.clone()),
+            rows: Some((row, row)),
+        };
+        f.s.open_multi(f.w, None, &[loc(1), loc(3)], 0).unwrap();
+        let g = f.s.buffer_for_file(&path).unwrap();
+        f.s.buffer_mut(g).unwrap().diagnostics = vec![diag(9, 11, Severity::Error, "e")];
+        set_sel(&mut f, vec![Range::point(2, 20)], 0);
+        let fr = frame(&f);
+        let rows: Vec<String> = (0..4)
+            .map(|y| row_of(&fr, y).trim_end().to_string())
+            .collect();
+        assert_eq!(rows, ["  g.txt", "2 x1", "  ╌╌╌╌╌╌╌╌╌╌", "4 x3 ■ e"]);
+        let header = f.s.highlights.ui("MultiHeader");
+        assert_eq!(fr.grid.get(2, 0).style, header);
+        assert_eq!(fr.grid.get(0, 1).style, f.s.highlights.ui("LineNr"));
+        assert!(fr.grid.get(2, 3).style.underline);
+        assert!(!fr.grid.get(2, 1).style.underline);
+    }
+
+    #[test]
     fn empty_diagnostic_underlines_its_char() {
         let mut f = fx(10, 3, "abc");
         let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
@@ -2224,6 +2330,28 @@ mod tests {
         .unwrap();
         s.update_syntax();
         Some(Fx { _tmp: tmp, s, w })
+    }
+
+    #[test]
+    fn multibuffer_draws_its_files_syntax() {
+        use crate::core::multi_buffers::Location;
+        let Some(mut f) = syn_fx(20, 4, "a\nif 12 ; c\n", None) else {
+            return;
+        };
+        let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        let loc = Location {
+            target: crate::core::items::Target::Buffer(b),
+            rows: Some((1, 1)),
+        };
+        f.s.open_multi(f.w, None, &[loc], 0).unwrap();
+        f.s.update_syntax();
+        let fr = frame(&f);
+        // "f.nt" header, then "2 if 12 ; c" behind the gutter.
+        assert_eq!(row_of(&fr, 1).trim_end(), "2 if 12 ; c");
+        let at = |x| fr.grid.get(x, 1).style;
+        assert_eq!(at(2).fg, Color::Indexed(5));
+        assert_eq!(at(5).fg, Color::Indexed(6));
+        assert!(at(8).italic);
     }
 
     #[test]

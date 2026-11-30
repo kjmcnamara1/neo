@@ -11,6 +11,7 @@ use crate::core::keyparse::{key_name, parse_keys};
 use crate::core::layout::{Axis, Direction, Rect};
 use crate::core::mode::Mode;
 use crate::core::motion::{Motion, apply_motion, apply_vertical, cursor_cols, matching_bracket};
+use crate::core::multi_buffers::MultiHist;
 use crate::core::options::Options;
 use crate::core::prompt::{Prompt, PromptKind, RegexOp};
 use crate::core::search::find;
@@ -62,6 +63,9 @@ pub enum Action {
     Increment(i64),
     /// `ctrl-s`: record the position in the jumplist.
     SaveSelection,
+    /// In a multibuffer: the file of the excerpt under the cursor, at the
+    /// same place.
+    OpenExcerpt,
     /// `gn`/`gp`, `:bnext`/`:bprev`: the next/previous buffer of the
     /// space in the focused pane.
     CycleBuffer {
@@ -182,6 +186,8 @@ pub enum Action {
     /// Explorer `enter`: opens the selected files, else folds or unfolds
     /// the selected directories.
     ExplorerOpen,
+    /// Explorer `alt-enter`: the selected files, whole, in a multibuffer.
+    ExplorerMultibuffer,
     /// The explorer's root moves up a directory.
     ExplorerParent,
     ExplorerToggleHidden,
@@ -468,6 +474,14 @@ impl Session {
                 self.edit(w, cs, after, None);
             }
             Action::SaveSelection => self.push_jump(w),
+            Action::OpenExcerpt => {
+                let (buf, sel) = self
+                    .excerpt_target(w)
+                    .ok_or_else(|| failed("not a multibuffer"))?;
+                self.push_jump(w);
+                self.go_to(w, buf, sel);
+                self.ensure_cursor_visible(w);
+            }
             Action::CycleBuffer { forward } => {
                 let buf = self.focused_buffer(w);
                 let list = self
@@ -766,18 +780,7 @@ impl Session {
             Action::LspRename(name) => self.lsp_rename(w, &name).map_err(failed)?,
             Action::CodeAction => self.lsp_code_action(w).map_err(failed)?,
             Action::SelectReferences => self.lsp_select_references(w).map_err(failed)?,
-            Action::WriteAll => {
-                let bufs: Vec<(BufferId, String)> = self
-                    .buffers_iter()
-                    .filter(|b| b.modified() && b.path.is_some())
-                    .map(|b| (b.id, b.display_name()))
-                    .collect();
-                for (b, name) in &bufs {
-                    self.write_buffer(None, *b, None)
-                        .map_err(|e| failed(format!("{name}: {e}")))?;
-                }
-                self.set_message(w, format!("wrote {} buffer(s)", bufs.len()), false);
-            }
+            Action::WriteAll => self.write_modified(w, |_| true)?,
 
             Action::Move(m) => self.do_move(w, m, count),
             Action::EnterInsert(pos) => {
@@ -823,6 +826,7 @@ impl Session {
                     {
                         b.commit_pending();
                     }
+                    self.multi_exit_insert(w, buf);
                     self.set_selection(w, edit::gaps_to_points(&v.text, &v.sel));
                 }
                 self.set_mode(w, Mode::Normal);
@@ -908,10 +912,10 @@ impl Session {
                     edit::unindent(t, s, width)
                 })
             }
-            Action::Undo => self.step_history(w, Hist::Undo, count),
-            Action::Redo => self.step_history(w, Hist::Redo, count),
-            Action::Earlier(n) => self.step_history(w, Hist::Earlier, n.saturating_mul(count)),
-            Action::Later(n) => self.step_history(w, Hist::Later, n.saturating_mul(count)),
+            Action::Undo => self.step_history(w, Hist::Undo, count)?,
+            Action::Redo => self.step_history(w, Hist::Redo, count)?,
+            Action::Earlier(n) => self.step_history(w, Hist::Earlier, n.saturating_mul(count))?,
+            Action::Later(n) => self.step_history(w, Hist::Later, n.saturating_mul(count))?,
 
             Action::SelectAll => {
                 let len = self.view(w).text.len_chars();
@@ -962,7 +966,8 @@ impl Session {
                 self.window_mut(w).expect("window exists").hlsearch = true;
                 self.search(w, &pattern, false)?;
             }
-            Action::ExplorerOpen => self.explorer_open(w).map_err(failed)?,
+            Action::ExplorerOpen => self.explorer_open(w, false).map_err(failed)?,
+            Action::ExplorerMultibuffer => self.explorer_open(w, true).map_err(failed)?,
             Action::ExplorerParent => self.explorer_parent(w).map_err(failed)?,
             Action::ExplorerToggleHidden => self.explorer_toggle_opt(w, true).map_err(failed)?,
             Action::ExplorerToggleIgnored => self.explorer_toggle_opt(w, false).map_err(failed)?,
@@ -1122,12 +1127,44 @@ impl Session {
         if self.buffer(buf).is_some_and(|b| b.explorer.is_some()) {
             return self.explorer_write(w, buf, close).map_err(failed);
         }
+        if self.buffer(buf).is_some_and(|b| b.multi.is_some()) {
+            if path.is_some() {
+                return Err(failed("a multibuffer is written to its files"));
+            }
+            let srcs: Vec<BufferId> = self
+                .buffer(buf)
+                .and_then(|b| b.multi.as_ref())
+                .map(|m| m.excerpts.iter().map(|e| e.buf).collect())
+                .unwrap_or_default();
+            self.write_modified(w, |b| srcs.contains(&b.id))?;
+            return Ok(false);
+        }
         let path = self.write_path(w, buf, path)?;
         if self.park_write(w, buf, path.clone(), close) {
             return Ok(true);
         }
         self.write_buffer(Some(w), buf, path)?;
         Ok(false)
+    }
+
+    /// Writes every modified file buffer `which` accepts, and says how
+    /// many on `w`.
+    fn write_modified(
+        &mut self,
+        w: WindowId,
+        which: impl Fn(&crate::core::buffer::Buffer) -> bool,
+    ) -> Result<(), ActionError> {
+        let bufs: Vec<(BufferId, String)> = self
+            .buffers_iter()
+            .filter(|b| b.modified() && b.path.is_some() && which(b))
+            .map(|b| (b.id, b.display_name()))
+            .collect();
+        for (b, name) in &bufs {
+            self.write_buffer(None, *b, None)
+                .map_err(|e| failed(format!("{name}: {e}")))?;
+        }
+        self.set_message(w, format!("wrote {} buffer(s)", bufs.len()), false);
+        Ok(())
     }
 
     /// `p` resolved against the window's directory, refused if another
@@ -1347,9 +1384,20 @@ impl Session {
         self.edit(w, all, sel, None);
     }
 
-    fn step_history(&mut self, w: WindowId, kind: Hist, n: usize) {
+    fn step_history(&mut self, w: WindowId, kind: Hist, n: usize) -> Result<(), ActionError> {
         let focus = self.focused_pane_id(w);
         let buf = self.focused_buffer(w);
+        if self.buffer(buf).is_some_and(|b| b.multi.is_some()) {
+            let kind = match kind {
+                Hist::Undo => MultiHist::Undo,
+                Hist::Redo => MultiHist::Redo,
+                Hist::Earlier | Hist::Later => {
+                    return Err(failed("time travel isn't available in a multibuffer"));
+                }
+            };
+            self.multi_history(w, buf, kind, n);
+            return Ok(());
+        }
         let steps = match kind {
             Hist::Undo | Hist::Redo => n.max(1),
             Hist::Earlier | Hist::Later => 1,
@@ -1358,7 +1406,7 @@ impl Session {
         let mut done = 0;
         for _ in 0..steps {
             let Some(b) = self.buffer_mut(buf) else {
-                return;
+                return Ok(());
             };
             let step = match kind {
                 Hist::Undo => b.undo(),
@@ -1373,7 +1421,7 @@ impl Session {
             } else {
                 sel
             };
-            self.sync_panes(Some(focus), buf, &cs, sel);
+            self.sync_panes(Some((focus, sel)), buf, &cs);
             done += 1;
         }
         if done < steps {
@@ -1383,6 +1431,7 @@ impl Session {
             };
             self.set_message(w, msg, false);
         }
+        Ok(())
     }
 
     /// Puts the pane a search prompt started from back to its selection

@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
-use crossterm::event::{Event, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    Event, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::queue;
 use crossterm::style::{
     Attribute, Color as CtColor, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
@@ -105,7 +108,11 @@ pub(crate) fn key_from_crossterm(ev: KeyEvent) -> Option<Key> {
         return None;
     }
     use crossterm::event::KeyCode as C;
+    let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
     let code = match ev.code {
+        // The kitty protocol reports ctrl-shift-s as 's' plus shift; neo
+        // spells shift on a letter as the uppercase letter.
+        C::Char(c) if shift => KeyCode::Char(c.to_uppercase().next().unwrap_or(c)),
         C::Char(c) => KeyCode::Char(c),
         C::Enter => KeyCode::Enter,
         C::Esc => KeyCode::Esc,
@@ -145,6 +152,7 @@ fn restore_terminal() {
         let mut out = io::stdout();
         let _ = queue!(
             out,
+            PopKeyboardEnhancementFlags,
             LeaveAlternateScreen,
             SetCursorStyle::DefaultUserShape,
             Show
@@ -156,12 +164,24 @@ fn restore_terminal() {
 
 struct TerminalGuard;
 
-/// Raw mode and the alternate screen.
+/// Raw mode, the alternate screen and the kitty keyboard protocol's
+/// "disambiguate" level (pushed on the alternate screen's own stack, popped
+/// before leaving it). With it, keys a legacy encoding loses arrive whole:
+/// `alt-enter` through multiplexers that drop the alt of a legacy enter
+/// (tuios), `ctrl-i` apart from `tab`, `esc` apart from alt. Terminals
+/// without the protocol ignore it.
 fn enter_terminal() -> io::Result<()> {
     enable_raw_mode()?;
     TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
     let mut out = io::stdout();
-    if let Err(e) = queue!(out, EnterAlternateScreen).and_then(|()| out.flush()) {
+    let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+    if let Err(e) = queue!(
+        out,
+        EnterAlternateScreen,
+        PushKeyboardEnhancementFlags(flags)
+    )
+    .and_then(|()| out.flush())
+    {
         restore_terminal();
         return Err(e);
     }
@@ -549,6 +569,24 @@ mod tests {
     fn ctrl_shift_char() {
         let ev = KeyEvent::new(C::Char('S'), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
         assert_eq!(key_from_crossterm(ev), Some(Key::ctrl('S')));
+    }
+
+    #[test]
+    fn kitty_shifted_letters_are_uppercase() {
+        // CSI 115;6u: crossterm gives the base letter plus shift.
+        let ev = KeyEvent::new(C::Char('s'), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        assert_eq!(key_from_crossterm(ev), Some(Key::ctrl('S')));
+        let ev = KeyEvent::new(C::Char('u'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert_eq!(
+            key_from_crossterm(ev),
+            Some(crate::core::keyparse::parse_keys("alt-U").unwrap()[0])
+        );
+        // CSI 13;3u.
+        let ev = KeyEvent::new(C::Enter, KeyModifiers::ALT);
+        assert_eq!(
+            key_from_crossterm(ev),
+            Some(crate::core::keyparse::parse_keys("alt-enter").unwrap()[0])
+        );
     }
 
     #[test]

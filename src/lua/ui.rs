@@ -14,6 +14,7 @@ use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line, pos_char};
 use crate::core::keymap::Binding;
 use crate::core::keyparse::parse_keys;
 use crate::core::layout::{Axis, Dim, Edge, PanelSpec, Place, Tree};
+use crate::core::multi_buffers::Location;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::Session;
 use crate::core::text;
@@ -79,6 +80,9 @@ pub(super) fn install<'s>(
             if b.items.is_some() {
                 return Err(rt("set_lines: an item buffer's lines come from its items"));
             }
+            if b.multi.is_some() {
+                return Err(rt("set_lines: a multibuffer's lines come from its files"));
+            }
             b.set_text_untracked(&lines.join("\n"));
             let len = b.text.len_chars();
             for p in s.panes_on(BufferId(id)) {
@@ -86,6 +90,7 @@ pub(super) fn install<'s>(
                 pane.selection = pane.selection.clone().clamp(len);
                 pane.scroll = 0;
             }
+            s.multi_source_reset(BufferId(id));
             Ok(())
         }),
     )?;
@@ -357,7 +362,66 @@ pub(super) fn install<'s>(
             Ok(())
         }),
     )?;
+    items.set(
+        "shown",
+        run_fn!(|lua, s, _w, id: u64| {
+            let buf = BufferId(id);
+            let layer = s
+                .buffer(buf)
+                .and_then(|b| b.items.as_ref())
+                .ok_or_else(|| rt(format!("{id} is not an item buffer")))?;
+            let out = lua.create_table()?;
+            for row in 0..layer.shown_len() {
+                if let Some(item) = layer.item_at_row(row) {
+                    out.push(item_to_lua(lua, buf, item)?)?;
+                }
+            }
+            Ok(out)
+        }),
+    )?;
     neo.set("items", items)?;
+
+    let multibuffer = lua.create_table()?;
+    multibuffer.set(
+        "open",
+        run_fn!(|_lua, s, w, spec: Table| {
+            let root = space_root(s, w)?;
+            let mut locs = Vec::new();
+            let list: Table = spec
+                .get::<Option<Table>>("locations")?
+                .ok_or_else(|| rt("multibuffer.open: locations missing"))?;
+            for t in list.sequence_values::<Table>() {
+                let t = t?;
+                let target = match (
+                    t.get::<Option<String>>("file")?,
+                    t.get::<Option<u64>>("buf")?,
+                ) {
+                    (_, Some(b)) => Target::Buffer(BufferId(b)),
+                    (Some(f), None) => Target::Path(crate::paths::normalize_path(
+                        &root,
+                        std::path::Path::new(&f),
+                    )),
+                    (None, None) => return Err(rt("a location needs a file or a buf")),
+                };
+                let first = pos_from(t.get("pos")?)?.map(|p| p.row);
+                let last = pos_from(t.get("end_pos")?)?.map(|p| p.row);
+                let rows = first.map(|a| (a, last.unwrap_or(a).max(a)));
+                locs.push(Location { target, rows });
+            }
+            let context: Option<usize> = spec.get("context")?;
+            let id = s
+                .open_multi(
+                    w,
+                    spec.get("title")?,
+                    &locs,
+                    context.unwrap_or(crate::core::multi_buffers::CONTEXT),
+                )
+                .map_err(rt)?;
+            s.ensure_cursor_visible(w);
+            Ok(id.0)
+        }),
+    )?;
+    neo.set("multibuffer", multibuffer)?;
 
     neo.set(
         "open",
