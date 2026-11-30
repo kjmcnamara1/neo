@@ -156,6 +156,31 @@ pub fn icon_for(name: &str, dir: bool, open: bool) -> char {
     }
 }
 
+/// nvim-web-devicons' icon and colour for a file `name`: the lowercased
+/// name, then each compound extension (`a.test.ts`: `test.ts`, `ts`),
+/// else its default.
+pub fn devicon(name: &str) -> (&'static str, u32) {
+    use crate::core::devicons::ICONS;
+    let name = name.to_lowercase();
+    let find = |k: &str| {
+        ICONS
+            .binary_search_by(|(key, _, _)| (*key).cmp(k))
+            .ok()
+            .map(|i| (ICONS[i].1, ICONS[i].2))
+    };
+    let mut rest = name.as_str();
+    if let Some(hit) = find(rest) {
+        return hit;
+    }
+    while let Some((_, ext)) = rest.split_once('.') {
+        if let Some(hit) = find(ext) {
+            return hit;
+        }
+        rest = ext;
+    }
+    ("\u{f0f6}", 0x6d8086)
+}
+
 /// How render draws one explorer line: nothing from char `visible` on
 /// (the hidden suffix), `cells` replacing indentation chars (guides and
 /// the icon) with their highlight group, and the name in `Directory`.
@@ -739,6 +764,17 @@ mod tests {
             }),
             "line 3: damaged entry marker"
         );
+    }
+
+    #[test]
+    fn devicons_match_names_then_extensions() {
+        assert_eq!(devicon("x.RS"), ("\u{e68b}", 0xdea584));
+        assert_eq!(devicon("a.test.ts").1, 0x519aba);
+        assert_eq!(devicon("a.ts").1, devicon("b.ts").1);
+        assert_ne!(devicon("a.test.ts").0, devicon("a.ts").0);
+        assert_eq!(devicon(".bashrc").1, 0x89e051);
+        assert_eq!(devicon("Makefile"), devicon("makefile"));
+        assert_eq!(devicon("noext"), ("\u{f0f6}", 0x6d8086));
     }
 
     #[test]
