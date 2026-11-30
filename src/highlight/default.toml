@@ -86,6 +86,16 @@ fg = "magenta"
 [PickerPos]
 fg = "bright_black"
 
+[MultiHeader]
+fg = "blue"
+bold = true
+
+[MultiSeparator]
+fg = "bright_black"
+
+[LineNr]
+fg = "bright_black"
+
 [PickerKind]
 fg = "magenta"
 

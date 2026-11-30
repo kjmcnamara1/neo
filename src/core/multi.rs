@@ -57,6 +57,18 @@ pub struct Step {
     pub open: Option<WindowId>,
 }
 
+/// What a line of the multibuffer is, for drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    /// A file header (`false`) or a separator between excerpts of one
+    /// file (`true`).
+    Header { separator: bool },
+    /// A line of a file: its 1-based line number there.
+    Line(usize),
+    /// The empty line after the last excerpt.
+    End,
+}
+
 /// A change to one source: `(from, to, inserted)` in its chars.
 pub type SourceChange = (usize, usize, String);
 
@@ -185,6 +197,36 @@ impl Multi {
             out.push_str(&content(text, e.start, e.end));
         }
         out
+    }
+
+    /// What each of `lines` of the multibuffer's `text` is; `src` gives
+    /// the sources' texts.
+    pub fn rows<'a>(
+        &self,
+        text: &Rope,
+        lines: std::ops::Range<usize>,
+        src: impl Fn(BufferId) -> Option<&'a Rope>,
+    ) -> Vec<Row> {
+        let places = self.places();
+        lines
+            .map(|line| {
+                let pos = text.line_to_char(line.min(text.len_lines()));
+                let Some(i) = Self::excerpt_at(&places, pos) else {
+                    return Row::End;
+                };
+                let (p, e) = (places[i], &self.excerpts[i]);
+                if pos < p.ms {
+                    return Row::Header {
+                        separator: e.label.is_empty(),
+                    };
+                }
+                if pos >= p.end {
+                    return Row::End;
+                }
+                let Some(t) = src(e.buf) else { return Row::End };
+                Row::Line(t.char_to_line((e.start + pos - p.ms).min(t.len_chars())) + 1)
+            })
+            .collect()
     }
 
     /// The excerpt holding `pos` (a header belongs to the excerpt below).
@@ -417,6 +459,29 @@ mod tests {
         let n = text.chars().count();
         let err = m.translate(&cs(n, &[(2, 2, "1"), (5, 5, "2")]), |_| false);
         assert_eq!(err.unwrap_err(), "edits overlap in one file");
+    }
+
+    #[test]
+    fn rows_name_headers_lines_and_the_end() {
+        let (m, ta, tb, text) = fixture();
+        let rope = Rope::from_str(&text);
+        let rows = m.rows(&rope, 0..rope.len_lines(), |b| {
+            Some(if b == A { &ta } else { &tb })
+        });
+        let header = |separator| Row::Header { separator };
+        assert_eq!(
+            rows,
+            [
+                header(false),
+                Row::Line(2),
+                header(true),
+                Row::Line(4),
+                header(false),
+                Row::Line(1),
+                Row::Line(2),
+                Row::End
+            ]
+        );
     }
 
     #[test]

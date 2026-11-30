@@ -301,18 +301,23 @@ impl Session {
     }
 
     /// The cells `pane` draws around its text: (left, top). An explorer
-    /// has a gutter for its tree.
+    /// has a gutter for its tree, a multibuffer one for line numbers.
     pub fn pane_chrome(&self, w: WindowId, pane: PaneId) -> (u16, u16) {
-        let explorer = self
-            .pane(pane)
-            .and_then(|p| self.buffer(p.buffer))
-            .is_some_and(|b| b.explorer.is_some());
+        let Some(buf) = self.pane(pane).map(|p| p.buffer) else {
+            return (0, 0);
+        };
+        let explorer = self.buffer(buf).is_some_and(|b| b.explorer.is_some());
         let top = if self.explorer_box(w, pane) {
             BOX_ROWS
         } else {
             0
         };
-        (if explorer { GUTTER } else { 0 }, top)
+        let left = if explorer {
+            GUTTER
+        } else {
+            self.multi_gutter(buf)
+        };
+        (left, top)
     }
 
     /// Whether explorer `pane` shows its filter box: while window `w`

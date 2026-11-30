@@ -452,4 +452,60 @@ impl Session {
         }
         Some((buf, Selection::new(ranges, primary)))
     }
+
+    /// The width of multibuffer `buf`'s line-number gutter (the widest
+    /// number and a space), or 0 for other buffers.
+    pub fn multi_gutter(&self, buf: BufferId) -> u16 {
+        let Some(m) = self.buffer(buf).and_then(|b| b.multi.as_ref()) else {
+            return 0;
+        };
+        let widest = m
+            .excerpts
+            .iter()
+            .filter_map(|e| {
+                let t = &self.buffer(e.buf)?.text;
+                let last = e.end.saturating_sub(1).max(e.start).min(t.len_chars());
+                Some(t.char_to_line(last) + 1)
+            })
+            .max()
+            .unwrap_or(1);
+        widest.to_string().len() as u16 + 1
+    }
+
+    /// The sources' diagnostics within `visible` chars of multibuffer
+    /// `buf`, in its positions, sorted by start.
+    pub fn multi_diagnostics(
+        &self,
+        buf: BufferId,
+        visible: std::ops::Range<usize>,
+    ) -> Vec<crate::core::diagnostic::Diagnostic> {
+        let Some(m) = self.buffer(buf).and_then(|b| b.multi.as_ref()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (e, p) in m.excerpts.iter().zip(m.places()) {
+            if p.me < visible.start || p.ms > visible.end {
+                continue;
+            }
+            let Some(src) = self.buffer(e.buf) else {
+                continue;
+            };
+            for d in &src.diagnostics {
+                let r = &d.range;
+                let inside = match r.is_empty() {
+                    true => (e.start..e.end).contains(&r.start),
+                    false => r.start < e.end && r.end > e.start,
+                };
+                if !inside {
+                    continue;
+                }
+                let (a, z) = (r.start.max(e.start), r.end.min(e.end));
+                let mut d = d.clone();
+                d.range = p.ms + a - e.start..p.ms + z - e.start;
+                out.push(d);
+            }
+        }
+        out.sort_by_key(|d| d.range.start);
+        out
+    }
 }
