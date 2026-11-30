@@ -44,6 +44,19 @@ fg = "bright_black"
 
 [ExplorerIcon]
 
+[ExplorerExec]
+fg = "green"
+bold = true
+
+[ExplorerLink]
+fg = "cyan"
+
+[ExplorerHidden]
+fg = "white"
+
+[ExplorerIgnored]
+fg = "bright_black"
+
 [PickerPos]
 fg = "bright_black"
 

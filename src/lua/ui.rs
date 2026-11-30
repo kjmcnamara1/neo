@@ -8,6 +8,7 @@ use mlua::{Lua, Table, Value};
 
 use super::{FNS, Host, rt};
 use crate::core::bindings::{Scope, binding_by_name};
+use crate::core::explorer::Preview;
 use crate::core::ids::{BufferId, PaneId, PanelId, WindowId};
 use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line, pos_char};
 use crate::core::keymap::Binding;
@@ -473,6 +474,19 @@ pub(super) fn install<'s>(
         run_fn!(|lua, s, _w, opts: Option<Table>| {
             if let Some(t) = opts {
                 let mut o = s.explorer_opts;
+                if let Some(c) = t.get::<Option<bool>>("classify")? {
+                    o.classify = c;
+                }
+                if let Some(c) = t.get::<Option<bool>>("collapse")? {
+                    o.collapse = c;
+                }
+                match t.get::<Value>("preview")? {
+                    Value::Nil => {}
+                    Value::Boolean(false) => o.preview = Preview::Off,
+                    Value::String(m) if m.to_str()? == "main" => o.preview = Preview::Main,
+                    Value::String(m) if m.to_str()? == "float" => o.preview = Preview::Float,
+                    _ => return Err(rt("preview must be \"main\", \"float\" or false")),
+                }
                 if let Some(h) = t.get::<Option<bool>>("hidden")? {
                     o.hidden = h;
                 }
@@ -484,6 +498,13 @@ pub(super) fn install<'s>(
             let out = lua.create_table()?;
             out.set("hidden", s.explorer_opts.hidden)?;
             out.set("ignored", s.explorer_opts.ignored)?;
+            out.set("classify", s.explorer_opts.classify)?;
+            out.set("collapse", s.explorer_opts.collapse)?;
+            match s.explorer_opts.preview {
+                Preview::Main => out.set("preview", "main")?,
+                Preview::Float => out.set("preview", "float")?,
+                Preview::Off => out.set("preview", false)?,
+            }
             Ok(out)
         }),
     )?;
@@ -1002,5 +1023,20 @@ mod tests {
         lua(&mut f, "neo.explorer.options{ hidden = true }").unwrap();
         assert_eq!(out(&mut f, "out = neo.explorer.options().hidden"), "true");
         assert!(f.text().contains("  .dot /"), "{}", f.text());
+        assert_eq!(out(&mut f, "out = neo.explorer.options().preview"), "main");
+        lua(
+            &mut f,
+            "neo.explorer.options{ classify = false, collapse = false, preview = 'float' }",
+        )
+        .unwrap();
+        let o = "local o = neo.explorer.options(); out = tostring(o.classify) .. tostring(o.collapse) .. o.preview";
+        assert_eq!(out(&mut f, o), "falsefalsefloat");
+        lua(&mut f, "neo.explorer.options{ preview = false }").unwrap();
+        assert_eq!(
+            out(&mut f, "out = tostring(neo.explorer.options().preview)"),
+            "false"
+        );
+        let e = lua(&mut f, "neo.explorer.options{ preview = 'side' }").unwrap_err();
+        assert!(e.contains("preview must be"), "{e}");
     }
 }

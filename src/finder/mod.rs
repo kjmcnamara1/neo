@@ -110,20 +110,67 @@ fn builder(dir: &Path, hidden: bool, ignored: bool) -> ignore::WalkBuilder {
     b
 }
 
-/// The entries directly inside `dir` as (name, is a directory), unsorted.
-/// A symlink to a directory counts as a directory.
-pub fn list_dir(dir: &Path, hidden: bool, ignored: bool) -> std::io::Result<Vec<(String, bool)>> {
+/// One entry of a directory listing.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Listed {
+    pub name: String,
+    /// A directory, or a symlink to one.
+    pub dir: bool,
+    pub link: bool,
+    /// A file someone may execute.
+    pub exec: bool,
+    /// Hidden by the ignore rules (only marked when `ignored` lists them).
+    pub ignored: bool,
+}
+
+/// The entries directly inside `dir`, unsorted.
+pub fn list_dir(dir: &Path, hidden: bool, ignored: bool) -> std::io::Result<Vec<Listed>> {
     std::fs::read_dir(dir)?;
-    let mut out = Vec::new();
-    for entry in builder(dir, hidden, ignored).max_depth(Some(1)).build() {
-        let Ok(entry) = entry else { continue };
-        if entry.depth() == 0 {
-            continue;
-        }
-        let is_dir = std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir());
-        out.push((entry.file_name().to_string_lossy().into_owned(), is_dir));
+    let names = |ignored: bool| {
+        builder(dir, hidden, ignored)
+            .max_depth(Some(1))
+            .build()
+            .filter_map(Result::ok)
+            .filter(|e| e.depth() > 0)
+    };
+    let kept: std::collections::HashSet<std::ffi::OsString> = if ignored {
+        names(false).map(|e| e.file_name().to_os_string()).collect()
+    } else {
+        Default::default()
+    };
+    Ok(names(ignored)
+        .map(|entry| Listed {
+            ignored: ignored && !kept.contains(entry.file_name()),
+            ..list_entry(entry.path())
+        })
+        .collect())
+}
+
+/// What `path` is, as a listing shows it (never marked ignored).
+pub fn list_entry(path: &Path) -> Listed {
+    let meta = std::fs::metadata(path).ok();
+    let dir = meta.as_ref().is_some_and(|m| m.is_dir());
+    Listed {
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        dir,
+        link: std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()),
+        exec: !dir && meta.as_ref().is_some_and(executable),
+        ignored: false,
     }
-    Ok(out)
+}
+
+#[cfg(unix)]
+fn executable(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    m.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// The files of a walk: every non-directory entry, `.git/` excluded.
@@ -259,7 +306,8 @@ mod tests {
     #[test]
     fn list_dir_lists_one_level_with_toggles() {
         let t = tree();
-        let sorted = |mut v: Vec<(String, bool)>| {
+        let sorted = |v: Vec<Listed>| {
+            let mut v: Vec<(String, bool)> = v.into_iter().map(|l| (l.name, l.dir)).collect();
             v.sort();
             v
         };
@@ -292,6 +340,29 @@ mod tests {
         let got = sorted(list_dir(&t.path().join("src"), false, false).unwrap());
         assert_eq!(got, [("a.rs".to_string(), false)]);
         assert!(list_dir(&t.path().join("nope"), false, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_dir_marks_links_execs_and_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tree();
+        let r = t.path();
+        std::fs::set_permissions(r.join("bin"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(r.join("src"), r.join("ln")).unwrap();
+        let get = |ignored: bool| {
+            let mut v = list_dir(r, false, ignored).unwrap();
+            v.sort();
+            v
+        };
+        let all = get(true);
+        let find = |n: &str| all.iter().find(|l| l.name == n).unwrap().clone();
+        assert!(find("bin").exec && !find("b.txt").exec);
+        assert!(!find("src").exec, "directories aren't executables");
+        let ln = find("ln");
+        assert!(ln.link && ln.dir);
+        assert!(find("target").ignored && !find("src").ignored);
+        assert!(get(false).iter().all(|l| !l.ignored && l.name != "target"));
     }
 
     #[test]

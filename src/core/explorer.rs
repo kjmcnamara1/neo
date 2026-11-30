@@ -10,34 +10,70 @@ use std::path::{Path, PathBuf};
 use crate::core::items::ItemLayer;
 use crate::fsops::Op;
 
-/// What an id was listed as.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What an id was listed as (the flags as of its last listing).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     pub path: PathBuf,
     pub dir: bool,
+    pub link: bool,
+    pub exec: bool,
+    pub ignored: bool,
 }
 
-/// Which entries listings show.
+/// Where the file under the cursor is previewed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Preview {
+    /// In the pane the explorer's panel returns focus to.
+    #[default]
+    Main,
+    /// In a float beside the explorer.
+    Float,
+    Off,
+}
+
+/// An explorer's options: which entries listings show and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExplorerOpts {
     /// Dotfiles.
     pub hidden: bool,
     /// Entries `.gitignore` and friends would hide.
     pub ignored: bool,
+    /// eza's `-F` marks: `*` after executables, `@` after links.
+    pub classify: bool,
+    /// A chain of directories each holding only the next shows as one
+    /// line (`lua/neo/`).
+    pub collapse: bool,
+    pub preview: Preview,
+}
+
+impl Default for ExplorerOpts {
+    fn default() -> Self {
+        ExplorerOpts {
+            hidden: false,
+            ignored: false,
+            classify: true,
+            collapse: true,
+            preview: Preview::Main,
+        }
+    }
 }
 
 /// A directory listing to render: `children` is `Some` for an open
 /// directory.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Node {
     pub path: PathBuf,
     pub dir: bool,
+    pub link: bool,
+    pub exec: bool,
+    pub ignored: bool,
     pub children: Option<Vec<Node>>,
 }
 
 pub struct Explorer {
     pub root: PathBuf,
     pub root_id: u64,
+    pub opts: ExplorerOpts,
     /// Every id this explorer assigned, with what it was listed as.
     pub entries: HashMap<u64, Entry>,
     pub by_path: HashMap<PathBuf, u64>,
@@ -259,10 +295,11 @@ pub fn sort_nodes(nodes: &mut [Node]) {
 }
 
 impl Explorer {
-    pub fn new(root: PathBuf, alloc: &mut dyn FnMut() -> u64) -> Explorer {
+    pub fn new(root: PathBuf, opts: ExplorerOpts, alloc: &mut dyn FnMut() -> u64) -> Explorer {
         let mut ex = Explorer {
             root: root.clone(),
             root_id: 0,
+            opts,
             entries: HashMap::new(),
             by_path: HashMap::new(),
             listed: HashSet::new(),
@@ -286,6 +323,7 @@ impl Explorer {
             Entry {
                 path: path.to_path_buf(),
                 dir,
+                ..Entry::default()
             },
         );
         self.by_path.insert(path.to_path_buf(), id);
@@ -320,6 +358,8 @@ impl Explorer {
         for n in &nodes {
             let id = self.id_for(&n.path, n.dir, alloc);
             self.listed.insert(id);
+            let e = self.entries.get_mut(&id).expect("id_for made it");
+            (e.link, e.exec, e.ignored) = (n.link, n.exec, n.ignored);
             out.push('\n');
             out.push_str(&format_line(
                 depth,
@@ -508,8 +548,7 @@ mod tests {
     fn file(s: &str) -> Node {
         Node {
             path: p(s),
-            dir: false,
-            children: None,
+            ..Node::default()
         }
     }
 
@@ -518,6 +557,7 @@ mod tests {
             path: p(s),
             dir: true,
             children,
+            ..Node::default()
         }
     }
 
@@ -530,7 +570,7 @@ mod tests {
             n += 1;
             n
         };
-        let mut ex = Explorer::new(p(""), &mut alloc);
+        let mut ex = Explorer::new(p(""), ExplorerOpts::default(), &mut alloc);
         let tree = vec![
             file("README.md"),
             dir("src", Some(vec![file("src/main.rs"), dir("src/lib", None)])),
@@ -596,7 +636,7 @@ mod tests {
             ex.entries[&6],
             Entry {
                 path: p("src/main.rs"),
-                dir: false
+                ..Entry::default()
             }
         );
     }

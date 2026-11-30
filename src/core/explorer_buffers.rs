@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::core::changeset::ChangeSet;
-use crate::core::explorer::{Explorer, Node, diff, parse_line, root_label, visible_len};
+use crate::core::explorer::{
+    Explorer, ExplorerOpts, Node, diff, parse_line, root_label, visible_len,
+};
 use crate::core::ids::{BufferId, PaneId, WindowId};
 use crate::core::layout::Place;
 use crate::core::mode::Mode;
@@ -52,7 +54,8 @@ impl Session {
             return Ok(b.id);
         }
         let id = self.create_scratch(Some(root_label(root)), false);
-        let ex = Explorer::new(root.to_path_buf(), &mut || self.alloc());
+        let opts = self.explorer_opts;
+        let ex = Explorer::new(root.to_path_buf(), opts, &mut || self.alloc());
         let b = self.buffer_mut(id).expect("just made");
         b.nofile = false;
         b.explorer = Some(ex);
@@ -61,16 +64,25 @@ impl Session {
     }
 
     /// `dir`'s entries, with the directories in `open` listed inside.
-    fn explorer_nodes(&self, dir: &Path, open: &BTreeSet<PathBuf>) -> std::io::Result<Vec<Node>> {
-        let opts = self.explorer_opts;
+    /// Everything inside an ignored directory is ignored.
+    fn explorer_nodes(
+        opts: ExplorerOpts,
+        dir: &Path,
+        open: &BTreeSet<PathBuf>,
+        ignored: bool,
+    ) -> std::io::Result<Vec<Node>> {
         let mut out = Vec::new();
-        for (name, is_dir) in crate::finder::list_dir(dir, opts.hidden, opts.ignored)? {
-            let path = dir.join(name);
-            let children = (is_dir && open.contains(&path))
-                .then(|| self.explorer_nodes(&path, open).unwrap_or_default());
+        for l in crate::finder::list_dir(dir, opts.hidden, opts.ignored)? {
+            let path = dir.join(&l.name);
+            let ignored = ignored || l.ignored;
+            let children = (l.dir && open.contains(&path))
+                .then(|| Self::explorer_nodes(opts, &path, open, ignored).unwrap_or_default());
             out.push(Node {
                 path,
-                dir: is_dir,
+                dir: l.dir,
+                link: l.link,
+                exec: l.exec,
+                ignored,
                 children,
             });
         }
@@ -89,7 +101,7 @@ impl Session {
                     });
                 filtered_tree(&ex.root, paths)
             }
-            None => self.explorer_nodes(&ex.root, &ex.open).unwrap_or_default(),
+            None => Self::explorer_nodes(ex.opts, &ex.root, &ex.open, false).unwrap_or_default(),
         }
     }
 
@@ -102,11 +114,11 @@ impl Session {
         if b.modified() {
             return Err(DIRTY.into());
         }
-        let opts = self.explorer_opts;
         let ex = self
             .buffer_mut(buf)
             .and_then(|b| b.explorer.as_mut())
             .expect("explorer");
+        let opts = ex.opts;
         let start = ex.walk.is_none() && !query.is_empty();
         if start {
             ex.walk = Some(crate::core::items::ItemLayer::new());
@@ -289,8 +301,8 @@ impl Session {
             let to = text.line_to_char(last) + line_at(&text, last).chars().count();
             (end - 1, to, None)
         } else {
-            let children = self
-                .explorer_nodes(&path, &ex.open)
+            let ignored = ex.entries.get(&id).is_some_and(|e| e.ignored);
+            let children = Self::explorer_nodes(ex.opts, &path, &ex.open, ignored)
                 .map_err(|e| format!("explorer: {e}"))?;
             let mut ex = self
                 .buffer_mut(buf)
@@ -481,35 +493,64 @@ impl Session {
         }
     }
 
-    /// Sets which entries listings show; clean explorers re-list.
-    pub(crate) fn explorer_set_opts(&mut self, opts: crate::core::explorer::ExplorerOpts) {
+    /// Sets the options of new explorers and of every explorer; clean
+    /// explorers re-list.
+    pub(crate) fn explorer_set_opts(&mut self, opts: ExplorerOpts) {
         self.explorer_opts = opts;
-        let walking: Vec<BufferId> = self
+        let bufs: Vec<BufferId> = self
             .buffers_iter()
-            .filter(|b| b.explorer.as_ref().is_some_and(|e| e.walk.is_some()) && !b.modified())
+            .filter(|b| b.explorer.is_some())
             .map(|b| b.id)
             .collect();
-        for b in walking {
-            self.explorer_drop_walk(b);
+        for b in bufs {
+            self.explorer_set_buffer_opts(b, opts);
         }
-        self.explorer_render_clean();
     }
 
-    /// `alt-h` / `alt-i`: flips showing dotfiles or ignored entries.
+    /// Sets one explorer's options. A clean one re-lists (its filter
+    /// walks again when what it lists changed).
+    fn explorer_set_buffer_opts(&mut self, buf: BufferId, opts: ExplorerOpts) {
+        let Some(b) = self.buffer_mut(buf) else {
+            return;
+        };
+        let clean = !b.modified();
+        let Some(ex) = b.explorer.as_mut() else {
+            return;
+        };
+        let old = std::mem::replace(&mut ex.opts, opts);
+        let relist = (old.hidden, old.ignored) != (opts.hidden, opts.ignored);
+        let query = ex.walk.as_ref().map(|l| l.query().to_string());
+        if !clean {
+            return;
+        }
+        if relist && query.is_some() {
+            self.explorer_drop_walk(buf);
+            let q = query.unwrap_or_default();
+            if !q.is_empty() {
+                let _ = self.explorer_set_query(buf, &q);
+                return;
+            }
+        }
+        self.explorer_render(buf);
+    }
+
+    /// `alt-h` / `alt-i`: flips showing dotfiles or ignored entries in the
+    /// focused explorer.
     pub(crate) fn explorer_toggle_opt(&mut self, w: WindowId, hidden: bool) -> Result<(), String> {
         let Some(buf) = self.focused_explorer(w) else {
             return Ok(());
         };
-        if self.buffer(buf).is_some_and(|b| b.modified()) {
+        let b = self.buffer(buf).expect("explorer exists");
+        if b.modified() {
             return Err(DIRTY.into());
         }
-        let mut opts = self.explorer_opts;
+        let mut opts = b.explorer.as_ref().expect("explorer").opts;
         if hidden {
             opts.hidden = !opts.hidden;
         } else {
             opts.ignored = !opts.ignored;
         }
-        self.explorer_set_opts(opts);
+        self.explorer_set_buffer_opts(buf, opts);
         Ok(())
     }
 
@@ -618,15 +659,21 @@ fn filtered_tree(root: &Path, paths: impl Iterator<Item = PathBuf>) -> Vec<Node>
             .dirs
             .into_iter()
             .map(|(path, sub)| Node {
+                link: std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()),
                 path,
                 dir: true,
                 children: Some(nodes(sub)),
+                ..Node::default()
             })
             .collect();
-        out.extend(d.files.into_iter().map(|path| Node {
-            path,
-            dir: false,
-            children: None,
+        out.extend(d.files.into_iter().map(|path| {
+            let l = crate::finder::list_entry(&path);
+            Node {
+                path,
+                link: l.link,
+                exec: l.exec,
+                ..Node::default()
+            }
         }));
         out
     }
@@ -1148,6 +1195,21 @@ mod tests {
         );
         keys(&mut f, "alt-h");
         assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
+    }
+
+    #[test]
+    fn toggles_are_per_explorer_and_options_reach_all() {
+        let (mut f, b) = setup();
+        let other = f.s.open_explorer(&root(&f).join("src")).unwrap();
+        let opts = |f: &Fx, b: BufferId| f.s.buffer(b).unwrap().explorer.as_ref().unwrap().opts;
+        keys(&mut f, "alt-h");
+        assert!(opts(&f, b).hidden);
+        assert!(!opts(&f, other).hidden);
+        let mut o = f.s.explorer_opts;
+        o.classify = false;
+        f.s.explorer_set_opts(o);
+        assert!(!opts(&f, b).classify && !opts(&f, other).classify);
+        assert!(!opts(&f, b).hidden, "options reset the toggles too");
     }
 
     #[test]
