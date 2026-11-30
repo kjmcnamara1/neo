@@ -6,7 +6,7 @@
 excerpt shows some lines of a file under a file header, edits made in
 it land in the files' own buffers, and edits made elsewhere show up in
 it. `:w` writes the changed files. Picker results (grep, references,
-diagnostics, symbols) go into one with `ctrl-q`.
+diagnostics, symbols) go into one with `alt-enter`.
 
 **Architecture:** a multibuffer is a real `nofile` buffer carrying a
 `Multi` (`Buffer.multi`). Its text is the excerpts laid out one after
@@ -116,13 +116,13 @@ ordinary file buffers in the space, so closing it loses nothing.
 
 ### Keys and commands
 
-- `enter` (Normal, new action `open_excerpt`): opens the file of the
+- `alt-enter` (Normal, new action `open_excerpt`): opens the file of the
   excerpt under the primary cursor at the same place (a header opens the
   excerpt's first line), keeping the selections that fall in that file,
   as a jump. Elsewhere it reports `not a multibuffer`.
 - `:w` in a multibuffer writes every modified source (`:w <path>` is
   refused). `:wq` then closes the pane.
-- Picker `ctrl-q` (action `multibuffer`): the picker's selected items
+- Picker `alt-enter` (action `multibuffer`): the picker's selected items
   (when several), else every shown item, with a file or buffer, open in
   a multibuffer titled after the picker.
 
@@ -143,7 +143,7 @@ ordinary file buffers in the space, so closing it loses nothing.
   (a jump); returns its buffer id. `pos`/`end_pos` are `{row, col}` as
   items use them (rows are what matter).
 - `neo.items.shown(buf)`: the shown items of an item buffer, in order
-  (what `ctrl-q` sends when nothing is multi-selected).
+  (what `alt-enter` sends when nothing is multi-selected).
 - `neo.buf.set_lines` refuses a multibuffer.
 
 ### Highlight groups (`default.toml`)
@@ -175,7 +175,7 @@ ordinary file buffers in the space, so closing it loses nothing.
 - `src/core/explorer_buffers.rs`: `pane_chrome` gutter for multis.
 - `src/render/mod.rs`: source styles, diagnostics, gutter, headers.
 - `src/lua/ui.rs`: `neo.multibuffer`, `neo.items.shown`, `set_lines`.
-- `runtime/lua/neo/picker/init.lua`: `multibuffer` action, `ctrl-q`.
+- `runtime/lua/neo/picker/init.lua`: `multibuffer` action, `alt-enter`.
 - `src/multi_tests.rs` (new): session-level tests through keys and Lua.
 - `README.md`, `CLAUDE.md`, this plan.
 
@@ -206,7 +206,7 @@ ordinary file buffers in the space, so closing it loses nothing.
 
 ### Task 4: Write and open
 
-- [x] `:w`/`:wq` write the modified sources; `open_excerpt` on `enter`;
+- [x] `:w`/`:wq` write the modified sources; `open_excerpt` on `alt-enter`;
   `ctrl-o` comes back. Tests.
 
 ### Task 5: Drawing
@@ -217,8 +217,8 @@ ordinary file buffers in the space, so closing it loses nothing.
 ### Task 6: Lua and the picker
 
 - [x] `neo.multibuffer.open`, `neo.items.shown`, `set_lines` refusal,
-  the picker's `multibuffer` action on `ctrl-q`. Tests (grep picker →
-  `ctrl-q` → edit → `:w`).
+  the picker's `multibuffer` action on `alt-enter`. Tests (grep picker →
+  `alt-enter` → edit → `:w`).
 
 ### Task 7: Docs and acceptance
 
@@ -237,11 +237,14 @@ ordinary file buffers in the space, so closing it loses nothing.
 - `diagnostic_marks` takes text and a diagnostic list, so a multibuffer
   passes its sources' diagnostics mapped into its positions
   (`multi_diagnostics`).
+- Keys moved after review: `open_excerpt` is `alt-enter` (plain `enter`
+  stays free in ordinary buffers) and the picker's `multibuffer` action
+  is `alt-enter` instead of `ctrl-q`.
 
 ## Known omissions
 
 - Language-server features (hover, goto, completion, rename, code
-  actions, signature help) don't run inside a multibuffer: `enter` opens
+  actions, signature help) don't run inside a multibuffer: `alt-enter` opens
   the excerpt in its file first. Diagnostics do show.
 - Tree-sitter textobjects (`m i f`, …) don't see the sources' trees in a
   multibuffer.

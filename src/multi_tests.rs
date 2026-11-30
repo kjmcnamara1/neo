@@ -162,10 +162,10 @@ fn write_saves_the_changed_files() {
 }
 
 #[test]
-fn enter_opens_the_excerpt_and_ctrl_o_comes_back() {
+fn alt_enter_opens_the_excerpt_and_ctrl_o_comes_back() {
     let (mut f, m) = mx();
     goto_row(&mut f, 3);
-    keys(&mut f, "enter");
+    keys(&mut f, "alt-enter");
     let a = file_buf(&f, "a.txt");
     assert_eq!(f.buffer_of(f.focus()), a);
     let text = f.s.buffer(a).unwrap().text.clone();
@@ -202,7 +202,7 @@ fn undo_waits_for_files_changed_since() {
 fn closing_the_multibuffer_drops_it_but_keeps_the_files() {
     let (mut f, m) = mx();
     goto_row(&mut f, 2);
-    keys(&mut f, "i X esc enter");
+    keys(&mut f, "i X esc alt-enter");
     let a = file_buf(&f, "a.txt");
     assert_eq!(f.buffer_of(f.focus()), a);
     // The pane's jumplist still holds it.

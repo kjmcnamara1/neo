@@ -172,7 +172,7 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 | `]d` / `[d` | select the next / previous diagnostic (wrapping), showing its message |
 | `]D` / `[D` | select the last / first diagnostic |
 | `ctrl-o` / `ctrl-i` (`Tab`) | jump back / forward through the pane's jumplist |
-| `Enter` | in a [multibuffer](#multibuffers): open the excerpt under the cursor in its file |
+| `alt-enter` | in a [multibuffer](#multibuffers): open the excerpt under the cursor in its file |
 
 **Windows and panes**
 
@@ -499,7 +499,7 @@ A picker lists items (files, grep results, buffers, diagnostics, symbols, refere
 
 - Typing filters the list (fuzzy, with fzf's syntax: `'exact`, `^prefix`, `suffix$`, `!not`). For live sources (grep, workspace symbols) the text is the query instead.
 - `ctrl-n` / `ctrl-p` (or the arrows) move; `Enter` opens the item under the cursor; `Esc` leaves the prompt for the list.
-- In the list, Normal-mode keys work (motions, `/`, selections), and: `Enter` opens, `Esc` / `q` close, `f` / `i` filter again, `alt-p` toggles the preview, `alt-h` / `alt-i` toggle hidden / gitignored files (files and grep), `ctrl-v` / `ctrl-s` open in a vertical / horizontal split, `ctrl-q` puts the selected items (or, with one selected, every shown item) in a [multibuffer](#multibuffers).
+- In the list, Normal-mode keys work (motions, `/`, selections), and: `Enter` opens, `Esc` / `q` close, `f` / `i` filter again, `alt-p` toggles the preview, `alt-h` / `alt-i` toggle hidden / gitignored files (files and grep), `ctrl-v` / `ctrl-s` open in a vertical / horizontal split, `alt-enter` puts the selected items (or, with one selected, every shown item) in a [multibuffer](#multibuffers).
 
 The preview pane shows the item under the cursor. Files are loaded only for the preview (no language server) and dropped when you move on, unless you open them.
 
@@ -611,9 +611,9 @@ Layouts are the picker's (`"list"` becomes the tree; a `"preview"` is left out).
 
 ## Multibuffers
 
-A multibuffer shows excerpts of many files in one buffer, as in Zed: each file's excerpts sit under a header with its path, separated by a `╌` rule, with the line numbers of the file in a gutter. `ctrl-q` in a picker makes one from its results (grep, references, diagnostics, symbols, files), and `neo.multibuffer.open` from Lua. Each location shows with two lines of context; nearby ones merge.
+A multibuffer shows excerpts of many files in one buffer, as in Zed: each file's excerpts sit under a header with its path, separated by a `╌` rule, with the line numbers of the file in a gutter. `alt-enter` in a picker makes one from its results (grep, references, diagnostics, symbols, files), and `neo.multibuffer.open` from Lua. Each location shows with two lines of context; nearby ones merge.
 
-It is edited like any buffer: every motion, selection and multi-cursor works across files, and each edit goes straight into the file's own buffer (its undo history, its language server, its highlighting). Edits made elsewhere show up in the multibuffer at once, and a line added right after an excerpt joins it. Headers can't be edited. `u` / `U` undo and redo the multibuffer's own edits, in every file they touched, as long as those files haven't changed since. `:w` writes every changed file in it. `Enter` opens the file of the excerpt under the cursor at the same place; `ctrl-o` comes back. Closing a multibuffer loses nothing: its edits are in the files' buffers.
+It is edited like any buffer: every motion, selection and multi-cursor works across files, and each edit goes straight into the file's own buffer (its undo history, its language server, its highlighting). Edits made elsewhere show up in the multibuffer at once, and a line added right after an excerpt joins it. Headers can't be edited. `u` / `U` undo and redo the multibuffer's own edits, in every file they touched, as long as those files haven't changed since. `:w` writes every changed file in it. `alt-enter` opens the file of the excerpt under the cursor at the same place; `ctrl-o` comes back. Closing a multibuffer loses nothing: its edits are in the files' buffers.
 
 ## Language servers
 
@@ -817,7 +817,7 @@ These are known gaps; they are planned for later:
 - A file you open replaces the pane's buffer. Replaced buffers stay in the session; `gn` / `gp` and the buffers picker reach them.
 - Pickers: panes in a box share its space equally (no per-pane sizes); confirm opens only the item under the cursor; no frecency, history or resume; previews show files and buffers only. `:reload-config` closes open pickers.
 - Explorer: no trash (deletes are permanent) and no file watching (changes made outside neo, git status included, show after `:reload`, an apply or a write from neo). Filtered views don't collapse directories or gray ignored files. Moving across filesystems fails and is reported. Buffers of deleted files stay open. `:wa` doesn't write explorer buffers.
-- Multibuffers: language server features (hover, goto, completion, rename, code actions) and textobjects don't work inside one; `Enter` opens the file first. Excerpts can't be expanded in place. `alt-u` / `alt-U` don't work there. A file renamed with `:w <path>` keeps its old header. `:w` there doesn't format on save, like `:wa`.
+- Multibuffers: language server features (hover, goto, completion, rename, code actions) and textobjects don't work inside one; `alt-enter` opens the file first. Excerpts can't be expanded in place. `alt-u` / `alt-U` don't work there. A file renamed with `:w <path>` keeps its old header. `:w` there doesn't format on save, like `:wa`.
 - No system clipboard. A file changed on disk isn't reloaded by itself: use `:reload` (or `:reload-all`).
 - Motions are char-based rather than grapheme-aware.
 

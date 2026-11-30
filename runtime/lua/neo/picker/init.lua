@@ -32,7 +32,7 @@ M.config = {
     ["alt-i"] = "toggle_ignored",
     ["ctrl-v"] = "confirm_vsplit",
     ["ctrl-s"] = "confirm_split",
-    ["ctrl-q"] = "multibuffer",
+    ["alt-enter"] = "multibuffer",
   },
 }
 

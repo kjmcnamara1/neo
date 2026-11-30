@@ -211,12 +211,12 @@ fn win_wrapper_shows_hides_and_closes() {
 }
 
 #[test]
-fn ctrl_q_sends_the_results_to_a_multibuffer() {
+fn alt_enter_sends_the_results_to_a_multibuffer() {
     let mut f = px();
     keys(&mut f, "space /");
     typed(&mut f, "ph|fn");
     run_finders(&mut f);
-    keys(&mut f, "esc ctrl-q");
+    keys(&mut f, "esc alt-enter");
     assert!(f.win().layout.panels().is_empty());
     let text = f.text();
     let mut excerpts: Vec<&str> = text.split_inclusive('\n').collect();
