@@ -186,6 +186,8 @@ pub enum Action {
     ExplorerParent,
     ExplorerToggleHidden,
     ExplorerToggleIgnored,
+    /// The explorer's filter switches between fuzzy and regex.
+    ExplorerToggleRegex,
     OpenPrompt(PromptKind),
     /// `ctrl-o`: back to where the last long jump left.
     JumpBackward,
@@ -953,6 +955,7 @@ impl Session {
             Action::ExplorerParent => self.explorer_parent(w).map_err(failed)?,
             Action::ExplorerToggleHidden => self.explorer_toggle_opt(w, true).map_err(failed)?,
             Action::ExplorerToggleIgnored => self.explorer_toggle_opt(w, false).map_err(failed)?,
+            Action::ExplorerToggleRegex => self.explorer_toggle_regex(w),
             Action::FilterItems => {
                 let buf = self.focused_buffer(w);
                 let query = self

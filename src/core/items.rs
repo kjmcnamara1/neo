@@ -108,6 +108,10 @@ pub struct ItemLayer {
     shown: Vec<Shown>,
     query: String,
     pattern: Option<Pattern>,
+    /// The query is a regex (smart case) instead of fuzzy.
+    regex_mode: bool,
+    /// The compiled regex query (`None`: empty, or it doesn't compile).
+    regex: Option<regex::Regex>,
     /// The pane that previews the item under the cursor.
     pub preview: Option<PaneId>,
     /// A finder is still adding items.
@@ -173,10 +177,30 @@ impl ItemLayer {
 
     pub fn set_query(&mut self, query: &str) {
         self.query = query.to_string();
-        self.pattern = (!query.trim().is_empty())
+        let active = !query.trim().is_empty();
+        self.pattern = (active && !self.regex_mode)
             .then(|| Pattern::parse(query, CaseMatching::Smart, Normalization::Smart));
+        self.regex = (active && self.regex_mode)
+            .then(|| {
+                regex::RegexBuilder::new(query)
+                    .case_insensitive(!query.chars().any(char::is_uppercase))
+                    .build()
+                    .ok()
+            })
+            .flatten();
         let all: Vec<u32> = (0..self.items.len() as u32).collect();
         self.shown = self.matching(&all);
+    }
+
+    pub fn regex(&self) -> bool {
+        self.regex_mode
+    }
+
+    /// Switches between fuzzy and regex matching, keeping the query.
+    pub fn set_regex(&mut self, on: bool) {
+        self.regex_mode = on;
+        let q = std::mem::take(&mut self.query);
+        self.set_query(&q);
     }
 
     /// Records the query of a live source, which filters nothing itself.
@@ -187,6 +211,17 @@ impl ItemLayer {
 
     /// The items of `idxs` (ascending) that match, in display order.
     fn matching(&self, idxs: &[u32]) -> Vec<Shown> {
+        if self.regex_mode && !self.query.trim().is_empty() {
+            // Source order; a query that doesn't compile matches nothing.
+            let Some(re) = &self.regex else {
+                return Vec::new();
+            };
+            return idxs
+                .iter()
+                .filter(|&&idx| re.is_match(&self.items[idx as usize].text))
+                .map(|&idx| Shown { idx, score: 0 })
+                .collect();
+        }
         let Some(pattern) = &self.pattern else {
             return idxs.iter().map(|&idx| Shown { idx, score: 0 }).collect();
         };
@@ -206,12 +241,27 @@ impl ItemLayer {
 
     /// The char indices of `row`'s text that the query matched, sorted.
     pub fn hits(&self, row: usize, m: &mut Matcher) -> Vec<u32> {
-        let (Some(pattern), Some(item)) = (&self.pattern, self.item_at_row(row)) else {
+        match self.item_at_row(row) {
+            Some(item) => self.match_indices(&item.text, m),
+            None => Vec::new(),
+        }
+    }
+
+    /// The char indices of `text` the query matches, sorted: the fuzzy
+    /// match, or the regex's first match.
+    pub fn match_indices(&self, text: &str, m: &mut Matcher) -> Vec<u32> {
+        if let Some(re) = &self.regex {
+            return re.find(text).map_or_else(Vec::new, |hit| {
+                let start = text[..hit.start()].chars().count() as u32;
+                (start..start + hit.as_str().chars().count() as u32).collect()
+            });
+        }
+        let Some(pattern) = &self.pattern else {
             return Vec::new();
         };
         let mut buf = Vec::new();
         let mut out = Vec::new();
-        pattern.indices(Utf32Str::new(&item.text, &mut buf), m, &mut out);
+        pattern.indices(Utf32Str::new(text, &mut buf), m, &mut out);
         out.sort_unstable();
         out.dedup();
         out
@@ -267,6 +317,30 @@ mod tests {
         l.set_query("");
         assert_eq!(shown(&l), vec!["zzz", "fab", "foo/bar.rs"]);
         assert_eq!(l.hits(0, &mut m), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn regex_mode_filters_in_source_order() {
+        let mut l = layer(&["b.lua", "a.rs", "x.LUA", "lua.md"]);
+        l.set_query("l.a$");
+        assert!(shown(&l).is_empty(), "fuzzy: no item ends in `l.a`");
+        l.set_regex(true);
+        assert!(l.regex());
+        assert_eq!(shown(&l), vec!["b.lua", "x.LUA"]);
+        let mut m = ItemLayer::matcher();
+        assert_eq!(l.hits(0, &mut m), vec![2, 3, 4]);
+        l.set_query("LUA");
+        assert_eq!(shown(&l), vec!["x.LUA"], "smart case");
+        l.set_query("(");
+        assert!(shown(&l).is_empty(), "a bad regex matches nothing");
+        assert_eq!(l.match_indices("(", &mut m), Vec::<u32>::new());
+        l.push_items(vec![Item::plain("(")]);
+        assert!(shown(&l).is_empty());
+        l.set_query("");
+        assert_eq!(shown(&l).len(), 5);
+        l.set_query("a");
+        l.set_regex(false);
+        assert_eq!(l.match_indices("xa", &mut m), vec![1]);
     }
 
     #[test]

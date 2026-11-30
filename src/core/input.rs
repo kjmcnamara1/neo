@@ -196,6 +196,16 @@ impl Session {
             return self.apply(w, Action::Move(m));
         }
         let buf = self.focused_buffer(w);
+        // An explorer's filter toggles work while typing.
+        if self.buffer(buf).is_some_and(|b| b.explorer.is_some())
+            && let Some(Binding::Action(
+                a @ (Action::ExplorerToggleHidden
+                | Action::ExplorerToggleIgnored
+                | Action::ExplorerToggleRegex),
+            )) = self.keymaps.explorer().lookup(&[key]).cloned()
+        {
+            return self.apply(w, a);
+        }
         let win = self.window_mut(w).expect("window exists");
         let prompt = win.prompt.as_mut().expect("prompt open");
         let event = prompt.handle(key);

@@ -17,6 +17,9 @@ use crate::core::text::{first_non_ws, last_line};
 
 pub(crate) const DIRTY: &str = "explorer: write or undo changes first";
 
+/// Rows of an explorer's filter box (a bordered input row).
+pub const BOX_ROWS: u16 = 3;
+
 /// Line `row` of `text` without its line break.
 fn line_at(text: &ropey::Rope, row: usize) -> String {
     if row >= text.len_lines() {
@@ -157,7 +160,9 @@ impl Session {
         let opts = ex.opts;
         let start = ex.walk.is_none() && !query.is_empty();
         if start {
-            ex.walk = Some(crate::core::items::ItemLayer::new());
+            let mut walk = crate::core::items::ItemLayer::new();
+            walk.set_regex(ex.regex);
+            ex.walk = Some(walk);
         }
         let cwd = ex.root.clone();
         if let Some(walk) = ex.walk.as_mut() {
@@ -268,12 +273,37 @@ impl Session {
 
     /// The cells `pane` draws around its text: (left, top). An explorer
     /// has a gutter for its tree.
-    pub fn pane_chrome(&self, _w: WindowId, pane: PaneId) -> (u16, u16) {
+    pub fn pane_chrome(&self, w: WindowId, pane: PaneId) -> (u16, u16) {
         let explorer = self
             .pane(pane)
             .and_then(|p| self.buffer(p.buffer))
             .is_some_and(|b| b.explorer.is_some());
-        (if explorer { GUTTER } else { 0 }, 0)
+        let top = if self.explorer_box(w, pane) {
+            BOX_ROWS
+        } else {
+            0
+        };
+        (if explorer { GUTTER } else { 0 }, top)
+    }
+
+    /// Whether explorer `pane` shows its filter box: while window `w`
+    /// types its filter there, or while it is filtered.
+    pub fn explorer_box(&self, w: WindowId, pane: PaneId) -> bool {
+        let Some(ex) = self
+            .pane(pane)
+            .and_then(|p| self.buffer(p.buffer))
+            .and_then(|b| b.explorer.as_ref())
+        else {
+            return false;
+        };
+        let typing = self.window(w).is_some_and(|win| {
+            win.focus == pane
+                && win
+                    .prompt
+                    .as_ref()
+                    .is_some_and(|p| p.kind == crate::core::prompt::PromptKind::Filter)
+        });
+        typing || ex.walk.as_ref().is_some_and(|l| !l.query().is_empty())
     }
 
     /// Where `pane`'s text is drawn in window `w`: its rect without chrome.
@@ -670,6 +700,25 @@ impl Session {
         }
         self.explorer_set_buffer_opts(buf, opts);
         Ok(())
+    }
+
+    /// `alt-r`: the focused explorer's filter switches between fuzzy and
+    /// regex matching.
+    pub(crate) fn explorer_toggle_regex(&mut self, w: WindowId) {
+        let Some(buf) = self.focused_explorer(w) else {
+            return;
+        };
+        let b = self.buffer_mut(buf).expect("explorer exists");
+        let clean = !b.modified();
+        let ex = b.explorer.as_mut().expect("explorer");
+        ex.regex = !ex.regex;
+        let on = ex.regex;
+        if let Some(walk) = ex.walk.as_mut() {
+            walk.set_regex(on);
+            if clean {
+                self.explorer_render(buf);
+            }
+        }
     }
 
     /// Moves the focused explorer pane's cursors out of hidden suffixes:
@@ -1616,6 +1665,26 @@ mod tests {
         assert_eq!(shown(&f, b), "  src/\n    lib.rs");
         keys(&mut f, "backspace backspace backspace");
         assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
+    }
+
+    #[test]
+    fn toggles_work_inside_the_filter_prompt() {
+        let (mut f, b) = setup();
+        keys(&mut f, "f");
+        typ(&mut f, "d.n");
+        run_finders(&mut f);
+        assert_eq!(shown(&f, b), "");
+        keys(&mut f, "alt-r");
+        assert!(f.win().prompt.is_some(), "still typing");
+        assert_eq!(shown(&f, b), "", ".hidden isn't walked yet");
+        keys(&mut f, "alt-h");
+        run_finders(&mut f);
+        assert_eq!(shown(&f, b), "  .hidden");
+        let ex = f.s.buffer(b).unwrap().explorer.as_ref().unwrap();
+        assert!(ex.regex && ex.opts.hidden);
+        assert_eq!(ex.walk.as_ref().unwrap().query(), "d.n");
+        keys(&mut f, "alt-r");
+        assert_eq!(shown(&f, b), "");
     }
 
     #[test]

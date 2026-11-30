@@ -98,6 +98,8 @@ pub struct Explorer {
     pub chains: HashMap<u64, Vec<u64>>,
     /// The whole tree's files, filtered by the query (`f`).
     pub walk: Option<ItemLayer>,
+    /// The filter's query is a regex.
+    pub regex: bool,
     /// Git status of changed paths (from the last `git status`).
     pub git: HashMap<PathBuf, GitStatus>,
 }
@@ -243,6 +245,8 @@ pub struct RowDecor {
     pub mark: Option<(char, Paint)>,
     /// Drawn at the pane's right edge (the git status icon).
     pub right: Option<(char, Paint)>,
+    /// Chars of the name the filter's query matched.
+    pub hits: Vec<usize>,
 }
 
 /// Each row's depth (`None`: blank, or indentation that isn't an even
@@ -302,6 +306,8 @@ pub fn decor_rows(
     }
     let mut out = Vec::with_capacity(end - rows.start);
     let mut next_depth = None;
+    let walk = ex.walk.as_ref().filter(|l| !l.query().is_empty());
+    let mut matcher = walk.map(|_| ItemLayer::matcher());
     for r in (rows.start..end).rev() {
         let l = line(r);
         if let Some(e) = next_depth {
@@ -313,10 +319,45 @@ pub fn decor_rows(
         if depth.is_some() {
             next_depth = depth;
         }
-        out.push(row_decor(&l, r == 0, depth, &later, ex));
+        let mut d = row_decor(&l, r == 0, depth, &later, ex);
+        if let (Some(walk), Some(m)) = (walk, matcher.as_mut())
+            && r > 0
+        {
+            d.hits = name_hits(&l, &d, ex, walk, m);
+        }
+        out.push(d);
     }
     out.reverse();
     out
+}
+
+/// The chars of `line`'s name that `walk`'s query matches in its path
+/// (relative to the root, as the filter matched it).
+fn name_hits(
+    line: &str,
+    d: &RowDecor,
+    ex: &Explorer,
+    walk: &ItemLayer,
+    m: &mut nucleo_matcher::Matcher,
+) -> Vec<usize> {
+    let pl = parse_line(line);
+    let Some(e) = pl.id.and_then(|id| ex.entries.get(&id)) else {
+        return Vec::new();
+    };
+    let rel = e
+        .path
+        .strip_prefix(&ex.root)
+        .unwrap_or(&e.path)
+        .to_string_lossy();
+    let name_len = pl.name.chars().count();
+    let Some(off) = rel.chars().count().checked_sub(name_len) else {
+        return Vec::new();
+    };
+    walk.match_indices(&rel, m)
+        .into_iter()
+        .filter_map(|i| (i as usize).checked_sub(off))
+        .map(|i| d.name.start + i)
+        .collect()
 }
 
 fn row_decor(
@@ -422,6 +463,7 @@ impl Explorer {
             open: BTreeSet::new(),
             chains: HashMap::new(),
             walk: None,
+            regex: false,
             git: HashMap::new(),
         };
         ex.root_id = ex.id_for(&root, true, alloc);
@@ -1130,6 +1172,23 @@ mod tests {
             l.push(line);
         });
         assert_eq!(ops(&ex, &copied), Ok(vec![Op::Copy(p("a"), p("q"))]));
+    }
+
+    #[test]
+    fn filtered_names_mark_their_matches() {
+        let (mut ex, text) = fixture();
+        let mut walk = ItemLayer::new();
+        walk.set_query("srm");
+        ex.walk = Some(walk);
+        let rope = ropey::Rope::from_str(&text);
+        let d = decor_rows(&rope, &ex, 0..7);
+        // `src/main.rs`: `s`, `r` in `src/`, `m` of `main.rs` (col 4).
+        assert_eq!(d[5].hits, vec![4]);
+        assert!(d[3].hits.is_empty(), "`src` alone doesn't match");
+        ex.walk.as_mut().unwrap().set_regex(true);
+        ex.walk.as_mut().unwrap().set_query("a.n");
+        let d = decor_rows(&rope, &ex, 0..7);
+        assert_eq!(d[5].hits, vec![5, 6, 7]);
     }
 
     #[test]
