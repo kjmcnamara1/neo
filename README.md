@@ -253,8 +253,9 @@ Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the f
 | `tab_width` | 1-16 | 4 | display width of a tab character |
 | `indent_width` | 1-16 | 4 | spaces per `>` / `<` step |
 | `scrolloff` | 0-50 | 5 | lines kept visible around the cursor (still clamped to `(pane height - 1) / 2`) |
+| `cursorline` | on/off | off | highlight the cursor's line (`CursorLine`); explorer panes always do |
 
-All values are integers. Each source can set any subset. From lowest to highest precedence:
+All values are integers except `cursorline`, which takes `true`/`false`/`on`/`off`/`1`/`0` (`:set cursorline` alone turns it on). Each source can set any subset. From lowest to highest precedence:
 
 1. the built-in default
 2. `config.toml` (the whole session)
@@ -291,7 +292,7 @@ Action names:
 
 **Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `format_selections` `completion` `rename_symbol` `code_action` `select_references` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
 
-**Explorer:** `explorer_open` `explorer_parent` `explorer_toggle_hidden` `explorer_toggle_ignored` `filter_items`
+**Explorer:** `explorer_open` `explorer_parent` `explorer_toggle_hidden` `explorer_toggle_ignored` `explorer_toggle_regex` `filter_items`
 
 **Config:** `reload_config`
 
@@ -550,9 +551,10 @@ The functions underneath (like the plugin API, they need a window):
 | `neo.items.preview(buf, pane)` | preview the item under the cursor in `pane` |
 | `neo.open(path_or_buf, pos?)` | open it in the focused pane at `pos`, recording a jump |
 | `neo.buffers()` / `neo.diagnostics_all()` / `neo.cwd()` | the space's buffers / every buffer's diagnostics / the space root |
-| `neo.explorer.open(dir?)` | the [explorer](#explorer) buffer for `dir` (default: the space root), made if needed; not shown |
+| `neo.explorer.open(dir?, opts?)` | the [explorer](#explorer) buffer for `dir` (default: the space root), made if needed; not shown. `{ private = true }`: this terminal window's own (what sidebars use), never shared with `:e <dir>` or other windows |
 | `neo.explorer.reveal(pane, path)` | put `pane`'s cursor on `path` in its explorer, unfolding the way there (when it has no unsaved edits) |
-| `neo.explorer.options(opts?)` | get, or set with `{ hidden?, ignored? }`, which entries explorers list |
+| `neo.explorer.options(opts?)` | get, or set for every explorer and new ones, `{ hidden?, ignored?, classify?, collapse?, preview? }` (see [Explorer](#explorer)) |
+| `neo.window()` | this terminal window's id |
 
 `filter_items` (an action for key bindings) opens the filter prompt of an item buffer.
 
@@ -560,7 +562,7 @@ The functions underneath (like the plugin API, they need a window):
 
 The explorer is a file tree in [snacks.nvim](https://github.com/folke/snacks.nvim)'s explorer style that you edit like any buffer, as in [mini.files](https://github.com/echasnovski/mini.files). `space e` toggles it in a sidebar, with the cursor on the current file; `:e <dir>` (or `neo <dir>`) opens it in the current pane.
 
-Each line is an entry, indented two spaces per level, with directories ending in `/`. Folders fold in place: `enter` on a directory unfolds or folds it. Everything else is ordinary editing, with every motion, `/`, multiple selections, macros and undo:
+Each line is an entry, indented two spaces per level, with directories ending in `/`. The tree is drawn with guides (`├╴`, `│`, `╰╴` for the last entry) and [nvim-web-devicons](https://github.com/nvim-tree/nvim-web-devicons)' icons and colours (a [Nerd Font](https://www.nerdfonts.com) is needed). As `eza -F` does, executables show a `*` and links an `@` after the name (`classify`). A directory that holds only one directory shares its line (`lua/neo/`, `collapse`); editing one part of it renames that directory, and giving it a different number of parts moves the last directory there (the emptied ones are deleted, as the `:w` box shows). Git status colours names and puts an icon at the right edge (`●` staged, `○` modified, `?` untracked, and icons for added, deleted, renamed and conflicted); a directory shows its most important change inside. Gitignored entries are gray, dotfiles a lighter gray. Folders fold in place: `enter` on a directory unfolds or folds it. Everything else is ordinary editing, with every motion, `/`, multiple selections, macros and undo:
 
 - **Rename:** edit a name (`A`, `miw c`, …).
 - **Delete:** delete its line (`x d`). Deleting a folded directory's line deletes the directory and everything in it.
@@ -577,11 +579,11 @@ Keys in the explorer, besides the usual ones:
 | Key | Action |
 |---|---|
 | `enter` | open the selected files (each selection's lines; the primary one is shown), else fold or unfold the selected directories |
-| `f` | filter: type to show only matching files (fuzzy) inside their directories; `enter` on a directory goes back to the tree with it unfolded |
+| `f` | filter: type to show only matching files inside their directories, in a box at the top with the match count; matches are highlighted in the names; `enter` on a directory goes back to the tree with it unfolded |
 | `backspace` | move the root up a directory |
-| `alt-h` / `alt-i` | show or hide dotfiles / gitignored entries |
+| `alt-h` / `alt-i` / `alt-r` | show or hide dotfiles / gitignored entries; switch the filter between fuzzy and regex (also while typing the filter; the box title shows `h`, `i`, `r` when on) |
 
-From a sidebar, files open in the pane you came from; from a float the explorer closes first. Folding with unsaved edits is part of undo; going up, filtering and the toggles wait until the tree is saved or undone. Closing the explorer with unsaved edits keeps them for the next time you open it at that root (quitting asks first).
+From a sidebar, files open in the pane you came from; from a float the explorer closes first. While the explorer has focus, the file under the primary cursor is previewed (`preview`): `"main"` shows it in the pane the sidebar came from and puts that pane back as it was when you leave the explorer (or move to a directory), `"float"` shows it in a float beside the explorer, `false` turns it off. An explorer that isn't a sidebar previews in a float. Each terminal window has its own sidebar and tree. Folding with unsaved edits is part of undo; going up, filtering and the toggles wait until the tree is saved or undone. Closing the explorer with unsaved edits keeps them for the next time you open it at that root (quitting asks first).
 
 ```lua
 local explorer = require("neo.explorer")
@@ -589,6 +591,9 @@ explorer.setup {
   layout = "sidebar",        -- any picker layout: sidebar, select, ivy, default, …
   hidden = false,            -- list dotfiles
   ignored = false,           -- list what .gitignore hides
+  classify = true,           -- `*` after executables, `@` after links
+  collapse = true,           -- one line for a directory holding only a directory
+  preview = "main",          -- "main", "float" or false
   layouts = { right = { dock = "right", size = 35, "list" } },
 }
 neo.keys.normal["space E"] = function() explorer.open { layout = "select", dir = "src" } end
@@ -798,7 +803,7 @@ These are known gaps; they are planned for later:
 - `; inherits:` names are read only from the files that are used (the base and the `; extends` files). Neovim also reads them from a second base file that it otherwise ignores. An `inherits` modeline without the colon isn't recognized.
 - A file you open replaces the pane's buffer. Replaced buffers stay in the session; `gn` / `gp` and the buffers picker reach them.
 - Pickers: panes in a box share its space equally (no per-pane sizes); confirm opens only the item under the cursor; no frecency, history or resume; previews show files and buffers only. `:reload-config` closes open pickers. No multi-file buffer yet.
-- Explorer: no trash (deletes are permanent), git status or file watching (changes made outside neo show after `:reload`, an apply or a write from neo). Moving across filesystems fails and is reported. Buffers of deleted files stay open. `:wa` doesn't write explorer buffers.
+- Explorer: no trash (deletes are permanent) and no file watching (changes made outside neo, git status included, show after `:reload`, an apply or a write from neo). Filtered views don't collapse directories or gray ignored files. Moving across filesystems fails and is reported. Buffers of deleted files stay open. `:wa` doesn't write explorer buffers.
 - No system clipboard. A file changed on disk isn't reloaded by itself: use `:reload` (or `:reload-all`).
 - Motions are char-based rather than grapheme-aware.
 

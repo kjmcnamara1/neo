@@ -141,3 +141,12 @@ Design decisions:
 - Collapse isn't applied to filtered views.
 - Hidden is "name starts with `.`"; Windows hidden attributes aren't read.
 - Devicon colours are RGB; terminals without truecolor get the nearest the terminal does.
+
+## Changes made while building
+
+- `Paint`/`RowDecor` cover everything a row draws (prefix, name paints, mark, right icon, filter hits); the old per-line `Decor`/`decor`/`icon_for` are gone.
+- `git::status` spells paths from the directory it was given (`rev-parse --show-prefix`), not git's resolved top level, so symlinked roots still match.
+- The filtered view stats each shown file for link/exec marks, but doesn't know which are ignored (no gray there).
+- In-prompt toggles use the explorer keymap's bindings (so rebinding `alt-h`/`alt-i`/`alt-r` carries over).
+- `explorer_open` ends a main preview before opening, so jumps and unsaved checks see the pane's real buffer.
+- `tests/multiplexer.rs::focus_pane_moves_cursor_and_sends_draw` flakes about 1 run in 30 on `1f29b3f` too (an extra draw is taken as the reply); untouched.
