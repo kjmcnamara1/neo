@@ -2,6 +2,7 @@ pub mod client;
 pub mod config;
 pub mod core;
 pub mod finder;
+pub mod fsops;
 pub mod highlight;
 pub mod install;
 pub mod lsp;

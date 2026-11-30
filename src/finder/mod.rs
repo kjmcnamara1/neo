@@ -96,17 +96,39 @@ pub fn run(
     result
 }
 
-/// The files of a walk: every non-directory entry, `.git/` excluded.
-fn walk(opts: &WalkOpts) -> impl Iterator<Item = PathBuf> {
-    let ignore = !opts.ignored;
-    ignore::WalkBuilder::new(&opts.cwd)
-        .hidden(!opts.hidden)
+/// A walker over `dir` honouring the hidden/ignored toggles.
+fn builder(dir: &Path, hidden: bool, ignored: bool) -> ignore::WalkBuilder {
+    let ignore = !ignored;
+    let mut b = ignore::WalkBuilder::new(dir);
+    b.hidden(!hidden)
         .ignore(ignore)
         .git_ignore(ignore)
         .git_global(ignore)
         .git_exclude(ignore)
         .parents(ignore)
-        .require_git(false)
+        .require_git(false);
+    b
+}
+
+/// The entries directly inside `dir` as (name, is a directory), unsorted.
+/// A symlink to a directory counts as a directory.
+pub fn list_dir(dir: &Path, hidden: bool, ignored: bool) -> std::io::Result<Vec<(String, bool)>> {
+    std::fs::read_dir(dir)?;
+    let mut out = Vec::new();
+    for entry in builder(dir, hidden, ignored).max_depth(Some(1)).build() {
+        let Ok(entry) = entry else { continue };
+        if entry.depth() == 0 {
+            continue;
+        }
+        let is_dir = std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir());
+        out.push((entry.file_name().to_string_lossy().into_owned(), is_dir));
+    }
+    Ok(out)
+}
+
+/// The files of a walk: every non-directory entry, `.git/` excluded.
+fn walk(opts: &WalkOpts) -> impl Iterator<Item = PathBuf> {
+    builder(&opts.cwd, opts.hidden, opts.ignored)
         .filter_entry(|e| e.file_name() != ".git")
         .build()
         .filter_map(Result::ok)
@@ -232,6 +254,44 @@ mod tests {
         });
         let e = r.unwrap_err();
         assert!(e.starts_with("grep: ") && !e.contains('\n'), "{e}");
+    }
+
+    #[test]
+    fn list_dir_lists_one_level_with_toggles() {
+        let t = tree();
+        let sorted = |mut v: Vec<(String, bool)>| {
+            v.sort();
+            v
+        };
+        let got = sorted(list_dir(t.path(), false, false).unwrap());
+        assert_eq!(
+            got,
+            [
+                ("b.txt".to_string(), false),
+                ("bin".to_string(), false),
+                ("src".to_string(), true)
+            ]
+        );
+        let got = sorted(list_dir(t.path(), true, true).unwrap());
+        let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                ".git",
+                ".gitignore",
+                ".hidden",
+                "b.txt",
+                "bin",
+                "src",
+                "target"
+            ]
+        );
+        // A subdirectory still honours the parent's `.gitignore`.
+        std::fs::write(t.path().join("src/.gitignore"), "gen.rs\n").unwrap();
+        std::fs::write(t.path().join("src/gen.rs"), "").unwrap();
+        let got = sorted(list_dir(&t.path().join("src"), false, false).unwrap());
+        assert_eq!(got, [("a.rs".to_string(), false)]);
+        assert!(list_dir(&t.path().join("nope"), false, false).is_err());
     }
 
     #[test]
