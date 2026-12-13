@@ -2158,7 +2158,20 @@ impl Session {
         }
     }
 
-    /// When a waiting preview change is due, if one is. Only future times:
+    /// Ends yank highlights whose time is up. Run before rendering.
+    pub fn expire_yank_flashes(&mut self) {
+        let now = std::time::Instant::now();
+        let ws: Vec<WindowId> = self.windows_iter().map(|w| w.id).collect();
+        for w in ws {
+            let win = self.window_mut(w).expect("window exists");
+            if win.yank_flash.as_ref().is_some_and(|f| f.until <= now) {
+                win.yank_flash = None;
+            }
+        }
+    }
+
+    /// When a waiting preview change or a yank highlight's end is due, if
+    /// one is. Only future times:
     /// a change already due was tried by the last update.
     pub fn next_wake(&self) -> Option<std::time::Instant> {
         let now = std::time::Instant::now();
@@ -2169,6 +2182,11 @@ impl Session {
                 let due = s.at + PREVIEW_REST;
                 (!shown && due > now).then_some(due)
             })
+            .chain(
+                self.windows_iter()
+                    .filter_map(|w| Some(w.yank_flash.as_ref()?.until)),
+            )
+            .filter(|&t| t > now)
             .min()
     }
 
