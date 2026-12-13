@@ -10,6 +10,29 @@ bg = "black"
 bg = "yellow"
 fg = "black"
 
+[IncSearch]
+bg = "bright_black"
+fg = "yellow"
+bold = true
+underline = true
+
+[FlashMatch]
+link = "Search"
+
+[FlashCurrent]
+link = "IncSearch"
+
+[FlashLabel]
+fg = "black"
+bg = "red"
+bold = true
+
+[FlashBackdrop]
+link = "Comment"
+
+[Comment]
+link = "@comment"
+
 [ErrorMsg]
 fg = "red"
 

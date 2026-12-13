@@ -1,0 +1,257 @@
+-- Flash jumping, live as you type (flash.nvim's jump mode): each key
+-- extends the pattern and redraws the matches at once, labelled with
+-- `neo.flash.show`; a label key jumps, Enter jumps to the current (or
+-- first) match, Backspace edits, Esc cancels. Labels are only given to
+-- characters that cannot continue the pattern, so typing is never
+-- mistaken for a label; the first match is current (`FlashCurrent`,
+-- unlabelled: `label.current = false`, no autojump). Labels sit over
+-- the character after their match. Extend mode extends.
+--
+--   local flash = require("neo.flash")
+--   flash.jump()        -- `f`: exact text, backdrop on
+--   flash.fuzzy()       -- `\`: subsequence match, backdrop off
+--   flash.jump("word")  -- start from a given pattern
+
+local M = {}
+
+-- flash.nvim's default alphabet. Keep in step with `FLASH_LABELS` in
+-- src/core/session.rs (the `/` search labels come from there).
+local LABELS = "asdfghjklqwertyuiopzxcvbnmASDFGHJKLQWERTYUIOPZXCVBNM"
+
+local function before(p, q)
+  return p.row < q.row or (p.row == q.row and p.col < q.col)
+end
+
+-- The char before `p` (a byte position), for a forward selection's cursor.
+local function prev_pos(lines, p)
+  local function last_char_start(line, from)
+    local j = from
+    while j > 1 and line:byte(j) >= 128 and line:byte(j) < 192 do
+      j = j - 1
+    end
+    return j - 1
+  end
+  if p.col > 0 then
+    return { row = p.row, col = last_char_start(lines[p.row + 1], p.col) }
+  elseif p.row > 0 and #lines[p.row] > 0 then
+    return { row = p.row - 1, col = last_char_start(lines[p.row], #lines[p.row]) }
+  end
+  return p
+end
+
+local function utf8_chars(s)
+  local chars, i = {}, 1
+  while i <= #s do
+    local b = s:byte(i)
+    local n = b < 128 and 1 or b < 224 and 2 or b < 240 and 3 or 4
+    chars[#chars + 1] = s:sub(i, i + n - 1)
+    i = i + n
+  end
+  return chars
+end
+
+local function plain_matches(lines, text, first_only, insensitive)
+  local needle = insensitive and text:lower() or text
+  local out = {}
+  for row, line in ipairs(lines) do
+    local hay = insensitive and line:lower() or line
+    local init = 1
+    while true do
+      local a, b = hay:find(needle, init, true)
+      if not a then
+        break
+      end
+      out[#out + 1] = { row = row - 1, col = a - 1, end_col = b }
+      if first_only then
+        return out
+      end
+      init = a + 1
+    end
+  end
+  return out
+end
+
+local function fuzzy_matches(lines, text, first_only, insensitive)
+  local chars = utf8_chars(text)
+  if insensitive then
+    for i, c in ipairs(chars) do
+      chars[i] = c:lower()
+    end
+  end
+  local out = {}
+  for row, line in ipairs(lines) do
+    local hay = insensitive and line:lower() or line
+    local init = 1
+    while init <= #hay do
+      local a, b = hay:find(chars[1], init, true)
+      if not a then
+        break
+      end
+      local last, ok = b, true
+      for k = 2, #chars do
+        local x, y = hay:find(chars[k], last + 1, true)
+        if not x then
+          ok = false
+          break
+        end
+        last = y
+      end
+      if ok then
+        out[#out + 1] = { row = row - 1, col = a - 1, end_col = last }
+        if first_only then
+          return out
+        end
+      end
+      init = a + 1
+    end
+  end
+  return out
+end
+
+local function run(opts)
+  opts = opts or {}
+  local matcher = opts.fuzzy and fuzzy_matches or plain_matches
+  -- `ignorecase` / `smartcase` options (both on by default: smart-case).
+  local ignorecase = neo.o.ignorecase ~= 0
+  local smartcase = neo.o.smartcase ~= 0
+  local function insensitive(pattern)
+    return ignorecase and (not smartcase or pattern == pattern:lower())
+  end
+  local lines = neo.lines(0, neo.line_count())
+  local sels = neo.selections()
+  local sel = sels[sels.primary]
+  local head = { row = sel.head[1], col = sel.head[2] }
+  local anchor = { row = sel.anchor[1], col = sel.anchor[2] }
+  -- A forward selection's cursor sits on the char before its head.
+  local cur = before(anchor, head) and prev_pos(lines, head) or head
+  local chars = opts.pattern and utf8_chars(opts.pattern) or {}
+  local matches = {}
+
+  local function goto_match(m)
+    neo.flash.clear()
+    neo.notify("")
+    neo.set_selections({ { cursor = { m.row, m.col } } })
+  end
+
+  local function refresh()
+    local pattern = table.concat(chars)
+    matches = {}
+    if pattern == "" then
+      neo.flash.clear()
+    else
+      local ins = insensitive(pattern)
+      matches = matcher(lines, pattern, false, ins)
+      for _, m in ipairs(matches) do
+        m.current = m.row == cur.row and m.col <= cur.col and cur.col < m.end_col
+      end
+      -- Forward matches first, nearest first in each direction.
+      table.sort(matches, function(x, y)
+        local xf, yf = before(cur, x), before(cur, y)
+        if xf ~= yf then
+          return xf
+        end
+        if xf then
+          return before(x, y)
+        end
+        return before(y, x)
+      end)
+      -- With no match at the cursor, the first (nearest) is current.
+      local has_current = false
+      for _, m in ipairs(matches) do
+        if m.current then
+          has_current = true
+          break
+        end
+      end
+      if not has_current and matches[1] then
+        matches[1].current = true
+      end
+      local li = 1
+      for _, m in ipairs(matches) do
+        m.label = nil
+        if not m.current then
+          while li <= #LABELS do
+            local c = LABELS:sub(li, li)
+            li = li + 1
+            if #matcher(lines, pattern .. c, true, ins) == 0 then
+              m.label = c
+              break
+            end
+          end
+        end
+      end
+      if #matches > 0 then
+        neo.flash.show(matches, opts.backdrop)
+      else
+        neo.flash.clear()
+      end
+    end
+    neo.notify("⚡" .. (pattern ~= "" and " " .. pattern or ""))
+  end
+
+  local step
+  step = function()
+    neo.getkey(function(key)
+      if key == "esc" then
+        neo.flash.clear()
+        neo.notify("")
+        return
+      end
+      if key == "backspace" then
+        chars[#chars] = nil
+        refresh()
+        step()
+        return
+      end
+      if key == "enter" then
+        if #chars == 0 then
+          step()
+          return
+        end
+        for _, m in ipairs(matches) do
+          if m.current then
+            goto_match(m)
+            return
+          end
+        end
+        if matches[1] then
+          goto_match(matches[1])
+        else
+          step()
+        end
+        return
+      end
+      local ch = key == "space" and " " or key
+      if #ch ~= 1 and ch:byte(1) < 128 then
+        step()
+        return
+      end
+      for _, m in ipairs(matches) do
+        if m.label == ch then
+          goto_match(m)
+          return
+        end
+      end
+      chars[#chars + 1] = ch
+      refresh()
+      step()
+    end)
+  end
+
+  refresh()
+  step()
+end
+
+function M.jump(pattern)
+  if type(pattern) == "table" then
+    run(pattern)
+  else
+    run({ pattern = pattern, backdrop = true })
+  end
+end
+
+function M.fuzzy()
+  run({ fuzzy = true, backdrop = false })
+end
+
+return M

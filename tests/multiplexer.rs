@@ -256,7 +256,7 @@ fn open_file_from_hello() {
     let a = proj(tmp.path(), "a");
     std::fs::write(a.join("f.txt"), "hello\nworld\n").unwrap();
     let mut c = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["f.txt"]);
-    assert!(c.expect_draw().lines()[0].starts_with("hello"));
+    assert!(c.expect_draw().lines()[0].starts_with("1 hello"));
 }
 
 #[test]
@@ -354,11 +354,11 @@ fn two_windows_edit_same_buffer() {
     c1.expect_draw();
     c2.expect_draw();
     c2.send_keys(":e f.txt\r");
-    c2.expect_draw_until(|g| g.lines()[0].starts_with("abc"));
+    c2.expect_draw_until(|g| g.lines()[0].starts_with("1 abc"));
     c1.send_keys("iX");
     c1.send_key(esc());
-    let g = c2.expect_draw_until(|g| g.lines()[0].starts_with("Xabc"));
-    assert!(g.lines()[0].starts_with("Xabc"));
+    let g = c2.expect_draw_until(|g| g.lines()[0].starts_with("1 Xabc"));
+    assert!(g.lines()[0].starts_with("1 Xabc"));
 }
 
 #[test]

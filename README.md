@@ -65,7 +65,7 @@ Any motion can take a count prefix, e.g. `3w`.
 | `gg` / `ge` | start / end of file |
 | `gh` `Home` / `gl` `End` | line start / end |
 | `gs` | first non-whitespace character on the line |
-| `f<c>` `t<c>` | find / till char forward |
+| `t<c>` | till char forward (`f` is [flash](#flash)) |
 | `F<c>` `T<c>` | find / till char backward |
 | `alt-.` | repeat the last find / till |
 | `mm` | go to the bracket matching the one under the cursor (`()`, `[]`, `{}`, `<>`) |
@@ -146,6 +146,12 @@ Each buffer has its own undo tree. One insert session, or one normal-mode comman
 | `Esc` | stop highlighting the matches (also `:noh`) |
 
 Every match of the search pattern in view is highlighted (`Search`) while you type it and after a search, until `Esc` or `:noh`.
+
+### Flash
+
+`f` is a [flash.nvim](https://github.com/folke/flash.nvim) jump (the built-in plugin in `runtime/plugin/flash.lua`, so it loads before `init.lua`), live as you type: each character extends the pattern (shown as `⚡ <pattern>` on the message line) and redraws every match in the buffer at once, highlighted (`FlashMatch`, everything else dimmed to `FlashBackdrop`) with a label over the character just after it (`FlashLabel`; in the cell past the line end when the match ends the line): `a s d f g h j k l`, then the rest of the letter rows and the uppercase alphabet, nearest matches first in each direction. A label key jumps there (there is no autojump: even a single match waits for its label), `Enter` jumps to the current or first match, `Backspace` edits the pattern and `Esc` cancels. In Extend mode the jump extends the selection. The first (current) match is highlighted `FlashCurrent` instead and gets no label, and a character that could continue the pattern is never used as a label, so typing is never mistaken for a jump. `/` and `?` searches label their matches the same way while you type (without the backdrop): press a label to jump straight there instead of `Enter`. `\` is the fuzzy variant (subsequence match, no backdrop), as in flash.nvim's own `\` binding. Matching follows the `ignorecase`/`smartcase` options (smart-case by default: insensitive unless the pattern has an uppercase letter). Not ported: flash's Treesitter (`S`), Treesitter-search (`R`) and remote (`r`) modes — neo has no operator-pending mode or ancestor-node API for them — and multi-window jumping; matches are in the focused buffer only.
+
+`f` replaces find-char-forward, which stays available as `F`/`t`/`T` for the other directions; bring it back with `neo.keys.normal["f"] = "find_to_forward"` in `init.lua`. (In explorer buffers and picker lists `f` still filters, as before.)
 
 **Pickers** (see [Pickers](#pickers))
 
@@ -257,8 +263,12 @@ Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the f
 | `indent_width` | 1-16 | 4 | spaces per `>` / `<` step |
 | `scrolloff` | 0-50 | 5 | lines kept visible around the cursor (still clamped to `(pane height - 1) / 2`) |
 | `cursorline` | on/off | off | highlight the cursor's line (`CursorLine`); explorer panes always do |
+| `ignorecase` | on/off | on | search (`/`, `?`, flash) ignores case |
+| `smartcase` | on/off | on | with `ignorecase`, a pattern containing an uppercase letter is case-sensitive (both on: smart-case search, the default) |
+| `number` | on/off | on | show line numbers in a gutter (with `relativenumber`, the cursor line shows its absolute number) |
+| `relativenumber` | on/off | on | other lines show their distance from the cursor line; with `number` off the cursor line shows `0` (both on by default: relative numbers with the current line absolute) |
 
-All values are integers except `cursorline`, which takes `true`/`false`/`on`/`off`/`1`/`0` (`:set cursorline` alone turns it on). Each source can set any subset. From lowest to highest precedence:
+All values are integers except the on/off ones, which take `true`/`false`/`on`/`off`/`1`/`0` (`:set cursorline` alone turns it on). Each source can set any subset. From lowest to highest precedence:
 
 1. the built-in default
 2. `config.toml` (the whole session)
@@ -442,7 +452,7 @@ Attributes: `fg`, `bg`, `bold`, `italic`, `underline`, `strikethrough`, `reverse
 
 `link = "Other"` starts from `Other`'s fully resolved style, and the group's own keys then override it. **This differs from Neovim**, where `link` ignores the group's other keys. Link cycles are an error.
 
-The UI groups are `Normal` (text and empty areas), `Selection`, `Cursor` (secondary and unfocused cursors), `ErrorMsg`, `WinSeparator`, `Pmenu` (the which-key popup, the `:` prompt's completions and the completion and code action menus), `PmenuSel` (the selected item, and the current parameter in signature help) and `NormalFloat` (the hover popup; linked to `Pmenu` by default). Diagnostics use `DiagnosticUnderline{Error,Warn,Info,Hint}` for the underlined text and `DiagnosticVirtualText{…}` (linked to `Diagnostic{…}`) for the message at the end of the line.
+The UI groups are `Normal` (text and empty areas), `Selection`, `Cursor` (secondary and unfocused cursors), `ErrorMsg`, `WinSeparator`, `Pmenu` (the which-key popup, the `:` prompt's completions and the completion and code action menus), `PmenuSel` (the selected item, and the current parameter in signature help), `FlashMatch` (linked to `Search`), `FlashCurrent` (linked to `IncSearch`) and `FlashLabel` (the label after a flash match) and `FlashBackdrop` (linked to `Comment`, which links to `@comment`), and `NormalFloat` (the hover popup; linked to `Pmenu` by default). Diagnostics use `DiagnosticUnderline{Error,Warn,Info,Hint}` for the underlined text and `DiagnosticVirtualText{…}` (linked to `Diagnostic{…}`) for the message at the end of the line.
 
 Select a theme by its `name`, and override single groups, in `config.toml`:
 
@@ -492,6 +502,8 @@ These read and change the focused buffer and need a window, like `neo.cmd`, so c
 | `neo.set_selections(list, primary)` | replace the selections. An entry is `{ anchor, head }`, or `{ cursor = {row, col} }`, which moves that selection's cursor (extending in Extend mode). Positions inside a CRLF break are corrected. An empty list or a bad position is an error |
 | `neo.getkey(fn)` | call `fn(key)` with the name of the next key (`"a"`, `"esc"`, `"ctrl-x"`, …). A bound function returns first and `fn` runs later |
 | `neo.prompt(label, fn)` | show a prompt; submitting calls `fn(text)`, cancelling calls nothing |
+| `neo.flash.show(matches, backdrop?)` | highlight and label `matches` in the focused pane until `neo.flash.clear()`: each is `{ row, col, end_col, label? }` (byte columns, `end_col` exclusive, `label` one character); `backdrop` (default true) dims everything else |
+| `neo.flash.clear()` | stop showing flash matches |
 | `neo.diagnostics(first, last)` | the diagnostics touching rows `[first, last)`, as `{ { range = RANGE, severity = "error"\|"warn"\|"info"\|"hint", message = "...", source = "..." }, ... }` |
 | `neo.treesitter.matches(kind, first, last)` | the matches of the `kind` query (`"textobjects"`, `"highlights"`, …) for rows `[first, last)` of the focused buffer in every syntax layer, as `{ { lang = "python", captures = { ["function.outer"] = RANGE, ... } }, ... }`. Predicates and directives are applied. A capture of several nodes yields the range spanning them. It returns `nil, "timeout"` when the query runs over its time budget |
 

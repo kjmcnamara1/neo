@@ -8,14 +8,24 @@ const OPTION_TABLE: [(&str, usize, usize); 3] = [
 ];
 
 /// The on/off options.
-const BOOL_OPTIONS: [&str; 1] = ["cursorline"];
+const BOOL_OPTIONS: [&str; 5] = [
+    "cursorline",
+    "ignorecase",
+    "smartcase",
+    "number",
+    "relativenumber",
+];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 4] = [
+pub const OPTION_NAMES: [&str; 8] = [
     OPTION_TABLE[0].0,
     OPTION_TABLE[1].0,
     OPTION_TABLE[2].0,
     BOOL_OPTIONS[0],
+    BOOL_OPTIONS[1],
+    BOOL_OPTIONS[2],
+    BOOL_OPTIONS[3],
+    BOOL_OPTIONS[4],
 ];
 
 /// Whether `name` is an on/off option (`:set name` turns it on).
@@ -31,6 +41,15 @@ pub struct Options {
     pub scrolloff: usize,
     /// Highlight the primary cursor's line.
     pub cursorline: bool,
+    /// Search ignores case (with `smartcase`, unless the pattern has an
+    /// uppercase letter). Both on by default: smart-case search.
+    pub ignorecase: bool,
+    pub smartcase: bool,
+    /// Show line numbers in the gutter.
+    pub number: bool,
+    /// Show other lines' distance from the cursor line (the cursor line
+    /// itself shows its absolute number when `number` is on, else 0).
+    pub relativenumber: bool,
 }
 
 impl Default for Options {
@@ -40,6 +59,10 @@ impl Default for Options {
             indent_width: 4,
             scrolloff: 5,
             cursorline: false,
+            ignorecase: true,
+            smartcase: true,
+            number: true,
+            relativenumber: true,
         }
     }
 }
@@ -52,6 +75,10 @@ pub struct OptionsLayer {
     pub indent_width: Option<usize>,
     pub scrolloff: Option<usize>,
     pub cursorline: Option<bool>,
+    pub ignorecase: Option<bool>,
+    pub smartcase: Option<bool>,
+    pub number: Option<bool>,
+    pub relativenumber: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -74,14 +101,25 @@ impl OptionsLayer {
 
     /// Sets one option by name from text. A failed call leaves the layer
     /// unchanged.
+    fn bool_slot(&mut self, name: &str) -> Option<&mut Option<bool>> {
+        match name {
+            "cursorline" => Some(&mut self.cursorline),
+            "ignorecase" => Some(&mut self.ignorecase),
+            "smartcase" => Some(&mut self.smartcase),
+            "number" => Some(&mut self.number),
+            "relativenumber" => Some(&mut self.relativenumber),
+            _ => None,
+        }
+    }
+
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
-        if name == "cursorline" {
+        if self.bool_slot(name).is_some() {
             let on = match value.trim() {
                 "true" | "on" | "1" => true,
                 "false" | "off" | "0" => false,
                 _ => return Err(format!("invalid value for {name}: {value}")),
             };
-            self.cursorline = Some(on);
+            *self.bool_slot(name).expect("bool slot checked") = Some(on);
             return Ok(());
         }
         let &(_, min, max) = OPTION_TABLE
@@ -99,8 +137,8 @@ impl OptionsLayer {
 
     /// Removes one option by name, so lower layers show through.
     pub fn clear(&mut self, name: &str) -> Result<(), String> {
-        if name == "cursorline" {
-            self.cursorline = None;
+        if let Some(slot) = self.bool_slot(name) {
+            *slot = None;
             return Ok(());
         }
         *self
@@ -129,6 +167,10 @@ impl Options {
             "indent_width" => Some(self.indent_width),
             "scrolloff" => Some(self.scrolloff),
             "cursorline" => Some(self.cursorline as usize),
+            "ignorecase" => Some(self.ignorecase as usize),
+            "smartcase" => Some(self.smartcase as usize),
+            "number" => Some(self.number as usize),
+            "relativenumber" => Some(self.relativenumber as usize),
             _ => None,
         }
     }
@@ -141,6 +183,10 @@ impl Options {
             o.indent_width = l.indent_width.unwrap_or(o.indent_width);
             o.scrolloff = l.scrolloff.unwrap_or(o.scrolloff);
             o.cursorline = l.cursorline.unwrap_or(o.cursorline);
+            o.ignorecase = l.ignorecase.unwrap_or(o.ignorecase);
+            o.smartcase = l.smartcase.unwrap_or(o.smartcase);
+            o.number = l.number.unwrap_or(o.number);
+            o.relativenumber = l.relativenumber.unwrap_or(o.relativenumber);
         }
         o
     }
@@ -199,6 +245,20 @@ mod tests {
         assert_eq!(o.get("cursorline"), Some(1));
         l.clear("cursorline").unwrap();
         assert!(!Options::resolve(&[&l]).cursorline);
+    }
+
+    #[test]
+    fn search_case_defaults_to_smart() {
+        let o = Options::default();
+        assert!(o.ignorecase && o.smartcase);
+        let mut l = OptionsLayer::default();
+        l.set("ignorecase", "off").unwrap();
+        l.set("smartcase", "false").unwrap();
+        let o = Options::resolve(&[&l]);
+        assert!(!o.ignorecase && !o.smartcase);
+        assert_eq!(o.get("ignorecase"), Some(0));
+        l.clear("ignorecase").unwrap();
+        assert!(Options::resolve(&[&l]).ignorecase);
     }
 
     #[test]

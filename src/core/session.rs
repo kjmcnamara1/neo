@@ -97,6 +97,8 @@ pub struct Window {
     /// Register `/` matches are highlighted (set by a search, cleared by
     /// `esc` or `:noh`).
     pub hlsearch: bool,
+    /// Flash matches awaiting a label key (see `neo.flash.show`).
+    pub flash: Option<Flash>,
     /// While a search prompt is open: the pane, selection and scroll it
     /// started from, restored by Esc and before each incremental search.
     pub search_origin: Option<(PaneId, Selection, usize)>,
@@ -108,6 +110,31 @@ pub struct Window {
     pub preview_wanted: Option<crate::core::explorer_buffers::PreviewWanted>,
     pub options: Options,
     pub layers: WindowLayers,
+}
+
+/// Flash's label alphabet (home row first, then uppercase). The Lua
+/// plugin uses the same string.
+pub const FLASH_LABELS: &str = "asdfghjklqwertyuiopzxcvbnmASDFGHJKLQWERTYUIOPZXCVBNM";
+
+/// A flash match awaiting its label key: a char range of `buffer` in
+/// `pane`, drawn with `label` over the char just after it (a virtual
+/// cell at the line end) when it has one. The current (first) match is
+/// drawn with `FlashCurrent` and has no label (`label.current = false`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlashMatch {
+    pub start: usize,
+    pub end: usize,
+    pub label: Option<char>,
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Flash {
+    pub pane: PaneId,
+    pub buffer: BufferId,
+    /// Dim everything that is not a match (`FlashBackdrop`).
+    pub backdrop: bool,
+    pub matches: Vec<FlashMatch>,
 }
 
 impl Window {
@@ -430,6 +457,7 @@ impl Session {
                 last_insert: Vec::new(),
                 last_find: None,
                 hlsearch: false,
+                flash: None,
                 search_origin: None,
                 confirm: None,
                 explorer_preview: None,
@@ -1165,6 +1193,9 @@ impl Session {
     pub(crate) fn lua_state_replaced(&mut self) {
         let ws: Vec<WindowId> = self.windows.keys().copied().collect();
         for w in ws {
+            if let Some(win) = self.windows.get_mut(&w) {
+                win.flash = None;
+            }
             let ids: Vec<PanelId> = self.windows[&w]
                 .layout
                 .panels()

@@ -14,10 +14,10 @@ use crate::core::motion::{Motion, apply_motion, apply_vertical, cursor_cols, mat
 use crate::core::multi_buffers::MultiHist;
 use crate::core::options::Options;
 use crate::core::prompt::{Prompt, PromptKind, RegexOp};
-use crate::core::search::find;
+use crate::core::search::{find, matches_in};
 use crate::core::select;
 use crate::core::selection::{Range, Selection};
-use crate::core::session::{Closing, Session, Window};
+use crate::core::session::{Closing, FLASH_LABELS, Flash, FlashMatch, Session, Window};
 use crate::core::text::{crlf_safe, first_non_ws, last_line, line_end};
 use crate::lua::LuaCall;
 
@@ -1468,7 +1468,15 @@ impl Session {
         } else {
             primary.from()
         };
-        let Ok(Some((range, _))) = find(&v.text, &prompt.line, from, forward) else {
+        let opts = win.options;
+        let Ok(Some((range, _))) = find(
+            &v.text,
+            &prompt.line,
+            from,
+            forward,
+            opts.ignorecase,
+            opts.smartcase,
+        ) else {
             return;
         };
         let next = if v.mode == Mode::Extend {
@@ -1480,6 +1488,117 @@ impl Session {
         self.ensure_cursor_visible(w);
     }
 
+    /// While a search prompt is open (flash's search mode): label its
+    /// matches for the render, nearest first, with no backdrop. A label
+    /// is only given to a character that cannot continue the pattern
+    /// (the pattern plus it matches nothing), so typing a pattern
+    /// character is never mistaken for a label. The match at the cursor
+    /// stays unlabeled.
+    pub(crate) fn update_search_flash(&mut self, w: WindowId) {
+        let win = self.window(w).expect("window exists");
+        let Some(prompt) = &win.prompt else { return };
+        if !matches!(prompt.kind, PromptKind::Search { .. }) {
+            return;
+        }
+        let pattern = prompt.line.clone();
+        let pane_id = win.focus;
+        let opts = win.options;
+        if pattern.is_empty() {
+            self.window_mut(w).expect("window exists").flash = None;
+            return;
+        }
+        let v = self.view(w);
+        let cur = v.sel.primary().cursor();
+        let text = &v.text;
+        let buf = self.focused_buffer(w);
+        let clear = |s: &mut Session| {
+            if let Some(win) = s.window_mut(w) {
+                win.flash = None;
+            }
+        };
+        let ins = crate::core::search::insensitive(&pattern, opts.ignorecase, opts.smartcase);
+        let Ok(re) = crate::core::search::build(&pattern, ins) else {
+            clear(self);
+            return;
+        };
+        let mut ms = matches_in(text, &re, 0..text.len_chars());
+        if ms.is_empty() {
+            clear(self);
+            return;
+        }
+        let fwd = |r: &Range| r.from() > cur;
+        ms.sort_by(|a, b| match (fwd(a), fwd(b)) {
+            (true, true) => a.from().cmp(&b.from()),
+            (false, false) => b.from().cmp(&a.from()),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+        });
+        let mut matches = Vec::with_capacity(ms.len());
+        let mut cand = FLASH_LABELS.chars();
+        for r in ms {
+            let current = r.from() <= cur && cur < r.to();
+            let label = if current {
+                None
+            } else {
+                let mut found = None;
+                for c in cand.by_ref() {
+                    let cont = crate::core::search::build(&format!("{pattern}{c}"), ins)
+                        .is_ok_and(|re2| !matches_in(text, &re2, 0..text.len_chars()).is_empty());
+                    if !cont {
+                        found = Some(c);
+                        break;
+                    }
+                }
+                found
+            };
+            matches.push(FlashMatch {
+                start: r.from(),
+                end: r.to(),
+                label,
+                current,
+            });
+        }
+        self.window_mut(w).expect("window exists").flash = Some(Flash {
+            pane: pane_id,
+            buffer: buf,
+            backdrop: false,
+            matches,
+        });
+    }
+
+    /// A label key while a search prompt is open: jump to its match as
+    /// submitting the search there would. True when `ch` is a label.
+    pub(crate) fn search_label_jump(&mut self, w: WindowId, ch: char) -> bool {
+        let win = self.window(w).expect("window exists");
+        let Some(flash) = &win.flash else {
+            return false;
+        };
+        let Some(m) = flash.matches.iter().find(|m| m.label == Some(ch)) else {
+            return false;
+        };
+        let target = Range::new(m.start, m.end);
+        let pattern = win
+            .prompt
+            .as_ref()
+            .map_or_else(String::new, |p| p.line.clone());
+        self.restore_search_origin(w);
+        let win = self.window_mut(w).expect("window exists");
+        win.prompt = None;
+        win.flash = None;
+        win.search_origin = None;
+        let _ = self.registers_mut().set('/', vec![pattern]);
+        self.window_mut(w).expect("window exists").hlsearch = true;
+        let v = self.view(w);
+        let sel = if v.mode == Mode::Extend {
+            v.sel.push(target)
+        } else {
+            Selection::single(target)
+        };
+        self.set_selection(w, sel);
+        self.ensure_cursor_visible(w);
+        true
+    }
+
     fn search_pattern(&self) -> Result<String, ActionError> {
         self.registers()
             .get('/')
@@ -1489,14 +1608,22 @@ impl Session {
 
     fn search(&mut self, w: WindowId, pattern: &str, forward: bool) -> Result<(), ActionError> {
         let v = self.view(w);
+        let opts = self.window(w).expect("window exists").options;
         let primary = v.sel.primary();
         let from = if forward {
             primary.cursor()
         } else {
             primary.from()
         };
-        let found = find(&v.text, pattern, from, forward)
-            .map_err(|e| failed(format!("invalid pattern: {e}")))?;
+        let found = find(
+            &v.text,
+            pattern,
+            from,
+            forward,
+            opts.ignorecase,
+            opts.smartcase,
+        )
+        .map_err(|e| failed(format!("invalid pattern: {e}")))?;
         let Some((range, wrapped)) = found else {
             return Err(failed("pattern not found"));
         };
@@ -2234,7 +2361,8 @@ pub(crate) mod tests {
         let mut f = fx(10, 5);
         f.open_text(&"a".repeat(40));
         f.do_(Move(Motion::LineEnd));
-        assert_eq!(f.focused_pane().hscroll, 30);
+        // A 10-wide window with a 2-cell number gutter shows 8 columns.
+        assert_eq!(f.focused_pane().hscroll, 32);
         f.do_(Move(Motion::LineStart));
         assert_eq!(f.focused_pane().hscroll, 0);
     }

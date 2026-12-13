@@ -18,7 +18,7 @@ use crate::core::mode::Mode;
 use crate::core::multi::{Multi, Row};
 use crate::core::popup::{Popup, wrap};
 use crate::core::prompt::{Completion, PromptKind};
-use crate::core::session::{Pane, Session};
+use crate::core::session::{Flash, Pane, Session};
 use crate::core::text::inside_crlf;
 use crate::core::visual::{char_col, layout_line};
 use crate::highlight::Highlights;
@@ -68,7 +68,10 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         loader: &session.syntax,
         user_lua: session.lua.as_ref(),
         search: search.as_ref(),
+        flash: win.flash.as_ref(),
         cursorline: win.options.cursorline,
+        number: win.options.number,
+        relativenumber: win.options.relativenumber,
     };
 
     let floats: Vec<_> = win
@@ -875,8 +878,14 @@ struct PaneCtx<'a> {
     user_lua: Option<&'a mlua::Lua>,
     /// The search pattern whose matches are highlighted.
     search: Option<&'a regex::Regex>,
+    /// Flash matches awaiting a label key, for the pane they were set in.
+    flash: Option<&'a Flash>,
     /// Highlight the primary cursor's row (explorer panes always do).
     cursorline: bool,
+    /// Show absolute line numbers in the gutter.
+    number: bool,
+    /// Show distances from the cursor line instead of absolute numbers.
+    relativenumber: bool,
 }
 
 /// The pattern to highlight: the open search prompt's line, else register
@@ -890,7 +899,7 @@ fn search_regex(session: &Session, win: &crate::core::session::Window) -> Option
     if pattern.is_empty() {
         return None;
     }
-    regex::Regex::new(&pattern).ok()
+    crate::core::search::regex(&pattern, win.options.ignorecase, win.options.smartcase).ok()
 }
 
 /// Draws one pane; returns the terminal cursor position when `focused` and
@@ -914,7 +923,10 @@ fn render_pane(
         loader,
         user_lua,
         search,
+        flash,
         cursorline,
+        number,
+        relativenumber,
     } = *ctx;
     let (left, top) = (left.min(full.width), top.min(full.height));
     // The text's area; chrome (an explorer's tree gutter) is around it.
@@ -969,6 +981,35 @@ fn render_pane(
             }
         }
     }
+    let flash = flash.filter(|f| f.pane == pane.id && f.buffer == buffer.id);
+    let mut flashed = vec![false; if flash.is_some() { visible.len() } else { 0 }];
+    let mut flashed_current = vec![false; if flash.is_some() { visible.len() } else { 0 }];
+    let mut flash_labels: HashMap<usize, char> = HashMap::new();
+    if let Some(f) = flash {
+        for m in &f.matches {
+            let (a, b) = (m.start.max(visible.start), m.end.min(visible.end));
+            if a < b {
+                for slot in &mut flashed[a - visible.start..b - visible.start] {
+                    *slot = true;
+                }
+                if m.current {
+                    for slot in &mut flashed_current[a - visible.start..b - visible.start] {
+                        *slot = true;
+                    }
+                }
+            }
+            // The label sits just after the match (`label.after`): over
+            // the following char, or a virtual cell at the line end.
+            if let Some(l) = m.label.filter(|_| m.end <= visible.end) {
+                flash_labels.insert(m.end, l);
+            }
+        }
+    }
+    let flash_match_style = hl.resolve(pane.hl_ns, "FlashMatch");
+    let flash_current_style = hl.resolve(pane.hl_ns, "FlashCurrent");
+    let flash_label_style = hl.resolve(pane.hl_ns, "FlashLabel");
+    let backdrop_style = hl.resolve(pane.hl_ns, "FlashBackdrop");
+    let backdrop = flash.is_some_and(|f| f.backdrop);
     let search_style = hl.resolve(pane.hl_ns, "Search");
     let underline: [Style; 4] =
         SEVERITIES.map(|s| hl.resolve(pane.hl_ns, &format!("DiagnosticUnderline{}", s.group())));
@@ -989,7 +1030,7 @@ fn render_pane(
     let mut terminal_cursor = None;
     let hscroll = pane.hscroll;
     let width = rect.width as usize;
-    let cursor_row = (cursorline || buffer.explorer.is_some()).then(|| {
+    let num_cursor = {
         let r = &ranges[primary];
         let pos = if mode == Mode::Insert {
             r.head
@@ -997,7 +1038,8 @@ fn render_pane(
             r.cursor()
         };
         buffer.text.char_to_line(pos.min(buffer.text.len_chars()))
-    });
+    };
+    let cursor_row = (cursorline || buffer.explorer.is_some()).then_some(num_cursor);
     let cursorline_style = hl.resolve(pane.hl_ns, "CursorLine");
     let match_style = hl.resolve(pane.hl_ns, "PickerMatch");
     let decors = buffer
@@ -1063,10 +1105,26 @@ fn render_pane(
             if rel.and_then(|i| searched.get(i)).copied().unwrap_or(false) {
                 base = base.overlaid(search_style);
             }
+            if rel
+                .and_then(|i| flashed_current.get(i))
+                .copied()
+                .unwrap_or(false)
+            {
+                base = base.overlaid(flash_current_style);
+            } else if rel.and_then(|i| flashed.get(i)).copied().unwrap_or(false) {
+                base = base.overlaid(flash_match_style);
+            } else if backdrop {
+                base = base.overlaid(backdrop_style);
+            }
+            let label = flash_labels.get(&abs_start).copied();
             let style = if selected {
                 base.overlaid(selection)
             } else {
                 base
+            };
+            let style = match label {
+                Some(_) => style.overlaid(flash_label_style),
+                None => style,
             };
             if g.col < hscroll {
                 // Cut by the left edge: the visible part is blank.
@@ -1079,8 +1137,15 @@ fn render_pane(
             if off + g.width > width {
                 break;
             }
-            let symbol = g.symbol.as_str();
-            let blank = symbol.chars().all(|c| c == ' ');
+            let label_text;
+            let symbol = match label {
+                Some(l) => {
+                    label_text = l.to_string();
+                    label_text.as_str()
+                }
+                None => g.symbol.as_str(),
+            };
+            let blank = label.is_none() && symbol.chars().all(|c| c == ' ');
             for c in 0..g.width {
                 let sym = if blank {
                     " "
@@ -1090,6 +1155,20 @@ fn render_pane(
                     ""
                 };
                 grid.put(rect.x + (off + c) as u16, y, sym, style);
+            }
+        }
+
+        // A label after a match that ends the line goes in the virtual
+        // cell just past the last glyph.
+        if let Some(l) = flash_labels.get(&line_end) {
+            let col = glyphs.last().map_or(0, |g| g.col + g.width);
+            if col >= hscroll && col - hscroll < width {
+                grid.put(
+                    rect.x + (col - hscroll) as u16,
+                    y,
+                    &l.to_string(),
+                    flash_label_style,
+                );
             }
         }
 
@@ -1140,6 +1219,26 @@ fn render_pane(
             Some(Row::Header { separator: true }) => {
                 let rule = "╌".repeat(rect.width as usize);
                 grid.put_line(rect.x, y, rect.width, &rule, separator, tab_width);
+            }
+            _ if left > 0
+                && buffer.multi.is_none()
+                && buffer.explorer.is_none()
+                && buffer.items.is_none() =>
+            {
+                let n = if relativenumber && idx != num_cursor {
+                    idx.abs_diff(num_cursor)
+                } else if number {
+                    idx + 1
+                } else {
+                    0
+                };
+                let w = left as usize - 1;
+                let style = line_nr.overlaid(if on_cursor {
+                    cursorline_style
+                } else {
+                    Style::default()
+                });
+                grid.put_line(full.x, y, left, &format!("{n:>w$} "), style, tab_width);
             }
             _ => {}
         }
@@ -1365,6 +1464,11 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let mut s = Session::new("t");
         let w = s.attach(&root, &SpaceRequest::Auto, width, height);
+        // These tests pin exact screen columns without a number gutter;
+        // number drawing has its own test below.
+        let win = s.window_mut(w).unwrap();
+        win.options.number = false;
+        win.options.relativenumber = false;
         let p = tmp.path().join("f.txt");
         std::fs::write(&p, content).unwrap();
         s.apply(
@@ -1407,6 +1511,30 @@ mod tests {
         (0..fr.grid.width)
             .map(|x| fr.grid.get(x, y).symbol.clone())
             .collect()
+    }
+
+    #[test]
+    fn relative_numbers_show_the_cursor_line_absolute() {
+        let mut f = fx(20, 8, "a\nb\nc\nd\ne\n");
+        set_sel(&mut f, vec![Range::new(4, 5)], 0);
+        let win = f.s.window_mut(f.w).unwrap();
+        win.options.number = true;
+        win.options.relativenumber = true;
+        let rows: Vec<String> = (0..5).map(|y| row_of(&frame(&f), y)).collect();
+        assert!(rows[0].starts_with("2 a"), "{rows:?}");
+        assert!(rows[1].starts_with("1 b"), "{rows:?}");
+        assert!(rows[2].starts_with("3 c"), "{rows:?}");
+        assert!(rows[3].starts_with("1 d"), "{rows:?}");
+        assert!(rows[4].starts_with("2 e"), "{rows:?}");
+
+        f.s.window_mut(f.w).unwrap().options.relativenumber = false;
+        let fr = frame(&f);
+        assert!(row_of(&fr, 0).starts_with("1 a"), "{}", row_of(&fr, 0));
+        assert!(row_of(&fr, 2).starts_with("3 c"), "{}", row_of(&fr, 2));
+
+        f.s.window_mut(f.w).unwrap().options.number = false;
+        let fr = frame(&f);
+        assert!(row_of(&fr, 0).starts_with("a"), "{}", row_of(&fr, 0));
     }
 
     #[test]
@@ -2005,7 +2133,9 @@ mod tests {
                 .rects(f.s.window(f.w).unwrap().area());
         for (id, rect) in rects {
             let want = if id == focus { 2 } else { 8 };
-            assert_eq!(fr.grid.get(rect.x, 0).style.bg, Color::Indexed(want));
+            // +2 skips the number gutter (`rebuild_config_raw` restored
+            // the default options).
+            assert_eq!(fr.grid.get(rect.x + 2, 0).style.bg, Color::Indexed(want));
         }
     }
 
@@ -2022,7 +2152,8 @@ mod tests {
             },
         );
         f.s.rebuild_config_raw().unwrap();
-        let st = frame(&f).grid.get(0, 0).style;
+        // +2 skips the number gutter.
+        let st = frame(&f).grid.get(2, 0).style;
         assert_eq!(st.fg, Color::Indexed(1));
         assert!(st.bold);
     }
@@ -2316,6 +2447,9 @@ mod tests {
         let mut s = Session::new("t");
         s.load_config(cfg);
         let w = s.attach(&root, &SpaceRequest::Auto, width, height);
+        let win = s.window_mut(w).unwrap();
+        win.options.number = false;
+        win.options.relativenumber = false;
         let msg = s.window(w).unwrap().message.as_ref();
         assert!(!msg.is_some_and(|m| m.error), "{msg:?}");
         let p = root.join("f.nt");
@@ -2455,8 +2589,9 @@ mod tests {
             } else {
                 Color::Indexed(5)
             };
-            // Column 1: column 0 of the focused pane holds its cursor.
-            assert_eq!(fr.grid.get(rect.x + 1, 0).style.fg, want);
+            // Text column 1: text column 0 of the focused pane holds
+            // its cursor, and the number gutter takes 2 cells.
+            assert_eq!(fr.grid.get(rect.x + 3, 0).style.fg, want);
         }
     }
 

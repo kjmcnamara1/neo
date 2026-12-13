@@ -4,6 +4,8 @@ pub mod core;
 #[cfg(test)]
 mod explorer_tests;
 pub mod finder;
+#[cfg(test)]
+mod flash_tests;
 pub mod fsops;
 pub mod git;
 pub mod highlight;

@@ -99,6 +99,15 @@ impl Session {
     }
 
     fn prompt_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
+        // Flash search mode: a label key jumps instead of editing the line.
+        let kind0 = self
+            .window(w)
+            .and_then(|win| win.prompt.as_ref().map(|p| p.kind));
+        if matches!(kind0, Some(PromptKind::Search { .. }))
+            && plain_char(&key).is_some_and(|c| self.search_label_jump(w, c))
+        {
+            return Ok(());
+        }
         let win = self.window_mut(w).expect("window exists");
         let prompt = win.prompt.as_mut().expect("prompt open");
         let kind = prompt.kind;
@@ -126,11 +135,13 @@ impl Session {
             PromptEvent::Pending => {
                 if matches!(kind, PromptKind::Search { .. }) {
                     self.incsearch(w);
+                    self.update_search_flash(w);
                 }
                 Ok(())
             }
             PromptEvent::Cancel => {
                 win.prompt = None;
+                win.flash = None;
                 self.restore_search_origin(w);
                 self.window_mut(w).expect("window exists").search_origin = None;
                 if let Some(id) = id {
@@ -140,6 +151,7 @@ impl Session {
             }
             PromptEvent::Submit(s) => {
                 win.prompt = None;
+                win.flash = None;
                 // The search runs again from where the prompt started.
                 self.restore_search_origin(w);
                 self.window_mut(w).expect("window exists").search_origin = None;

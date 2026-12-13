@@ -27,7 +27,7 @@ use crate::core::mode::Mode;
 use crate::core::options::{Options, OptionsLayer};
 use crate::core::prompt::Prompt;
 use crate::core::selection::{Range, Selection};
-use crate::core::session::Session;
+use crate::core::session::{Flash, FlashMatch, Session};
 use crate::core::text;
 use crate::core::typed;
 use crate::highlight::{HlAttrs, find_theme};
@@ -214,6 +214,7 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     api.set("add_predicate", lua.create_function(add_predicate)?)?;
     neo.set("api", api)?;
     neo.set("treesitter", lua.create_table()?)?;
+    neo.set("flash", lua.create_table()?)?;
     let g = lua.globals();
     g.set("neo", neo)?;
     lua.set_named_registry_value(FNS, lua.create_table()?)?;
@@ -297,6 +298,7 @@ fn with_host<R>(
             scope.create_function(move |lua, (_, name, v): (Table, String, Value)| {
                 let value = match v {
                     Value::Nil => None,
+                    Value::Boolean(b) => Some(b.to_string()),
                     v => Some(
                         lua.coerce_string(v)?
                             .ok_or_else(|| rt(format!("invalid value for {name}")))?
@@ -481,6 +483,56 @@ fn with_host<R>(
                     out.into_lua_multi(lua)
                 },
             )?,
+        )?;
+        let flash: Table = neo.get("flash")?;
+        flash.set(
+            "show",
+            scope.create_function(move |_, (list, backdrop): (Table, Option<bool>)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+                let pane_id = win.focus;
+                let buf = s.pane(pane_id).ok_or_else(|| rt("no focused pane"))?.buffer;
+                let t = &s.buffer(buf).ok_or_else(|| rt("no focused pane"))?.text;
+                let mut matches = Vec::with_capacity(list.raw_len());
+                for i in 1..=list.raw_len() {
+                    let e: Table = list.get(i)?;
+                    let (row, col, end_col): (usize, usize, usize) =
+                        (e.get("row")?, e.get("col")?, e.get("end_col")?);
+                    let label: Option<String> = e.get("label")?;
+                    let current: Option<bool> = e.get("current")?;
+                    let start = text::pos_to_char(t, row, col).map_err(rt)?;
+                    let end = text::pos_to_char(t, row, end_col).map_err(rt)?;
+                    matches.push(FlashMatch {
+                        start,
+                        end: end.max(start),
+                        label: label.and_then(|l| l.chars().next()),
+                        current: current.unwrap_or(false),
+                    });
+                }
+                if matches.is_empty() {
+                    return Err(rt("flash.show: no matches"));
+                }
+                let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
+                win.flash = Some(Flash {
+                    pane: pane_id,
+                    buffer: buf,
+                    backdrop: backdrop.unwrap_or(true),
+                    matches,
+                });
+                Ok(())
+            })?,
+        )?;
+        flash.set(
+            "clear",
+            scope.create_function(move |_, ()| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                if let Some(win) = s.window_mut(w) {
+                    win.flash = None;
+                }
+                Ok(())
+            })?,
         )?;
         neo.set(
             "selections",

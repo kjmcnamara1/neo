@@ -1,7 +1,26 @@
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use ropey::Rope;
 
 use crate::core::selection::Range;
+
+/// Whether `pattern` matches case-insensitively under `ignorecase` /
+/// `smartcase`: always when `ignorecase` is off it's sensitive, and
+/// with `smartcase` an uppercase letter in the pattern forces sensitive.
+pub fn insensitive(pattern: &str, ignorecase: bool, smartcase: bool) -> bool {
+    ignorecase && (!smartcase || !pattern.chars().any(char::is_uppercase))
+}
+
+/// Compile `pattern` with the given case sensitivity.
+pub fn build(pattern: &str, insensitive: bool) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(insensitive)
+        .build()
+}
+
+/// Compile `pattern` under `ignorecase` / `smartcase`.
+pub fn regex(pattern: &str, ignorecase: bool, smartcase: bool) -> Result<Regex, regex::Error> {
+    build(pattern, insensitive(pattern, ignorecase, smartcase))
+}
 
 /// Regex search over the buffer. Returns the match (char indices) and whether
 /// the search wrapped around. Forward finds the first match starting after
@@ -12,8 +31,10 @@ pub fn find(
     pattern: &str,
     from: usize,
     forward: bool,
+    ignorecase: bool,
+    smartcase: bool,
 ) -> Result<Option<(Range, bool)>, regex::Error> {
-    let re = Regex::new(pattern)?;
+    let re = regex(pattern, ignorecase, smartcase)?;
     let haystack = text.to_string();
     let mut matches = re
         .find_iter(&haystack)
@@ -95,29 +116,42 @@ mod tests {
     fn search_forward_backward_wrap() {
         let t = Rope::from("x ab ab");
         assert_eq!(
-            find(&t, "ab", 0, true).unwrap(),
+            find(&t, "ab", 0, true, false, false).unwrap(),
             Some((Range::new(2, 4), false))
         );
         assert_eq!(
-            find(&t, "ab", 5, true).unwrap(),
+            find(&t, "ab", 5, true, false, false).unwrap(),
             Some((Range::new(2, 4), true))
         );
         assert_eq!(
-            find(&t, "ab", 5, false).unwrap(),
+            find(&t, "ab", 5, false, false, false).unwrap(),
             Some((Range::new(2, 4), false))
         );
-        assert_eq!(find(&t, "zz", 0, true).unwrap(), None);
-        assert!(find(&t, "(", 0, true).is_err());
+        assert_eq!(find(&t, "zz", 0, true, false, false).unwrap(), None);
+        assert!(find(&t, "(", 0, true, false, false).is_err());
     }
 
     #[test]
     fn search_multibyte_char_offsets() {
         assert_eq!(
-            find(&Rope::from("ä界 ab"), "ab", 0, true)
+            find(&Rope::from("ä界 ab"), "ab", 0, true, false, false)
                 .unwrap()
                 .unwrap()
                 .0,
             Range::new(3, 5)
         );
+    }
+
+    #[test]
+    fn smart_case() {
+        let t = Rope::from("Ab aB ab AB");
+        let all = |p: &str, ic: bool, sc: bool| {
+            matches_in(&t, &regex(p, ic, sc).unwrap(), 0..t.len_chars()).len()
+        };
+        assert_eq!(all("ab", true, true), 4);
+        assert_eq!(all("Ab", true, true), 1);
+        assert_eq!(all("ab", true, false), 4);
+        assert_eq!(all("ab", false, true), 1);
+        assert_eq!(all("Ab", false, false), 1);
     }
 }
