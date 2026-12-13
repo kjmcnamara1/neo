@@ -69,6 +69,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         user_lua: session.lua.as_ref(),
         search: search.as_ref(),
         flash: win.flash.as_ref(),
+        yank_flash: win.yank_flash.as_ref(),
         cursorline: win.options.cursorline,
         number: win.options.number,
         relativenumber: win.options.relativenumber,
@@ -880,6 +881,8 @@ struct PaneCtx<'a> {
     search: Option<&'a regex::Regex>,
     /// Flash matches awaiting a label key, for the pane they were set in.
     flash: Option<&'a Flash>,
+    /// The ranges just yanked, for the pane they were yanked in.
+    yank_flash: Option<&'a crate::core::session::YankFlash>,
     /// Highlight the primary cursor's row (explorer panes always do).
     cursorline: bool,
     /// Show absolute line numbers in the gutter.
@@ -924,10 +927,15 @@ fn render_pane(
         user_lua,
         search,
         flash,
+        yank_flash,
         cursorline,
         number,
         relativenumber,
     } = *ctx;
+    let yanked: &[(usize, usize)] = yank_flash
+        .filter(|f| f.pane == pane.id && f.buffer == buffer.id && f.version == buffer.version)
+        .map_or(&[], |f| &f.ranges);
+    let yank_style = hl.resolve(pane.hl_ns, "IncSearch");
     let (left, top) = (left.min(full.width), top.min(full.height));
     // The text's area; chrome (an explorer's tree gutter) is around it.
     let rect = Rect {
@@ -1121,6 +1129,12 @@ fn render_pane(
                 base.overlaid(selection)
             } else {
                 base
+            };
+            // Over Selection: a yank keeps the selection, so it would hide it.
+            let style = if yanked.iter().any(|&(a, b)| a < abs_end && abs_start < b) {
+                style.overlaid(yank_style)
+            } else {
+                style
             };
             let style = match label {
                 Some(_) => style.overlaid(flash_label_style),
@@ -1890,6 +1904,22 @@ mod tests {
         assert_ne!(fr.grid.get(4, 0).style, search);
         f.s.apply(f.w, Action::ClearSearchHighlight).unwrap();
         assert_ne!(frame(&f).grid.get(2, 0).style, search);
+    }
+
+    #[test]
+    fn yank_highlights_until_it_expires() {
+        let mut f = fx(10, 3, "ab cd\n");
+        let inc = f.s.highlights.ui("IncSearch");
+        set_sel(&mut f, vec![Range::new(0, 2)], 0);
+        f.s.apply(f.w, Action::Yank).unwrap();
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(0, 0).style.fg, inc.fg);
+        assert_ne!(fr.grid.get(3, 0).style.fg, inc.fg);
+        let win = f.s.window_mut(f.w).unwrap();
+        win.yank_flash.as_mut().unwrap().until = std::time::Instant::now();
+        f.s.expire_yank_flashes();
+        assert!(f.s.window(f.w).unwrap().yank_flash.is_none());
+        assert_ne!(frame(&f).grid.get(0, 0).style.fg, inc.fg);
     }
 
     #[test]

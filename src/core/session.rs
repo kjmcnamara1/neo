@@ -99,6 +99,9 @@ pub struct Window {
     pub hlsearch: bool,
     /// Flash matches awaiting a label key (see `neo.flash.show`).
     pub flash: Option<Flash>,
+    /// The ranges just yanked, drawn with `IncSearch` until `until`
+    /// (nvim's `vim.hl.on_yank`).
+    pub yank_flash: Option<YankFlash>,
     /// While a search prompt is open: the pane, selection and scroll it
     /// started from, restored by Esc and before each incremental search.
     pub search_origin: Option<(PaneId, Selection, usize)>,
@@ -135,6 +138,20 @@ pub struct Flash {
     /// Dim everything that is not a match (`FlashBackdrop`).
     pub backdrop: bool,
     pub matches: Vec<FlashMatch>,
+}
+
+/// How long a yank stays highlighted.
+pub const YANK_FLASH: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Char ranges of `buffer` at `version` yanked in `pane`; drawn until
+/// `until` while the buffer is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct YankFlash {
+    pub pane: PaneId,
+    pub buffer: BufferId,
+    pub version: i32,
+    pub ranges: Vec<(usize, usize)>,
+    pub until: std::time::Instant,
 }
 
 impl Window {
@@ -458,6 +475,7 @@ impl Session {
                 last_find: None,
                 hlsearch: false,
                 flash: None,
+                yank_flash: None,
                 search_origin: None,
                 confirm: None,
                 explorer_preview: None,

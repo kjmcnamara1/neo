@@ -884,7 +884,10 @@ impl Session {
                 self.edit(w, cs, after, Some(w));
                 self.set_mode(w, Mode::Insert);
             }
-            Action::Yank => self.yank(w, ctx.register)?,
+            Action::Yank => {
+                self.yank(w, ctx.register)?;
+                self.flash_yank(w);
+            }
             Action::Paste { before } => {
                 let values = match self.registers().get(ctx.register) {
                     Some(v) if !v.is_empty() => v.to_vec(),
@@ -1350,6 +1353,25 @@ impl Session {
             std::cmp::Ordering::Less => self.do_move(w, Motion::LineUp, cursor_line - target),
             std::cmp::Ordering::Equal => {}
         }
+    }
+
+    /// Highlights window `w`'s selection for `YANK_FLASH`.
+    fn flash_yank(&mut self, w: WindowId) {
+        let pane = self.focused_pane_id(w);
+        let buffer = self.focused_buffer(w);
+        let v = self.view(w);
+        let ranges = v.sel.ranges().iter().map(|r| (r.from(), r.to())).collect();
+        let Some(version) = self.buffer(buffer).map(|b| b.version) else {
+            return;
+        };
+        self.window_mut(w).expect("window exists").yank_flash =
+            Some(crate::core::session::YankFlash {
+                pane,
+                buffer,
+                version,
+                ranges,
+                until: std::time::Instant::now() + crate::core::session::YANK_FLASH,
+            });
     }
 
     fn yank(&mut self, w: WindowId, register: char) -> Result<(), ActionError> {

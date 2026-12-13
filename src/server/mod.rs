@@ -136,7 +136,7 @@ impl Server {
         let mut installs =
             InstallQueue::new(move |req: &InstallRequest| spawn_install(req, installs_tx.clone()));
         loop {
-            // A held-back preview wakes the loop when it is due, with no
+            // A held-back preview or an ending yank highlight wakes the loop when it is due, with no
             // event to handle.
             let first = match session.next_wake() {
                 Some(at) => {
@@ -363,6 +363,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     session.drop_stale_multis();
     session.update_items();
     session.update_explorer_previews();
+    session.expire_yank_flashes();
     session.update_syntax();
     session.update_lsp();
     for client in clients.values_mut() {
