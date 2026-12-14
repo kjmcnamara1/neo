@@ -83,6 +83,11 @@ pub(super) fn install<'s>(
             if b.multi.is_some() {
                 return Err(rt("set_lines: a multibuffer's lines come from its files"));
             }
+            if b.term.is_some() {
+                return Err(rt(
+                    "set_lines: a terminal buffer's lines come from its process",
+                ));
+            }
             b.set_text_untracked(&lines.join("\n"));
             let len = b.text.len_chars();
             for p in s.panes_on(BufferId(id)) {
@@ -113,18 +118,15 @@ pub(super) fn install<'s>(
     )?;
     buf.set(
         "delete",
-        run_fn!(|_lua, s, _w, id: u64| {
+        run_fn!(|_lua, s, _w, (id, opts): (u64, Option<Table>)| {
             let b = BufferId(id);
-            if s.buffer(b).is_some_and(|x| x.path.is_some()) {
-                return Err(rt(format!(
-                    "buffer {id} has a file; close its panes instead"
-                )));
+            if s.buffer(b).is_none() {
+                return Ok(());
             }
-            if s.buffer_shown(b) {
-                return Err(rt(format!("buffer {id} is shown")));
-            }
-            s.remove_buffer(b);
-            Ok(())
+            let force = opts
+                .and_then(|o| o.get::<Option<bool>>("force").ok().flatten())
+                .unwrap_or(false);
+            s.delete_buffer(b, force).map_err(rt)
         }),
     )?;
     buf.set(
@@ -581,6 +583,133 @@ pub(super) fn install<'s>(
         }),
     )?;
     neo.set("explorer", explorer)?;
+
+    let terminal = lua.create_table()?;
+    terminal.set(
+        "open",
+        run_fn!(|_lua, s, w, opts: Option<Table>| {
+            let root = space_root(s, w)?;
+            let (cmd, cwd, name, cols, rows) = match opts {
+                Some(o) => (
+                    o.get::<Option<String>>("cmd")?,
+                    o.get::<Option<String>>("cwd")?,
+                    o.get::<Option<String>>("name")?,
+                    o.get::<Option<u16>>("cols")?,
+                    o.get::<Option<u16>>("rows")?,
+                ),
+                None => (None, None, None, None, None),
+            };
+            let cwd = match cwd {
+                Some(c) => crate::paths::normalize_path(&root, std::path::Path::new(&c)),
+                None => root,
+            };
+            let space = s.window(w).ok_or_else(|| rt("window closed"))?.space;
+            let id = s.create_terminal(cwd, cmd, name, cols.unwrap_or(80), rows.unwrap_or(24));
+            if let Some(sp) = s.space_mut(space)
+                && !sp.buffers.contains(&id)
+            {
+                sp.buffers.push(id);
+            }
+            Ok(id.0)
+        }),
+    )?;
+    terminal.set(
+        "zones",
+        run_fn!(
+            |lua, s, w, (first, last, buf): (Option<usize>, Option<usize>, Option<u64>)| {
+                let buf_id = match buf {
+                    Some(id) => BufferId(id),
+                    None => s.focused_buffer(w),
+                };
+                let out = lua.create_table()?;
+                let Some(b) = s.buffer(buf_id) else {
+                    return Ok(out);
+                };
+                let Some(term) = &b.term else {
+                    return Ok(out);
+                };
+                let first = first.unwrap_or(0);
+                let last = last.unwrap_or(usize::MAX);
+                let t = &b.text;
+                let zones = term.screen.zone_ranges(t);
+                let to_range = |r: std::ops::Range<usize>| -> mlua::Result<Table> {
+                    let (sr, sc) = text::char_to_pos(t, r.start);
+                    let (er, ec) = text::char_to_pos(t, r.end);
+                    lua.create_sequence_from([sr, sc, er, ec])
+                };
+                // Include zones overlapping `[first, last)` plus the nearest one
+                // before `first` and nearest one at/after `last` so long outputs
+                // (> n_lines) still allow jumping/selecting to neighboring zones.
+                let mut included = vec![false; zones.len()];
+                let mut prev_before: Option<usize> = None;
+                let mut next_after: Option<usize> = None;
+                for (idx, z) in zones.iter().enumerate() {
+                    let end_char = z.output_outer.as_ref().map_or(z.prompt.end, |o| o.end);
+                    let (sr, _) = text::char_to_pos(t, z.prompt.start);
+                    let (er, _) = text::char_to_pos(t, end_char);
+                    if er < first {
+                        prev_before = Some(idx);
+                    } else if sr >= last {
+                        if next_after.is_none() {
+                            next_after = Some(idx);
+                        }
+                    } else {
+                        included[idx] = true;
+                    }
+                }
+                if let Some(i) = prev_before {
+                    included[i] = true;
+                }
+                if let Some(i) = next_after {
+                    included[i] = true;
+                }
+                for (idx, z) in zones.into_iter().enumerate() {
+                    if !included[idx] {
+                        continue;
+                    }
+                    let entry = lua.create_table()?;
+                    entry.set("prompt", to_range(z.prompt)?)?;
+                    if let Some(c) = z.command {
+                        entry.set("command", to_range(c)?)?;
+                    }
+                    if let Some(o) = z.output_inner {
+                        entry.set("output", to_range(o)?)?;
+                    }
+                    if let Some(o) = z.output_outer {
+                        entry.set("output_outer", to_range(o)?)?;
+                    }
+                    if let Some(code) = z.exit_code {
+                        entry.set("exit_code", code)?;
+                    }
+                    out.push(entry)?;
+                }
+                Ok(out)
+            }
+        ),
+    )?;
+    terminal.set(
+        "send",
+        run_fn!(|_lua, s, _w, (buf, text): (u64, String)| {
+            s.term_send(BufferId(buf), text.into_bytes());
+            Ok(())
+        }),
+    )?;
+    terminal.set(
+        "running",
+        run_fn!(|_lua, s, _w, buf: u64| {
+            Ok(s.buffer(BufferId(buf))
+                .and_then(|b| b.term.as_ref())
+                .is_some_and(|t| !t.exited))
+        }),
+    )?;
+    terminal.set(
+        "enter_insert",
+        run_fn!(|_lua, s, w, _args: ()| {
+            s.term_enter_insert(w, crate::core::action::InsertPos::After);
+            Ok(())
+        }),
+    )?;
+    neo.set("terminal", terminal)?;
     Ok(())
 }
 
@@ -1119,5 +1248,95 @@ mod tests {
         );
         assert_eq!(a, out(&mut f, "out = neo.explorer.open('.')"));
         assert_eq!(out(&mut f, "out = neo.window()"), f.w.0.to_string());
+    }
+
+    #[test]
+    fn lua_buf_delete_and_buffers_picker_work_on_any_buffer() {
+        let mut f = fx(80, 24);
+        f.s.set_system_runtime(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+        let cfg = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        f.s.load_config(cfg);
+        assert!(f.s.runtime_errors.is_empty(), "{:?}", f.s.runtime_errors);
+
+        let root = f._tmp.path().join("proj");
+        std::fs::write(root.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(root.join("b.txt"), "beta\n").unwrap();
+
+        lua(&mut f, "neo.open('a.txt')").unwrap();
+        let buf_a = f.buffer_of(f.focus());
+        lua(&mut f, "neo.open('b.txt')").unwrap();
+        let buf_b = f.buffer_of(f.focus());
+        f.s.handle_key(f.w, Key::char('i'));
+        f.s.handle_key(f.w, Key::char('!'));
+        f.s.handle_key(
+            f.w,
+            Key {
+                code: crate::core::key::KeyCode::Esc,
+                mods: Default::default(),
+            },
+        );
+        assert!(f.s.buffer(buf_b).unwrap().modified());
+
+        // `neo.buf.delete` refuses modified buffer without `{ force = true }` and
+        // succeeds on clean/shown buffers, replacing missing ids gracefully.
+        let err = lua(&mut f, &format!("neo.buf.delete({})", buf_b.0)).unwrap_err();
+        assert!(err.contains("unsaved changes: b.txt"), "{err}");
+        assert!(f.s.buffer(buf_b).is_some());
+
+        // Open `space b` buffers picker (cursor starts on `a.txt`).
+        for k in crate::core::keyparse::parse_keys("space b").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+        assert_eq!(f.win().layout.panels().len(), 1);
+        f.s.update_items();
+        f.s.handle_key(
+            f.w,
+            Key {
+                code: crate::core::key::KeyCode::Esc,
+                mods: Default::default(),
+            },
+        );
+
+        // Row 1 is `a.txt` (currently previewed); delete it with `d` -> preview clears cleanly,
+        // picker stays open and refreshes list.
+        f.s.handle_key(f.w, Key::char('d'));
+        assert!(f.s.buffer(buf_a).is_none());
+        assert_eq!(f.win().layout.panels().len(), 1);
+        assert!(!f.text().contains("a.txt"));
+
+        // Remaining row is `b.txt` (modified): `d` notifies unsaved error, `D` force deletes it!
+        f.s.handle_key(f.w, Key::char('d'));
+        assert!(
+            f.message()
+                .is_some_and(|m| m.error && m.text.contains("unsaved changes"))
+        );
+        assert!(f.s.buffer(buf_b).is_some());
+
+        f.s.handle_key(f.w, Key::char('D'));
+        assert!(f.s.buffer(buf_b).is_none());
+        assert_eq!(f.win().layout.panels().len(), 1);
+
+        // Close picker -> tiled pane cleanly shows `[scratch]` fallback.
+        f.s.handle_key(f.w, Key::char('q'));
+        assert!(f.win().layout.panels().is_empty());
+        assert_eq!(
+            f.s.buffer(f.buffer_of(f.focus())).unwrap().display_name(),
+            "[scratch]"
+        );
+
+        // `neo.buf.delete` on missing id is a no-op; works on shown clean file too.
+        lua(&mut f, &format!("neo.buf.delete({})", buf_b.0)).unwrap();
+        lua(&mut f, "neo.open('a.txt')").unwrap();
+        let buf_a2 = f.buffer_of(f.focus());
+        lua(
+            &mut f,
+            &format!("neo.buf.delete({}, {{ force = false }})", buf_a2.0),
+        )
+        .unwrap();
+        assert!(f.s.buffer(buf_a2).is_none());
     }
 }

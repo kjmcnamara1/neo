@@ -36,6 +36,37 @@ M.grep = {
   end,
 }
 
+local function delete_buffers(p, force)
+  local items = p:selected()
+  if #items == 0 then
+    local cur = p:current()
+    if cur then
+      items = { cur }
+    end
+  end
+  if #items == 0 then
+    return
+  end
+  local errs = {}
+  local any = false
+  for _, item in ipairs(items) do
+    if item.buf then
+      local ok, err = pcall(neo.buf.delete, item.buf, { force = force })
+      if ok then
+        any = true
+      else
+        errs[#errs + 1] = tostring(err):gsub("^lua: ", "")
+      end
+    end
+  end
+  if any then
+    p:refresh()
+  end
+  if #errs > 0 then
+    neo.notify(table.concat(errs, "; "), true)
+  end
+end
+
 M.buffers = {
   title = "Buffers",
   items = function()
@@ -53,6 +84,14 @@ M.buffers = {
     end
     return out
   end,
+  keys = {
+    d = function(p)
+      delete_buffers(p, false)
+    end,
+    D = function(p)
+      delete_buffers(p, true)
+    end,
+  },
 }
 
 local function diag_item(d, target)

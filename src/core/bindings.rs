@@ -19,17 +19,21 @@ pub enum Scope {
     /// Normal and Extend keys in explorer buffers, tried before the
     /// session's.
     Explorer,
+    /// Normal and Extend keys in terminal buffers, tried before the
+    /// session's.
+    Terminal,
 }
 
 /// One key override: `None` removes the binding.
 pub type KeyEntry = (Scope, Vec<Key>, Option<Binding>);
 
 /// Config table names in application order (`extend` after `normal`).
-pub const SCOPES: [(&str, Scope); 4] = [
+pub const SCOPES: [(&str, Scope); 5] = [
     ("normal", Scope::Normal),
     ("extend", Scope::Extend),
     ("insert", Scope::Insert),
     ("explorer", Scope::Explorer),
+    ("terminal", Scope::Terminal),
 ];
 
 impl Scope {
@@ -184,6 +188,8 @@ pub const ACTION_NAMES: &[&str] = &[
     "focus_up",
     "focus_right",
     "close_pane",
+    "delete_buffer",
+    "delete_buffer_force",
     "close_window",
     "close_space",
     "quit_session",
@@ -209,6 +215,13 @@ pub const ACTION_NAMES: &[&str] = &[
     "goto_prev_diagnostic",
     "goto_first_diagnostic",
     "goto_last_diagnostic",
+    "open_terminal",
+    "terminal_enter",
+    "terminal_interrupt",
+    "terminal_prev_prompt",
+    "terminal_next_prompt",
+    "terminal_prev_output",
+    "terminal_next_output",
 ];
 
 /// A short description of a binding for which-key: its action name, `+prefix`,
@@ -365,6 +378,14 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "focus_up" => act(Action::FocusPane(Direction::Up)),
         "focus_right" => act(Action::FocusPane(Direction::Right)),
         "close_pane" => act(Action::ClosePane { force: false }),
+        "delete_buffer" => act(Action::DeleteBuffer {
+            target: None,
+            force: false,
+        }),
+        "delete_buffer_force" => act(Action::DeleteBuffer {
+            target: None,
+            force: true,
+        }),
         "close_window" => act(Action::CloseWindow { force: false }),
         "close_space" => act(Action::CloseSpace { force: false }),
         "quit_session" => act(Action::QuitSession { force: false }),
@@ -390,6 +411,16 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "goto_prev_diagnostic" => act(Action::GotoDiagnostic(DiagJump::Prev)),
         "goto_first_diagnostic" => act(Action::GotoDiagnostic(DiagJump::First)),
         "goto_last_diagnostic" => act(Action::GotoDiagnostic(DiagJump::Last)),
+        "open_terminal" => act(Action::OpenTerminal {
+            cmd: None,
+            force: false,
+        }),
+        "terminal_enter" => act(Action::TerminalEnter),
+        "terminal_interrupt" => act(Action::TerminalInterrupt),
+        "terminal_prev_prompt" => act(Action::TerminalGotoPrompt { next: false }),
+        "terminal_next_prompt" => act(Action::TerminalGotoPrompt { next: true }),
+        "terminal_prev_output" => act(Action::TerminalGotoOutput { next: false }),
+        "terminal_next_output" => act(Action::TerminalGotoOutput { next: true }),
         _ => return Err(format!("unknown action: {name}")),
     })
 }
@@ -536,6 +567,12 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Explorer, "alt-r", "explorer_toggle_regex"),
     (Scope::Explorer, "alt-z", "explorer_toggle_collapse"),
     (Scope::Explorer, "alt-p", "explorer_toggle_preview"),
+    (Scope::Terminal, "enter", "terminal_enter"),
+    (Scope::Terminal, "ctrl-c", "terminal_interrupt"),
+    (Scope::Terminal, "[ p", "terminal_prev_prompt"),
+    (Scope::Terminal, "] p", "terminal_next_prompt"),
+    (Scope::Terminal, "[ o", "terminal_prev_output"),
+    (Scope::Terminal, "] o", "terminal_next_output"),
     (Scope::Insert, "tab", "insert_tab"),
     (Scope::Insert, "backspace", "delete_backward"),
     (Scope::Insert, "delete", "delete_forward"),
@@ -557,6 +594,7 @@ pub struct Keymaps {
     insert: Keymap,
     extend: Keymap,
     explorer: Keymap,
+    terminal: Keymap,
 }
 
 impl Keymaps {
@@ -583,6 +621,7 @@ impl Keymaps {
             Scope::Extend => &mut [&mut self.extend],
             Scope::Insert => &mut [&mut self.insert],
             Scope::Explorer => &mut [&mut self.explorer],
+            Scope::Terminal => &mut [&mut self.terminal],
         };
         for m in maps {
             match &b {
@@ -595,6 +634,11 @@ impl Keymaps {
     /// Normal and Extend keys of explorer buffers.
     pub fn explorer(&self) -> &Keymap {
         &self.explorer
+    }
+
+    /// Normal and Extend keys of terminal buffers.
+    pub fn terminal(&self) -> &Keymap {
+        &self.terminal
     }
 
     pub fn mode(&self, mode: Mode) -> &Keymap {

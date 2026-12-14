@@ -104,6 +104,10 @@ pub enum Action {
         path: PathBuf,
         force: bool,
     },
+    DeleteBuffer {
+        target: Option<String>,
+        force: bool,
+    },
     CloseWindow {
         force: bool,
     },
@@ -246,6 +250,23 @@ pub enum Action {
     LspStop(Option<String>),
     /// `:lsp-restart [name]`
     LspRestart(Option<String>),
+    /// `:term [cmd]` / `:terminal [cmd]`
+    OpenTerminal {
+        cmd: Option<String>,
+        force: bool,
+    },
+    /// Terminal Normal-mode `enter`: flush draft or send `\r`.
+    TerminalEnter,
+    /// Terminal Normal-mode `ctrl-c`: discard draft and send `\x03`.
+    TerminalInterrupt,
+    /// `[ p` / `] p`: jump to previous/next shell prompt.
+    TerminalGotoPrompt {
+        next: bool,
+    },
+    /// `[ o` / `] o`: jump to previous/next command output.
+    TerminalGotoOutput {
+        next: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,6 +406,7 @@ impl Session {
                     self.close_panel(w, id);
                     return Ok(());
                 }
+                let closed_buf = self.pane(focus).map(|p| p.buffer);
                 let win = self.window_mut(w).expect("window exists");
                 // Focus moves to the previous pane.
                 let siblings = win.layout.tiled_panes();
@@ -394,10 +416,19 @@ impl Session {
                     win.focus = remaining[idx.saturating_sub(1).min(remaining.len() - 1)];
                     self.drop_pane(focus);
                 }
+                if force
+                    && let Some(buf) = closed_buf
+                    && self.buffer(buf).is_some_and(|b| b.term.is_some())
+                    && !self.buffer_shown(buf)
+                {
+                    self.remove_buffer(buf);
+                }
             }
             Action::FocusPane(dir) => {
                 if let Some(next) = win.layout.neighbor(area, focus, dir) {
-                    self.window_mut(w).expect("window exists").focus = next;
+                    let win = self.window_mut(w).expect("window exists");
+                    win.focus = next;
+                    win.term_escape_pending = false;
                 }
             }
             Action::ScrollLines(n) => self.scroll_lines(w, n),
@@ -628,11 +659,13 @@ impl Session {
             Action::DeleteWordBackward => {
                 let v = self.view(w);
                 let (cs, after) = edit::delete_word_backward(&v.text, &v.sel);
+                let (cs, after) = self.clamp_term_edit(w, cs, after);
                 self.edit(w, cs, after, Some(w));
             }
             Action::DeleteToLineStart => {
                 let v = self.view(w);
                 let (cs, after) = edit::delete_to_line_start(&v.text, &v.sel);
+                let (cs, after) = self.clamp_term_edit(w, cs, after);
                 self.edit(w, cs, after, Some(w));
             }
             Action::DeleteToLineEnd => {
@@ -646,6 +679,13 @@ impl Session {
                 }
                 let full = self.resolve_path(w, &path);
                 self.open_file(w, &full)?;
+            }
+            Action::DeleteBuffer { target, force } => {
+                let buf = match target {
+                    Some(arg) => self.resolve_buffer_target(w, &arg).map_err(failed)?,
+                    None => self.focused_buffer(w),
+                };
+                self.delete_buffer(buf, force).map_err(failed)?;
             }
             Action::CloseWindow { force } => {
                 if !force {
@@ -784,15 +824,22 @@ impl Session {
 
             Action::Move(m) => self.do_move(w, m, count),
             Action::EnterInsert(pos) => {
-                let v = self.view(w);
-                let sel = edit::gaps_at(&v.sel, |r| match pos {
-                    InsertPos::Before => r.from(),
-                    InsertPos::After => r.to(),
-                    InsertPos::LineStart => first_non_ws(&v.text, v.text.char_to_line(r.cursor())),
-                    InsertPos::LineEnd => line_end(&v.text, v.text.char_to_line(r.cursor())),
-                });
-                self.set_selection(w, sel);
-                self.set_mode(w, Mode::Insert);
+                let buf = self.focused_buffer(w);
+                if self.buffer(buf).is_some_and(|b| b.term.is_some()) {
+                    self.term_enter_insert(w, pos);
+                } else {
+                    let v = self.view(w);
+                    let sel = edit::gaps_at(&v.sel, |r| match pos {
+                        InsertPos::Before => r.from(),
+                        InsertPos::After => r.to(),
+                        InsertPos::LineStart => {
+                            first_non_ws(&v.text, v.text.char_to_line(r.cursor()))
+                        }
+                        InsertPos::LineEnd => line_end(&v.text, v.text.char_to_line(r.cursor())),
+                    });
+                    self.set_selection(w, sel);
+                    self.set_mode(w, Mode::Insert);
+                }
             }
             Action::OpenLine { below } => {
                 let v = self.view(w);
@@ -801,35 +848,44 @@ impl Session {
                     false => Vec::new(),
                 };
                 let (cs, after) = edit::open_line(&v.text, &v.sel, below, v.le);
-                self.edit(w, cs, after.clone(), Some(w));
-                if children.contains(&true) {
-                    // A new line under an open explorer directory is its child.
-                    let len = self.view(w).text.len_chars();
-                    let changes = after
-                        .ranges()
-                        .iter()
-                        .zip(&children)
-                        .filter(|(_, c)| **c)
-                        .map(|(r, _)| (r.head, r.head, Some("  ".to_string())));
-                    let cs = ChangeSet::from_changes(len, changes);
-                    let after = cs.map_selection(&after);
-                    self.edit(w, cs, after, Some(w));
+                if self.edit(w, cs, after.clone(), Some(w)) {
+                    if children.contains(&true) {
+                        // A new line under an open explorer directory is its child.
+                        let len = self.view(w).text.len_chars();
+                        let changes = after
+                            .ranges()
+                            .iter()
+                            .zip(&children)
+                            .filter(|(_, c)| **c)
+                            .map(|(r, _)| (r.head, r.head, Some("  ".to_string())));
+                        let cs = ChangeSet::from_changes(len, changes);
+                        let after = cs.map_selection(&after);
+                        self.edit(w, cs, after, Some(w));
+                    }
+                    let buf = self.focused_buffer(w);
+                    if let Some(t) = self.buffer_mut(buf).and_then(|b| b.term.as_mut()) {
+                        t.local_insert = true;
+                    }
+                    self.set_mode(w, Mode::Insert);
                 }
-                self.set_mode(w, Mode::Insert);
             }
             Action::ExitInsert => {
-                let v = self.view(w);
-                if v.mode == Mode::Insert {
-                    let buf = self.focused_buffer(w);
-                    if let Some(b) = self.buffer_mut(buf)
-                        && b.pending_owner() == Some(w)
-                    {
-                        b.commit_pending();
+                let buf = self.focused_buffer(w);
+                if self.buffer(buf).is_some_and(|b| b.term.is_some()) {
+                    self.term_exit_insert(w);
+                } else {
+                    let v = self.view(w);
+                    if v.mode == Mode::Insert {
+                        if let Some(b) = self.buffer_mut(buf)
+                            && b.pending_owner() == Some(w)
+                        {
+                            b.commit_pending();
+                        }
+                        self.multi_exit_insert(w, buf);
+                        self.set_selection(w, edit::gaps_to_points(&v.text, &v.sel));
                     }
-                    self.multi_exit_insert(w, buf);
-                    self.set_selection(w, edit::gaps_to_points(&v.text, &v.sel));
+                    self.set_mode(w, Mode::Normal);
                 }
-                self.set_mode(w, Mode::Normal);
             }
             Action::ToggleExtend => {
                 let mode = match self.view(w).mode {
@@ -864,6 +920,7 @@ impl Session {
                     true => edit::delete_indent_backward(&v.text, &v.sel, 2),
                     false => edit::delete_backward(&v.text, &v.sel),
                 };
+                let (cs, after) = self.clamp_term_edit(w, cs, after);
                 self.edit(w, cs, after, Some(w));
             }
             Action::DeleteForward => {
@@ -872,17 +929,25 @@ impl Session {
                 self.edit(w, cs, after, Some(w));
             }
             Action::Delete => {
-                self.yank(w, ctx.register)?;
+                let values = self.collect_yank(w, ctx.register)?;
                 let v = self.view(w);
                 let (cs, after) = edit::delete_selection(&v.text, &v.sel);
-                self.edit(w, cs, after, None);
+                if self.edit(w, cs, after, None) {
+                    self.store_yank(ctx.register, values)?;
+                }
             }
             Action::Change => {
-                self.yank(w, ctx.register)?;
+                let values = self.collect_yank(w, ctx.register)?;
                 let v = self.view(w);
                 let (cs, after) = edit::delete_selection_to_gaps(&v.text, &v.sel);
-                self.edit(w, cs, after, Some(w));
-                self.set_mode(w, Mode::Insert);
+                if self.edit(w, cs, after, Some(w)) {
+                    self.store_yank(ctx.register, values)?;
+                    let buf = self.focused_buffer(w);
+                    if let Some(t) = self.buffer_mut(buf).and_then(|b| b.term.as_mut()) {
+                        t.local_insert = true;
+                    }
+                    self.set_mode(w, Mode::Insert);
+                }
             }
             Action::Yank => self.yank(w, ctx.register)?,
             Action::Paste { before } => {
@@ -1010,6 +1075,20 @@ impl Session {
             Action::LspInfo => self.lsp_info(w),
             Action::LspStop(name) => self.lsp_stop_cmd(w, name.as_deref()).map_err(failed)?,
             Action::LspRestart(name) => self.lsp_restart_cmd(w, name.as_deref()).map_err(failed)?,
+            Action::OpenTerminal { cmd, force } => {
+                if !force {
+                    self.check_unsaved(Closing::Replace(focus))?;
+                }
+                self.open_terminal(w, cmd)?;
+            }
+            Action::TerminalEnter => self.terminal_enter(w)?,
+            Action::TerminalInterrupt => self.terminal_interrupt(w)?,
+            Action::TerminalGotoPrompt { next } => {
+                self.terminal_goto_zone(w, false, next, count)?;
+            }
+            Action::TerminalGotoOutput { next } => {
+                self.terminal_goto_zone(w, true, next, count)?;
+            }
             Action::SearchSelection => {
                 let v = self.view(w);
                 let r = v.sel.primary();
@@ -1352,17 +1431,44 @@ impl Session {
         }
     }
 
-    fn yank(&mut self, w: WindowId, register: char) -> Result<(), ActionError> {
+    fn clamp_term_edit(
+        &self,
+        w: WindowId,
+        cs: ChangeSet,
+        after: Selection,
+    ) -> (ChangeSet, Selection) {
+        let buf = self.focused_buffer(w);
+        if let Some(b) = self.buffer(buf)
+            && let Some(t) = &b.term
+            && let Some(cmd_start) = t.editable_start(&b.text)
+        {
+            return crate::core::term_buffers::clamp_term_delete(&cs, cmd_start, &after);
+        }
+        (cs, after)
+    }
+
+    fn collect_yank(&self, w: WindowId, register: char) -> Result<Vec<String>, ActionError> {
+        // Validate register name before applying the edit (matches Registers::set).
+        if !matches!(register, '_' | '"' | '/' | '@' | 'a'..='z') {
+            return Err(failed(format!("invalid register: {register}")));
+        }
         let v = self.view(w);
-        let values = v
-            .sel
+        Ok(v.sel
             .ranges()
             .iter()
             .map(|r| v.text.slice(r.from()..r.to()).to_string())
-            .collect();
+            .collect())
+    }
+
+    fn store_yank(&mut self, register: char, values: Vec<String>) -> Result<(), ActionError> {
         self.registers_mut()
             .set(register, values)
             .map_err(|c| failed(format!("invalid register: {c}")))
+    }
+
+    fn yank(&mut self, w: WindowId, register: char) -> Result<(), ActionError> {
+        let values = self.collect_yank(w, register)?;
+        self.store_yank(register, values)
     }
 
     /// Runs an edit builder `count` times as a single revision.
@@ -1422,6 +1528,11 @@ impl Session {
                 sel
             };
             self.sync_panes(Some((focus, sel)), buf, &cs);
+            if let Some(b) = self.buffer_mut(buf)
+                && let Some(t) = b.term.as_mut()
+            {
+                t.draft_dirty = true;
+            }
             done += 1;
         }
         if done < steps {
@@ -2770,5 +2881,183 @@ pub(crate) mod tests {
         assert_eq!(f.win().keys.pending.len(), 1);
         f.s.handle_key(f.w, Key::char('g'));
         assert_eq!(f.sel().primary().cursor(), 0);
+    }
+
+    #[test]
+    fn bdelete_removes_any_buffer_and_preserves_layout() {
+        // 1. Clean file in a split falls back to `previous` / space buffer while keeping split open;
+        //    deleting the last buffer creates a fresh `[scratch]`.
+        let mut f = fx(80, 24);
+        let root = f._tmp.path().join("proj");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let a = root.join("a.rs");
+        let b = root.join("b.rs");
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+
+        f.do_(OpenFile {
+            path: a.clone(),
+            force: false,
+        });
+        let buf_a = f.buffer_of(f.focus());
+        f.do_(SplitPane(crate::core::layout::Axis::Row));
+        f.do_(OpenFile {
+            path: b.clone(),
+            force: false,
+        });
+        let buf_b = f.buffer_of(f.focus());
+        let right = f.focus();
+        assert_eq!(f.win().layout.tiled_panes().len(), 2);
+
+        // `:bd` on clean `b.rs` removes `buf_b`, keeps both splits, and swaps right pane to `a.rs`.
+        f.do_(DeleteBuffer {
+            target: None,
+            force: false,
+        });
+        assert!(f.s.buffer(buf_b).is_none());
+        assert_eq!(f.win().layout.tiled_panes().len(), 2);
+        assert_eq!(f.buffer_of(right), buf_a);
+
+        // `:bd` on `a.rs` (shown in both splits) removes `buf_a` and switches both splits to one `[scratch]`.
+        f.do_(DeleteBuffer {
+            target: None,
+            force: false,
+        });
+        assert!(f.s.buffer(buf_a).is_none());
+        let panes = f.win().layout.tiled_panes();
+        assert_eq!(panes.len(), 2);
+        let s0 = f.buffer_of(panes[0]);
+        let s1 = f.buffer_of(panes[1]);
+        assert_eq!(s0, s1);
+        assert_eq!(f.s.buffer(s0).unwrap().display_name(), "[scratch]");
+
+        // 2. Modified file refuses `:bd`, succeeds with `:bd!`.
+        let mut f = fx(80, 24);
+        let a = f._tmp.path().join("proj/m.rs");
+        std::fs::write(&a, "clean\n").unwrap();
+        f.do_(OpenFile {
+            path: a,
+            force: false,
+        });
+        let m_buf = f.buffer_of(f.focus());
+        f.do_(EnterInsert(InsertPos::After));
+        f.s.handle_key(f.w, Key::char('!'));
+        assert!(f.s.buffer(m_buf).unwrap().modified());
+        let err = f.do_err(DeleteBuffer {
+            target: None,
+            force: false,
+        });
+        assert!(err.to_string().contains("unsaved changes: m.rs"));
+        assert!(f.s.buffer(m_buf).is_some());
+        f.do_(DeleteBuffer {
+            target: None,
+            force: true,
+        });
+        assert!(f.s.buffer(m_buf).is_none());
+        assert_eq!(f.mode(), Mode::Normal);
+
+        // 3. Target resolution by path, name, id, plus ambiguity & missing errors.
+        let mut f = fx(80, 24);
+        let root = f._tmp.path().join("proj");
+        std::fs::create_dir_all(root.join("d1")).unwrap();
+        std::fs::create_dir_all(root.join("d2")).unwrap();
+        let d1 = root.join("d1/mod.rs");
+        let d2 = root.join("d2/mod.rs");
+        let uni = root.join("u.rs");
+        std::fs::write(&d1, "1").unwrap();
+        std::fs::write(&d2, "2").unwrap();
+        std::fs::write(&uni, "u").unwrap();
+        f.do_(OpenFile {
+            path: d1,
+            force: false,
+        });
+        let b1 = f.buffer_of(f.focus());
+        f.do_(OpenFile {
+            path: d2,
+            force: false,
+        });
+        let b2 = f.buffer_of(f.focus());
+        f.do_(OpenFile {
+            path: uni,
+            force: false,
+        });
+        let bu = f.buffer_of(f.focus());
+
+        let amb = f.do_err(DeleteBuffer {
+            target: Some("mod.rs".into()),
+            force: false,
+        });
+        assert!(amb.to_string().contains("ambiguous buffer"));
+        let miss = f.do_err(DeleteBuffer {
+            target: Some("missing.rs".into()),
+            force: false,
+        });
+        assert!(miss.to_string().contains("no matching buffer"));
+
+        // Unique suffix resolves `d1/mod.rs`, numeric id resolves `b2`, name resolves `u.rs`.
+        f.do_(DeleteBuffer {
+            target: Some("d1/mod.rs".into()),
+            force: false,
+        });
+        assert!(f.s.buffer(b1).is_none());
+        f.do_(DeleteBuffer {
+            target: Some(b2.0.to_string()),
+            force: false,
+        });
+        assert!(f.s.buffer(b2).is_none());
+        f.do_(DeleteBuffer {
+            target: Some("u.rs".into()),
+            force: false,
+        });
+        assert!(f.s.buffer(bu).is_none());
+
+        // 4. Modified scratch buffer refuses `:bd`, deletes with `:bd!`.
+        let mut f = fx(80, 24);
+        f.do_(EnterInsert(InsertPos::After));
+        f.s.handle_key(f.w, Key::char('x'));
+        let sb = f.buffer_of(f.focus());
+        assert!(
+            f.do_err(DeleteBuffer {
+                target: None,
+                force: false,
+            })
+            .to_string()
+            .contains("unsaved changes")
+        );
+        f.do_(DeleteBuffer {
+            target: None,
+            force: true,
+        });
+        assert!(f.s.buffer(sb).is_none());
+
+        // 5. Explorer and multibuffer delete cleanly.
+        let mut f = fx(80, 24);
+        let root = f._tmp.path().join("proj");
+        std::fs::write(root.join("x.rs"), "fn main() {}\n").unwrap();
+        let ex_id = f.s.open_explorer(&root).unwrap();
+        f.s.show_buffer(f.w, ex_id);
+        f.do_(DeleteBuffer {
+            target: None,
+            force: false,
+        });
+        assert!(f.s.buffer(ex_id).is_none());
+
+        let mb_id =
+            f.s.open_multi(
+                f.w,
+                Some("Search".into()),
+                &[crate::core::multi_buffers::Location {
+                    target: crate::core::items::Target::Path(root.join("x.rs")),
+                    rows: Some((0, 0)),
+                }],
+                0,
+            )
+            .unwrap();
+        assert_eq!(f.buffer_of(f.focus()), mb_id);
+        f.do_(DeleteBuffer {
+            target: None,
+            force: false,
+        });
+        assert!(f.s.buffer(mb_id).is_none());
     }
 }

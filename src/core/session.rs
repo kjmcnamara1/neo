@@ -8,6 +8,7 @@ use crate::core::action::ActionError;
 use crate::core::bindings::Keymaps;
 use crate::core::buffer::{Buffer, OpenError};
 use crate::core::changeset::ChangeSet;
+use crate::core::explorer_buffers::ExplorerPreview;
 use crate::core::ids::{BufferId, PaneId, PanelId, SpaceId, WindowId};
 use crate::core::jumplist::Jumplist;
 use crate::core::keymap::KeyState;
@@ -106,6 +107,8 @@ pub struct Window {
     pub explorer_preview: Option<crate::core::explorer_buffers::ExplorerPreview>,
     /// The preview the cursor last asked for, and when it asked.
     pub preview_wanted: Option<crate::core::explorer_buffers::PreviewWanted>,
+    /// True after `ctrl-\` in terminal Insert mode, awaiting `ctrl-n`/`n`.
+    pub term_escape_pending: bool,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -225,6 +228,10 @@ pub struct Session {
     /// each one is for.
     pub(crate) git_spawns: Vec<crate::git::GitJob>,
     pub(crate) git_jobs: HashMap<u64, BufferId>,
+    /// Terminal processes queued to spawn, and writes/resizes/stops queued
+    /// for the server PTY manager.
+    pub(crate) term_spawns: Vec<crate::term::TermSpawn>,
+    pub(crate) term_outbox: Vec<crate::term::TermOut>,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -268,6 +275,8 @@ impl Session {
             explorer_opts: Default::default(),
             git_spawns: Vec::new(),
             git_jobs: HashMap::new(),
+            term_spawns: Vec::new(),
+            term_outbox: Vec::new(),
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -434,6 +443,7 @@ impl Session {
                 confirm: None,
                 explorer_preview: None,
                 preview_wanted: None,
+                term_escape_pending: false,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },
@@ -1135,8 +1145,11 @@ impl Session {
 
     /// The one way a buffer leaves the session.
     pub(crate) fn remove_buffer(&mut self, b: BufferId) {
-        if self.buffers.remove(&b).is_none() {
+        let Some(removed) = self.buffers.remove(&b) else {
             return;
+        };
+        if removed.term.is_some() {
+            self.term_outbox.push(crate::term::TermOut::Stop(b));
         }
         self.cancel_finder(b);
         if let Some(lua) = &self.lua {
@@ -1157,6 +1170,267 @@ impl Session {
         b.readonly = readonly;
         self.buffers.insert(id, b);
         id
+    }
+
+    /// A regular unnamed scratch buffer added to `space`.
+    pub(crate) fn create_empty_scratch(&mut self, space: SpaceId) -> BufferId {
+        let id = BufferId(self.alloc());
+        self.buffers.insert(id, Buffer::scratch(id));
+        if let Some(sp) = self.spaces.get_mut(&space) {
+            sp.buffers.push(id);
+        }
+        id
+    }
+
+    /// Replaces `pid`'s `buf` with `pane.previous`, the most recent other
+    /// non-item buffer in `space`, or a fresh `[scratch]` buffer.
+    pub(crate) fn replace_pane_with_fallback(
+        &mut self,
+        pid: PaneId,
+        space: SpaceId,
+        buf: BufferId,
+    ) {
+        let valid_other = |s: &Session, id: BufferId| {
+            id != buf && s.buffer(id).is_some_and(|b| b.items.is_none())
+        };
+        let prev = self
+            .pane(pid)
+            .and_then(|p| p.previous)
+            .filter(|&id| valid_other(self, id));
+        let fallback = prev
+            .or_else(|| {
+                self.space(space).and_then(|sp| {
+                    sp.buffers
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&id| valid_other(self, id))
+                })
+            })
+            .unwrap_or_else(|| self.create_empty_scratch(space));
+        let fallback_len = self.buffer(fallback).map_or(0, |b| b.text.len_chars());
+        if let Some(pane) = self.pane_mut(pid) {
+            pane.buffer = fallback;
+            pane.previous = None;
+            pane.scroll = 0;
+            pane.hscroll = 0;
+            pane.sticky = None;
+            pane.selection = Selection::single(Range::point(0, fallback_len));
+        }
+        if let Some(sp) = self.space_mut(space)
+            && !sp.buffers.contains(&fallback)
+        {
+            sp.buffers.push(fallback);
+        }
+        if let Some(b) = self.buffer_mut(fallback) {
+            b.transient = false;
+        }
+    }
+
+    /// Deletes any buffer (file, scratch, keep, explorer, multibuffer, or
+    /// running terminal), closing panels that show it and swapping tiled
+    /// panes to a fallback buffer while keeping splits and windows open.
+    pub(crate) fn delete_buffer(&mut self, buf: BufferId, force: bool) -> Result<(), String> {
+        let Some(b) = self.buffers.get(&buf) else {
+            return Err("no such buffer".to_string());
+        };
+        if !force && b.modified() {
+            return Err(format!(
+                "unsaved changes: {}; add ! to override",
+                b.display_name()
+            ));
+        }
+        let is_explorer = b.explorer.is_some();
+
+        // 1. End explorer previews referencing this explorer, previewed buffer,
+        //    or float preview pane.
+        let win_ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for w in win_ids {
+            let end_preview = self.window(w).is_some_and(|win| {
+                let shows_buf = win
+                    .layout
+                    .panes()
+                    .into_iter()
+                    .any(|p| self.pane(p).is_some_and(|pane| pane.buffer == buf));
+                (is_explorer && shows_buf)
+                    || match win.explorer_preview.as_ref() {
+                        Some(ExplorerPreview::Float { pane, .. }) => {
+                            self.pane(*pane).is_some_and(|p| p.buffer == buf)
+                        }
+                        Some(ExplorerPreview::Main { buffer, pane, .. }) => {
+                            *buffer == buf || self.pane(*pane).is_some_and(|p| p.buffer == buf)
+                        }
+                        None => false,
+                    }
+            });
+            if end_preview {
+                self.end_explorer_preview(w);
+            }
+        }
+
+        // 2. Clear picker preview panes showing `buf` without closing their picker panel.
+        let preview_panes: Vec<(BufferId, PaneId)> = self
+            .buffers
+            .values()
+            .filter_map(|b| b.items.as_ref()?.preview.map(|p| (b.id, p)))
+            .filter(|(_, p)| self.pane(*p).is_some_and(|pane| pane.buffer == buf))
+            .collect();
+        for (list_buf, preview_pane) in preview_panes {
+            let placeholder = self.create_scratch(None, true);
+            if let Some(p) = self.pane_mut(preview_pane) {
+                p.buffer = placeholder;
+                p.previous = None;
+                p.selection = Selection::single(Range::point(0, 0));
+                p.scroll = 0;
+                p.hscroll = 0;
+                p.sticky = None;
+                p.title = None;
+            }
+            if let Some(layer) = self.buffer_mut(list_buf).and_then(|b| b.items.as_mut()) {
+                layer.previewed = None;
+            }
+        }
+
+        // 3. Close panels displaying `buf` and swap tiled panes showing `buf` to
+        //    a fallback buffer while keeping splits and windows intact.
+        let win_ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for w in win_ids {
+            let Some((space, cur_focus, panel_ids, tiled_panes)) = self.window(w).map(|win| {
+                let panel_ids: Vec<(PanelId, bool)> = win
+                    .layout
+                    .panels()
+                    .iter()
+                    .filter(|panel| {
+                        panel
+                            .panes()
+                            .into_iter()
+                            .any(|pid| self.pane(pid).is_some_and(|p| p.buffer == buf))
+                    })
+                    .map(|panel| (panel.id, panel.panes().contains(&win.focus)))
+                    .collect();
+                let tiled_panes: Vec<PaneId> = win
+                    .layout
+                    .tiled_panes()
+                    .into_iter()
+                    .filter(|pid| self.pane(*pid).is_some_and(|p| p.buffer == buf))
+                    .collect();
+                (win.space, win.focus, panel_ids, tiled_panes)
+            }) else {
+                continue;
+            };
+            let mut focus_affected = self.pane(cur_focus).is_some_and(|p| p.buffer == buf);
+            for (panel_id, had_focus) in panel_ids {
+                if had_focus {
+                    focus_affected = true;
+                }
+                self.close_panel(w, panel_id);
+            }
+            for pid in tiled_panes {
+                if pid == cur_focus {
+                    focus_affected = true;
+                }
+                self.replace_pane_with_fallback(pid, space, buf);
+            }
+            if focus_affected && let Some(win) = self.window_mut(w) {
+                win.mode = Mode::Normal;
+                win.term_escape_pending = false;
+            }
+        }
+
+        for pane in self.panes.values_mut() {
+            if pane.previous == Some(buf) {
+                pane.previous = None;
+            }
+        }
+
+        // 4. Remove the buffer unconditionally (stops PTY, cancels finders,
+        //    drops Lua items, cleans space lists, resets multibuffers).
+        self.remove_buffer(buf);
+        Ok(())
+    }
+
+    /// Resolves a buffer target string (numeric id, normalized path, display
+    /// name, or unique path suffix) in `w`.
+    pub(crate) fn resolve_buffer_target(&self, w: WindowId, arg: &str) -> Result<BufferId, String> {
+        let arg = arg.trim();
+        if let Ok(n) = arg.parse::<u64>()
+            && self.buffers.contains_key(&BufferId(n))
+        {
+            return Ok(BufferId(n));
+        }
+        let win = self.window(w).ok_or_else(|| "window closed".to_string())?;
+        let root = self
+            .space(win.space)
+            .map(|s| s.root.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut candidates: Vec<BufferId> = self
+            .space(win.space)
+            .map(|sp| sp.buffers.clone())
+            .unwrap_or_default();
+        for pid in win.layout.panes() {
+            if let Some(p) = self.pane(pid)
+                && !candidates.contains(&p.buffer)
+            {
+                candidates.push(p.buffer);
+            }
+        }
+        candidates.retain(|id| self.buffers.contains_key(id));
+
+        let normalized = crate::paths::normalize_path(&root, Path::new(arg));
+        if let Some(&id) = candidates.iter().find(|&&id| {
+            self.buffer(id)
+                .and_then(|b| b.path.as_deref())
+                .is_some_and(|p| p == normalized || same_file(p, &normalized))
+        }) {
+            return Ok(id);
+        }
+
+        let name_matches: Vec<BufferId> = candidates
+            .iter()
+            .copied()
+            .filter(|&id| self.buffer(id).is_some_and(|b| b.display_name() == arg))
+            .collect();
+        if name_matches.len() == 1 {
+            return Ok(name_matches[0]);
+        }
+        if name_matches.len() > 1 {
+            return Err(format!("ambiguous buffer: {arg}"));
+        }
+
+        let suffix_matches: Vec<BufferId> = candidates
+            .iter()
+            .copied()
+            .filter(|&id| {
+                self.buffer(id)
+                    .and_then(|b| b.path.as_deref())
+                    .is_some_and(|p| p.ends_with(arg))
+            })
+            .collect();
+        if suffix_matches.len() == 1 {
+            return Ok(suffix_matches[0]);
+        }
+        if suffix_matches.len() > 1 {
+            return Err(format!("ambiguous buffer: {arg}"));
+        }
+
+        Err(format!("no matching buffer: {arg}"))
+    }
+
+    /// Whether an exited terminal not shown in any pane should drop automatically.
+    pub(crate) fn auto_close_hidden_terminal(&self, buf: BufferId) -> bool {
+        let space_wins: Vec<&Window> = self
+            .spaces
+            .values()
+            .filter(|sp| sp.buffers.contains(&buf))
+            .flat_map(|sp| sp.windows.iter().filter_map(|wid| self.windows.get(wid)))
+            .collect();
+        if !space_wins.is_empty() {
+            return space_wins.iter().all(|w| w.options.auto_close_terminal);
+        }
+        if !self.windows.is_empty() {
+            return self.windows.values().all(|w| w.options.auto_close_terminal);
+        }
+        Options::resolve(&[&self.config.options, &self.lua_layer.options]).auto_close_terminal
     }
 
     /// The Lua state was replaced: Lua functions bound to keys or panels
@@ -1422,28 +1696,31 @@ impl Session {
     /// Applies `changes` to the focused pane's buffer and updates every pane
     /// showing it: the focused pane takes `after`, the others have their
     /// selections mapped through the change. A multibuffer passes the
-    /// change on to its files.
+    /// change on to its files; a terminal buffer refuses edits outside the
+    /// active command line. Returns whether the edit was accepted.
     pub(crate) fn edit(
         &mut self,
         w: WindowId,
         changes: ChangeSet,
         after: Selection,
         group: Option<WindowId>,
-    ) {
+    ) -> bool {
         let Some(focus) = self.windows.get(&w).map(|x| x.focus) else {
-            return;
+            return false;
         };
         let Some(pane) = self.panes.get(&focus) else {
-            return;
+            return false;
         };
         let (buf, before) = (pane.buffer, pane.selection.clone());
         if self.buffers.get(&buf).is_some_and(|b| b.readonly) {
             self.set_message(w, "buffer is read-only", true);
-            return;
+            return false;
         }
         if self.buffers.get(&buf).is_some_and(|b| b.multi.is_some()) {
-            self.multi_edit(w, buf, changes, after, group);
-            return;
+            return self.multi_edit(w, buf, changes, after, group);
+        }
+        if self.buffers.get(&buf).is_some_and(|b| b.term.is_some()) {
+            return self.term_edit(w, buf, changes, after, group);
         }
         if !changes.is_identity()
             && let Some(b) = self.buffers.get_mut(&buf)
@@ -1451,6 +1728,7 @@ impl Session {
             b.edit(changes.clone(), &before, &after, group);
         }
         self.sync_panes(Some((focus, after)), buf, &changes);
+        true
     }
 
     /// Applies `changes` to `buf` outside any window (a server's edits):
@@ -1535,6 +1813,15 @@ impl Session {
         if h == 0 {
             return;
         }
+        if buf.term.as_ref().is_some_and(|t| t.in_alt_screen()) && mode == Mode::Insert {
+            let pane = self.panes.get_mut(&focus).expect("focused pane exists");
+            pane.scroll = 0;
+            pane.hscroll = 0;
+            return;
+        }
+        let term_live_or_alt = buf.term.as_ref().is_some_and(|t| {
+            t.in_alt_screen() || (mode == Mode::Insert && !t.local_insert && !t.draft_dirty)
+        });
         let primary = pane.selection.primary();
         let cursor = match mode {
             Mode::Insert => primary.head,
@@ -1542,16 +1829,30 @@ impl Session {
         }
         .min(buf.text.len_chars());
         let line = buf.text.char_to_line(cursor);
-        let so = options.scrolloff.min((h - 1) / 2);
+        let so = if term_live_or_alt {
+            0
+        } else {
+            options.scrolloff.min((h - 1) / 2)
+        };
         let mut scroll = pane.scroll;
         if line < scroll + so {
             scroll = line.saturating_sub(so);
         } else if line > scroll + h - 1 - so {
             scroll = line + 1 + so - h;
         }
-        let scroll = scroll.min(last_line(&buf.text));
-        let mut hscroll = pane.hscroll;
-        if width > 0 {
+        let last = last_line(&buf.text);
+        let max_scroll = if buf.term.is_some() {
+            last.saturating_sub(h.saturating_sub(1))
+        } else {
+            last
+        };
+        let scroll = scroll.min(max_scroll);
+        let mut hscroll = if term_live_or_alt && mode == Mode::Insert {
+            0
+        } else {
+            pane.hscroll
+        };
+        if !(term_live_or_alt && mode == Mode::Insert) && width > 0 {
             let col = char_col(
                 &buf.line(line),
                 cursor - buf.text.line_to_char(line),
@@ -1566,6 +1867,10 @@ impl Session {
         let pane = self.panes.get_mut(&focus).expect("focused pane exists");
         pane.scroll = scroll;
         pane.hscroll = hscroll;
+    }
+
+    pub(crate) fn space_mut(&mut self, id: SpaceId) -> Option<&mut Space> {
+        self.spaces.get_mut(&id)
     }
 
     pub(crate) fn window_mut(&mut self, id: WindowId) -> Option<&mut Window> {

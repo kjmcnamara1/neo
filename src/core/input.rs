@@ -87,7 +87,12 @@ impl Session {
             match self.menu_key(w, key) {
                 Ok(true) => Ok(()),
                 Ok(false) if self.window(w).is_some_and(|x| x.mode == Mode::Insert) => {
-                    self.insert_key(w, key)
+                    let buf = self.focused_buffer(w);
+                    if self.buffer(buf).is_some_and(|b| b.term.is_some()) {
+                        self.terminal_insert_key(w, key)
+                    } else {
+                        self.insert_key(w, key)
+                    }
                 }
                 Ok(false) => self.normal_key(w, key),
                 Err(e) => Err(e),
@@ -335,10 +340,16 @@ impl Session {
         {
             return Some(b.clone());
         }
+        if mode != Mode::Insert
+            && buffer.is_some_and(|b| b.term.is_some())
+            && let Some(b) = self.keymaps.terminal().lookup(keys)
+        {
+            return Some(b.clone());
+        }
         self.keymaps.mode(mode).lookup(keys).cloned()
     }
 
-    fn insert_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
+    pub(crate) fn insert_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
         let action = match self.binding_for(w, Mode::Insert, &[key]) {
             Some(Binding::Action(a)) => a,
             _ => match plain_char(&key) {

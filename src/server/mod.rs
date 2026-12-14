@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 mod lsp;
+mod term;
 
 use crate::core::action::Action;
 use crate::core::ids::WindowId;
@@ -47,6 +48,8 @@ enum Event {
     Finder(crate::finder::FinderId, crate::finder::FinderMsg),
     /// A `git status` run ended.
     Git(u64, crate::git::GitResult),
+    /// A PTY terminal sent output, exited, or failed to spawn.
+    Term(crate::core::ids::BufferId, crate::term::TermIn),
 }
 
 struct Client {
@@ -124,12 +127,19 @@ impl Server {
         let installs_tx = events_tx.clone();
         let finders_tx = events_tx.clone();
         let lsp_tx = Mutex::new(events_tx.clone());
+        let term_tx = Mutex::new(events_tx.clone());
         thread::spawn(move || accept_loop(listener, events_tx));
         let mut procs = lsp::LspProcs::new(Arc::new(move |id, input| {
             let _ = lsp_tx
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .send(Event::Lsp(id, input));
+        }));
+        let mut terms = term::TermProcs::new(Arc::new(move |id, input| {
+            let _ = term_tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send(Event::Term(id, input));
         }));
 
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
@@ -187,12 +197,14 @@ impl Server {
                 });
             }
             drain_lsp(&mut session, &mut procs);
+            drain_term(&mut session, &mut terms);
         }
         // Unlink first: a client told "done" must not find the dying server.
         let _ = std::fs::remove_file(&socket);
         session.lsp_shutdown_all();
         drain_lsp(&mut session, &mut procs);
         procs.shutdown();
+        terms.shutdown();
         shutdown(clients);
         Ok(())
     }
@@ -226,6 +238,19 @@ fn drain_lsp(session: &mut Session, procs: &mut lsp::LspProcs) {
     }
     for id in session.take_lsp_stops() {
         procs.stop(id);
+    }
+}
+
+fn drain_term(session: &mut Session, terms: &mut term::TermProcs) {
+    for req in session.take_term_spawns() {
+        terms.spawn(req);
+    }
+    for msg in session.take_term_outbox() {
+        match msg {
+            crate::term::TermOut::Write(id, bytes) => terms.write(id, bytes),
+            crate::term::TermOut::Resize { buf, cols, rows } => terms.resize(buf, cols, rows),
+            crate::term::TermOut::Stop(id) => terms.stop(id),
+        }
     }
 }
 
@@ -297,6 +322,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
         Event::Lsp(id, input) => session.lsp_input(id, input),
         Event::Finder(id, msg) => session.finder_input(id, msg),
         Event::Git(id, result) => session.git_done(id, result),
+        Event::Term(buf, input) => session.term_input(buf, input),
         Event::Msg(id, msg) => {
             let Some(client) = clients.get_mut(&id) else {
                 return;
@@ -365,6 +391,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     session.update_explorer_previews();
     session.update_syntax();
     session.update_lsp();
+    session.update_terminals();
     for client in clients.values_mut() {
         let Some(w) = client.window else { continue };
         let frame = render_window(session, w);

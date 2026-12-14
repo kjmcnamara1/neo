@@ -8,14 +8,15 @@ const OPTION_TABLE: [(&str, usize, usize); 3] = [
 ];
 
 /// The on/off options.
-const BOOL_OPTIONS: [&str; 1] = ["cursorline"];
+const BOOL_OPTIONS: [&str; 2] = ["cursorline", "auto_close_terminal"];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 4] = [
+pub const OPTION_NAMES: [&str; 5] = [
     OPTION_TABLE[0].0,
     OPTION_TABLE[1].0,
     OPTION_TABLE[2].0,
     BOOL_OPTIONS[0],
+    BOOL_OPTIONS[1],
 ];
 
 /// Whether `name` is an on/off option (`:set name` turns it on).
@@ -31,6 +32,8 @@ pub struct Options {
     pub scrolloff: usize,
     /// Highlight the primary cursor's line.
     pub cursorline: bool,
+    /// Close terminal buffers/panes automatically when their process exits.
+    pub auto_close_terminal: bool,
 }
 
 impl Default for Options {
@@ -40,6 +43,7 @@ impl Default for Options {
             indent_width: 4,
             scrolloff: 5,
             cursorline: false,
+            auto_close_terminal: true,
         }
     }
 }
@@ -52,6 +56,7 @@ pub struct OptionsLayer {
     pub indent_width: Option<usize>,
     pub scrolloff: Option<usize>,
     pub cursorline: Option<bool>,
+    pub auto_close_terminal: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -72,16 +77,24 @@ impl OptionsLayer {
         }
     }
 
+    fn bool_slot(&mut self, name: &str) -> Option<&mut Option<bool>> {
+        match name {
+            "cursorline" => Some(&mut self.cursorline),
+            "auto_close_terminal" => Some(&mut self.auto_close_terminal),
+            _ => None,
+        }
+    }
+
     /// Sets one option by name from text. A failed call leaves the layer
     /// unchanged.
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
-        if name == "cursorline" {
+        if let Some(slot) = self.bool_slot(name) {
             let on = match value.trim() {
                 "true" | "on" | "1" => true,
                 "false" | "off" | "0" => false,
                 _ => return Err(format!("invalid value for {name}: {value}")),
             };
-            self.cursorline = Some(on);
+            *slot = Some(on);
             return Ok(());
         }
         let &(_, min, max) = OPTION_TABLE
@@ -99,8 +112,8 @@ impl OptionsLayer {
 
     /// Removes one option by name, so lower layers show through.
     pub fn clear(&mut self, name: &str) -> Result<(), String> {
-        if name == "cursorline" {
-            self.cursorline = None;
+        if let Some(slot) = self.bool_slot(name) {
+            *slot = None;
             return Ok(());
         }
         *self
@@ -129,6 +142,7 @@ impl Options {
             "indent_width" => Some(self.indent_width),
             "scrolloff" => Some(self.scrolloff),
             "cursorline" => Some(self.cursorline as usize),
+            "auto_close_terminal" => Some(self.auto_close_terminal as usize),
             _ => None,
         }
     }
@@ -141,6 +155,7 @@ impl Options {
             o.indent_width = l.indent_width.unwrap_or(o.indent_width);
             o.scrolloff = l.scrolloff.unwrap_or(o.scrolloff);
             o.cursorline = l.cursorline.unwrap_or(o.cursorline);
+            o.auto_close_terminal = l.auto_close_terminal.unwrap_or(o.auto_close_terminal);
         }
         o
     }
@@ -199,6 +214,26 @@ mod tests {
         assert_eq!(o.get("cursorline"), Some(1));
         l.clear("cursorline").unwrap();
         assert!(!Options::resolve(&[&l]).cursorline);
+
+        assert!(Options::default().auto_close_terminal);
+        assert_eq!(Options::default().get("auto_close_terminal"), Some(1));
+        for (raw, want) in [
+            ("false", false),
+            ("off", false),
+            ("0", false),
+            ("true", true),
+            ("on", true),
+            ("1", true),
+        ] {
+            l.set("auto_close_terminal", raw).unwrap();
+            assert_eq!(Options::resolve(&[&l]).auto_close_terminal, want);
+        }
+        assert_eq!(
+            l.set("auto_close_terminal", "2"),
+            Err("invalid value for auto_close_terminal: 2".to_string())
+        );
+        l.clear("auto_close_terminal").unwrap();
+        assert!(Options::resolve(&[&l]).auto_close_terminal);
     }
 
     #[test]
