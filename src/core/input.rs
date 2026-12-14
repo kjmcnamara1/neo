@@ -782,6 +782,26 @@ mod tests {
         assert_eq!(f.text(), "n = 42\n\n");
     }
     #[test]
+    fn autopairs_by_key_and_option_off() {
+        let mut f = with_text("\n");
+        k(&mut f.s, f.w, "if{");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        k(&mut f.s, f.w, "x [");
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        k(&mut f.s, f.w, "(");
+        assert_eq!(f.text(), "f{\n    x ()\n}\n");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "u");
+        assert_eq!(f.text(), "\n");
+
+        f.do_(crate::core::action::Action::SetOption {
+            name: "autopairs".into(),
+            value: "false".into(),
+        });
+        k(&mut f.s, f.w, "i(\"");
+        assert_eq!(f.text(), "(\"\n");
+    }
+    #[test]
     fn macros_record_and_replay() {
         let mut f = with_text("x\n");
         k(&mut f.s, f.w, "Q");

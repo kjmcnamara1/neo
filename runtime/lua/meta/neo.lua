@@ -28,6 +28,7 @@
 ---@field clipboard "none" | "unnamedplus" | "yank_only"
 ---@field commentstring string
 ---@field indent_guides boolean
+---@field autopairs boolean
 ---@field autoreload boolean
 ---@field autowrite boolean
 ---@field confirm boolean
@@ -380,6 +381,12 @@ local neo_treesitter = {}
 ---@return NeoTreeSitterMatch[]?, string?
 function neo_treesitter.matches(kind, first, last) end
 
+--- The language of the deepest syntax layer at a position, or nil.
+---@param row integer
+---@param col integer
+---@return string?
+function neo_treesitter.lang_at(row, col) end
+
 ---@class NeoFlashApi
 local neo_flash = {}
 
@@ -430,6 +437,12 @@ function neo.off(id) end
 ---@param on_exit? fun(res: NeoJobResult)
 ---@return integer job_id
 function neo.job(cmd, opts_or_cb, on_exit) end
+
+--- Flash `ranges` (`{ start_row, start_col, end_row, end_col }` each) of the
+--- focused buffer with `IncSearch` for `ms` (default 500) or until the next edit.
+---@param ranges integer[][]
+---@param ms? integer
+function neo.highlight(ranges, ms) end
 
 ---@param id integer
 ---@return boolean

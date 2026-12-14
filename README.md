@@ -118,7 +118,12 @@ neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.ne
 | `R` | replace the selections with the register's contents (one value per selection, the last one reused) |
 | `J` | join the selected lines (at least the cursor's and the next) with single spaces |
 | `~` / `` ` `` / `` alt-` `` | switch case / lowercase / uppercase |
-| `ctrl-a` / `ctrl-x` | add / subtract the count (default 1) to the number at or after the cursor |
+| `ctrl-a` / `ctrl-x` | [dial](#editing-plugins): increment / decrement (count times) the number, date, word, … at or after the cursor |
+| `g ctrl-a` / `g ctrl-x` | dial progressively: the nth selection changes n times |
+| `ctrl-c` / `space c` | toggle line comments on the selected lines |
+| `space C` | toggle a block comment around each selection |
+| `m s<c>` / `m d<c>` / `m r<c><c>` | surround: add `<c>` around the selections / delete the surrounding `<c>` / replace it |
+| `m f<c>` / `m F<c>` / `m h<c>` | surround: move to the right / left edge of the surrounding `<c>` / highlight its delimiters |
 | `>` / `<` | indent / unindent the selected lines (`indent_width` spaces) |
 | `"<r>` | use register `<r>` for the next `y`/`d`/`c`/`p` |
 
@@ -197,7 +202,7 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 
 ### Insert mode
 
-Type to insert. `Enter` inserts a newline, `Tab` a tab, and `Backspace` / `Delete` delete. `ctrl-w` deletes the word before the cursor, `ctrl-u` back to the line start and `ctrl-k` to the line end. The arrows, `Home` and `End` move. `Esc` returns to Normal mode.
+Type to insert. `Enter` inserts a newline, `Tab` a tab, and `Backspace` / `Delete` delete. With `autopairs` (on by default), typing `(`, `[`, `{`, `"`, `'` or `` ` `` also inserts its closer (not before a word char, and a quote not after one or inside a string or comment), typing a closer over the same char steps over it, `Backspace` between an empty pair deletes both and `Enter` between brackets opens an indented line. `ctrl-w` deletes the word before the cursor, `ctrl-u` back to the line start and `ctrl-k` to the line end. The arrows, `Home` and `End` move. `Esc` returns to Normal mode.
 
 With a language server, completions pop up as you type (see [Language servers](#language-servers)); `ctrl-x` asks for them at once. While the menu is open, `Tab` / `shift-Tab`, `ctrl-n` / `ctrl-p` or the arrows pick an item, `Enter` or `ctrl-y` inserts it, and `ctrl-e` closes the menu. Nothing is picked at first, so `Enter` still inserts a newline until you pick one.
 
@@ -270,6 +275,7 @@ Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the f
 | `indent_width` | 1-16 | 4 | spaces per `>` / `<` step |
 | `scrolloff` | 0-50 | 5 | lines kept visible around the cursor (still clamped to `(pane height - 1) / 2`) |
 | `cursorline` | on/off | off | highlight the cursor's line (`CursorLine`); explorer panes always do |
+| `autopairs` | on/off | on | insert and delete bracket and quote pairs together in Insert mode |
 | `ignorecase` | on/off | on | search (`/`, `?`, flash) ignores case |
 | `smartcase` | on/off | on | with `ignorecase`, a pattern containing an uppercase letter is case-sensitive (both on: smart-case search, the default) |
 | `number` | on/off | on | show line numbers in a gutter (with `relativenumber`, the cursor line shows its absolute number) |
@@ -521,6 +527,8 @@ These read and change the focused buffer and need a window, like `neo.cmd`, so c
 | `neo.flash.show(matches, backdrop?)` | highlight and label `matches` in the focused pane until `neo.flash.clear()`: each is `{ row, col, end_col, label? }` (byte columns, `end_col` exclusive, `label` one character); `backdrop` (default true) dims everything else |
 | `neo.flash.clear()` | stop showing flash matches |
 | `neo.diagnostics(first, last)` | the diagnostics touching rows `[first, last)`, as `{ { range = RANGE, severity = "error"\|"warn"\|"info"\|"hint", message = "...", source = "..." }, ... }` |
+| `neo.treesitter.lang_at(row, col)` | the language of the deepest syntax layer at a position of the focused buffer, or nil without syntax |
+| `neo.highlight(ranges, ms?)` | flash `ranges` (`{ { start_row, start_col, end_row, end_col }, ... }`) of the focused buffer with `IncSearch` for `ms` (default 500) or until the next edit |
 | `neo.treesitter.matches(kind, first, last)` | the matches of the `kind` query (`"textobjects"`, `"highlights"`, …) for rows `[first, last)` of the focused buffer in every syntax layer, as `{ { lang = "python", captures = { ["function.outer"] = RANGE, ... } }, ... }`. Predicates and directives are applied. A capture of several nodes yields the range spanning them. It returns `nil, "timeout"` when the query runs over its time budget |
 
 ## Pickers
@@ -823,6 +831,14 @@ to.add {
 ```
 
 The query objects need `textobjects.scm` for the language (see [Installing grammars](#installing-grammars)). Then `m a m` selects around a function, `m i m` its body, `m a n m` the next function and `g ] m` moves to the end of the next one.
+
+## Editing plugins
+
+Comments, surround and dial ship as Lua in the runtime (`runtime/lua/neo/`), keyed by `runtime/plugin/editing.lua`.
+
+- **Comments** (`require("neo.comment")`): `toggle_lines{ double? }` comments every non-blank selected line at their least indent, or uncomments when all already are; `double = true` doubles the token (`##`). `toggle_block()` wraps each selection in the block template (`x` first for the whole line). The template comes from `commentstring` for the buffer's own language, else from the table `comment.langs[lang] = { line, block }` (extend it in `init.lua`); the language is the syntax layer at the line, so injected code gets its own. Comment.nvim's keys: `neo.keys.normal["g c"] = function() require("neo.comment").toggle_lines() end`.
+- **Surround** (`require("neo.surround")`, mini.surround's model): `m s` adds, `m d` deletes, `m r` replaces, `m f`/`m F` move to the right/left edge, `m h` highlights the delimiters. A char is the pair to add or find: `enter` puts the selection on its own lines, `(`, `[`, `{`, `<` pad with spaces, `)`, `]`, `}`, `>` and `b` don't, `q` is `"`, `t` asks for a tag, `f` for a function name, and any other punctuation surrounds with itself. Finding uses the [textobjects](#textobjects) of the same id, searched from each cursor.
+- **Dial** (`require("neo.dial")`, dial.nvim's defaults): decimal and hex numbers, `%Y/%m/%d`, `%m/%d` and `%H:%M` (the field under the cursor, carrying over), weekdays, months, `true`/`false`, `True`/`False`, semver, `and`/`or`, `&&`/`||`, `let`/`const`, hex colours (the channel under the cursor, else all), markdown headers and identifier case (`snake_case` → `camelCase` → `PascalCase` → `kebab-case` → `SCREAMING_SNAKE_CASE`). The match under the cursor wins, else the next one on its line. Add your own to `dial.augends`.
 
 ## Terminal buffers
 

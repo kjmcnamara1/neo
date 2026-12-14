@@ -177,6 +177,10 @@ fg = "green"
 fg = "bright_black"
 italic = true
 
+["@comment.deprecated"]
+link = "@comment"
+strikethrough = true
+
 ["@function"]
 fg = "blue"
 

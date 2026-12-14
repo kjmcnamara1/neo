@@ -3,6 +3,8 @@ pub mod clipboard;
 pub mod config;
 pub mod core;
 #[cfg(test)]
+mod editing_tests;
+#[cfg(test)]
 mod explorer_tests;
 pub mod finder;
 #[cfg(test)]

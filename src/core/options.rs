@@ -56,11 +56,16 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 25] = [
+pub const OPTION_INFOS: [OptionInfo; 26] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
         description: "close terminal buffers when their process exits",
+    },
+    OptionInfo {
+        name: "autopairs",
+        kind: OptionKind::Bool,
+        description: "insert and delete bracket and quote pairs together",
     },
     OptionInfo {
         name: "autoreload",
@@ -188,8 +193,8 @@ pub const OPTION_INFOS: [OptionInfo; 25] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 25] = {
-    let mut out = [""; 25];
+pub const OPTION_NAMES: [&str; 26] = {
+    let mut out = [""; 26];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -242,6 +247,7 @@ pub struct Options {
     pub clipboard: ClipboardMode,
     pub commentstring: String,
     pub indent_guides: bool,
+    pub autopairs: bool,
     pub autoreload: bool,
     pub autowrite: bool,
     pub confirm: bool,
@@ -272,6 +278,7 @@ impl Default for Options {
             clipboard: ClipboardMode::None,
             commentstring: String::new(),
             indent_guides: true,
+            autopairs: true,
             autoreload: true,
             autowrite: false,
             confirm: false,
@@ -306,6 +313,7 @@ pub struct OptionsLayer {
     pub clipboard: Option<ClipboardMode>,
     pub commentstring: Option<String>,
     pub indent_guides: Option<bool>,
+    pub autopairs: Option<bool>,
     pub autoreload: Option<bool>,
     pub autowrite: Option<bool>,
     pub confirm: Option<bool>,
@@ -348,6 +356,7 @@ impl OptionsLayer {
             "expandtab" => Some(&mut self.expandtab),
             "shiftround" => Some(&mut self.shiftround),
             "indent_guides" => Some(&mut self.indent_guides),
+            "autopairs" => Some(&mut self.autopairs),
             "autoreload" => Some(&mut self.autoreload),
             "autowrite" => Some(&mut self.autowrite),
             "confirm" => Some(&mut self.confirm),
@@ -389,6 +398,7 @@ impl OptionsLayer {
         ov!(shiftround);
         ov!(clipboard);
         ov!(indent_guides);
+        ov!(autopairs);
         ov!(autoreload);
         ov!(autowrite);
         ov!(confirm);
@@ -491,6 +501,7 @@ impl Options {
             "expandtab" => Some(OptionValue::Bool(self.expandtab)),
             "shiftround" => Some(OptionValue::Bool(self.shiftround)),
             "indent_guides" => Some(OptionValue::Bool(self.indent_guides)),
+            "autopairs" => Some(OptionValue::Bool(self.autopairs)),
             "autoreload" => Some(OptionValue::Bool(self.autoreload)),
             "autowrite" => Some(OptionValue::Bool(self.autowrite)),
             "confirm" => Some(OptionValue::Bool(self.confirm)),
@@ -568,6 +579,7 @@ impl Options {
         self.shiftround = l.shiftround.unwrap_or(self.shiftround);
         self.clipboard = l.clipboard.unwrap_or(self.clipboard);
         self.indent_guides = l.indent_guides.unwrap_or(self.indent_guides);
+        self.autopairs = l.autopairs.unwrap_or(self.autopairs);
         self.autoreload = l.autoreload.unwrap_or(self.autoreload);
         self.autowrite = l.autowrite.unwrap_or(self.autowrite);
         self.confirm = l.confirm.unwrap_or(self.confirm);

@@ -1035,7 +1035,15 @@ impl Session {
             }
             Action::InsertChar(c) => {
                 let v = self.view(w);
-                let (cs, after) = edit::insert_text(&v.text, &v.sel, &c.to_string());
+                let buf = self.focused_buffer(w);
+                let paired = self.autopairs_on(w).then(|| {
+                    edit::autopair_insert(&v.text, &v.sel, c, |at| {
+                        self.in_string_or_comment(buf, at)
+                    })
+                });
+                let (cs, after) = paired
+                    .flatten()
+                    .unwrap_or_else(|| edit::insert_text(&v.text, &v.sel, &c.to_string()));
                 self.edit(w, cs, after, Some(w));
             }
             Action::InsertTab => {
@@ -1053,7 +1061,14 @@ impl Session {
             Action::InsertNewline => {
                 let v = self.view(w);
                 let sel = self.explorer_newline_sel(self.focused_buffer(w), &v.sel);
-                let (cs, after) = edit::insert_newline(&v.text, &sel, v.le);
+                let opts = self.window_options(w);
+                let unit = if opts.expandtab {
+                    " ".repeat(opts.indent_width.max(1))
+                } else {
+                    "\t".to_string()
+                };
+                let pair_indent = self.autopairs_on(w).then_some(unit.as_str());
+                let (cs, after) = edit::insert_newline(&v.text, &sel, v.le, pair_indent);
                 self.edit(w, cs, after, Some(w));
             }
             Action::DeleteBackward => {
@@ -1063,12 +1078,17 @@ impl Session {
                     .is_some_and(|b| b.explorer.is_some());
                 let opts = self.window_options(w);
                 // An explorer's indentation is its tree: one level at a time.
-                let (cs, after) = if explorer {
-                    edit::delete_indent_backward(&v.text, &v.sel, 2)
-                } else if opts.expandtab {
-                    edit::delete_indent_backward(&v.text, &v.sel, opts.indent_width)
+                let indent = if explorer {
+                    Some(2)
                 } else {
-                    edit::delete_backward(&v.text, &v.sel)
+                    opts.expandtab.then_some(opts.indent_width)
+                };
+                let (cs, after) = match indent {
+                    _ if self.autopairs_on(w) => {
+                        edit::delete_pair_backward(&v.text, &v.sel, indent)
+                    }
+                    Some(width) => edit::delete_indent_backward(&v.text, &v.sel, width),
+                    None => edit::delete_backward(&v.text, &v.sel),
                 };
                 let (cs, after) = self.clamp_term_edit(w, cs, after);
                 self.edit(w, cs, after, Some(w));
@@ -1778,6 +1798,41 @@ impl Session {
         b.term.as_ref()?.editable_start(&b.text)
     }
 
+    /// Autopairs apply: the option is on and the focused buffer is plain
+    /// text (not an explorer, item list, multibuffer or terminal).
+    fn autopairs_on(&self, w: WindowId) -> bool {
+        self.window_options(w).autopairs
+            && self.buffer(self.focused_buffer(w)).is_some_and(|b| {
+                b.explorer.is_none() && b.items.is_none() && b.multi.is_none() && b.term.is_none()
+            })
+    }
+
+    /// Whether char `at` of `buf` lies strictly inside a string or comment
+    /// node of any syntax layer (nvim-autopairs' `check_ts`).
+    fn in_string_or_comment(&self, buf: BufferId, at: usize) -> bool {
+        let Some(b) = self.buffer(buf) else {
+            return false;
+        };
+        let Some(syn) = &b.syntax else {
+            return false;
+        };
+        let byte = b.text.char_to_byte(at.min(b.text.len_chars()));
+        syn.layers.iter().any(|l| {
+            let mut node = l.tree.root_node().descendant_for_byte_range(byte, byte);
+            while let Some(n) = node {
+                let kind = n.kind();
+                if (kind.contains("string") || kind.contains("comment"))
+                    && n.start_byte() < byte
+                    && byte < n.end_byte()
+                {
+                    return true;
+                }
+                node = n.parent();
+            }
+            false
+        })
+    }
+
     fn window_options(&self, w: WindowId) -> Options {
         let Some(win) = self.window(w) else {
             return Options::default();
@@ -1836,10 +1891,21 @@ impl Session {
 
     /// Highlights window `w`'s selection for `YANK_FLASH`.
     fn flash_yank(&mut self, w: WindowId) {
-        let pane = self.focused_pane_id(w);
-        let buffer = self.focused_buffer(w);
         let v = self.view(w);
         let ranges = v.sel.ranges().iter().map(|r| (r.from(), r.to())).collect();
+        self.flash_ranges(w, ranges, crate::core::session::YANK_FLASH);
+    }
+
+    /// Draws char `ranges` of the focused buffer with `IncSearch` for `dur`
+    /// (or until the buffer changes): the yank flash, also `neo.highlight`.
+    pub(crate) fn flash_ranges(
+        &mut self,
+        w: WindowId,
+        ranges: Vec<(usize, usize)>,
+        dur: std::time::Duration,
+    ) {
+        let pane = self.focused_pane_id(w);
+        let buffer = self.focused_buffer(w);
         let Some(version) = self.buffer(buffer).map(|b| b.version) else {
             return;
         };
@@ -1849,7 +1915,7 @@ impl Session {
                 buffer,
                 version,
                 ranges,
-                until: std::time::Instant::now() + crate::core::session::YANK_FLASH,
+                until: std::time::Instant::now() + dur,
             });
     }
 
