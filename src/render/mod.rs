@@ -1422,7 +1422,12 @@ fn render_pane(
         let mut row_cursors = Vec::new();
         for (i, r) in ranges.iter().enumerate() {
             let mut pos = if mode == Mode::Insert {
-                r.head
+                // After `a`, a secondary block covers the last char typed
+                // (or the one appended to) on the insertion point's line.
+                let back = pane.insert_after
+                    && i != primary
+                    && r.head > buffer.text.line_to_char(buffer.text.char_to_line(r.head));
+                r.head - usize::from(back)
             } else {
                 r.cursor()
             };
@@ -3120,6 +3125,31 @@ mod tests {
         let fr = frame(&f);
         assert!(fr.cursor.is_some());
         assert_eq!(fr.cursor_shape, CursorShape::Underline);
+    }
+
+    #[test]
+    fn append_blocks_follow_the_typed_text() {
+        let sec = |f: &Fx| f.s.highlights.ui("CursorSecondary").bg;
+        // Secondary on 'b' (1), primary on 'e' (5).
+        let mut f = fx(20, 4, "abc def");
+        set_sel(&mut f, vec![Range::point(1, 7), Range::point(5, 7)], 1);
+        f.s.apply(f.w, Action::EnterInsert(InsertPos::After))
+            .unwrap();
+        assert_eq!(frame(&f).grid.get(1, 0).style.bg, sec(&f));
+        f.s.apply(f.w, Action::InsertChar('X')).unwrap();
+        // "abXc deXf": the block is on the 'X', new text goes to its right.
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(2, 0).symbol, "X");
+        assert_eq!(fr.grid.get(2, 0).style.bg, sec(&f));
+        assert_ne!(fr.grid.get(3, 0).style.bg, sec(&f));
+        // `i` keeps the block on the char after the insertion point.
+        let mut f = fx(20, 4, "abc def");
+        set_sel(&mut f, vec![Range::point(1, 7), Range::point(5, 7)], 1);
+        f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
+            .unwrap();
+        f.s.apply(f.w, Action::InsertChar('X')).unwrap();
+        assert_eq!(frame(&f).grid.get(2, 0).symbol, "b");
+        assert_eq!(frame(&f).grid.get(2, 0).style.bg, sec(&f));
     }
 
     #[test]
