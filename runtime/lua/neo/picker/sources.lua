@@ -15,6 +15,22 @@ local function rel(path)
   return path
 end
 
+local function pretty_path(path)
+  local home = os.getenv("HOME")
+  if not home or home == "" then
+    return path
+  end
+  if home ~= "/" then
+    home = home:gsub("/+$", "")
+  end
+  if path == home then
+    return "~"
+  elseif home ~= "/" and path:sub(1, #home + 1) == home .. "/" then
+    return "~" .. path:sub(#home + 1)
+  end
+  return path
+end
+
 M.files = {
   title = "Files",
   finder = function(p)
@@ -91,6 +107,118 @@ M.buffers = {
     D = function(p)
       delete_buffers(p, true)
     end,
+  },
+}
+
+local function delete_spaces(p, force)
+  local items = p:selected()
+  if #items == 0 then
+    local cur = p:current()
+    if cur then
+      items = { cur }
+    end
+  end
+  if #items == 0 then
+    return
+  end
+  local rest, current = {}, {}
+  for _, item in ipairs(items) do
+    if item.space then
+      if item.current then
+        current[#current + 1] = item
+      else
+        rest[#rest + 1] = item
+      end
+    end
+  end
+  for _, item in ipairs(current) do
+    rest[#rest + 1] = item
+  end
+  local errs = {}
+  local any = false
+  for _, item in ipairs(rest) do
+    local ok, err = pcall(neo.space.close, item.space, { force = force })
+    if ok then
+      any = true
+    else
+      errs[#errs + 1] = tostring(err):gsub("^lua: ", "")
+    end
+  end
+  if any and p.panel and neo.win.valid(p.panel) then
+    p:refresh()
+  end
+  if #errs > 0 then
+    neo.notify(table.concat(errs, "; "), true)
+  end
+end
+
+M.workspaces = {
+  title = "Workspaces",
+  layout = "select",
+  items = function()
+    local list = neo.spaces()
+    table.sort(list, function(a, b)
+      if a.current ~= b.current then
+        return not a.current
+      end
+      local al, bl = a.last_used or 0, b.last_used or 0
+      if al ~= bl then
+        return al > bl
+      end
+      return a.id < b.id
+    end)
+    local out = {}
+    for _, s in ipairs(list) do
+      local segs = { { s.name } }
+      if s.current then
+        segs[#segs + 1] = { " *", "PickerKind" }
+      end
+      if s.modified then
+        segs[#segs + 1] = { " [+]", "PickerKind" }
+      end
+      if s.branch then
+        segs[#segs + 1] = { "  " .. s.branch, "StatusLineBranch" }
+      end
+      segs[#segs + 1] = { "  " .. pretty_path(s.root), "PickerDir" }
+      out[#out + 1] = {
+        segments = segs,
+        space = s.id,
+        name = s.name,
+        root = s.root,
+        current = s.current,
+      }
+    end
+    return out
+  end,
+  confirm = function(p, item)
+    p:close()
+    if item and item.space then
+      neo.space.switch(item.space)
+    end
+  end,
+  keys = {
+    d = function(p)
+      delete_spaces(p, false)
+    end,
+    D = function(p)
+      delete_spaces(p, true)
+    end,
+    a = function(p)
+      p:close()
+      neo.prompt("Workspace path: ", function(path)
+        path = path:match("^%s*(.-)%s*$")
+        if path == "" then
+          return
+        end
+        local ok, err = pcall(neo.space.open, path)
+        if not ok then
+          neo.notify(tostring(err):gsub("^lua: ", ""), true)
+        end
+      end)
+    end,
+    ["ctrl-v"] = false,
+    ["ctrl-s"] = false,
+    ["alt-enter"] = false,
   },
 }
 

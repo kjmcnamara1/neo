@@ -160,6 +160,7 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 | `space f` | files in the project (honouring `.gitignore`) |
 | `space /` | live grep |
 | `space b` | the space's buffers |
+| `space w` | workspaces (spaces) |
 | `space d` / `space D` | diagnostics in this buffer / everywhere |
 | `space s` / `space S` | symbols in this buffer / the workspace |
 | `gr` | references to the symbol under the cursor |
@@ -212,6 +213,7 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:vs [path]` / `:vsplit` | vertical split, optionally opening `path` |
 | `:sp [path]` / `:split` | horizontal split, optionally opening `path` |
 | `:close-space` | close this space |
+| `:space <name-or-path>` / `:workspace <name-or-path>` | switch to a space by name/id, or open a directory as a space |
 | `:detach` | detach this terminal, keeping everything |
 | `:earlier [n]` / `:later [n]` | step through history by time |
 | `:format` / `:fmt` | have the language server format the buffer |
@@ -524,7 +526,7 @@ A picker lists items (files, grep results, buffers, diagnostics, symbols, refere
 
 - Typing filters the list (fuzzy, with fzf's syntax: `'exact`, `^prefix`, `suffix$`, `!not`). For live sources (grep, workspace symbols) the text is the query instead.
 - `ctrl-n` / `ctrl-p` (or the arrows) move; `Enter` opens the item under the cursor; `Esc` leaves the prompt for the list.
-- In the list, Normal-mode keys work (motions, `/`, selections), and: `Enter` opens, `Esc` / `q` close, `f` / `i` filter again, `alt-p` toggles the preview, `alt-h` / `alt-i` toggle hidden / gitignored files (files and grep), `d` / `D` delete (or force-delete) selected buffers in `space b`, `ctrl-v` / `ctrl-s` open in a vertical / horizontal split, `alt-enter` puts the selected items (or, with one selected, every shown item) in a [multibuffer](#multibuffers). In `space o` (`options`), `Enter` toggles boolean options live or prompts for numeric values, `ctrl-a` / `ctrl-x` step (or toggle), and `r` resets to the default.
+- In the list, Normal-mode keys work (motions, `/`, selections), and: `Enter` opens, `Esc` / `q` close, `f` / `i` filter again, `alt-p` toggles the preview, `alt-h` / `alt-i` toggle hidden / gitignored files (files and grep), `d` / `D` delete (or force-delete) selected buffers in `space b` or workspaces in `space w`, `a` opens a new workspace directory in `space w`, `ctrl-v` / `ctrl-s` open in a vertical / horizontal split, `alt-enter` puts the selected items (or, with one selected, every shown item) in a [multibuffer](#multibuffers). In `space o` (`options`), `Enter` toggles boolean options live or prompts for numeric values, `ctrl-a` / `ctrl-x` step (or toggle), and `r` resets to the default.
 
 The preview pane shows the item under the cursor. Files are loaded only for the preview (no language server) and dropped when you move on, unless you open them.
 
@@ -545,7 +547,7 @@ picker.pick { title = "Colours", items = { { text = "red" }, { text = "blue", he
   confirm = function(p, item) p:close(); neo.notify(item.hex) end }
 ```
 
-A layout is a `neo.win.open` spec (below) whose panes are the placeholders `"list"` and `"preview"`. Items given in Lua take `text` or `segments = { { text, group }, ... }`, and optionally `file` (relative to the space root), `buf`, `pos = { row, col }` and `end_pos`; any other fields come back from `picker:current()`. Sources: `files`, `grep`, `buffers`, `diagnostics`, `diagnostics_workspace`, `lsp_references`, `lsp_symbols`, `lsp_workspace_symbols`, `options`, `pickers`.
+A layout is a `neo.win.open` spec (below) whose panes are the placeholders `"list"` and `"preview"`. Items given in Lua take `text` or `segments = { { text, group }, ... }`, and optionally `file` (relative to the space root), `buf`, `pos = { row, col }` and `end_pos`; any other fields come back from `picker:current()`. Sources: `files`, `grep`, `buffers`, `workspaces`, `diagnostics`, `diagnostics_workspace`, `lsp_references`, `lsp_symbols`, `lsp_workspace_symbols`, `options`, `pickers`.
 
 ### Windows from Lua
 
@@ -581,6 +583,10 @@ The functions underneath (like the plugin API, they need a window):
 | `neo.items.preview(buf, pane)` | preview the item under the cursor in `pane` |
 | `neo.open(path_or_buf, pos?)` | open it in the focused pane at `pos`, recording a jump |
 | `neo.buffers()` / `neo.diagnostics_all()` / `neo.options()` / `neo.cwd()` | the space's buffers / every buffer's diagnostics / the window's options (`{ name, type, value, default, min?, max?, description }`) / the space root |
+| `neo.spaces()` | all spaces in the session (`id`, `name`, `root`, `current`, `modified`, `windows`, `attached`, `buffers`, `branch`, `last_used`) |
+| `neo.space.switch(id_or_name)` | switch the attached client to another space (returns the new window id) |
+| `neo.space.open(path[, { name? }])` | open (or find) the space for directory `path` and switch to it (returns the new window id) |
+| `neo.space.close(id_or_name[, { force? }])` | close a space (switching to the most recently used remaining space if current) |
 | `neo.explorer.open(dir?, opts?)` | the [explorer](#explorer) buffer for `dir` (default: the space root), made if needed; not shown. `{ private = true }`: this terminal window's own (what sidebars use), never shared with `:e <dir>` or other windows |
 | `neo.explorer.reveal(pane, path)` | put `pane`'s cursor on `path` in its explorer, unfolding the way there (when it has no unsaved edits) |
 | `neo.explorer.options(opts?)` | get, or set for every explorer and new ones, `{ hidden?, ignored?, classify?, collapse?, preview? }` (see [Explorer](#explorer)) |

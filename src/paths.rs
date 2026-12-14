@@ -163,6 +163,26 @@ pub fn project_root(cwd: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+/// Expands a leading `~` or `~/...` against `HOME` (when `HOME` is absolute).
+/// Leaves `~user/...`, relative paths, and other paths unchanged.
+pub fn expand_tilde(p: &Path) -> PathBuf {
+    let home = absolute_env_dir(std::env::var_os("HOME"));
+    expand_tilde_with(p, home.as_deref())
+}
+
+fn expand_tilde_with(p: &Path, home: Option<&Path>) -> PathBuf {
+    let Some(home) = home else {
+        return p.to_path_buf();
+    };
+    if p == Path::new("~") {
+        home.to_path_buf()
+    } else if let Ok(rest) = p.strip_prefix("~") {
+        home.join(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
 pub fn normalize_path(cwd: &Path, p: &Path) -> PathBuf {
     let abs = if p.is_absolute() {
         p.to_path_buf()
@@ -322,5 +342,31 @@ mod tests {
         assert_eq!(got(None, None, &t.path().join("nope")), None);
         // A relative $NEO_RUNTIME is ignored.
         assert_eq!(got(Some("rel".into()), None, &built), Some(built));
+    }
+
+    #[test]
+    fn expand_tilde_handles_home_prefix_only() {
+        let home = Path::new("/home/alice");
+        assert_eq!(expand_tilde_with(Path::new("~"), Some(home)), home);
+        assert_eq!(
+            expand_tilde_with(Path::new("~/sub/dir"), Some(home)),
+            home.join("sub/dir")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new("~other/dir"), Some(home)),
+            Path::new("~other/dir")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new("/abs/path"), Some(home)),
+            Path::new("/abs/path")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new("rel/path"), Some(home)),
+            Path::new("rel/path")
+        );
+        assert_eq!(
+            expand_tilde_with(Path::new("~/sub"), None),
+            Path::new("~/sub")
+        );
     }
 }

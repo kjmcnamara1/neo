@@ -190,6 +190,8 @@ mod tests {
                     "write".to_string(),
                     "write-all".to_string(),
                     "write-quit".to_string(),
+                    // Fuzzy: `w`, `r` in order.
+                    "workspace".to_string(),
                 ]
             ))
         );

@@ -2,14 +2,14 @@
 //! `neo.diagnostics_all`: the bones pickers are built from.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use mlua::{Lua, Table, Value};
 
 use super::{FNS, Host, rt};
 use crate::core::bindings::{Scope, binding_by_name};
 use crate::core::explorer::Preview;
-use crate::core::ids::{BufferId, PaneId, PanelId, WindowId};
+use crate::core::ids::{BufferId, PaneId, PanelId, SpaceId, WindowId};
 use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line, pos_char};
 use crate::core::keymap::Binding;
 use crate::core::keyparse::parse_keys;
@@ -542,6 +542,101 @@ pub(super) fn install<'s>(
         }),
     )?;
 
+    neo.set(
+        "spaces",
+        run_fn!(|lua, s, w, _args: ()| {
+            let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+            let out = lua.create_table()?;
+            for sp in s.spaces() {
+                let e = lua.create_table()?;
+                e.set("id", sp.id.0)?;
+                e.set("name", sp.name.as_str())?;
+                e.set("root", sp.root.display().to_string())?;
+                e.set("current", win.space == sp.id)?;
+                e.set(
+                    "modified",
+                    sp.buffers
+                        .iter()
+                        .any(|id| s.buffer(*id).is_some_and(|b| b.modified())),
+                )?;
+                e.set("windows", sp.windows.len())?;
+                e.set(
+                    "attached",
+                    sp.windows
+                        .iter()
+                        .filter(|wid| s.window(**wid).is_some_and(|x| x.is_attached()))
+                        .count(),
+                )?;
+                e.set(
+                    "buffers",
+                    sp.buffers
+                        .iter()
+                        .filter(|id| s.buffer(**id).is_some_and(|b| b.items.is_none()))
+                        .count(),
+                )?;
+                e.set("branch", sp.git.as_ref().map(|g| g.branch.as_str()))?;
+                e.set("last_used", s.space_last_used(sp))?;
+                out.push(e)?;
+            }
+            Ok(out)
+        }),
+    )?;
+
+    let space_tbl = lua.create_table()?;
+    space_tbl.set(
+        "switch",
+        run_fn!(|_lua, s, w, target: Value| {
+            let id = resolve_space_target(s, target)?;
+            let new_w = s.switch_space(w, id).map_err(rt)?;
+            Ok(new_w.0)
+        }),
+    )?;
+    space_tbl.set(
+        "open",
+        run_fn!(|_lua, s, w, (path, opts): (String, Option<Table>)| {
+            let name = match opts {
+                Some(o) => o.get::<Option<String>>("name")?,
+                None => None,
+            };
+            let new_w = s
+                .open_space(w, Path::new(&path), name.as_deref())
+                .map_err(rt)?;
+            Ok(new_w.0)
+        }),
+    )?;
+    space_tbl.set(
+        "close",
+        run_fn!(|_lua, s, w, (target, opts): (Value, Option<Table>)| {
+            let id = match target {
+                Value::Integer(n) => {
+                    let Ok(id) = u64::try_from(n) else {
+                        return Ok(());
+                    };
+                    let id = SpaceId(id);
+                    if s.space(id).is_none() {
+                        return Ok(());
+                    }
+                    id
+                }
+                Value::String(name) => {
+                    let name = name.to_str()?;
+                    s.spaces()
+                        .find(|sp| sp.name == *name)
+                        .map(|sp| sp.id)
+                        .ok_or_else(|| rt(format!("no space \"{name}\"")))?
+                }
+                _ => return Err(rt("expected a space id or name")),
+            };
+            let force = match opts {
+                Some(o) => o.get::<Option<bool>>("force")?.unwrap_or(false),
+                None => false,
+            };
+            s.delete_space(w, id, force).map_err(rt)?;
+            Ok(())
+        }),
+    )?;
+    neo.set("space", space_tbl)?;
+
     let explorer = lua.create_table()?;
     explorer.set(
         "open",
@@ -751,6 +846,23 @@ fn space_root(s: &Session, w: WindowId) -> mlua::Result<PathBuf> {
         .ok_or_else(|| rt("no space"))?
         .root
         .clone())
+}
+
+fn resolve_space_target(s: &Session, target: Value) -> mlua::Result<SpaceId> {
+    match target {
+        Value::Integer(n) => {
+            let id = u64::try_from(n).map_err(|_| rt(format!("no space {n}")))?;
+            Ok(SpaceId(id))
+        }
+        Value::String(name) => {
+            let name = name.to_str()?;
+            s.spaces()
+                .find(|sp| sp.name == *name)
+                .map(|sp| sp.id)
+                .ok_or_else(|| rt(format!("no space \"{name}\"")))
+        }
+        _ => Err(rt("expected a space id or name")),
+    }
 }
 
 fn pane_or_focus(s: &Session, w: WindowId, pane: Option<u64>) -> mlua::Result<PaneId> {
@@ -1370,5 +1482,108 @@ mod tests {
         )
         .unwrap();
         assert!(f.s.buffer(buf_a2).is_none());
+    }
+
+    #[test]
+    fn spaces_list_switch_open_and_close() {
+        let mut f = fx(80, 24);
+        let root_a = f._tmp.path().join("proj");
+        let root_b = f._tmp.path().join("other");
+        let root_c = f._tmp.path().join("third");
+        std::fs::create_dir_all(root_b.join(".git")).unwrap();
+        std::fs::create_dir_all(root_c.join(".git")).unwrap();
+        std::fs::write(root_b.join("b.txt"), "beta\n").unwrap();
+        let wb =
+            f.s.attach(&root_b, &crate::core::session::SpaceRequest::Auto, 80, 24);
+        f.s.open_file(wb, &root_b.join("b.txt")).unwrap();
+        f.s.detach(wb);
+
+        // `neo.spaces()` inspects all spaces and fields.
+        assert_eq!(
+            out(
+                &mut f,
+                "local ss = neo.spaces(); out = #ss .. ':' .. ss[1].name .. ':' .. tostring(ss[1].current) .. ':' .. ss[2].name .. ':' .. tostring(ss[2].current)"
+            ),
+            "2:proj:true:other:false"
+        );
+
+        // Switching within a Lua chunk updates subsequent `neo.window()`, `neo.cwd()`, and `neo.notify(...)`.
+        let sb = f.s.spaces().find(|sp| sp.name == "other").unwrap().id.0;
+        lua(
+            &mut f,
+            &format!(
+                "local nw = neo.space.switch({sb}); neo.notify(nw .. ':' .. neo.window() .. ':' .. neo.cwd())"
+            ),
+        )
+        .unwrap();
+        let win_b_msg =
+            f.s.window(wb)
+                .unwrap()
+                .message
+                .as_ref()
+                .unwrap()
+                .text
+                .clone();
+        assert_eq!(
+            win_b_msg,
+            format!(
+                "{}:{}:{}",
+                wb.0,
+                wb.0,
+                root_b.canonicalize().unwrap().display()
+            )
+        );
+
+        // Sync test harness `f.w` and verify `neo.space.switch` by name back to `proj`.
+        for (_, to) in f.s.take_window_switches() {
+            f.w = to;
+        }
+        assert_eq!(f.w, wb);
+        let back = {
+            lua(
+                &mut f,
+                "out = neo.space.switch('proj'); neo.notify(tostring(out))",
+            )
+            .unwrap();
+            for (_, to) in f.s.take_window_switches() {
+                f.w = to;
+            }
+            f.message().unwrap().text
+        };
+        assert_eq!(back, f.w.0.to_string());
+        assert_eq!(
+            f.s.space(f.win().space).unwrap().root,
+            root_a.canonicalize().unwrap()
+        );
+
+        // `neo.space.open` opens a new workspace with optional name.
+        lua(
+            &mut f,
+            &format!(
+                "neo.space.open({:?}, {{ name = 'custom' }})",
+                root_c.display().to_string()
+            ),
+        )
+        .unwrap();
+        for (_, to) in f.s.take_window_switches() {
+            f.w = to;
+        }
+        assert_eq!(f.s.space(f.win().space).unwrap().name, "custom");
+
+        // `neo.space.close` no-ops on missing/negative ids, errors on missing name, closes valid space.
+        lua(&mut f, "neo.space.close(-1); neo.space.close(9999)").unwrap();
+        assert!(lua(&mut f, "neo.space.close('nope')").is_err());
+        assert!(lua(&mut f, "neo.space.switch(-1)").is_err());
+        assert!(lua(&mut f, "neo.space.switch('nope')").is_err());
+        lua(&mut f, "neo.space.close('other')").unwrap();
+        assert!(f.s.spaces().all(|sp| sp.name != "other"));
+
+        // Closing current workspace switches to remaining workspace (`proj`).
+        lua(&mut f, "neo.space.close('custom')").unwrap();
+        for (_, to) in f.s.take_window_switches() {
+            f.w = to;
+        }
+        assert_eq!(f.s.space(f.win().space).unwrap().name, "proj");
+        assert!(lua(&mut f, "neo.space.close('proj')").is_err());
     }
 }

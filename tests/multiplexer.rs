@@ -641,3 +641,88 @@ fn server_runs_real_terminal_pty() {
     assert!(matches!(c.recv(), ServerMsg::Exit { error: None }));
     h.join().unwrap().unwrap();
 }
+
+#[test]
+fn workspace_picker_switches_client_between_spaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("s.sock");
+    let mut server = Server::bind(&sock, "t").unwrap();
+    server
+        .session_mut()
+        .set_system_runtime(PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+    let cfg = tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    server.session_mut().load_config(cfg);
+    let h = std::thread::spawn(move || server.run());
+
+    let a = proj(tmp.path(), "proj_a");
+    let b = proj(tmp.path(), "proj_b");
+    let c_dir = proj(tmp.path(), "proj_c");
+    std::fs::write(a.join("a.txt"), "ALPHA\n").unwrap();
+    std::fs::write(b.join("b.txt"), "BETA\n").unwrap();
+    std::fs::write(c_dir.join("c.txt"), "GAMMA\n").unwrap();
+
+    let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["a.txt"]);
+    c1.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("ALPHA")));
+    let mut c2 = TestClient::connect(&sock, &b, SpaceRequest::Auto, &["b.txt"]);
+    c2.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("BETA")));
+    c2.send_keys(":detach\r");
+    c2.recv_until_exit().unwrap();
+
+    // `space w` opens Workspaces picker listing `proj_b` and `proj_a`; Enter switches to `proj_b`.
+    c1.send_keys(" w");
+    c1.expect_draw_until(|g| {
+        g.lines().iter().any(|l| l.contains("Workspaces"))
+            && g.lines().iter().any(|l| l.contains("proj_b"))
+            && g.lines().iter().any(|l| l.contains("proj_a"))
+    });
+    c1.send_keys("\r");
+    c1.expect_draw_until(|g| {
+        g.lines().iter().any(|l| l.contains("BETA"))
+            && g.lines().iter().any(|l| l.contains("proj_b"))
+            && !g.lines().iter().any(|l| l.contains("Workspaces"))
+    });
+
+    // Subsequent keys route to the new window in `proj_b`.
+    c1.send_keys("iZ");
+    c1.send_key(esc());
+    c1.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("ZBETA")));
+
+    // `space w` + Enter switches back to `proj_a` with no lingering picker panel.
+    c1.send_keys(" w");
+    c1.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("Workspaces")));
+    c1.send_keys("\r");
+    c1.expect_draw_until(|g| {
+        g.lines().iter().any(|l| l.contains("ALPHA"))
+            && g.lines().iter().any(|l| l.contains("proj_a"))
+            && !g.lines().iter().any(|l| l.contains("Workspaces"))
+    });
+
+    // `:space proj_b` switches back to `proj_b` keeping its edit.
+    c1.send_keys(":space proj_b\r");
+    c1.expect_draw_until(|g| {
+        g.lines().iter().any(|l| l.contains("ZBETA"))
+            && g.lines().iter().any(|l| l.contains("proj_b"))
+    });
+
+    // Open a third directory via `space w`, `Esc`, `a`, `<proj_c>\r`.
+    c1.send_keys(" w");
+    c1.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("Workspaces")));
+    c1.send_key(esc());
+    c1.send_keys("a");
+    c1.expect_draw_until(|g| g.lines()[23].contains("Workspace path:"));
+    c1.send_keys(&format!("{}\r", c_dir.display()));
+    c1.expect_draw_until(|g| {
+        g.lines().iter().any(|l| l.contains("proj_c"))
+            && !g.lines().iter().any(|l| l.contains("Workspace path:"))
+    });
+    c1.send_keys(":e c.txt\r");
+    c1.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("GAMMA")));
+
+    assert_eq!(send_shutdown(&sock, true), ServerMsg::Exit { error: None });
+    c1.recv_until_exit().unwrap();
+    h.join().unwrap().unwrap();
+}
