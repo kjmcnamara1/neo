@@ -107,6 +107,8 @@ pub struct Buffer {
     pub explorer: Option<crate::core::explorer::Explorer>,
     /// Set for a multibuffer: its text is excerpts of file buffers.
     pub multi: Option<crate::core::multi::Multi>,
+    /// Set for a terminal buffer backed by a PTY process.
+    pub term: Option<crate::term::Terminal>,
 }
 
 impl Buffer {
@@ -135,6 +137,7 @@ impl Buffer {
             items: None,
             explorer: None,
             multi: None,
+            term: None,
         }
     }
 
@@ -169,16 +172,19 @@ impl Buffer {
             items: None,
             explorer: None,
             multi: None,
+            term: None,
         })
     }
 
     /// Dropped from the session once no pane shows it: a pathless buffer
-    /// not kept, a transient one, or a clean explorer no window owns (a
-    /// window's sidebar tree stays while the window does).
+    /// not kept, a transient one, a clean explorer no window owns (a
+    /// window's sidebar tree stays while the window does), or an exited
+    /// terminal that isn't kept.
     pub fn droppable(&self) -> bool {
-        match &self.explorer {
-            Some(ex) => !self.modified() && ex.owner.is_none(),
-            None => (self.path.is_none() && !self.keep) || self.transient,
+        match (&self.explorer, &self.term) {
+            (Some(ex), _) => !self.modified() && ex.owner.is_none(),
+            (_, Some(term)) => term.exited && !self.keep,
+            (None, None) => (self.path.is_none() && !self.keep) || self.transient,
         }
     }
 
@@ -234,6 +240,16 @@ impl Buffer {
         self.syntax = None;
         self.lsp_sync = None;
         self.diagnostics.clear();
+    }
+
+    /// Clears undo/redo history and pending insert state (e.g. when a
+    /// terminal prompt finishes or enters/leaves alternate screen).
+    pub fn clear_history(&mut self) {
+        self.history = History::new();
+        self.pending = None;
+        self.saved = 0;
+        self.saved_version = self.version;
+        self.saved_in_pending = false;
     }
 
     /// Apply `changes`. With `group == Some(w)` consecutive edits by `w` merge

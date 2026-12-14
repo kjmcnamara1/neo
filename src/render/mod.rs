@@ -169,6 +169,19 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         Mode::Insert => CursorShape::Bar,
         Mode::Extend => CursorShape::Underline,
     };
+    if mode == Mode::Insert
+        && let Some(term) = session
+            .pane(win.focus)
+            .and_then(|p| session.buffer(p.buffer))
+            .and_then(|b| b.term.as_ref())
+        && !term.draft_dirty
+        && !term.local_insert
+    {
+        cursor_shape = term.screen.cursor_shape();
+        if !term.screen.cursor_visible() {
+            cursor = None;
+        }
+    }
 
     // A filter prompt for a float's input pane is drawn in its input row.
     let input_row = floats.iter().find_map(|f| {
@@ -869,6 +882,36 @@ fn item_styles(
     out
 }
 
+fn term_styles(
+    buffer: &Buffer,
+    term: &crate::term::Terminal,
+    rows: std::ops::Range<usize>,
+    visible: std::ops::Range<usize>,
+    normal: Style,
+) -> Vec<Style> {
+    let mut out = vec![normal; visible.len()];
+    let draft_from = term
+        .draft_dirty
+        .then(|| term.editable_start(&buffer.text))
+        .flatten();
+    for row in rows {
+        let line_start = buffer.text.line_to_char(row);
+        let line_len = buffer.line(row).chars().count();
+        let row_st = term.screen.row_styles(row, line_len, normal);
+        let rel = line_start.saturating_sub(visible.start);
+        for (i, st) in row_st.into_iter().enumerate() {
+            let abs = line_start + i;
+            if draft_from.is_some_and(|s| abs >= s) {
+                break;
+            }
+            if let Some(slot) = out.get_mut(rel + i) {
+                *slot = st;
+            }
+        }
+    }
+    out
+}
+
 /// What every pane of a window is drawn with.
 struct PaneCtx<'a> {
     session: &'a Session,
@@ -949,12 +992,13 @@ fn render_pane(
     let first = pane.scroll.min(lines);
     let last = pane.scroll.saturating_add(rect.height as usize).min(lines);
     let visible = buffer.text.line_to_char(first)..buffer.text.line_to_char(last);
-    let syntax = match (&buffer.items, &buffer.multi) {
-        (Some(layer), _) => item_styles(buffer, layer, first..last, pane.hl_ns, normal, hl),
-        (None, Some(multi)) => {
+    let syntax = match (&buffer.items, &buffer.multi, &buffer.term) {
+        (Some(layer), _, _) => item_styles(buffer, layer, first..last, pane.hl_ns, normal, hl),
+        (None, Some(multi), _) => {
             multi_styles(session, multi, visible.clone(), pane.hl_ns, normal, hl)
         }
-        (None, None) => syntax_styles(
+        (None, None, Some(term)) => term_styles(buffer, term, first..last, visible.clone(), normal),
+        (None, None, None) => syntax_styles(
             buffer,
             visible.clone(),
             pane.hl_ns,
@@ -1038,6 +1082,10 @@ fn render_pane(
     let mut terminal_cursor = None;
     let hscroll = pane.hscroll;
     let width = rect.width as usize;
+    let suppress_cursorline = buffer
+        .term
+        .as_ref()
+        .is_some_and(|t| mode == Mode::Insert || t.in_alt_screen());
     let num_cursor = {
         let r = &ranges[primary];
         let pos = if mode == Mode::Insert {
@@ -1047,7 +1095,7 @@ fn render_pane(
         };
         buffer.text.char_to_line(pos.min(buffer.text.len_chars()))
     };
-    let cursor_row = (cursorline || buffer.explorer.is_some()).then_some(num_cursor);
+    let cursor_row = (!suppress_cursorline && (cursorline || buffer.explorer.is_some())).then_some(num_cursor);
     let cursorline_style = hl.resolve(pane.hl_ns, "CursorLine");
     let match_style = hl.resolve(pane.hl_ns, "PickerMatch");
     let decors = buffer
@@ -2665,5 +2713,56 @@ mod tests {
         let frame = render_window(&other, w2);
         assert_eq!(frame.grid.width, 0);
         assert_eq!(frame.cursor, None);
+    }
+
+    #[test]
+    fn terminal_renders_ansi_colors_selection_and_cursor_controls() {
+        let mut f = fx(20, 4, "");
+        let buf =
+            f.s.create_terminal(f._tmp.path().to_path_buf(), Some("sh".into()), None, 20, 4);
+        f.s.show_buffer(f.w, buf);
+        f.s.term_input(
+            buf,
+            crate::term::TermIn::Output(
+                b"\x1b[38;2;10;20;30;1mHI\x1b[0m\x1b[4 q\x1b[?25l".to_vec(),
+            ),
+        );
+        // Move cursor to cell 0 and extend selection across "HI" so Selection overlays both cells.
+        f.s.apply(f.w, Action::Move(crate::core::motion::Motion::LineStart))
+            .unwrap();
+        f.s.apply(f.w, Action::ToggleExtend).unwrap();
+        f.s.apply(f.w, Action::Move(crate::core::motion::Motion::CharRight))
+            .unwrap();
+        // Normal/Extend mode: ANSI colors render, and Selection overlays cell 0.
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(0, 0).symbol, "H");
+        assert_eq!(fr.grid.get(0, 0).style.fg, Color::Rgb(10, 20, 30));
+        assert!(fr.grid.get(0, 0).style.bold);
+        assert_eq!(
+            fr.grid.get(0, 0).style.bg,
+            f.s.highlights.ui("Selection").bg
+        );
+        assert_eq!(fr.grid.get(1, 0).symbol, "I");
+        assert_eq!(fr.grid.get(1, 0).style.fg, Color::Rgb(10, 20, 30));
+        assert!(fr.cursor.is_some());
+        assert_eq!(fr.cursor_shape, CursorShape::Underline);
+        f.s.apply(f.w, Action::ToggleExtend).unwrap();
+        assert_eq!(frame(&f).cursor_shape, CursorShape::Block);
+
+        // Live PTY Insert mode: respects ?25l (hidden cursor) and DECSCUSR shape.
+        f.s.apply(
+            f.w,
+            Action::EnterInsert(crate::core::action::InsertPos::After),
+        )
+        .unwrap();
+        let fr = frame(&f);
+        assert_eq!(fr.cursor, None);
+        assert_eq!(fr.cursor_shape, CursorShape::Underline);
+
+        // ?25h shows cursor again.
+        f.s.term_input(buf, crate::term::TermIn::Output(b"\x1b[?25h".to_vec()));
+        let fr = frame(&f);
+        assert!(fr.cursor.is_some());
+        assert_eq!(fr.cursor_shape, CursorShape::Underline);
     }
 }

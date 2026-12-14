@@ -217,6 +217,7 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:rename <name>` | rename the symbol under the cursor everywhere |
 | `:wa` / `:write-all` | save every modified buffer that has a file |
 | `:bn` / `:bnext`, `:bp` / `:bprev` | show the space's next / previous buffer |
+| `:bd [buf]` / `:bdelete` / `:buffer-delete` | delete any buffer (current, or by id, path, or name; `:bd!` discards unsaved changes) |
 | `:reload` | re-read the file from disk, as one undoable change (`:reload!` discards unsaved changes) |
 | `:reload-all` | reload every buffer that has a file, skipping modified ones (`:reload-all!` doesn't skip) |
 | `:lsp-info` | show the buffer's language servers, their state and root |
@@ -225,6 +226,7 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:reload-config` | re-read `config.toml` and `init.lua` (see [Configuration](#configuration)), and reload parsers, queries and themes |
 | `:lua <code>` | run Lua in this window (see [Lua](#lua-initlua)) |
 | `:noh` / `:nohlsearch` | stop highlighting search matches |
+| `:term [cmd]` / `:terminal [cmd]` | open a [terminal buffer](#terminal-buffers) running `$SHELL` (or `cmd`) |
 
 Inside the prompt, these keys edit the line: `←`, `→`, `Home`, `End`, `Backspace`, `Delete` and `ctrl-u` (clear). `Enter` runs the command. `Esc` cancels, as does `Backspace` on an empty line.
 
@@ -253,7 +255,7 @@ tab_width = 2
 
 Insert-mode bindings are single keys bound to plain actions.
 
-Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the file takes the top-level keys `theme`, `runtimepath` and `auto_install`, and the tables `[highlight.<group>]`, `[filetype.extension]`, `[filetype.filename]` and `[grammar.<lang>]` (see [Syntax highlighting and themes](#syntax-highlighting-and-themes)) and `[lsp.<name>]` (see [Language servers](#language-servers)). Key overrides are applied on top of the built-in keymap, so you only list what you change.
+Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the file takes `[keys.terminal]` (Normal/Extend keys in terminal buffers), `[keys.explorer]`, the top-level keys `theme`, `runtimepath` and `auto_install`, and the tables `[highlight.<group>]`, `[filetype.extension]`, `[filetype.filename]` and `[grammar.<lang>]` (see [Syntax highlighting and themes](#syntax-highlighting-and-themes)) and `[lsp.<name>]` (see [Language servers](#language-servers)). Key overrides are applied on top of the built-in keymap, so you only list what you change.
 
 ### Options
 
@@ -267,8 +269,9 @@ Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the f
 | `smartcase` | on/off | on | with `ignorecase`, a pattern containing an uppercase letter is case-sensitive (both on: smart-case search, the default) |
 | `number` | on/off | on | show line numbers in a gutter (with `relativenumber`, the cursor line shows its absolute number) |
 | `relativenumber` | on/off | on | other lines show their distance from the cursor line; with `number` off the cursor line shows `0` (both on by default: relative numbers with the current line absolute) |
+| `auto_close_terminal` | on/off | on | close terminal buffers and panes/panels automatically when their process exits |
 
-All values are integers except the on/off ones, which take `true`/`false`/`on`/`off`/`1`/`0` (`:set cursorline` alone turns it on). Each source can set any subset. From lowest to highest precedence:
+All values are integers except the on/off ones, which take `true`/`false`/`on`/`off`/`1`/`0` (`:set <name>` alone turns them on). Each source can set any subset. From lowest to highest precedence:
 
 1. the built-in default
 2. `config.toml` (the whole session)
@@ -301,7 +304,7 @@ Action names:
 
 **Search and prompt:** `search_forward` `search_backward` `search_next` `search_prev` `search_selection` `command_prompt`
 
-**Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `close_window` `close_space` `quit_session` `write` `write_quit` `write_all` `detach`
+**Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `delete_buffer` `delete_buffer_force` `close_window` `close_space` `quit_session` `write` `write_quit` `write_all` `detach`
 
 **Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `format_selections` `completion` `rename_symbol` `code_action` `select_references` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
 
@@ -513,7 +516,7 @@ A picker lists items (files, grep results, buffers, diagnostics, symbols, refere
 
 - Typing filters the list (fuzzy, with fzf's syntax: `'exact`, `^prefix`, `suffix$`, `!not`). For live sources (grep, workspace symbols) the text is the query instead.
 - `ctrl-n` / `ctrl-p` (or the arrows) move; `Enter` opens the item under the cursor; `Esc` leaves the prompt for the list.
-- In the list, Normal-mode keys work (motions, `/`, selections), and: `Enter` opens, `Esc` / `q` close, `f` / `i` filter again, `alt-p` toggles the preview, `alt-h` / `alt-i` toggle hidden / gitignored files (files and grep), `ctrl-v` / `ctrl-s` open in a vertical / horizontal split, `alt-enter` puts the selected items (or, with one selected, every shown item) in a [multibuffer](#multibuffers).
+- In the list, Normal-mode keys work (motions, `/`, selections), and: `Enter` opens, `Esc` / `q` close, `f` / `i` filter again, `alt-p` toggles the preview, `alt-h` / `alt-i` toggle hidden / gitignored files (files and grep), `d` / `D` delete (or force-delete) selected buffers in `space b`, `ctrl-v` / `ctrl-s` open in a vertical / horizontal split, `alt-enter` puts the selected items (or, with one selected, every shown item) in a [multibuffer](#multibuffers).
 
 The preview pane shows the item under the cursor. Files are loaded only for the preview (no language server) and dropped when you move on, unless you open them.
 
@@ -555,7 +558,7 @@ The functions underneath (like the plugin API, they need a window):
 | `neo.buf.create{ name?, lines?, readonly?, keep? }` | a scratch buffer (never "modified"); returns its id. Without `keep` it goes when no pane shows it |
 | `neo.buf.set_lines(buf, lines)` / `neo.buf.lines(buf)` | replace / read a scratch buffer's lines |
 | `neo.buf.keys(buf, mode, keys, fn \| action \| false)` | bind keys in that buffer only (`"normal"`, `"insert"`, `"extend"`) |
-| `neo.buf.delete(buf)` / `neo.buf.valid(buf)` | delete a pathless buffer no pane shows / check one exists |
+| `neo.buf.delete(buf[, { force? }])` / `neo.buf.valid(buf)` | delete any buffer (closing panels, keeping splits open; `force` discards unsaved changes) / check one exists |
 | `neo.win.open(spec)` | a panel: `{ float = { width, height, row?, col? } }` or `{ dock = "left", size = 40 }`, plus `title`, `border`, `box = "row"\|"column"`, panes in the list part (`{ buf, name?, title?, input?, hidden? }`, or a nested box) and `enter = name`. Returns `{ id, panes = { [name] = pane } }`. Closing any of its panes closes it |
 | `neo.win.close(id)` / `neo.win.valid(id)` | close / check a panel; focus returns where it was |
 | `neo.win.focus(pane)` / `neo.win.current()` / `neo.win.buf(pane)` | focus a pane / the focused pane / a pane's buffer |
@@ -717,6 +720,8 @@ Textobjects follow [mini.ai](https://github.com/echasnovski/mini.nvim/blob/main/
 | `a` | an argument inside brackets. `a` includes one adjacent comma |
 | `?` | prompts for the left and right edges, then selects between them |
 | `d` | a language server diagnostic |
+| `p` | a terminal prompt (`a`: prompt + command; `i`: command) |
+| `o` | a terminal command's output (`a`: full output lines; `i`: trimmed output) |
 | other punctuation or space | the text between two of that character, e.g. `m i ,` |
 
 Quote pairs match only within one line, and `pair` does not skip escaped delimiters (mini.ai does the same).
@@ -798,6 +803,15 @@ to.add {
 ```
 
 The query objects need `textobjects.scm` for the language (see [Installing grammars](#installing-grammars)). Then `m a m` selects around a function, `m i m` its body, `m a n m` the next function and `g ] m` moves to the end of the next one.
+
+## Terminal buffers
+
+Open a terminal buffer with `:term [cmd]` / `:terminal [cmd]` or toggle a docked bottom terminal panel with `space t` (`require("neo.terminal")`).
+
+- **Insert mode**: keys go to the running PTY process (supporting full-screen TUI apps on the alternate screen, ANSI 16/256/RGB colors, cursor visibility and shape). Press `Esc` on the primary screen, or `ctrl-\ ctrl-n` anywhere (including full-screen TUI apps where `Esc` goes to the app), to return to Normal mode.
+- **Normal / Extend mode**: scrollback and program output are read-only, so all neo motions, search (`/`, `?`, `n`, `N`), yank (`y`), selections, multicursors and macros work freely across history. On an interactive shell (`fish`, `bash`, `zsh`), OSC 133 shell integration marks the active command-line area after the prompt so all Normal/Extend edit and change actions (`d`, `c`, `r`, `p`, `~`, `ctrl-a`/`ctrl-x`, `u`/`U`, multicursors, `.`, textobjects) work natively there and flush back to the shell on `Enter` or `Tab` (`ctrl-c` discards a draft and sends `SIGINT`).
+- **Jumping prompts and outputs**: `[ p` / `] p` jump to the previous / next prompt, `[ o` / `] o` jump to the previous / next non-empty command output, and the built-in `p` / `o` textobjects work with `m a`, `m i`, `g [` and `g ]`.
+- **Configuration & Lua**: customize terminal Normal/Extend keys under `[keys.terminal]` (`neo.keys.terminal`), keep exited terminals open with `auto_close_terminal = false` (`:set auto_close_terminal false`), and configure panel layout via `require("neo.terminal").setup({ layout = ... })` or drive buffers directly with `neo.terminal.{open,zones,send,running,enter_insert}`.
 
 ## Unsaved changes and detaching
 

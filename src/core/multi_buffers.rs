@@ -233,10 +233,10 @@ impl Session {
         changes: ChangeSet,
         after: Selection,
         group: Option<WindowId>,
-    ) {
+    ) -> bool {
         if changes.is_identity() {
             self.set_focused_selection(w, m, after);
-            return;
+            return true;
         }
         let multi = self
             .buffer(m)
@@ -250,7 +250,7 @@ impl Session {
             Ok(e) => e,
             Err(e) => {
                 self.set_message(w, e, true);
-                return;
+                return false;
             }
         };
         if let Some(b) = edits
@@ -260,10 +260,10 @@ impl Session {
         {
             let msg = format!("{} is read-only", b.display_name());
             self.set_message(w, msg, true);
-            return;
+            return false;
         }
         if edits.is_empty() {
-            return;
+            return true;
         }
         let mut done = Vec::new();
         for (buf, list) in edits {
@@ -317,6 +317,7 @@ impl Session {
             }
         }
         self.set_focused_selection(w, m, after);
+        true
     }
 
     /// The focused pane, showing `buf`, takes `sel` (clamped).

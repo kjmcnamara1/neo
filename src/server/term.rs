@@ -1,0 +1,418 @@
+//! PTY-backed terminal child processes: one writer thread and one reader
+//! thread per terminal buffer, posting [`TermIn`] back to the server loop.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::fd::AsFd;
+use rustix::pty::OpenptFlags;
+use rustix::termios::Winsize;
+
+use crate::core::ids::BufferId;
+use crate::term::{TermIn, TermSpawn};
+
+/// How long a stopped terminal child may take to exit before `SIGKILL`.
+const STOP_GRACE: Duration = Duration::from_millis(500);
+/// How long server shutdown waits across all running terminal children.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+/// How long a process may linger after closing the PTY.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+pub(super) type Post = Arc<dyn Fn(BufferId, TermIn) + Send + Sync>;
+
+type Shared = Arc<Mutex<Child>>;
+
+enum TermCmd {
+    Write(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+}
+
+struct TermProc {
+    tx: Sender<TermCmd>,
+    child: Shared,
+    cleanup_dir: Option<PathBuf>,
+}
+
+pub(super) struct TermProcs {
+    post: Post,
+    procs: HashMap<BufferId, TermProc>,
+}
+
+fn exited(child: &Shared) -> Option<Option<i32>> {
+    let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
+    match c.try_wait() {
+        Ok(Some(status)) => Some(status.code()),
+        Ok(None) => None,
+        Err(_) => Some(None),
+    }
+}
+
+fn signal_group(child: &Shared, sig: rustix::process::Signal) {
+    let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(None) = c.try_wait() {
+        if let Some(pid) = rustix::process::Pid::from_raw(c.id() as i32) {
+            let _ = rustix::process::kill_process_group(pid, sig);
+        }
+        if sig == rustix::process::Signal::KILL {
+            let _ = c.kill();
+        }
+    }
+}
+
+fn wait_or_kill(child: &Shared, grace: Duration) -> Option<i32> {
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Some(code) = exited(child) {
+            return code;
+        }
+        if Instant::now() >= deadline {
+            signal_group(child, rustix::process::Signal::KILL);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn cleanup_temp(dir: Option<PathBuf>) {
+    if let Some(d) = dir {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+fn open_pty(cols: u16, rows: u16) -> io::Result<(File, File)> {
+    let master =
+        rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+            .map_err(io::Error::from)?;
+    rustix::pty::grantpt(&master).map_err(io::Error::from)?;
+    rustix::pty::unlockpt(&master).map_err(io::Error::from)?;
+
+    let ws = Winsize {
+        ws_row: rows.max(1),
+        ws_col: cols.max(1),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    rustix::termios::tcsetwinsize(&master, ws).map_err(io::Error::from)?;
+
+    #[cfg(target_os = "linux")]
+    let slave = rustix::pty::ioctl_tiocgptpeer(
+        &master,
+        OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+    )
+    .map_err(io::Error::from)?;
+
+    #[cfg(not(target_os = "linux"))]
+    let slave = {
+        let name = rustix::pty::ptsname(&master, Vec::new()).map_err(io::Error::from)?;
+        rustix::fs::open(
+            name,
+            rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(io::Error::from)?
+    };
+
+    Ok((File::from(master), File::from(slave)))
+}
+
+impl TermProcs {
+    pub(super) fn new(post: Post) -> TermProcs {
+        TermProcs {
+            post,
+            procs: HashMap::new(),
+        }
+    }
+
+    pub(super) fn spawn(&mut self, req: TermSpawn) {
+        let id = req.buf;
+        let launch = crate::term::shell::prepare_shell(req.cmd.as_deref());
+        let (master, slave) = match open_pty(req.cols, req.rows) {
+            Ok(pair) => pair,
+            Err(e) => {
+                cleanup_temp(launch.cleanup_dir);
+                (self.post)(id, TermIn::SpawnFailed(e.to_string()));
+                return;
+            }
+        };
+
+        let (Ok(slave_in), Ok(slave_out), Ok(slave_err)) =
+            (slave.try_clone(), slave.try_clone(), slave.try_clone())
+        else {
+            cleanup_temp(launch.cleanup_dir);
+            (self.post)(id, TermIn::SpawnFailed("cannot dup pty slave".into()));
+            return;
+        };
+        drop(slave);
+
+        let mut cmd = Command::new(&launch.program);
+        cmd.args(&launch.args)
+            .current_dir(&req.cwd)
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .env("NEO_TERMINAL", "1")
+            .envs(launch.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err));
+
+        // SAFETY: `setsid` and `ioctl(TIOCSCTTY)` are async-signal-safe and
+        // give interactive shells (such as `fish`) a controlling TTY.
+        unsafe {
+            cmd.pre_exec(|| {
+                rustix::process::setsid().map_err(io::Error::from)?;
+                rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())
+                    .map_err(io::Error::from)?;
+                Ok(())
+            });
+        }
+
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup_temp(launch.cleanup_dir);
+                (self.post)(id, TermIn::SpawnFailed(format!("{}: {e}", launch.program)));
+                return;
+            }
+        };
+
+        let Ok(mut writer_file) = master.try_clone() else {
+            let shared: Shared = Arc::new(Mutex::new(child));
+            signal_group(&shared, rustix::process::Signal::KILL);
+            let _ = wait_or_kill(&shared, EXIT_GRACE);
+            cleanup_temp(launch.cleanup_dir);
+            (self.post)(id, TermIn::SpawnFailed("cannot dup pty master".into()));
+            return;
+        };
+
+        let child: Shared = Arc::new(Mutex::new(child));
+        let (tx, rx) = mpsc::channel::<TermCmd>();
+
+        thread::spawn(move || {
+            for msg in rx {
+                match msg {
+                    TermCmd::Write(bytes) => {
+                        if writer_file.write_all(&bytes).is_err() {
+                            break;
+                        }
+                    }
+                    TermCmd::Resize { cols, rows } => {
+                        let ws = Winsize {
+                            ws_row: rows.max(1),
+                            ws_col: cols.max(1),
+                            ws_xpixel: 0,
+                            ws_ypixel: 0,
+                        };
+                        let _ = rustix::termios::tcsetwinsize(writer_file.as_fd(), ws);
+                    }
+                }
+            }
+        });
+
+        let post = self.post.clone();
+        let reader_child = child.clone();
+        let reader_cleanup = launch.cleanup_dir.clone();
+        thread::spawn(move || {
+            let mut reader = master;
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => post(id, TermIn::Output(buf[..n].to_vec())),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let code = wait_or_kill(&reader_child, EXIT_GRACE);
+            cleanup_temp(reader_cleanup);
+            post(id, TermIn::Exited(code));
+        });
+
+        self.procs.insert(
+            id,
+            TermProc {
+                tx,
+                child,
+                cleanup_dir: launch.cleanup_dir,
+            },
+        );
+    }
+
+    pub(super) fn write(&self, id: BufferId, bytes: Vec<u8>) {
+        if let Some(p) = self.procs.get(&id) {
+            let _ = p.tx.send(TermCmd::Write(bytes));
+        }
+    }
+
+    pub(super) fn resize(&self, id: BufferId, cols: u16, rows: u16) {
+        if let Some(p) = self.procs.get(&id) {
+            let _ = p.tx.send(TermCmd::Resize { cols, rows });
+        }
+    }
+
+    pub(super) fn stop(&mut self, id: BufferId) {
+        if let Some(TermProc {
+            tx,
+            child,
+            cleanup_dir,
+        }) = self.procs.remove(&id)
+        {
+            drop(tx);
+            signal_group(&child, rustix::process::Signal::HUP);
+            thread::spawn(move || {
+                let _ = wait_or_kill(&child, STOP_GRACE);
+                cleanup_temp(cleanup_dir);
+            });
+        }
+    }
+
+    pub(super) fn shutdown(self) {
+        let children: Vec<(Shared, Option<PathBuf>)> = self
+            .procs
+            .into_values()
+            .map(
+                |TermProc {
+                     tx,
+                     child,
+                     cleanup_dir,
+                 }| {
+                    drop(tx);
+                    signal_group(&child, rustix::process::Signal::HUP);
+                    (child, cleanup_dir)
+                },
+            )
+            .collect();
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        for (c, dir) in children {
+            let _ = wait_or_kill(&c, deadline.saturating_duration_since(Instant::now()));
+            cleanup_temp(dir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::mpsc::Receiver;
+
+    fn procs() -> (TermProcs, Receiver<(BufferId, TermIn)>) {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let post: Post = Arc::new(move |id, input| {
+            let _ = tx.lock().unwrap().send((id, input));
+        });
+        (TermProcs::new(post), rx)
+    }
+
+    fn spawn_req(id: u64, cmd: Option<&str>, cols: u16, rows: u16) -> TermSpawn {
+        TermSpawn {
+            buf: BufferId(id),
+            cwd: PathBuf::from("/tmp"),
+            cmd: cmd.map(str::to_string),
+            cols,
+            rows,
+        }
+    }
+
+    #[test]
+    fn sh_echoes_and_exits() {
+        let (mut p, rx) = procs();
+        p.spawn(spawn_req(1, Some("echo NEO_PTY_OK"), 80, 24));
+        let mut out = Vec::new();
+        let mut exit_code = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((BufferId(1), TermIn::Output(b))) => out.extend_from_slice(&b),
+                Ok((BufferId(1), TermIn::Exited(c))) => {
+                    exit_code = Some(c);
+                    break;
+                }
+                Ok((BufferId(1), TermIn::SpawnFailed(e))) => panic!("spawn failed: {e}"),
+                _ => {}
+            }
+        }
+        assert!(String::from_utf8_lossy(&out).contains("NEO_PTY_OK"));
+        assert_eq!(exit_code, Some(Some(0)));
+    }
+
+    #[test]
+    fn resize_updates_stty_size() {
+        let (mut p, rx) = procs();
+        p.spawn(spawn_req(2, Some("sleep 0.1; stty size"), 73, 19));
+        // Also immediately verify dynamic resize to 91x31 works cleanly.
+        p.resize(BufferId(2), 91, 31);
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((BufferId(2), TermIn::Output(b))) => out.extend_from_slice(&b),
+                Ok((BufferId(2), TermIn::Exited(_))) => break,
+                Ok((BufferId(2), TermIn::SpawnFailed(e))) => panic!("spawn failed: {e}"),
+                _ => {}
+            }
+        }
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("31 91"), "unexpected stty size output: {s:?}");
+    }
+
+    #[test]
+    fn stop_kills_lingering_process() {
+        let (mut p, rx) = procs();
+        p.spawn(spawn_req(3, Some("sleep 30"), 80, 24));
+        let start = Instant::now();
+        p.stop(BufferId(3));
+        loop {
+            if let (BufferId(3), TermIn::Exited(_)) =
+                rx.recv_timeout(Duration::from_secs(5)).expect("exited")
+            {
+                break;
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn bash_integration_emits_osc133() {
+        if !Path::new("/usr/bin/bash").exists() && !Path::new("/bin/bash").exists() {
+            return;
+        }
+        // Only run when SHELL points to bash or construct via TermSpawn directly?
+        // Test prepare_shell directly when SHELL=bash or drive bash via command:
+        let (mut p, rx) = procs();
+        let launch = crate::term::shell::prepare_shell(None);
+        if !launch.program.ends_with("bash")
+            && !launch.program.ends_with("fish")
+            && !launch.program.ends_with("zsh")
+        {
+            return;
+        }
+        p.spawn(spawn_req(4, None, 80, 24));
+        let mut screen = crate::term::screen::Screen::new(80, 24);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok((BufferId(4), TermIn::Output(b))) => {
+                    screen.feed(&b);
+                    for reply in screen.take_replies() {
+                        p.write(BufferId(4), reply);
+                    }
+                    if screen.phase() == crate::term::screen::Phase::Input {
+                        break;
+                    }
+                }
+                Ok((BufferId(4), TermIn::Exited(_))) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(screen.phase(), crate::term::screen::Phase::Input);
+        p.stop(BufferId(4));
+    }
+}

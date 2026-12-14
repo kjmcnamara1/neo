@@ -5,11 +5,14 @@ use crate::core::layout::Axis;
 
 /// Every command name `parse` accepts, aliases included, for completion.
 pub const COMMANDS: &[&str] = &[
+    "bd",
+    "bdelete",
     "bn",
     "bnext",
     "bp",
     "bprev",
     "bprevious",
+    "buffer-delete",
     "close-space",
     "detach",
     "e",
@@ -39,6 +42,8 @@ pub const COMMANDS: &[&str] = &[
     "set",
     "sp",
     "split",
+    "term",
+    "terminal",
     "vs",
     "vsplit",
     "w",
@@ -124,12 +129,20 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "format" | "fmt" => Ok(vec![Action::Format]),
         "bn" | "bnext" => Ok(vec![Action::CycleBuffer { forward: true }]),
         "bp" | "bprev" | "bprevious" => Ok(vec![Action::CycleBuffer { forward: false }]),
+        "bd" | "bdelete" | "buffer-delete" => Ok(vec![Action::DeleteBuffer {
+            target: name_arg(),
+            force,
+        }]),
         "lsp-info" => Ok(vec![Action::LspInfo]),
         "rename" if args.is_empty() => Err("usage: :rename <name>".to_string()),
         "rename" => Ok(vec![Action::LspRename(args.to_string())]),
         "lsp-stop" => Ok(vec![Action::LspStop(name_arg())]),
         "lsp-restart" => Ok(vec![Action::LspRestart(name_arg())]),
         "later" => Ok(vec![Action::Later(count()?)]),
+        "term" | "terminal" => Ok(vec![Action::OpenTerminal {
+            cmd: name_arg(),
+            force,
+        }]),
         _ => Err(format!("unknown command: {name}")),
     }
 }
@@ -235,5 +248,54 @@ mod tests {
             }]
         );
         assert_eq!(parse("later x").unwrap_err(), "invalid count: x");
+        assert_eq!(
+            parse("term").unwrap(),
+            vec![OpenTerminal {
+                cmd: None,
+                force: false
+            }]
+        );
+        assert_eq!(
+            parse("term!").unwrap(),
+            vec![OpenTerminal {
+                cmd: None,
+                force: true
+            }]
+        );
+        assert_eq!(
+            parse("terminal ls -la").unwrap(),
+            vec![OpenTerminal {
+                cmd: Some("ls -la".into()),
+                force: false
+            }]
+        );
+        assert_eq!(
+            parse("bd").unwrap(),
+            vec![DeleteBuffer {
+                target: None,
+                force: false
+            }]
+        );
+        assert_eq!(
+            parse("bd!").unwrap(),
+            vec![DeleteBuffer {
+                target: None,
+                force: true
+            }]
+        );
+        assert_eq!(
+            parse("bdelete a.rs").unwrap(),
+            vec![DeleteBuffer {
+                target: Some("a.rs".into()),
+                force: false
+            }]
+        );
+        assert_eq!(
+            parse("buffer-delete! 3").unwrap(),
+            vec![DeleteBuffer {
+                target: Some("3".into()),
+                force: true
+            }]
+        );
     }
 }

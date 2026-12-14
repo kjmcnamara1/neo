@@ -640,3 +640,21 @@ fn explorer_renames_a_file_through_the_server() {
     c.expect_draw_until(|g| g.lines()[23].contains("applied 1 change"));
     assert!(a.join("README.mdx").exists() && !a.join("README.md").exists());
 }
+
+#[test]
+fn server_runs_real_terminal_pty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, h) = start(tmp.path());
+    let a = proj(tmp.path(), "a");
+    let mut c = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
+    c.expect_draw();
+    c.send_keys(":term sh -c 'echo SERVER_TERM_OK; cat'\r");
+    let g = c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("SERVER_TERM_OK")));
+    assert!(g.lines().iter().any(|l| l.contains("SERVER_TERM_OK")));
+    c.send_key(Key::ctrl('d'));
+    let g = c.expect_draw_until(|g| !g.lines().iter().any(|l| l.contains("SERVER_TERM_OK")));
+    assert!(!g.lines().iter().any(|l| l.contains("SERVER_TERM_OK")));
+    write_msg(&mut c.stream, &ClientMsg::Shutdown { force: true }).unwrap();
+    assert!(matches!(c.recv(), ServerMsg::Exit { error: None }));
+    h.join().unwrap().unwrap();
+}

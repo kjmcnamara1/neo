@@ -21,6 +21,9 @@ pub mod protocol;
 pub mod render;
 pub mod server;
 pub mod syntax;
+pub mod term;
+#[cfg(test)]
+mod term_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

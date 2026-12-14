@@ -120,6 +120,28 @@ local defs = {
       return out
     end,
   },
+  -- A terminal prompt / command (`a`: prompt + command, `i`: command).
+  p = {
+    find = function(ctx)
+      local out = {}
+      for _, z in ipairs(neo.terminal.zones(ctx.window.first_row, ctx.window.last_row)) do
+        out[#out + 1] = { a = z.prompt, i = z.command or z.prompt }
+      end
+      return out
+    end,
+  },
+  -- A terminal command's output (`a`: full output lines, `i`: trimmed output).
+  o = {
+    find = function(ctx)
+      local out = {}
+      for _, z in ipairs(neo.terminal.zones(ctx.window.first_row, ctx.window.last_row)) do
+        if z.output then
+          out[#out + 1] = { a = z.output_outer or z.output, i = z.output }
+        end
+      end
+      return out
+    end,
+  },
 }
 
 for open, close in pairs({ ["("] = ")", ["["] = "]", ["{"] = "}", ["<"] = ">" }) do

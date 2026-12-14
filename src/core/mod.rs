@@ -32,6 +32,7 @@ pub mod select;
 pub mod selection;
 pub mod session;
 pub mod snippet;
+pub mod term_buffers;
 pub mod text;
 pub mod typed;
 pub mod visual;

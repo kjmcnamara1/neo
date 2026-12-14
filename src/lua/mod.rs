@@ -24,7 +24,7 @@ use crate::core::ids::WindowId;
 use crate::core::keymap::{Binding, CharAction};
 use crate::core::keyparse::parse_keys;
 use crate::core::mode::Mode;
-use crate::core::options::{Options, OptionsLayer};
+use crate::core::options::{Options, OptionsLayer, is_bool_option};
 use crate::core::prompt::Prompt;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Flash, FlashMatch, Session};
@@ -288,9 +288,14 @@ fn with_host<R>(
         o.set(
             "__index",
             scope.create_function(move |_, (_, name): (Table, String)| {
-                borrow()?
+                let n = borrow()?
                     .option(&name)
-                    .ok_or_else(|| rt(format!("unknown option: {name}")))
+                    .ok_or_else(|| rt(format!("unknown option: {name}")))?;
+                Ok(if is_bool_option(&name) {
+                    Value::Boolean(n != 0)
+                } else {
+                    Value::Integer(n as i64)
+                })
             })?,
         )?;
         o.set(
@@ -1265,6 +1270,20 @@ mod tests {
         f.s.window_mut(f.w).unwrap().layers.set = Default::default();
         lua(&mut f, "neo.o.tab_width = 5; neo.o.tab_width = nil").unwrap();
         assert_eq!(f.win().options.tab_width, 2, "nil clears back to toml");
+    }
+
+    #[test]
+    fn lua_bool_options_round_trip() {
+        let mut f = fx(80, 24);
+        init(
+            &mut f,
+            "assert(neo.o.auto_close_terminal == true)\nneo.o.auto_close_terminal = false",
+        );
+        assert!(!f.win().options.auto_close_terminal);
+        lua(&mut f, "assert(neo.o.auto_close_terminal == false)").unwrap();
+        lua(&mut f, "neo.o.auto_close_terminal = nil").unwrap();
+        assert!(f.win().options.auto_close_terminal);
+        lua(&mut f, "assert(neo.o.auto_close_terminal == true)").unwrap();
     }
 
     #[test]
