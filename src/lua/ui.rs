@@ -100,6 +100,46 @@ pub(super) fn install<'s>(
         }),
     )?;
     buf.set(
+        "edit",
+        run_fn!(|_lua, s, w, (id, edits): (u64, Table)| {
+            let buf_id = if id == 0 {
+                focused_buf_id(s, w)?
+            } else {
+                BufferId(id)
+            };
+            let b = s
+                .buffer(buf_id)
+                .ok_or_else(|| rt(format!("no buffer {id}")))?;
+            if b.readonly {
+                return Err(rt("buf.edit: buffer is read-only"));
+            }
+            if b.items.is_some() || b.multi.is_some() || b.term.is_some() {
+                return Err(rt("buf.edit: special buffers cannot be edited here"));
+            }
+            let len = b.text.len_chars();
+            let le = b.line_ending;
+            let mut raw = Vec::with_capacity(edits.raw_len());
+            for item in edits.sequence_values::<Table>() {
+                let e = item?;
+                let sr: usize = e.get("start_row")?;
+                let sc: usize = e.get("start_col")?;
+                let er: usize = e.get("end_row")?;
+                let ec: usize = e.get("end_col")?;
+                let txt: String = e.get("text")?;
+                let from = text::pos_to_char(&b.text, sr, sc).map_err(rt)?;
+                let to = text::pos_to_char(&b.text, er, ec).map_err(rt)?;
+                if from > to {
+                    return Err(rt("buf.edit: start position after end"));
+                }
+                let val = txt.replace("\r\n", "\n").replace('\n', le.as_str());
+                raw.push((from, to, val));
+            }
+            let (cs, _) = crate::core::edit::build(len, &raw);
+            s.edit_buffer(buf_id, cs);
+            Ok(())
+        }),
+    )?;
+    buf.set(
         "lines",
         run_fn!(|lua, s, _w, id: u64| {
             let b = s
@@ -208,11 +248,11 @@ pub(super) fn install<'s>(
     win.set(
         "focus",
         run_fn!(|_lua, s, w, pane: u64| {
-            let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
+            let win = s.window(w).ok_or_else(|| rt("window closed"))?;
             if !win.layout.panes().contains(&PaneId(pane)) {
                 return Err(rt(format!("no pane {pane} in this window")));
             }
-            win.focus = PaneId(pane);
+            s.focus_pane(w, PaneId(pane));
             Ok(())
         }),
     )?;

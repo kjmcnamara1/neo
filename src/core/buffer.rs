@@ -106,6 +106,8 @@ pub struct Buffer {
     pub options: OptionsLayer,
     /// Explicit filetype override (`neo.bo.filetype`), overriding path detection.
     pub filetype_override: Option<String>,
+    /// Last language reported via `FileType` autocmd.
+    pub(crate) last_filetype: Option<String>,
     /// Set for an item buffer (a picker list): its text is the shown items.
     pub items: Option<crate::core::items::ItemLayer>,
     /// Set for an explorer buffer (an editable file tree).
@@ -141,6 +143,7 @@ impl Buffer {
             keymaps: Keymaps::default(),
             options: OptionsLayer::default(),
             filetype_override: None,
+            last_filetype: None,
             items: None,
             explorer: None,
             multi: None,
@@ -178,6 +181,7 @@ impl Buffer {
             keymaps: Keymaps::default(),
             options: OptionsLayer::default(),
             filetype_override: None,
+            last_filetype: None,
             items: None,
             explorer: None,
             multi: None,

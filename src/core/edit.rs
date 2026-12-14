@@ -406,6 +406,33 @@ pub fn insert_values(
     (cs, selection_from(ranges, sel))
 }
 
+/// Replaces each selection's span with `values[i]` (clamped to the last value),
+/// keeping all edits as one ChangeSet and selecting each replacement.
+pub fn replace_selections(
+    text: &Rope,
+    sel: &Selection,
+    values: &[String],
+    le: LineEnding,
+) -> (ChangeSet, Selection) {
+    if values.is_empty() {
+        return (ChangeSet::new(text.len_chars()), sel.clone());
+    }
+    let edits: Vec<Edit> = sel
+        .ranges()
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let val = values[i.min(values.len() - 1)]
+                .replace("\r\n", "\n")
+                .replace('\n', le.as_str());
+            (r.from(), r.to(), val)
+        })
+        .collect();
+    let (cs, placed) = build(text.len_chars(), &edits);
+    let ranges = placed.iter().map(|&(s, e)| Range::new(s, e)).collect();
+    (cs, selection_from(ranges, sel))
+}
+
 pub fn replace(text: &Rope, sel: &Selection, ch: char) -> (ChangeSet, Selection) {
     let edits: Vec<Edit> = sel
         .ranges()

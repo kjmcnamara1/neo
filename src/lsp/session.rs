@@ -242,12 +242,22 @@ impl Session {
             }
         }
 
+        let mut attached = Vec::new();
         for (id, buf) in &wanted {
             let Some(c) = self.lsp.clients.get_mut(id) else {
                 continue;
             };
             let s = by_id[buf];
+            let was_open = c.docs.contains_key(buf);
+            let cname = c.name.clone();
             sync_doc(c, s);
+            if !was_open && c.docs.contains_key(buf) {
+                attached.push((*buf, cname));
+            }
+        }
+        for (buf, cname) in attached {
+            let win = self.window_for_buffer(buf);
+            self.emit_event("LspAttach", win, Some(buf), Some(cname));
         }
     }
 

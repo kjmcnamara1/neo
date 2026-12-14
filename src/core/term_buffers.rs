@@ -186,6 +186,12 @@ impl Session {
                     })
                     .map(|win| (win.id, win.options.auto_close_terminal))
                     .collect();
+                self.emit_event(
+                    "TermExit",
+                    showing.first().map(|&(w, _)| w),
+                    Some(buf),
+                    code.map(|c| c.to_string()),
+                );
                 if showing.is_empty() {
                     if self.auto_close_hidden_terminal(buf) {
                         self.remove_buffer(buf);

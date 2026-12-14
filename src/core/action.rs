@@ -398,7 +398,7 @@ impl Session {
                 p.jumps = jumps;
                 let win = self.window_mut(w).expect("window exists");
                 win.layout.split(focus, new, axis);
-                win.focus = new;
+                self.focus_pane(w, new);
             }
             Action::ClosePane { force } => {
                 let panel = win.layout.panel_of(focus);
@@ -423,7 +423,8 @@ impl Session {
                 let idx = siblings.iter().position(|p| *p == focus).unwrap_or(0);
                 if win.layout.remove(focus) {
                     let remaining = win.layout.tiled_panes();
-                    win.focus = remaining[idx.saturating_sub(1).min(remaining.len() - 1)];
+                    let next = remaining[idx.saturating_sub(1).min(remaining.len() - 1)];
+                    self.focus_pane(w, next);
                     self.drop_pane(focus);
                 }
                 if force
@@ -436,9 +437,7 @@ impl Session {
             }
             Action::FocusPane(dir) => {
                 if let Some(next) = win.layout.neighbor(area, focus, dir) {
-                    let win = self.window_mut(w).expect("window exists");
-                    win.focus = next;
-                    win.term_escape_pending = false;
+                    self.focus_pane(w, next);
                 }
             }
             Action::ScrollLines(n) => self.scroll_lines(w, n),
@@ -1341,10 +1340,15 @@ impl Session {
         buf: BufferId,
         path: Option<PathBuf>,
     ) -> Result<(), ActionError> {
+        let target = {
+            let b = self.buffer(buf).ok_or_else(|| failed("buffer is gone"))?;
+            path.clone().or_else(|| b.path.clone())
+        };
+        let detail = target.as_ref().map(|p| p.display().to_string());
+        self.emit_event("BufWritePre", w, Some(buf), detail.clone());
         let b = self
             .buffer_mut(buf)
             .ok_or_else(|| failed("buffer is gone"))?;
-        let target = path.clone().or_else(|| b.path.clone());
         let fresh = target.as_deref().is_some_and(|p| !p.exists());
         let (lines, bytes) = b
             .write(path.as_deref())
@@ -1359,6 +1363,7 @@ impl Session {
         if let Some(w) = w {
             self.set_message(w, format!("written \"{name}\" {lines}L {bytes}B"), false);
         }
+        self.emit_event("BufWritePost", w, Some(buf), detail);
         Ok(())
     }
 
@@ -1384,8 +1389,14 @@ impl Session {
         }
     }
 
-    fn set_mode(&mut self, w: WindowId, mode: Mode) {
+    pub(crate) fn set_mode(&mut self, w: WindowId, mode: Mode) {
+        let prev = self.window(w).map(|win| win.mode);
         self.window_mut(w).expect("window exists").mode = mode;
+        if let Some(old) = prev.filter(|&o| o != mode) {
+            let buf = Some(self.focused_buffer(w));
+            let detail = format!("{old:?}:{mode:?}").to_lowercase();
+            self.emit_event("ModeChanged", Some(w), buf, Some(detail));
+        }
     }
 
     fn set_selection(&mut self, w: WindowId, sel: Selection) {

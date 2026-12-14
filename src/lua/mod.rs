@@ -69,10 +69,13 @@ pub enum LuaCall {
 const FNS: &str = "neo.fns";
 /// Registry table of one-shot `getkey`/`prompt` callbacks by id.
 const PENDING: &str = "neo.pending";
+/// Registry table of autocmd entries `{ id, event, pattern, fn }` keyed by id.
+const AUTOCMDS: &str = "neo.autocmds";
 /// The last pending id handed out. Process-wide, so an id never repeats
 /// across states: a window still waiting on an old state's callback (an
 /// open prompt survives a reload) can't run a new state's.
 static PENDING_NEXT: AtomicU32 = AtomicU32::new(0);
+static AUTOCMD_NEXT: AtomicU32 = AtomicU32::new(0);
 const INIT: &str = "init.lua";
 const CHUNK: &str = ":lua";
 
@@ -227,10 +230,13 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     neo.set("api", api)?;
     neo.set("treesitter", lua.create_table()?)?;
     neo.set("flash", lua.create_table()?)?;
+    neo.set("on", lua.create_function(register_autocmd)?)?;
+    neo.set("off", lua.create_function(unregister_autocmd)?)?;
     let g = lua.globals();
     g.set("neo", neo)?;
     lua.set_named_registry_value(FNS, lua.create_table()?)?;
     lua.set_named_registry_value(PENDING, lua.create_table()?)?;
+    lua.set_named_registry_value(AUTOCMDS, lua.create_table()?)?;
     lua.set_named_registry_value(PREDICATES, lua.create_table()?)?;
     lua.set_named_registry_value(ui::ITEMS, lua.create_table()?)?;
     // The server's stdout is /dev/null; stderr is the session log.
@@ -629,6 +635,50 @@ fn with_host<R>(
                 s.pane_mut(focus)
                     .ok_or_else(|| rt("no focused pane"))?
                     .selection = sel;
+                Ok(())
+            })?,
+        )?;
+        neo.set(
+            "replace_selections",
+            scope.create_function(move |_, values: Value| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let vals = match values {
+                    Value::String(st) => vec![st.to_str()?.to_string()],
+                    Value::Table(tbl) => {
+                        let mut out = Vec::with_capacity(tbl.raw_len());
+                        for v in tbl.sequence_values::<Value>() {
+                            match v? {
+                                Value::String(st) => out.push(st.to_str()?.to_string()),
+                                _ => {
+                                    return Err(rt(
+                                        "replace_selections: array entries must be strings",
+                                    ));
+                                }
+                            }
+                        }
+                        if out.is_empty() {
+                            return Err(rt(
+                                "replace_selections: expected a string or non-empty array",
+                            ));
+                        }
+                        out
+                    }
+                    _ => {
+                        return Err(rt(
+                            "replace_selections: expected a string or non-empty array",
+                        ));
+                    }
+                };
+                let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+                let pane = s.pane(win.focus).ok_or_else(|| rt("no focused pane"))?;
+                let sel = pane.selection.clone();
+                let b = s.buffer(pane.buffer).ok_or_else(|| rt("no buffer"))?;
+                let (cs, after) =
+                    crate::core::edit::replace_selections(&b.text, &sel, &vals, b.line_ending);
+                if !s.edit(w, cs, after, None) {
+                    return Err(rt("buffer cannot be edited"));
+                }
                 Ok(())
             })?,
         )?;
@@ -1181,8 +1231,198 @@ impl Session {
             LuaCall::Chunk(code) => lua.load(code).set_name(format!("={CHUNK}")).exec(),
         });
         self.in_lua = false;
+        flush_events(self);
         result.map_err(|e| fail(flatten(&e, chunk)))
     }
+}
+
+fn register_autocmd(lua: &Lua, (event, spec): (String, Value)) -> mlua::Result<u32> {
+    if !crate::core::session::AUTOCMD_EVENTS.contains(&event.as_str()) {
+        return Err(rt(format!("neo.on: unknown event \"{event}\"")));
+    }
+    let (pattern, f) = match spec {
+        Value::Function(f) => (None, f),
+        Value::Table(t) => {
+            let pattern: Option<String> = t.get("pattern")?;
+            let cb = match t.get::<Value>("callback")? {
+                Value::Function(f) => f,
+                Value::Nil => match t.get::<Value>(1)? {
+                    Value::Function(f) => f,
+                    _ => return Err(rt("neo.on: expected callback function")),
+                },
+                _ => return Err(rt("neo.on: callback must be a function")),
+            };
+            (pattern, cb)
+        }
+        _ => return Err(rt("neo.on: expected function or { pattern?, callback }")),
+    };
+    let id = AUTOCMD_NEXT.fetch_add(1, Ordering::Relaxed) + 1;
+    let tbl: Table = lua.named_registry_value(AUTOCMDS)?;
+    let entry = lua.create_table()?;
+    entry.set("id", id)?;
+    entry.set("event", event)?;
+    entry.set("pattern", pattern)?;
+    entry.set("fn", f)?;
+    tbl.raw_set(id, entry)?;
+    Ok(id)
+}
+
+fn unregister_autocmd(lua: &Lua, id: u32) -> mlua::Result<bool> {
+    let tbl: Table = lua.named_registry_value(AUTOCMDS)?;
+    let existed = !matches!(tbl.raw_get::<Value>(id)?, Value::Nil);
+    tbl.raw_set(id, Value::Nil)?;
+    Ok(existed)
+}
+
+fn glob_match(pat: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star, mut match_ti) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            match_ti = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn matches_autocmd_pattern(
+    pat: &str,
+    event: &str,
+    path: Option<&str>,
+    filetype: Option<&str>,
+    detail: Option<&str>,
+) -> bool {
+    let target = match event {
+        "FileType" => filetype.or(detail).or(path),
+        "ModeChanged" => detail,
+        _ => path,
+    };
+    let Some(t) = target else {
+        return false;
+    };
+    if glob_match(pat, t) {
+        return true;
+    }
+    if event != "FileType"
+        && event != "ModeChanged"
+        && !pat.contains('/')
+        && let Some(name) = Path::new(t).file_name().and_then(|n| n.to_str())
+    {
+        return glob_match(pat, name);
+    }
+    false
+}
+
+pub(crate) fn flush_events(session: &mut Session) {
+    if session.in_lua || session.pending_events.is_empty() {
+        return;
+    }
+    if session.autocmd_depth >= 16 {
+        session.pending_events.clear();
+        return;
+    }
+    session.autocmd_depth += 1;
+    let mut processed = 0usize;
+    while processed < 64 {
+        let Some(ev) = session.pending_events.pop_front() else {
+            break;
+        };
+        processed += 1;
+        let Some(lua) = session.lua.clone() else {
+            break;
+        };
+        let Some(w) =
+            ev.w.filter(|id| session.window(*id).is_some())
+                .or_else(|| session.windows_iter().map(|w| w.id).next())
+        else {
+            continue;
+        };
+        let buf_id = ev.buf;
+        if let Some(b) = buf_id
+            && session.buffer(b).is_none()
+        {
+            continue;
+        }
+        let path = buf_id
+            .and_then(|b| session.buffer(b))
+            .and_then(|b| b.path.as_ref())
+            .map(|p| p.display().to_string());
+        let filetype = buf_id.and_then(|b| session.buffer_language(b));
+        let mode = session
+            .window(w)
+            .map(|win| format!("{:?}", win.mode).to_lowercase());
+
+        let Ok(tbl) = lua.named_registry_value::<Table>(AUTOCMDS) else {
+            continue;
+        };
+        let mut callbacks: Vec<(u32, Function)> = Vec::new();
+        for pair in tbl.pairs::<u32, Table>() {
+            let Ok((id, entry)) = pair else { continue };
+            let Ok(name) = entry.get::<String>("event") else {
+                continue;
+            };
+            if name != ev.event {
+                continue;
+            }
+            let pat = entry.get::<Option<String>>("pattern").ok().flatten();
+            if let Some(p) = pat.as_deref()
+                && !matches_autocmd_pattern(
+                    p,
+                    ev.event,
+                    path.as_deref(),
+                    filetype.as_deref(),
+                    ev.detail.as_deref(),
+                )
+            {
+                continue;
+            }
+            if let Ok(f) = entry.get::<Function>("fn") {
+                callbacks.push((id, f));
+            }
+        }
+        callbacks.sort_by_key(|(id, _)| *id);
+
+        for (_, f) in callbacks {
+            if session.window(w).is_none() {
+                break;
+            }
+            let Ok(info) = lua.create_table() else {
+                continue;
+            };
+            let _ = info.set("event", ev.event);
+            let _ = info.set("buf", buf_id.map(|b| b.0));
+            let _ = info.set("path", path.as_deref());
+            let _ = info.set("filetype", filetype.as_deref());
+            let _ = info.set("mode", mode.as_deref());
+            let _ = info.set("win", w.0);
+            let _ = info.set("detail", ev.detail.as_deref());
+
+            session.in_lua = true;
+            let res = with_host(&lua, Host::Run { session, w }, || f.call::<()>(info));
+            session.in_lua = false;
+            if let Err(e) = res {
+                let err_msg = format!("lua: autocmd {}: {}", ev.event, flatten(&e, INIT));
+                eprintln!("{err_msg}");
+                session.push_error(w, err_msg);
+            }
+        }
+    }
+    session.autocmd_depth -= 1;
 }
 
 #[cfg(test)]
@@ -2241,5 +2481,127 @@ mod tests {
         lua(&mut f, "neo.bo.filetype = nil").unwrap();
         f.s.update_syntax();
         assert_eq!(f.s.buffer_language(buf_id).as_deref(), Some("kdl"));
+    }
+
+    #[test]
+    fn autocmds_fire_in_order_unregister_and_isolate_errors() {
+        let mut f = fx(80, 24);
+        init(
+            &mut f,
+            r#"
+            _G.events = {}
+            local bad_id = neo.on("BufOpen", function() error("boom") end)
+            neo.on("BufOpen", { pattern = "*.py", callback = function(ev)
+                _G.events[#_G.events + 1] = "open:" .. (ev.path or "")
+            end })
+            local off_id = neo.on("BufOpen", function()
+                _G.events[#_G.events + 1] = "should_not_run"
+            end)
+            assert(neo.off(off_id) == true)
+            assert(neo.off(off_id) == false)
+            neo.on("FileType", { pattern = "python", callback = function(ev)
+                _G.events[#_G.events + 1] = "ft:" .. ev.filetype
+            end })
+            neo.on("BufWritePre", function(ev)
+                _G.events[#_G.events + 1] = "pre"
+                neo.buf.edit(ev.buf, {{ start_row = 0, start_col = 0, end_row = 0, end_col = 1, text = "Y" }})
+            end)
+            neo.on("BufWritePost", function()
+                _G.events[#_G.events + 1] = "post"
+            end)
+            neo.on("ModeChanged", function(ev)
+                _G.events[#_G.events + 1] = "mode:" .. ev.detail
+            end)
+            _G.bad_id = bad_id
+            "#,
+        );
+
+        let p = f._tmp.path().join("hello.py");
+        std::fs::write(&p, "x = 1\n").unwrap();
+        f.s.apply(
+            f.w,
+            OpenFile {
+                path: p.clone(),
+                force: false,
+            },
+        )
+        .unwrap();
+        // Error in first handler reported cleanly without stopping later callbacks.
+        let m = msg(&f).unwrap().0;
+        assert!(
+            m.starts_with("lua: autocmd BufOpen:") && m.contains("boom"),
+            "{m}"
+        );
+        f.s.update_syntax();
+        // Re-running update_syntax does not re-emit FileType.
+        f.s.update_syntax();
+
+        // BufWritePre edit lands on disk.
+        f.s.apply(f.w, Write { path: None }).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "Y = 1\n");
+
+        // ModeChanged fires on mode transition.
+        f.s.apply(f.w, EnterInsert(crate::core::action::InsertPos::Before))
+            .unwrap();
+        f.s.apply(f.w, ExitInsert).unwrap();
+
+        lua(
+            &mut f,
+            &format!(
+                "assert(neo.off(_G.bad_id) == true)\n\
+                 assert(#_G.events == 6, 'got ' .. #_G.events)\n\
+                 assert(_G.events[1] == 'open:{}')\n\
+                 assert(_G.events[2] == 'ft:python')\n\
+                 assert(_G.events[3] == 'pre')\n\
+                 assert(_G.events[4] == 'post')\n\
+                 assert(_G.events[5] == 'mode:normal:insert')\n\
+                 assert(_G.events[6] == 'mode:insert:normal')",
+                p.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn replace_selections_and_buf_edit_are_single_undo_steps() {
+        let mut f = fx(80, 24);
+        f.open_text("alpha beta\n");
+        // Select "alpha" and "beta"
+        let focus = f.win().focus;
+        f.s.pane_mut(focus).unwrap().selection =
+            crate::core::selection::Selection::new(vec![Range::new(0, 5), Range::new(6, 10)], 0);
+        lua(&mut f, "neo.replace_selections({'ONE', 'TWO'})").unwrap();
+        assert_eq!(f.text(), "ONE TWO\n");
+        assert_eq!(f.sel().ranges(), &[Range::new(0, 3), Range::new(4, 7)]);
+
+        f.do_(Undo);
+        assert_eq!(f.text(), "alpha beta\n");
+
+        lua(
+            &mut f,
+            "neo.buf.edit(0, {\n\
+               { start_row = 0, start_col = 0, end_row = 0, end_col = 5, text = 'A' },\n\
+               { start_row = 0, start_col = 6, end_row = 0, end_col = 10, text = 'B' },\n\
+             })",
+        )
+        .unwrap();
+        assert_eq!(f.text(), "A B\n");
+        f.do_(Undo);
+        assert_eq!(f.text(), "alpha beta\n");
+
+        // Read-only buffer rejects both APIs.
+        let ro_id = f.s.create_scratch(Some("ro".into()), true);
+        f.s.buffer_mut(ro_id).unwrap().set_text_untracked("hi\n");
+        assert!(
+            lua(
+                &mut f,
+                &format!(
+                    "neo.buf.edit({}, {{{{ start_row=0, start_col=0, end_row=0, end_col=1, text='x' }}}})",
+                    ro_id.0
+                ),
+            )
+            .unwrap_err()
+            .contains("read-only")
+        );
     }
 }

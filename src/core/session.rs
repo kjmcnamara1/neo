@@ -191,6 +191,26 @@ pub struct Pane {
     pub title: Option<String>,
 }
 
+/// Supported `neo.on(event, ...)` autocmd events.
+pub const AUTOCMD_EVENTS: &[&str] = &[
+    "BufOpen",
+    "BufWritePre",
+    "BufWritePost",
+    "FileType",
+    "ModeChanged",
+    "PaneEnter",
+    "LspAttach",
+    "TermExit",
+];
+
+#[derive(Clone, Debug)]
+pub(crate) struct AutocmdEvent {
+    pub event: &'static str,
+    pub w: Option<WindowId>,
+    pub buf: Option<BufferId>,
+    pub detail: Option<String>,
+}
+
 /// A grammar the server should install in the background. It carries every
 /// user grammar entry, so the child resolves `requires` too.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,6 +308,8 @@ pub struct Session {
     clipboard_backend: crate::clipboard::ClipboardBackend,
     clipboard_outbox: Vec<(WindowId, bool, String)>,
     last_system_clipboard: HashMap<char, String>,
+    pub(crate) pending_events: std::collections::VecDeque<AutocmdEvent>,
+    pub(crate) autocmd_depth: usize,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -336,6 +358,8 @@ impl Session {
             clipboard_backend: crate::clipboard::ClipboardBackend::Memory,
             clipboard_outbox: Vec::new(),
             last_system_clipboard: HashMap::new(),
+            pending_events: std::collections::VecDeque::new(),
+            autocmd_depth: 0,
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -384,7 +408,7 @@ impl Session {
         let back = win.focus;
         win.layout.add_panel(id, spec, Some(back));
         if win.layout.panes().contains(&focus) {
-            win.focus = focus;
+            self.focus_pane(w, focus);
         }
         id
     }
@@ -399,11 +423,70 @@ impl Session {
             return;
         };
         let panes = panel.panes();
-        if panes.contains(&win.focus) {
-            win.focus = Self::fallback_focus(&win.layout, panel.return_focus);
-        }
+        let next = if panes.contains(&win.focus) {
+            Some(Self::fallback_focus(&win.layout, panel.return_focus))
+        } else {
+            None
+        };
         for p in panes {
             self.drop_pane(p);
+        }
+        if let Some(next) = next {
+            self.focus_pane(w, next);
+        }
+    }
+
+    /// Focuses `next` in `w` and emits `PaneEnter` if focus changed.
+    pub(crate) fn focus_pane(&mut self, w: WindowId, next: PaneId) {
+        let Some(win) = self.windows.get_mut(&w) else {
+            return;
+        };
+        let changed = win.focus != next;
+        win.focus = next;
+        win.term_escape_pending = false;
+        if changed {
+            let buf = self.panes.get(&next).map(|p| p.buffer);
+            self.emit_event("PaneEnter", Some(w), buf, None);
+        }
+    }
+
+    /// Any attached window currently displaying `buf`, or any window if none.
+    pub(crate) fn window_for_buffer(&self, buf: BufferId) -> Option<WindowId> {
+        let shows = |win: &Window| {
+            win.layout
+                .panes()
+                .into_iter()
+                .any(|pid| self.pane(pid).is_some_and(|p| p.buffer == buf))
+        };
+        self.windows
+            .values()
+            .filter(|win| win.is_attached())
+            .find(|win| shows(win))
+            .or_else(|| self.windows.values().find(|win| shows(win)))
+            .or_else(|| self.windows.values().find(|win| win.is_attached()))
+            .or_else(|| self.windows.values().next())
+            .map(|win| win.id)
+    }
+
+    /// Queues an autocmd event and flushes immediately unless already inside Lua.
+    pub(crate) fn emit_event(
+        &mut self,
+        event: &'static str,
+        w: Option<WindowId>,
+        buf: Option<BufferId>,
+        detail: Option<String>,
+    ) {
+        if self.lua.is_none() {
+            return;
+        }
+        self.pending_events.push_back(AutocmdEvent {
+            event,
+            w,
+            buf,
+            detail,
+        });
+        if !self.in_lua {
+            crate::lua::flush_events(self);
         }
     }
 
@@ -1036,36 +1119,42 @@ impl Session {
         let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
         // (buffer, language) pairs that may need an install.
         let mut wants = Vec::new();
+        let mut ft_events = Vec::new();
         for b in self.buffers.values_mut() {
-            Self::refresh_syntax(
+            if let Some(lang) = Self::refresh_syntax(
                 b,
                 &mut self.syntax,
                 self.lua.as_ref(),
                 &filetypes,
                 &self.installing,
                 &mut wants,
-            );
+            ) {
+                ft_events.push((b.id, lang));
+            }
         }
         if !wants.is_empty() {
             self.queue_installs(wants);
         }
         let errors = self.syntax.take_errors();
-        if errors.is_empty() {
-            return;
-        }
-        for e in &errors {
-            eprintln!("{e}");
-        }
-        let attached: Vec<WindowId> = self
-            .windows
-            .values()
-            .filter(|w| w.is_attached())
-            .map(|w| w.id)
-            .collect();
-        for w in attached {
+        if !errors.is_empty() {
             for e in &errors {
-                self.push_error(w, e.clone());
+                eprintln!("{e}");
             }
+            let attached: Vec<WindowId> = self
+                .windows
+                .values()
+                .filter(|w| w.is_attached())
+                .map(|w| w.id)
+                .collect();
+            for w in attached {
+                for e in &errors {
+                    self.push_error(w, e.clone());
+                }
+            }
+        }
+        for (bid, lang) in ft_events {
+            let win = self.window_for_buffer(bid);
+            self.emit_event("FileType", win, Some(bid), Some(lang));
         }
     }
 
@@ -1079,11 +1168,17 @@ impl Session {
         filetypes: &Filetypes,
         installing: &BTreeSet<String>,
         wants: &mut Vec<(BufferId, String)>,
-    ) {
+    ) -> Option<String> {
         let lang = b
             .filetype_override
             .clone()
             .or_else(|| b.path.as_deref().and_then(|p| filetypes.detect(p)));
+        let changed_ft = if b.last_filetype != lang {
+            b.last_filetype = lang.clone();
+            lang.clone()
+        } else {
+            None
+        };
         match (&b.syntax, lang) {
             (Some(s), Some(lang)) if s.lang == lang => {}
             (_, Some(lang)) => {
@@ -1101,6 +1196,7 @@ impl Session {
             loader.report(e);
         }
         wants.extend(loader.take_resolved().into_iter().map(|l| (b.id, l)));
+        changed_ft
     }
 
     /// The `kind` query's matches (e.g. `textobjects`) over lines `rows`
@@ -1170,12 +1266,16 @@ impl Session {
     /// explorer.
     pub fn open_file(&mut self, w: WindowId, path: &Path) -> Result<BufferId, OpenError> {
         assert!(self.windows.contains_key(&w), "open_file: unknown window");
+        let is_new = !path.is_dir() && self.buffer_for_file(path).is_none();
         let buf = if path.is_dir() {
             self.open_explorer(path)?
         } else {
             self.load_buffer(path, None)?
         };
         self.show_buffer(w, buf);
+        if is_new {
+            self.emit_event("BufOpen", Some(w), Some(buf), None);
+        }
         Ok(buf)
     }
 
