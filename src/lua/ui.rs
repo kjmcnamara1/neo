@@ -296,6 +296,18 @@ pub(super) fn install<'s>(
             Ok(())
         }),
     )?;
+    win.set(
+        "visible_rows",
+        run_fn!(|lua, s, w, pane: Option<u64>| {
+            let p = pane_or_focus(s, w, pane)?;
+            let pane = s.pane(p).ok_or_else(|| rt("no pane"))?;
+            let line_count = s.buffer(pane.buffer).map_or(0, |b| b.line_count());
+            let height = s.text_rect(w, p).map_or(0, |r| r.height as usize);
+            let first = pane.scroll.min(line_count);
+            let last = first.saturating_add(height).min(line_count);
+            lua.create_sequence_from([first, last])
+        }),
+    )?;
     neo.set("win", win)?;
 
     let items = lua.create_table()?;

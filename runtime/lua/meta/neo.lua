@@ -273,6 +273,10 @@ function neo_win.hide(pane_id, hidden) end
 ---@param title? string
 function neo_win.set_title(pane_id, title) end
 
+---@param pane_id? integer
+---@return integer[] rows `{ first, last }` (0-based, end exclusive) of visible rows in `pane_id`
+function neo_win.visible_rows(pane_id) end
+
 ---@class NeoItemsApi
 local neo_items = {}
 

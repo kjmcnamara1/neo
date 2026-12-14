@@ -2026,9 +2026,14 @@ impl Session {
             self.window_mut(w).expect("window exists").flash = None;
             return;
         }
+        let scroll = self.pane(pane_id).map_or(0, |p| p.scroll);
+        let height = self.text_rect(w, pane_id).map_or(0, |r| r.height as usize);
         let v = self.view(w);
         let cur = v.sel.primary().cursor();
         let text = &v.text;
+        let last_row = scroll.saturating_add(height).min(text.len_lines());
+        let vis_start = text.line_to_char(scroll.min(text.len_lines()));
+        let vis_end = text.line_to_char(last_row);
         let buf = self.focused_buffer(w);
         let clear = |s: &mut Session| {
             if let Some(win) = s.window_mut(w) {
@@ -2040,18 +2045,12 @@ impl Session {
             clear(self);
             return;
         };
-        let mut ms = matches_in(text, &re, 0..text.len_chars());
+        let mut ms = matches_in(text, &re, vis_start..vis_end);
         if ms.is_empty() {
             clear(self);
             return;
         }
-        let fwd = |r: &Range| r.from() > cur;
-        ms.sort_by(|a, b| match (fwd(a), fwd(b)) {
-            (true, true) => a.from().cmp(&b.from()),
-            (false, false) => b.from().cmp(&a.from()),
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-        });
+        ms.sort_by_key(|r| (r.from().abs_diff(cur), r.from()));
         let mut matches = Vec::with_capacity(ms.len());
         let mut cand = FLASH_LABELS.chars();
         for r in ms {
@@ -2062,7 +2061,7 @@ impl Session {
                 let mut found = None;
                 for c in cand.by_ref() {
                     let cont = crate::core::search::build(&format!("{pattern}{c}"), ins)
-                        .is_ok_and(|re2| !matches_in(text, &re2, 0..text.len_chars()).is_empty());
+                        .is_ok_and(|re2| !matches_in(text, &re2, vis_start..vis_end).is_empty());
                     if !cont {
                         found = Some(c);
                         break;
