@@ -159,6 +159,8 @@ pub enum Action {
     Paste {
         before: bool,
     },
+    /// Insert-mode / explicit clipboard paste from register `+`.
+    PasteClipboard,
     Replace(char),
     Indent,
     Unindent,
@@ -763,8 +765,8 @@ impl Session {
                 self.set_selection(w, select::trim(&v.text, &v.sel));
             }
             Action::ReplaceWithYanked => {
-                let values = match self.registers().get(ctx.register) {
-                    Some(v) if !v.is_empty() => v.to_vec(),
+                let values = match self.read_register(w, ctx.register) {
+                    Some(v) if !v.is_empty() => v,
                     _ => return Err(failed("register is empty")),
                 };
                 let v = self.view(w);
@@ -940,7 +942,7 @@ impl Session {
                 let v = self.view(w);
                 let (cs, after) = edit::delete_selection(&v.text, &v.sel);
                 if self.edit(w, cs, after, None) {
-                    self.store_yank(ctx.register, values)?;
+                    self.store_yank(w, ctx.register, values, false)?;
                 }
             }
             Action::Change => {
@@ -948,7 +950,7 @@ impl Session {
                 let v = self.view(w);
                 let (cs, after) = edit::delete_selection_to_gaps(&v.text, &v.sel);
                 if self.edit(w, cs, after, Some(w)) {
-                    self.store_yank(ctx.register, values)?;
+                    self.store_yank(w, ctx.register, values, false)?;
                     let buf = self.focused_buffer(w);
                     if let Some(t) = self.buffer_mut(buf).and_then(|b| b.term.as_mut()) {
                         t.local_insert = true;
@@ -961,14 +963,29 @@ impl Session {
                 self.flash_yank(w);
             }
             Action::Paste { before } => {
-                let values = match self.registers().get(ctx.register) {
-                    Some(v) if !v.is_empty() => v.to_vec(),
+                let values = match self.read_register(w, ctx.register) {
+                    Some(v) if !v.is_empty() => v,
                     _ => return Err(failed("register is empty")),
                 };
                 let v = self.view(w);
                 let count = count.min(MAX_EDIT_REPEAT);
                 let (cs, after) = edit::paste(&v.text, &v.sel, &values, before, count, v.le);
                 self.edit(w, cs, after, None);
+            }
+            Action::PasteClipboard => {
+                let values = match self.read_register(w, '+') {
+                    Some(v) if !v.is_empty() => v,
+                    _ => return Err(failed("clipboard is empty")),
+                };
+                let v = self.view(w);
+                let count = count.min(MAX_EDIT_REPEAT);
+                if v.mode == Mode::Insert {
+                    let (cs, after) = edit::insert_values(&v.text, &v.sel, &values, count, v.le);
+                    self.edit(w, cs, after, Some(w));
+                } else {
+                    let (cs, after) = edit::paste(&v.text, &v.sel, &values, false, count, v.le);
+                    self.edit(w, cs, after, None);
+                }
             }
             Action::Replace(c) => {
                 let v = self.view(w);
@@ -1408,7 +1425,7 @@ impl Session {
 
     fn window_options(&self, w: WindowId) -> Options {
         self.window(w)
-            .map_or_else(Options::default, |win| win.options)
+            .map_or_else(Options::default, |win| win.options.clone())
     }
 
     fn scroll_by(&mut self, w: WindowId, delta: isize) {
@@ -1478,7 +1495,7 @@ impl Session {
 
     fn collect_yank(&self, w: WindowId, register: char) -> Result<Vec<String>, ActionError> {
         // Validate register name before applying the edit (matches Registers::set).
-        if !matches!(register, '_' | '"' | '/' | '@' | 'a'..='z') {
+        if !matches!(register, '_' | '"' | '/' | '@' | '+' | '*' | 'a'..='z') {
             return Err(failed(format!("invalid register: {register}")));
         }
         let v = self.view(w);
@@ -1489,15 +1506,33 @@ impl Session {
             .collect())
     }
 
-    fn store_yank(&mut self, register: char, values: Vec<String>) -> Result<(), ActionError> {
-        self.registers_mut()
-            .set(register, values)
-            .map_err(|c| failed(format!("invalid register: {c}")))
+    fn store_yank(
+        &mut self,
+        w: WindowId,
+        register: char,
+        values: Vec<String>,
+        is_yank: bool,
+    ) -> Result<(), ActionError> {
+        self.write_clipboard(w, register, values.clone())
+            .map_err(|c| failed(format!("invalid register: {c}")))?;
+        if register == '"' {
+            let mode = self.window_options(w).clipboard;
+            let mirror = match mode {
+                crate::core::options::ClipboardMode::None => false,
+                crate::core::options::ClipboardMode::UnnamedPlus => true,
+                crate::core::options::ClipboardMode::YankOnly => is_yank,
+            };
+            if mirror {
+                self.write_clipboard(w, '+', values)
+                    .map_err(|c| failed(format!("invalid register: {c}")))?;
+            }
+        }
+        Ok(())
     }
 
     fn yank(&mut self, w: WindowId, register: char) -> Result<(), ActionError> {
         let values = self.collect_yank(w, register)?;
-        self.store_yank(register, values)
+        self.store_yank(w, register, values, true)
     }
 
     /// Runs an edit builder `count` times as a single revision.
@@ -1608,7 +1643,7 @@ impl Session {
         } else {
             primary.from()
         };
-        let opts = win.options;
+        let opts = win.options.clone();
         let Ok(Some((range, _))) = find(
             &v.text,
             &prompt.line,
@@ -1642,7 +1677,7 @@ impl Session {
         }
         let pattern = prompt.line.clone();
         let pane_id = win.focus;
-        let opts = win.options;
+        let opts = win.options.clone();
         if pattern.is_empty() {
             self.window_mut(w).expect("window exists").flash = None;
             return;
@@ -1748,7 +1783,7 @@ impl Session {
 
     fn search(&mut self, w: WindowId, pattern: &str, forward: bool) -> Result<(), ActionError> {
         let v = self.view(w);
-        let opts = self.window(w).expect("window exists").options;
+        let opts = self.window(w).expect("window exists").options.clone();
         let primary = v.sel.primary();
         let from = if forward {
             primary.cursor()
@@ -2973,7 +3008,7 @@ pub(crate) mod tests {
         let w2 = f.s.attach(&root, &SpaceRequest::Auto, 80, 24);
         assert_eq!(w2, f.w);
         f.s.set_overrides(w2, &[], &pair("scrolloff", "1"));
-        let o = f.win().options;
+        let o = f.win().options.clone();
         assert_eq!((o.tab_width, o.indent_width, o.scrolloff), (4, 2, 1));
     }
 
@@ -3215,5 +3250,81 @@ pub(crate) mod tests {
             force: false,
         });
         assert!(f.s.buffer(mb_id).is_none());
+    }
+
+    #[test]
+    fn clipboard_modes_and_paste_clipboard() {
+        // 1. Default (`none`): y/d/c leave `+` untouched; explicit `"+` works.
+        let mut f = fx(80, 24);
+        f.open_text("alpha beta gamma");
+        f.do_(Move(Motion::NextWordEnd));
+        f.do_(Yank);
+        assert!(f.s.registers().get('+').is_none());
+        f.with(Yank, 1, '+').unwrap();
+        assert_eq!(f.s.registers().get('+').unwrap(), ["alpha"]);
+
+        // 2. `yank_only`: Yank mirrors to `+`; Delete/Change/Paste do not touch or read `+`.
+        let mut f = fx(80, 24);
+        f.open_text("one two three");
+        f.do_(SetOption {
+            name: "clipboard".into(),
+            value: "yank_only".into(),
+        });
+        f.do_(Move(Motion::NextWordEnd));
+        f.do_(Yank);
+        assert_eq!(f.s.registers().get('+').unwrap(), ["one"]);
+        assert_eq!(f.s.registers().get('"').unwrap(), ["one"]);
+
+        // Move to "two" and delete it: `"` updates, `+` stays "one".
+        f.do_(Move(Motion::NextWordStart));
+        f.do_(Move(Motion::NextWordEnd));
+        f.do_(Delete);
+        assert_eq!(f.s.registers().get('"').unwrap(), ["two"]);
+        assert_eq!(f.s.registers().get('+').unwrap(), ["one"]);
+
+        // Change "three": `"` updates, `+` still stays "one".
+        f.do_(Move(Motion::NextWordEnd));
+        f.do_(Change);
+        f.do_(ExitInsert);
+        assert_eq!(f.s.registers().get('"').unwrap(), ["three"]);
+        assert_eq!(f.s.registers().get('+').unwrap(), ["one"]);
+
+        // Default Paste uses `"` (not `+`); explicit `"+p` and PasteClipboard use `+`.
+        let p2 = f._tmp.path().join("f2.txt");
+        std::fs::write(&p2, "a").unwrap();
+        f.do_(OpenFile {
+            path: p2,
+            force: true,
+        });
+        f.s.registers_mut().set('"', vec!["Q".into()]).unwrap();
+        f.do_(Paste { before: false });
+        assert_eq!(f.text(), "aQ");
+        f.with(Paste { before: false }, 1, '+').unwrap();
+        assert_eq!(f.text(), "aQone");
+
+        // 3. `unnamedplus`: Yank/Delete/Change mirror to `+`; default Paste reads `+`.
+        let mut f = fx(80, 24);
+        f.open_text("hi bye");
+        f.do_(SetOption {
+            name: "clipboard".into(),
+            value: "unnamedplus".into(),
+        });
+        f.do_(Move(Motion::NextWordEnd));
+        f.do_(Delete);
+        assert_eq!(f.s.registers().get('+').unwrap(), ["hi"]);
+        f.s.registers_mut().set('+', vec!["X".into()]).unwrap();
+        f.do_(Paste { before: true });
+        assert_eq!(f.text(), "X bye");
+
+        // 4. `PasteClipboard` in Insert mode (multi-cursor) stays in Insert and advances cursors.
+        let mut f = fx(80, 24);
+        f.open_text("aa\nbb");
+        f.do_(CopySelectionBelow);
+        f.do_(EnterInsert(InsertPos::After));
+        f.s.registers_mut().set('+', vec!["!".into()]).unwrap();
+        f.do_(PasteClipboard);
+        assert_eq!(f.win().mode, Mode::Insert);
+        assert_eq!(f.text(), "a!a\nb!b");
+        assert_eq!(f.sel().ranges(), &[Range::new(2, 2), Range::new(6, 6)]);
     }
 }

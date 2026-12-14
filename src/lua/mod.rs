@@ -24,7 +24,7 @@ use crate::core::ids::WindowId;
 use crate::core::keymap::{Binding, CharAction};
 use crate::core::keyparse::parse_keys;
 use crate::core::mode::Mode;
-use crate::core::options::{Options, OptionsLayer, is_bool_option};
+use crate::core::options::{OptionValue, Options, OptionsLayer};
 use crate::core::prompt::Prompt;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Flash, FlashMatch, Session};
@@ -127,10 +127,12 @@ impl Host<'_> {
         }
     }
 
-    fn option(&self, name: &str) -> Option<usize> {
+    fn option(&self, name: &str) -> Option<OptionValue> {
         match self {
-            Host::Init { layer, base, .. } => Options::resolve(&[base, &layer.options]).get(name),
-            Host::Run { session, w } => session.window(*w)?.options.get(name),
+            Host::Init { layer, base, .. } => {
+                Options::resolve(&[base, &layer.options]).get_value(name)
+            }
+            Host::Run { session, w } => session.window(*w)?.options.get_value(name),
         }
     }
 
@@ -294,14 +296,14 @@ fn with_host<R>(
         let o = metatable(&neo.get("o")?)?;
         o.set(
             "__index",
-            scope.create_function(move |_, (_, name): (Table, String)| {
-                let n = borrow()?
+            scope.create_function(move |lua, (_, name): (Table, String)| {
+                let v = borrow()?
                     .option(&name)
                     .ok_or_else(|| rt(format!("unknown option: {name}")))?;
-                Ok(if is_bool_option(&name) {
-                    Value::Boolean(n != 0)
-                } else {
-                    Value::Integer(n as i64)
+                Ok(match v {
+                    OptionValue::Int(n) => Value::Integer(n as i64),
+                    OptionValue::Bool(b) => Value::Boolean(b),
+                    OptionValue::Str(s) => Value::String(lua.create_string(&s)?),
                 })
             })?,
         )?;
@@ -1265,7 +1267,7 @@ mod tests {
             &mut f,
             "assert(neo.o.tab_width == 2)\nneo.o.tab_width = 3\nneo.o.indent_width = '6'",
         );
-        let o = f.win().options;
+        let o = f.win().options.clone();
         assert_eq!((o.tab_width, o.indent_width, o.scrolloff), (3, 6, 1));
         f.do_(SetOption {
             name: "tab_width".into(),
@@ -1833,7 +1835,7 @@ mod tests {
         let want = format!("runtime: {}/plugin/a.lua: ", sys.display());
         assert!(errors[0].starts_with(&want), "{}", errors[0]);
         assert!(errors[0].contains("boom"), "{}", errors[0]);
-        let o = f.win().options;
+        let o = f.win().options.clone();
         assert_eq!(o.indent_width, 6);
         assert_ne!(o.tab_width, 3);
         let w2 = f.s.attach(

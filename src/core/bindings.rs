@@ -106,6 +106,7 @@ pub const ACTION_NAMES: &[&str] = &[
     "yank",
     "paste_after",
     "paste_before",
+    "paste_clipboard",
     "indent",
     "unindent",
     "toggle_extend",
@@ -295,6 +296,7 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "yank" => act(Action::Yank),
         "paste_after" => act(Action::Paste { before: false }),
         "paste_before" => act(Action::Paste { before: true }),
+        "paste_clipboard" => act(Action::PasteClipboard),
         "indent" => act(Action::Indent),
         "unindent" => act(Action::Unindent),
         "toggle_extend" => act(Action::ToggleExtend),
@@ -584,6 +586,7 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Insert, "ctrl-w", "delete_word_backward"),
     (Scope::Insert, "ctrl-u", "delete_to_line_start"),
     (Scope::Insert, "ctrl-k", "delete_to_line_end"),
+    (Scope::Insert, "ctrl-v", "paste_clipboard"),
 ];
 
 #[derive(Clone, Debug, Default)]

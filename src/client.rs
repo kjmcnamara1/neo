@@ -548,6 +548,11 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 paint(&mut out, &cells, clear, cursor, look)?;
                 out.flush()?;
             }
+            Ok(Some(ServerMsg::ClipboardSet { primary, text })) => {
+                let seq = crate::clipboard::osc52_sequence(primary, &text);
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+            }
             Ok(Some(ServerMsg::Exit { error })) => {
                 restore_terminal();
                 return match error {

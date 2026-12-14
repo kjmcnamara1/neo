@@ -285,6 +285,9 @@ pub struct Session {
     /// for the server PTY manager.
     pub(crate) term_spawns: Vec<crate::term::TermSpawn>,
     pub(crate) term_outbox: Vec<crate::term::TermOut>,
+    clipboard_backend: crate::clipboard::ClipboardBackend,
+    clipboard_outbox: Vec<(WindowId, bool, String)>,
+    last_system_clipboard: HashMap<char, String>,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -330,6 +333,9 @@ impl Session {
             git_jobs: HashMap::new(),
             term_spawns: Vec::new(),
             term_outbox: Vec::new(),
+            clipboard_backend: crate::clipboard::ClipboardBackend::Memory,
+            clipboard_outbox: Vec::new(),
+            last_system_clipboard: HashMap::new(),
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -1882,7 +1888,7 @@ impl Session {
         let Some(win) = self.windows.get(&w) else {
             return;
         };
-        let (focus, mode, options) = (win.focus, win.mode, win.options);
+        let (focus, mode, options) = (win.focus, win.mode, win.options.clone());
         let Some(rect) = self.text_rect(w, focus) else {
             return;
         };
@@ -1971,6 +1977,61 @@ impl Session {
             return;
         };
         self.drop_if_orphan(pane.buffer);
+    }
+
+    pub fn enable_system_clipboard(&mut self) {
+        self.clipboard_backend = crate::clipboard::ClipboardBackend::System;
+    }
+
+    pub fn take_clipboard_outbox(&mut self) -> Vec<(WindowId, bool, String)> {
+        std::mem::take(&mut self.clipboard_outbox)
+    }
+
+    pub(crate) fn write_clipboard(
+        &mut self,
+        w: WindowId,
+        reg: char,
+        values: Vec<String>,
+    ) -> Result<(), char> {
+        self.registers.set(reg, values.clone())?;
+        if matches!(reg, '+' | '*') {
+            let joined = values.join("\n");
+            self.last_system_clipboard.insert(reg, joined.clone());
+            if self.clipboard_backend == crate::clipboard::ClipboardBackend::System {
+                crate::clipboard::write_system(reg == '*', &joined);
+                self.clipboard_outbox.push((w, reg == '*', joined));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_register(&self, w: WindowId, reg: char) -> Option<Vec<String>> {
+        let mode = self
+            .window(w)
+            .map_or(crate::core::options::ClipboardMode::None, |win| {
+                win.options.clipboard
+            });
+        let target = if reg == '"' && mode == crate::core::options::ClipboardMode::UnnamedPlus {
+            '+'
+        } else {
+            reg
+        };
+        if matches!(target, '+' | '*') {
+            if self.clipboard_backend == crate::clipboard::ClipboardBackend::System
+                && let Some(sys) = crate::clipboard::read_system(target == '*')
+                && self.last_system_clipboard.get(&target) != Some(&sys)
+            {
+                return Some(vec![sys]);
+            }
+            if let Some(v) = self.registers.get(target) {
+                return Some(v.to_vec());
+            }
+            if reg == '"' {
+                return self.registers.get('"').map(|v| v.to_vec());
+            }
+            return None;
+        }
+        self.registers.get(reg).map(|v| v.to_vec())
     }
 }
 

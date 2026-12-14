@@ -1,5 +1,44 @@
 use serde::Deserialize;
 
+/// How default yanks/deletes/pastes interact with the system clipboard (`+`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardMode {
+    #[default]
+    None,
+    UnnamedPlus,
+    YankOnly,
+}
+
+impl ClipboardMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClipboardMode::None => "none",
+            ClipboardMode::UnnamedPlus => "unnamedplus",
+            ClipboardMode::YankOnly => "yank_only",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "none" => Ok(ClipboardMode::None),
+            "unnamedplus" => Ok(ClipboardMode::UnnamedPlus),
+            "yank_only" => Ok(ClipboardMode::YankOnly),
+            other => Err(format!(
+                "invalid value for clipboard: {other} (expected none, unnamedplus, or yank_only)"
+            )),
+        }
+    }
+}
+
+/// A typed resolved option value (used by Lua `neo.o` / `neo.bo`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionValue {
+    Int(usize),
+    Bool(bool),
+    Str(String),
+}
+
 /// The one table of options: (name, min, max).
 const OPTION_TABLE: [(&str, usize, usize); 3] = [
     ("tab_width", 1, 16),
@@ -23,7 +62,7 @@ const BOOL_OPTIONS: [&str; 11] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 14] = [
+pub const OPTION_NAMES: &[&str] = &[
     OPTION_TABLE[0].0,
     OPTION_TABLE[1].0,
     OPTION_TABLE[2].0,
@@ -38,6 +77,7 @@ pub const OPTION_NAMES: [&str; 14] = [
     BOOL_OPTIONS[8],
     BOOL_OPTIONS[9],
     BOOL_OPTIONS[10],
+    "clipboard",
 ];
 
 /// Whether `name` is an on/off option (`:set name` turns it on).
@@ -46,7 +86,7 @@ pub fn is_bool_option(name: &str) -> bool {
 }
 
 /// Resolved editor options for one window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     pub tab_width: usize,
     pub indent_width: usize,
@@ -73,6 +113,7 @@ pub struct Options {
     pub statusline: bool,
     pub pane_statusline: bool,
     pub cursorblink: bool,
+    pub clipboard: ClipboardMode,
 }
 
 impl Default for Options {
@@ -92,6 +133,7 @@ impl Default for Options {
             statusline: true,
             pane_statusline: false,
             cursorblink: false,
+            clipboard: ClipboardMode::None,
         }
     }
 }
@@ -114,6 +156,7 @@ pub struct OptionsLayer {
     pub statusline: Option<bool>,
     pub pane_statusline: Option<bool>,
     pub cursorblink: Option<bool>,
+    pub clipboard: Option<ClipboardMode>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -154,6 +197,10 @@ impl OptionsLayer {
     /// Sets one option by name from text. A failed call leaves the layer
     /// unchanged.
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+        if name == "clipboard" {
+            self.clipboard = Some(ClipboardMode::parse(value)?);
+            return Ok(());
+        }
         if let Some(slot) = self.bool_slot(name) {
             let on = match value.trim() {
                 "true" | "on" | "1" => true,
@@ -178,6 +225,10 @@ impl OptionsLayer {
 
     /// Removes one option by name, so lower layers show through.
     pub fn clear(&mut self, name: &str) -> Result<(), String> {
+        if name == "clipboard" {
+            self.clipboard = None;
+            return Ok(());
+        }
         if let Some(slot) = self.bool_slot(name) {
             *slot = None;
             return Ok(());
@@ -201,24 +252,34 @@ impl OptionsLayer {
 }
 
 impl Options {
-    /// One option's value by name.
-    pub fn get(&self, name: &str) -> Option<usize> {
+    /// One typed option value by name.
+    pub fn get_value(&self, name: &str) -> Option<OptionValue> {
         match name {
-            "tab_width" => Some(self.tab_width),
-            "indent_width" => Some(self.indent_width),
-            "scrolloff" => Some(self.scrolloff),
-            "cursorline" => Some(self.cursorline as usize),
-            "ignorecase" => Some(self.ignorecase as usize),
-            "smartcase" => Some(self.smartcase as usize),
-            "number" => Some(self.number as usize),
-            "relativenumber" => Some(self.relativenumber as usize),
-            "auto_close_terminal" => Some(self.auto_close_terminal as usize),
-            "bufferline" => Some(self.bufferline as usize),
-            "bufferline_auto_hide" => Some(self.bufferline_auto_hide as usize),
-            "statusline" => Some(self.statusline as usize),
-            "pane_statusline" => Some(self.pane_statusline as usize),
-            "cursorblink" => Some(self.cursorblink as usize),
+            "tab_width" => Some(OptionValue::Int(self.tab_width)),
+            "indent_width" => Some(OptionValue::Int(self.indent_width)),
+            "scrolloff" => Some(OptionValue::Int(self.scrolloff)),
+            "cursorline" => Some(OptionValue::Bool(self.cursorline)),
+            "ignorecase" => Some(OptionValue::Bool(self.ignorecase)),
+            "smartcase" => Some(OptionValue::Bool(self.smartcase)),
+            "number" => Some(OptionValue::Bool(self.number)),
+            "relativenumber" => Some(OptionValue::Bool(self.relativenumber)),
+            "auto_close_terminal" => Some(OptionValue::Bool(self.auto_close_terminal)),
+            "bufferline" => Some(OptionValue::Bool(self.bufferline)),
+            "bufferline_auto_hide" => Some(OptionValue::Bool(self.bufferline_auto_hide)),
+            "statusline" => Some(OptionValue::Bool(self.statusline)),
+            "pane_statusline" => Some(OptionValue::Bool(self.pane_statusline)),
+            "cursorblink" => Some(OptionValue::Bool(self.cursorblink)),
+            "clipboard" => Some(OptionValue::Str(self.clipboard.as_str().to_string())),
             _ => None,
+        }
+    }
+
+    /// One option's numeric value by name (bools become `0` or `1`).
+    pub fn get(&self, name: &str) -> Option<usize> {
+        match self.get_value(name)? {
+            OptionValue::Int(n) => Some(n),
+            OptionValue::Bool(b) => Some(b as usize),
+            OptionValue::Str(_) => None,
         }
     }
 
@@ -240,6 +301,7 @@ impl Options {
             o.statusline = l.statusline.unwrap_or(o.statusline);
             o.pane_statusline = l.pane_statusline.unwrap_or(o.pane_statusline);
             o.cursorblink = l.cursorblink.unwrap_or(o.cursorblink);
+            o.clipboard = l.clipboard.unwrap_or(o.clipboard);
         }
         o
     }
@@ -342,5 +404,27 @@ mod tests {
         };
         assert_eq!(l.validate(), Err("tab_width must be 1-16".to_string()));
         assert_eq!(OptionsLayer::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn clipboard_mode_parses_and_resolves() {
+        let mut l = OptionsLayer::default();
+        assert_eq!(Options::resolve(&[&l]).clipboard, ClipboardMode::None);
+        for (raw, want) in [
+            ("none", ClipboardMode::None),
+            ("unnamedplus", ClipboardMode::UnnamedPlus),
+            ("yank_only", ClipboardMode::YankOnly),
+        ] {
+            l.set("clipboard", raw).unwrap();
+            let o = Options::resolve(&[&l]);
+            assert_eq!(o.clipboard, want);
+            assert_eq!(o.get_value("clipboard"), Some(OptionValue::Str(raw.into())));
+        }
+        assert!(l.set("clipboard", "bogus").is_err());
+        l.clear("clipboard").unwrap();
+        assert_eq!(Options::resolve(&[&l]).clipboard, ClipboardMode::None);
+        let parsed: OptionsLayer = toml::from_str("clipboard = \"yank_only\"").unwrap();
+        assert_eq!(parsed.clipboard, Some(ClipboardMode::YankOnly));
+        assert!(toml::from_str::<OptionsLayer>("clipboard = \"bad\"").is_err());
     }
 }

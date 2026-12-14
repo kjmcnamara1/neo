@@ -6,11 +6,11 @@ pub struct Registers {
 }
 
 impl Registers {
-    /// Valid names: `"`, `a`-`z`, `_` (black hole), `/` and `@` (macros).
+    /// Valid names: `"`, `a`-`z`, `_` (black hole), `/`, `@` (macros), `+`, `*`.
     pub fn set(&mut self, name: char, values: Vec<String>) -> Result<(), char> {
         match name {
             '_' => Ok(()),
-            '"' | '/' | '@' | 'a'..='z' => {
+            '"' | '/' | '@' | '+' | '*' | 'a'..='z' => {
                 self.map.insert(name, values);
                 Ok(())
             }
@@ -34,6 +34,10 @@ mod tests {
         assert_eq!(r.get('a').unwrap(), ["x"]);
         r.set('_', vec!["y".into()]).unwrap();
         assert!(r.get('_').is_none());
+        r.set('+', vec!["clip".into()]).unwrap();
+        assert_eq!(r.get('+').unwrap(), ["clip"]);
+        r.set('*', vec!["prim".into()]).unwrap();
+        assert_eq!(r.get('*').unwrap(), ["prim"]);
         assert_eq!(r.set('!', vec![]), Err('!'));
     }
 }

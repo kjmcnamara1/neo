@@ -475,6 +475,16 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     session.update_syntax();
     session.update_lsp();
     session.update_terminals();
+    for (w, primary, text) in session.take_clipboard_outbox() {
+        for client in clients.values() {
+            if client.window == Some(w) {
+                let _ = client.tx.send(ServerMsg::ClipboardSet {
+                    primary,
+                    text: text.clone(),
+                });
+            }
+        }
+    }
     for client in clients.values_mut() {
         let Some(w) = client.window else { continue };
         let frame = render_window(session, w);
