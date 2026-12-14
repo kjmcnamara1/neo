@@ -585,15 +585,28 @@ pub(super) fn install<'s>(
     explorer.set(
         "open",
         run_fn!(|_lua, s, w, (dir, opts): (Option<String>, Option<Table>)| {
-            let root = space_root(s, w)?;
-            let path = match dir {
-                Some(d) => crate::paths::normalize_path(&root, std::path::Path::new(&d)),
-                None => root,
+            let root = crate::paths::normalize_path(&space_root(s, w)?, std::path::Path::new("."));
+            let mut path = match &dir {
+                Some(d) => crate::paths::normalize_path(&root, std::path::Path::new(d)),
+                None => root.clone(),
             };
-            let private = match opts {
-                Some(o) => o.get::<Option<bool>>("private")?.unwrap_or(false),
-                None => false,
+            let (private, file) = match opts {
+                Some(o) => (
+                    o.get::<Option<bool>>("private")?.unwrap_or(false),
+                    o.get::<Option<String>>("file")?,
+                ),
+                None => (false, None),
             };
+            if dir.is_none()
+                && let Some(f) = file
+            {
+                let f = crate::paths::normalize_path(&root, std::path::Path::new(&f));
+                if !f.starts_with(&root)
+                    && let Some(parent) = f.parent().filter(|p| p.is_dir())
+                {
+                    path = crate::paths::normalize_path(&root, parent);
+                }
+            }
             let owner = private.then_some(w);
             let b = s
                 .open_explorer_for(&path, owner)
@@ -604,9 +617,14 @@ pub(super) fn install<'s>(
     explorer.set(
         "reveal",
         run_fn!(|_lua, s, w, (pane, path): (u64, String)| {
-            let root = space_root(s, w)?;
-            let path = crate::paths::normalize_path(&root, std::path::Path::new(&path));
             let pane = pane_or_focus(s, w, Some(pane))?;
+            let root = s
+                .pane(pane)
+                .and_then(|p| s.buffer(p.buffer))
+                .and_then(|b| b.explorer.as_ref())
+                .map(|e| e.root.clone())
+                .unwrap_or(space_root(s, w)?);
+            let path = crate::paths::normalize_path(&root, std::path::Path::new(&path));
             s.explorer_reveal(pane, &path);
             if s.window(w).is_some_and(|x| x.focus == pane) {
                 s.ensure_cursor_visible(w);
@@ -785,6 +803,23 @@ pub(super) fn install<'s>(
         run_fn!(|_lua, s, w, _args: ()| {
             s.term_enter_insert(w, crate::core::action::InsertPos::After);
             Ok(())
+        }),
+    )?;
+    terminal.set(
+        "editable_start",
+        run_fn!(|lua, s, w, buf: Option<u64>| {
+            let buf_id = match buf {
+                Some(id) => BufferId(id),
+                None => s.focused_buffer(w),
+            };
+            let Some(b) = s.buffer(buf_id) else {
+                return Ok(Value::Nil);
+            };
+            let Some(cs) = b.term.as_ref().and_then(|t| t.editable_start(&b.text)) else {
+                return Ok(Value::Nil);
+            };
+            let (row, col) = text::char_to_pos(&b.text, cs);
+            Ok(Value::Table(lua.create_sequence_from([row, col])?))
         }),
     )?;
     neo.set("terminal", terminal)?;
@@ -1668,5 +1703,102 @@ mod tests {
             "##,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn space_e_reveals_current_file_and_picker_uses_capital_f_for_filter() {
+        let mut f = fx(80, 24);
+        f.s.set_system_runtime(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+        let cfg = f._tmp.path().join("cfg");
+        let root = f._tmp.path().join("proj");
+        let outside = f._tmp.path().join("outside");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::create_dir_all(root.join(".config")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("src/deep/mod.rs"), "").unwrap();
+        std::fs::write(root.join(".config/secret.toml"), "").unwrap();
+        std::fs::write(outside.join("ext.txt"), "hi").unwrap();
+        f.s.load_config(cfg);
+
+        let cur_line = |f: &Fx| {
+            let b = f.buffer_of(f.focus());
+            let t = &f.s.buffer(b).unwrap().text;
+            let row = t.char_to_line(f.sel().primary().cursor().min(t.len_chars()));
+            t.line(row).to_string()
+        };
+
+        // 1. Nested file is revealed on `space e`.
+        lua(&mut f, "neo.open('src/deep/mod.rs')").unwrap();
+        for k in crate::core::keyparse::parse_keys("space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+        assert!(cur_line(&f).contains("mod.rs /"), "{}", cur_line(&f));
+
+        // Setting a filter and toggling closed/open still clears the filter and reveals the file.
+        f.s.handle_key(f.w, Key::char('F'));
+        assert!(f.win().prompt.is_some());
+        f.s.handle_key(f.w, Key::char('x'));
+        f.s.handle_key(
+            f.w,
+            Key {
+                code: crate::core::key::KeyCode::Enter,
+                mods: Default::default(),
+            },
+        );
+        for k in crate::core::keyparse::parse_keys("space e space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+        assert!(cur_line(&f).contains("mod.rs /"), "{}", cur_line(&f));
+        for k in crate::core::keyparse::parse_keys("space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+
+        // 2. Hidden dotfile is automatically revealed on `space e`.
+        lua(&mut f, "neo.open('.config/secret.toml')").unwrap();
+        for k in crate::core::keyparse::parse_keys("space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+        assert!(cur_line(&f).contains("secret.toml /"), "{}", cur_line(&f));
+        for k in crate::core::keyparse::parse_keys("space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+
+        // 3. File outside `space.root` opens explorer at its parent and reveals it.
+        f.s.open_file(f.w, &outside.join("ext.txt")).unwrap();
+        for k in crate::core::keyparse::parse_keys("space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+        assert!(cur_line(&f).contains("ext.txt /"), "{}", cur_line(&f));
+        for k in crate::core::keyparse::parse_keys("space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+
+        // 4. Picker list: `f` triggers flash (`⚡`), `F` focuses the filter prompt.
+        for k in crate::core::keyparse::parse_keys("space b").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+        f.s.handle_key(
+            f.w,
+            Key {
+                code: crate::core::key::KeyCode::Esc,
+                mods: Default::default(),
+            },
+        );
+        f.s.handle_key(f.w, Key::char('f'));
+        assert!(f.win().prompt.is_none());
+        assert!(f.message().is_some_and(|m| m.text.contains("⚡")));
+        f.s.handle_key(
+            f.w,
+            Key {
+                code: crate::core::key::KeyCode::Esc,
+                mods: Default::default(),
+            },
+        );
+        f.s.handle_key(f.w, Key::char('F'));
+        assert!(f.win().prompt.is_some());
     }
 }

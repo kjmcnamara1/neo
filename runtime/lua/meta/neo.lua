@@ -321,7 +321,7 @@ function neo_items.shown(buf_id) end
 local neo_explorer = {}
 
 ---@param dir? string
----@param opts? { private?: boolean }
+---@param opts? { private?: boolean, file?: string }
 ---@return integer buf_id
 function neo_explorer.open(dir, opts) end
 
@@ -362,6 +362,10 @@ function neo_terminal.send(buf_id, text) end
 function neo_terminal.running(buf_id) end
 
 function neo_terminal.enter_insert() end
+
+---@param buf_id? integer
+---@return integer[]? pos `{ row, col }` where editable input starts, or nil
+function neo_terminal.editable_start(buf_id) end
 
 ---@class NeoTreeSitterApi
 local neo_treesitter = {}

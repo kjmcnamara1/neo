@@ -88,7 +88,7 @@ neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.ne
 | `v` | toggle Extend mode, where motions extend the selection (`Esc` leaves it) |
 | `x` | select the whole line, then grow by a line below (above for a backward selection; count: that many lines) |
 | `X` / `alt-x` | grow each selection over its lines in steps: from the first non-blank to the line end, from the line start, then with the line ending / shrink to the whole lines inside |
-| `%` | select the whole file |
+| `%` | select the whole file (in a terminal with an active command line, the first `%` selects only the scrollback or the command line, and `%%` selects both) |
 | `;` | collapse the selection to the cursor |
 | `alt-;` | flip the selection's direction |
 | `alt-:` | make every selection face forward |
@@ -151,7 +151,7 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 
 `f` is a [flash.nvim](https://github.com/folke/flash.nvim) jump (the built-in plugin in `runtime/plugin/flash.lua`, so it loads before `init.lua`), live as you type: each character extends the pattern (shown as `⚡ <pattern>` on the message line) and redraws every match in the buffer at once, highlighted (`FlashMatch`, everything else dimmed to `FlashBackdrop`) with a label over the character just after it (`FlashLabel`; in the cell past the line end when the match ends the line): `a s d f g h j k l`, then the rest of the letter rows and the uppercase alphabet, nearest matches first in each direction. A label key jumps there (there is no autojump: even a single match waits for its label), `Enter` jumps to the current or first match, `Backspace` edits the pattern and `Esc` cancels. In Extend mode the jump extends the selection. The first (current) match is highlighted `FlashCurrent` instead and gets no label, and a character that could continue the pattern is never used as a label, so typing is never mistaken for a jump. `/` and `?` searches label their matches the same way while you type (without the backdrop): press a label to jump straight there instead of `Enter`. `\` is the fuzzy variant (subsequence match, no backdrop), as in flash.nvim's own `\` binding. Matching follows the `ignorecase`/`smartcase` options (smart-case by default: insensitive unless the pattern has an uppercase letter). Not ported: flash's Treesitter (`S`), Treesitter-search (`R`) and remote (`r`) modes — neo has no operator-pending mode or ancestor-node API for them — and multi-window jumping; matches are in the focused buffer only.
 
-`f` replaces find-char-forward, which stays available as `F`/`t`/`T` for the other directions; bring it back with `neo.keys.normal["f"] = "find_to_forward"` in `init.lua`. (In explorer buffers and picker lists `f` still filters, as before.)
+`f` replaces find-char-forward, which stays available as `F`/`t`/`T` for the other directions; bring it back with `neo.keys.normal["f"] = "find_to_forward"` in `init.lua`. (Explorer buffers and picker lists use `F` to filter so `f` remains flash everywhere.)
 
 **Pickers** (see [Pickers](#pickers))
 
@@ -525,7 +525,7 @@ A picker lists items (files, grep results, buffers, diagnostics, symbols, refere
 
 - Typing filters the list (fuzzy, with fzf's syntax: `'exact`, `^prefix`, `suffix$`, `!not`). For live sources (grep, workspace symbols) the text is the query instead.
 - `ctrl-n` / `ctrl-p` (or the arrows) move; `Enter` opens the item under the cursor; `Esc` leaves the prompt for the list.
-- In the list, Normal-mode keys work (motions, `/`, selections), and: `Enter` opens, `Esc` / `q` close, `f` / `i` filter again, `alt-p` toggles the preview, `alt-h` / `alt-i` toggle hidden / gitignored files (files and grep), `d` / `D` delete (or force-delete) selected buffers in `space b`, `ctrl-v` / `ctrl-s` open in a vertical / horizontal split, `alt-enter` puts the selected items (or, with one selected, every shown item) in a [multibuffer](#multibuffers).
+- In the list, Normal-mode keys work (motions, `/`, selections), and: `Enter` opens, `Esc` / `q` close, `F` / `i` filter again, `alt-p` toggles the preview, `alt-h` / `alt-i` toggle hidden / gitignored files (files and grep), `d` / `D` delete (or force-delete) selected buffers in `space b`, `ctrl-v` / `ctrl-s` open in a vertical / horizontal split, `alt-enter` puts the selected items (or, with one selected, every shown item) in a [multibuffer](#multibuffers).
 
 The preview pane shows the item under the cursor. Files are loaded only for the preview (no language server) and dropped when you move on, unless you open them.
 
@@ -611,7 +611,7 @@ Keys in the explorer, besides the usual ones:
 |---|---|
 | `enter` | open the selected files (each selection's lines; the primary one is shown), else fold or unfold the selected directories |
 | `alt-enter` | open the selected files, whole, in a [multibuffer](#multibuffers) |
-| `f` | filter: type to show only matching files inside their directories, in a box at the top with the match count; matches are highlighted in the names. `enter` keeps the filter and acts on the cursor's line (on a directory it goes back to the tree with it unfolded); `esc` clears the filter |
+| `F` | filter: type to show only matching files inside their directories, in a box at the top with the match count; matches are highlighted in the names. `enter` keeps the filter and acts on the cursor's line (on a directory it goes back to the tree with it unfolded); `esc` clears the filter |
 | `backspace` | move the root up a directory |
 | `alt-h` / `alt-i` / `alt-r` | show or hide dotfiles / gitignored entries; switch the filter between fuzzy and regex (also while typing the filter; the box title shows `h`, `i`, `r` when on) |
 | `alt-z` | put directories holding only a directory on one line, or not |
@@ -712,7 +712,7 @@ Textobjects follow [mini.ai](https://github.com/echasnovski/mini.nvim/blob/main/
 | `m i <id>` | select inside the object |
 | `g [ <id>` | move to the left edge of the object (Extend: extend there) |
 | `g ] <id>` | move to the right edge of the object (Extend: extend there) |
-| `] <id>` / `[ <id>` | select the next / previous `a` object (letter and digit ids; `] d` stays the diagnostic jump) |
+| `] <id>` / `[ <id>` | select the next / previous `a` object (letter and digit ids; cursor ends in the direction of travel; `] d` stays the diagnostic jump) |
 | `n` or `l` after the prefix | search the **n**ext or **l**ast object instead of the one around the cursor: `m a n f`, `g ] l q` |
 | `esc` | cancel |
 
@@ -731,8 +731,9 @@ Textobjects follow [mini.ai](https://github.com/echasnovski/mini.nvim/blob/main/
 | `?` | prompts for the left and right edges, then selects between them |
 | `d` | a language server diagnostic |
 | `w` | a subword: a camelCase or snake_case part. `a` adds the `_`s after it (before it for the last part) |
-| `p` | a paragraph (`a` adds the blank lines after it); on a terminal's command line, the prompt (`a`: prompt + command; `i`: command) |
-| `o` | a terminal command's output (`a`: full output lines; `i`: trimmed output) |
+| `p` | a paragraph (`a` adds the blank lines after it; respects terminal prompt/command boundaries) |
+| `P` | a terminal prompt (`a`: prompt + command; `i`: command) |
+| `O` | a terminal command's output (`a`: full output lines; `i`: trimmed output) |
 | other punctuation or space | the text between two of that character, e.g. `m i ,`; `a` adds only the second one |
 
 Quote pairs match only within one line, and `pair` does not skip escaped delimiters (mini.ai does the same).
@@ -822,7 +823,7 @@ A terminal buffer is named after the title its program sets, else `<cwd>: <proce
 
 - **Insert mode**: keys go to the running PTY process (supporting full-screen TUI apps on the alternate screen, ANSI 16/256/RGB colors, cursor visibility and shape). Press `Esc` on the primary screen, or `ctrl-\ ctrl-n` anywhere (including full-screen TUI apps where `Esc` goes to the app), to return to Normal mode.
 - **Normal / Extend mode**: scrollback and program output are read-only, so all neo motions, search (`/`, `?`, `n`, `N`), yank (`y`), selections, multicursors and macros work freely across history. On an interactive shell (`fish`, `bash`, `zsh`), OSC 133 shell integration marks the active command-line area after the prompt so all Normal/Extend edit and change actions (`d`, `c`, `r`, `p`, `~`, `ctrl-a`/`ctrl-x`, `u`/`U`, multicursors, `.`, textobjects) work natively there and flush back to the shell on `Enter` or `Tab` (`ctrl-c` discards a draft and sends `SIGINT`).
-- **Jumping prompts and outputs**: `[ p` / `] p` jump to the previous / next prompt, `[ o` / `] o` jump to the previous / next non-empty command output, and the built-in `p` / `o` textobjects work with `m a`, `m i`, `g [` and `g ]`.
+- **Prompt, output, and boundary isolation**: `P` / `O` select prompts and non-empty command outputs (`m a P`, `m i P`, `] P`, `[ P`, `] O`, `[ O`, `g [`, `g ]`, with `] <id>` / `[ <id>` placing the cursor at the end/start in the direction of travel). `p` selects paragraphs in both scrollback and the active command line. Scrollback and editable input act as separate halves (`x`, `X`, `%`, textobjects, and Normal motions never combine them unless you explicitly extend across with `v`; `%%` selects the whole buffer).
 - **Configuration & Lua**: customize terminal Normal/Extend keys under `[keys.terminal]` (`neo.keys.terminal`), keep exited terminals open with `auto_close_terminal = false` (`:set auto_close_terminal false`), and configure panel layout via `require("neo.terminal").setup({ layout = ... })` or drive buffers directly with `neo.terminal.{open,zones,send,running,enter_insert}`.
 
 ## Unsaved changes and detaching

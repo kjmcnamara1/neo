@@ -216,6 +216,9 @@ pub struct Pane {
     pub sticky: Option<(Selection, Vec<usize>)>,
     /// Drawn on a float's top border above the pane.
     pub title: Option<String>,
+    /// True just after `%` selected one half of a split terminal buffer
+    /// (readonly or editable), so a second `%` selects both.
+    pub(crate) select_all_split: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -450,6 +453,7 @@ impl Session {
                 previous: None,
                 sticky: None,
                 title: None,
+                select_all_split: false,
             },
         );
         id
@@ -1320,6 +1324,7 @@ impl Session {
             win.width = width;
             win.height = height;
         }
+        self.ensure_cursor_visible(w);
     }
 
     /// Shows the file at `path` in the focused pane; a directory shows its
@@ -2348,11 +2353,13 @@ impl Session {
             match &focus {
                 Some((id, after)) if *id == pane.id => {
                     pane.selection = crlf_safe(&b.text, after.clone().clamp(len));
+                    pane.select_all_split = false;
                 }
                 _ => {
                     pane.selection =
                         crlf_safe(&b.text, changes.map_selection(&pane.selection).clamp(len));
                     pane.scroll = pane.scroll.min(last);
+                    pane.select_all_split = false;
                 }
             }
         }

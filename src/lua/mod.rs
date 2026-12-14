@@ -647,10 +647,24 @@ fn with_host<R>(
                     });
                 }
                 let primary = primary.unwrap_or(1).clamp(1, n) - 1;
-                let sel = text::crlf_safe(t, Selection::new(ranges, primary).clamp(len));
-                s.pane_mut(focus)
-                    .ok_or_else(|| rt("no focused pane"))?
-                    .selection = sel;
+                let mut sel = text::crlf_safe(t, Selection::new(ranges, primary).clamp(len));
+                if !extend && let Some(cs) = s.term_cmd_start(w).filter(|&cs| cs > 0) {
+                    sel = text::crlf_safe(
+                        t,
+                        sel.transform(|r| {
+                            if r.from() < cs && r.to() > cs {
+                                Range::new(cs, r.head)
+                            } else {
+                                r
+                            }
+                        })
+                        .clamp(len),
+                    );
+                }
+                let pane = s.pane_mut(focus).ok_or_else(|| rt("no focused pane"))?;
+                pane.selection = sel;
+                pane.select_all_split = false;
+                s.ensure_cursor_visible(w);
                 Ok(())
             })?,
         )?;

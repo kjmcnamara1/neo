@@ -1419,6 +1419,7 @@ fn render_pane(
             }
         }
 
+        let mut row_cursors = Vec::new();
         for (i, r) in ranges.iter().enumerate() {
             let mut pos = if mode == Mode::Insert {
                 r.head
@@ -1445,24 +1446,70 @@ fn render_pane(
                 continue;
             }
             let x = rect.x + (col - hscroll) as u16;
-            let cursor_style = match (focused, i == primary) {
-                (true, true) => {
-                    terminal_cursor = Some((x, y));
-                    if live_term {
-                        continue;
-                    }
-                    primary_style
-                }
-                (true, false) => secondary_style,
-                (false, _) => inactive_style,
-            };
+            row_cursors.push((i, x, cw));
+        }
+
+        let paint_block = |grid: &mut Grid, x: u16, cw: usize, over: Style| {
             for c in 0..cw {
                 let cx = x + c as u16;
                 if cx >= rect.x + rect.width {
                     break;
                 }
-                let style = grid.get(cx, y).style.overlaid(cursor_style);
+                let style = grid.get(cx, y).style.overlaid(over);
                 grid.set_style(cx, y, style);
+            }
+        };
+        for &(i, x, cw) in &row_cursors {
+            match (focused, i == primary) {
+                (true, true) => {
+                    terminal_cursor = Some((x, y));
+                    if !live_term {
+                        paint_block(grid, x, cw, primary_style);
+                    }
+                }
+                (false, _) => paint_block(grid, x, cw, inactive_style),
+                (true, false) => match mode {
+                    Mode::Normal => paint_block(grid, x, cw, secondary_style),
+                    Mode::Extend => {
+                        for c in 0..cw {
+                            let cx = x + c as u16;
+                            if cx >= rect.x + rect.width {
+                                break;
+                            }
+                            let cell = grid.get(cx, y);
+                            let mut style = cell.style;
+                            style.underline = true;
+                            if cell.symbol == " " && secondary_style.bg != Color::Reset {
+                                style.fg = secondary_style.bg;
+                            }
+                            grid.set_style(cx, y, style);
+                        }
+                    }
+                    Mode::Insert => {
+                        let bar_fg = secondary_style.bg;
+                        let put_bar = |grid: &mut Grid, bx: u16, sym: &str| {
+                            let mut style = grid.get(bx, y).style;
+                            if bar_fg != Color::Reset {
+                                style.fg = bar_fg;
+                            }
+                            grid.put(bx, y, sym, style);
+                        };
+                        if grid.get(x, y).symbol == " " {
+                            put_bar(grid, x, "▏");
+                        } else if x > rect.x
+                            && grid.get(x - 1, y).symbol == " "
+                            && !row_cursors.iter().any(|&(_, cx, _)| cx == x - 1)
+                        {
+                            put_bar(grid, x - 1, "▕");
+                        } else {
+                            put_bar(grid, x, "▏");
+                            if cw == 2 && x + 1 < rect.x + rect.width {
+                                let cont = grid.get(x + 1, y).style;
+                                grid.put(x + 1, y, " ", cont);
+                            }
+                        }
+                    }
+                },
             }
         }
     }
@@ -2038,7 +2085,7 @@ mod tests {
         // filtered; `esc` in it clears the filter and hides it.
         f.s.window_mut(f.w).unwrap().prompt = None;
         assert!(row_of(&frame(&f), 1).starts_with("│> mai"));
-        for k in crate::core::keyparse::parse_keys("f esc").unwrap() {
+        for k in crate::core::keyparse::parse_keys("F esc").unwrap() {
             f.s.handle_key(f.w, k);
         }
         assert!(!row_of(&frame(&f), 1).contains("> mai"));
@@ -3112,5 +3159,49 @@ mod tests {
         let fr = frame(&f);
         assert!(fr.cursor.is_some());
         assert_eq!(fr.cursor_shape, CursorShape::Underline);
+    }
+
+    #[test]
+    fn secondary_cursors_match_mode_shape() {
+        let sec = |f: &Fx| f.s.highlights.ui("CursorSecondary");
+        let sel_bg = |f: &Fx| f.s.highlights.ui("Selection").bg;
+
+        // "abc def\nxy z" — secondary cursor is placed in row 0.
+        let mut f = fx(20, 4, "abc def\nxy z");
+        set_sel(&mut f, vec![Range::point(4, 12), Range::point(8, 12)], 1);
+
+        // Normal: solid CursorSecondary block.
+        let fr = frame(&f);
+        assert_eq!(fr.cursor_shape, CursorShape::Block);
+        assert_eq!(fr.grid.get(4, 0).style.bg, sec(&f).bg);
+
+        // Extend: underline (no solid CursorSecondary block bg), Selection stays.
+        f.s.apply(f.w, Action::ToggleExtend).unwrap();
+        let fr = frame(&f);
+        assert_eq!(fr.cursor_shape, CursorShape::Underline);
+        assert!(fr.grid.get(4, 0).style.underline);
+        assert_eq!(fr.grid.get(4, 0).style.bg, sel_bg(&f));
+
+        // Insert: bar cursor (`▕` in preceding space at col 3 for col 4 'd'; `▏` on col 0 / space).
+        f.s.apply(f.w, Action::ToggleExtend).unwrap();
+        f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
+            .unwrap();
+        set_sel(&mut f, vec![Range::new(4, 4), Range::new(8, 8)], 1);
+        let fr = frame(&f);
+        assert_eq!(fr.cursor_shape, CursorShape::Bar);
+        assert_eq!(fr.grid.get(3, 0).symbol, "▕");
+        assert_eq!(fr.grid.get(3, 0).style.fg, sec(&f).bg);
+
+        // Secondary Insert cursor at col 0 ('a') draws `▏`.
+        set_sel(&mut f, vec![Range::new(0, 0), Range::new(8, 8)], 1);
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(0, 0).symbol, "▏");
+        assert_eq!(fr.grid.get(0, 0).style.fg, sec(&f).bg);
+
+        // Secondary Insert cursor on a space (' ' at col 3) draws `▏`.
+        set_sel(&mut f, vec![Range::new(3, 3), Range::new(8, 8)], 1);
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(3, 0).symbol, "▏");
+        assert_eq!(fr.grid.get(3, 0).style.fg, sec(&f).bg);
     }
 }

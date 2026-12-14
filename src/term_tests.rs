@@ -158,8 +158,8 @@ fn cmdline_multicursor_textobjects_macros_and_dot() {
     keys(&mut f, "g l .");
     assert!(f.text().ends_with("baz"));
 
-    // Regex multicursor `s` inside command line.
-    keys(&mut f, "m i p");
+    // Textobject `P` inside the command line + regex multicursor `s`.
+    keys(&mut f, "m i P");
     type_str(&mut f, "s");
     type_str(&mut f, "a");
     press(&mut f, KeyCode::Enter);
@@ -329,52 +329,68 @@ fn prompt_and_output_jumps_and_textobjects() {
     let text = f.text();
     let line_of = |s: &str| text.find(s).unwrap();
 
-    // Start at top, jump prompts with `] p` and `[ p`.
-    keys(&mut f, "g g");
-    keys(&mut f, "] p");
-    assert_eq!(f.sel().primary().cursor(), line_of("echo one"));
-    keys(&mut f, "] p");
-    assert_eq!(f.sel().primary().cursor(), line_of("cd /tmp"));
-    keys(&mut f, "[ p");
-    assert_eq!(f.sel().primary().cursor(), line_of("echo one"));
-
-    // Jump outputs with `] o` and `[ o` (skips empty `cd /tmp` output!).
-    keys(&mut f, "g g");
-    keys(&mut f, "] o");
-    assert_eq!(f.sel().primary().cursor(), line_of("out1"));
-    keys(&mut f, "] o");
-    assert_eq!(f.sel().primary().cursor(), line_of("out2"));
-    keys(&mut f, "[ o");
-    assert_eq!(f.sel().primary().cursor(), line_of("out1"));
-
-    // In the history, `p` is a paragraph (here every line above the
-    // command line); in the command line, the prompt and command.
-    keys(&mut f, "m i p");
+    // Start at top (inside `$ echo one`), jump/select prompts with `] P` and `[ P`
+    // (cursor ends in direction of travel).
     let slice = |r: Range| text[r.from()..r.to()].to_string();
-    let history = &text[..text.rfind("$ tail").unwrap()];
+    keys(&mut f, "g g");
+    keys(&mut f, "] P");
+    assert_eq!(slice(f.sel().primary()), "$ cd /tmp");
+    assert!(f.sel().primary().anchor < f.sel().primary().head);
+    keys(&mut f, "] P");
+    assert_eq!(slice(f.sel().primary()), "$ echo two");
+    assert!(f.sel().primary().anchor < f.sel().primary().head);
+    keys(&mut f, "[ P");
+    assert_eq!(slice(f.sel().primary()), "$ cd /tmp");
+    assert!(f.sel().primary().anchor > f.sel().primary().head);
+    keys(&mut f, "[ P");
+    assert_eq!(slice(f.sel().primary()), "$ echo one");
+    assert!(f.sel().primary().anchor > f.sel().primary().head);
+
+    // Jump/select outputs with `] O` and `[ O` (skips empty `cd /tmp` output!; selects `a` = output_outer).
+    keys(&mut f, "g g");
+    keys(&mut f, "] O");
+    assert_eq!(slice(f.sel().primary()), "out1\n");
+    assert!(f.sel().primary().anchor < f.sel().primary().head);
+    keys(&mut f, "] O");
+    assert_eq!(slice(f.sel().primary()), "out2\n");
+    keys(&mut f, "[ O");
+    assert_eq!(slice(f.sel().primary()), "out1\n");
+    assert!(f.sel().primary().anchor > f.sel().primary().head);
+
+    // `p` is a paragraph everywhere, bounded to its terminal half.
+    keys(&mut f, "g g m i p");
+    let history = &text[..text.rfind("tail").unwrap()];
     assert_eq!(slice(f.sel().primary()), history.trim_start_matches('\n'));
-    keys(&mut f, "g e m a p");
-    assert_eq!(slice(f.sel().primary()), "$ tail");
+    keys(&mut f, "g g 2 m i n P");
+    assert_eq!(slice(f.sel().primary()), "cd /tmp");
+    keys(&mut f, "m i l P");
+    assert_eq!(slice(f.sel().primary()), "echo one");
     keys(&mut f, "g e m i p");
     assert_eq!(slice(f.sel().primary()), "tail");
-    // `x` there selects just the command; `g h` twice reaches the prompt.
+    keys(&mut f, "g e m a P");
+    assert_eq!(slice(f.sel().primary()), "tail");
+    keys(&mut f, "g e m i P");
+    assert_eq!(slice(f.sel().primary()), "tail");
+    // `x` on editable part selects just the command; `g h` twice reaches the prompt; `x` on prompt selects only prompt.
     keys(&mut f, "g e x");
     assert_eq!(slice(f.sel().primary()), "tail");
     keys(&mut f, "g l g h");
     assert_eq!(f.sel().primary().cursor(), line_of("tail"));
     keys(&mut f, "g h");
     assert_eq!(f.sel().primary().cursor(), line_of("$ tail"));
-    keys(&mut f, "g l");
+    keys(&mut f, "x");
+    assert_eq!(slice(f.sel().primary()), "$ ");
+    keys(&mut f, "g h g l");
     assert_eq!(f.sel().primary().cursor(), line_of("$ tail") + 1);
     keys(&mut f, "g l");
     assert_eq!(f.sel().primary().cursor(), line_of("tail") + 3);
-    keys(&mut f, "g g m i o");
+    keys(&mut f, "g g m i O");
     assert_eq!(slice(f.sel().primary()), "out1");
-    keys(&mut f, "g g ] o m i n o");
+    keys(&mut f, "g g ] O m i n O");
     assert_eq!(slice(f.sel().primary()), "out2");
-    keys(&mut f, "m i l o");
+    keys(&mut f, "m i l O");
     assert_eq!(slice(f.sel().primary()), "out1");
-    keys(&mut f, "g ] o");
+    keys(&mut f, "g ] O");
     assert_eq!(f.sel().primary().cursor(), line_of("out1") + "out1".len());
 }
 
@@ -682,7 +698,7 @@ fn auto_close_terminal_on_exit() {
         buf,
         TermIn::Output(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\abc".to_vec()),
     );
-    keys(&mut f, "m i p d");
+    keys(&mut f, "m i P d");
     assert_eq!(f.text(), "$ ");
     assert!(f.s.buffer(buf).unwrap().term.as_ref().unwrap().draft_dirty);
     let _ = f.s.take_term_outbox();
@@ -839,4 +855,81 @@ fn tui_alt_screen_never_shifts_with_scrolloff() {
             && s.rows == expected_rect.height),
         "expected spawn updated to {expected_rect:?}, got {sizes:?}"
     );
+}
+
+#[test]
+fn terminal_readonly_and_editable_act_as_separate_halves() {
+    let mut f = tx();
+    let buf = create_term(&mut f, true, false);
+    f.s.term_input(
+        buf,
+        TermIn::Output(
+            b"\x1b]133;A\x1b\\hist\r\n\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\one two".to_vec(),
+        ),
+    );
+    let text = f.text();
+    let cs = text.find("one two").unwrap();
+    let slice = |f: &Fx| text[f.sel().primary().from()..f.sel().primary().to()].to_string();
+
+    // `x` and `X` on readonly prompt line stay strictly inside [0, cs).
+    keys(&mut f, "g e g h g h x");
+    assert_eq!(slice(&f), "$ ");
+    keys(&mut f, "x");
+    assert_eq!(slice(&f), "$ ");
+    keys(&mut f, "g e g h g h X");
+    assert_eq!(slice(&f), "$ ");
+    keys(&mut f, "X");
+    assert_eq!(slice(&f), "$ ");
+
+    // `x` and `X` on editable part stay strictly inside [cs, len).
+    keys(&mut f, "g e x");
+    assert_eq!(slice(&f), "one two");
+    keys(&mut f, "x");
+    assert_eq!(slice(&f), "one two");
+    keys(&mut f, "g e X");
+    assert_eq!(slice(&f), "one two");
+
+    // `%` selects the current half; second `%` (`%%`) selects the entire buffer.
+    keys(&mut f, "g g %");
+    assert_eq!(f.sel().primary(), Range::new(0, cs));
+    keys(&mut f, "%");
+    assert_eq!(f.sel().primary(), Range::new(0, text.len()));
+    keys(&mut f, "g e %");
+    assert_eq!(f.sel().primary(), Range::new(cs, text.len()));
+    keys(&mut f, "%");
+    assert_eq!(f.sel().primary(), Range::new(0, text.len()));
+
+    // Normal motions and textobjects never span across `cs`.
+    keys(&mut f, "g g m a p");
+    assert!(
+        f.sel().primary().to() <= cs,
+        "ro p crossed: {:?}",
+        f.sel().primary()
+    );
+    keys(&mut f, "g e m a P");
+    assert!(
+        f.sel().primary().from() >= cs,
+        "rw P crossed: {:?}",
+        f.sel().primary()
+    );
+    keys(&mut f, "g e b b");
+    let r = f.sel().primary();
+    assert!(!(r.from() < cs && r.to() > cs), "b crossed: {r:?}");
+    keys(&mut f, "g g / w enter");
+    let r = f.sel().primary();
+    assert!(!(r.from() < cs && r.to() > cs), "search crossed: {r:?}");
+
+    // Explicit `v` (Extend mode) CAN select across `cs`, and `alt-;` preserves it.
+    keys(&mut f, "g e g h ; v h");
+    let r = f.sel().primary();
+    assert!(
+        r.from() < cs && r.to() > cs,
+        "expected explicit v to cross {cs}: {r:?}"
+    );
+    keys(&mut f, "alt-;");
+    let flipped = f.sel().primary();
+    assert!(flipped.from() < cs && flipped.to() > cs);
+    // `x` on an explicit cross-boundary selection keeps crossing.
+    keys(&mut f, "x");
+    assert!(f.sel().primary().from() < cs && f.sel().primary().to() > cs);
 }

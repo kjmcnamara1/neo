@@ -524,7 +524,11 @@ impl Session {
             }
             Action::ExtendToLineBounds => {
                 let v = self.view(w);
-                self.set_selection(w, edit::extend_to_line_bounds(&v.text, &v.sel));
+                let sel = match self.term_cmd_start(w).filter(|&cs| cs > 0) {
+                    Some(cs) => edit::extend_to_line_bounds_in_bounds(&v.text, &v.sel, cs),
+                    None => edit::extend_to_line_bounds(&v.text, &v.sel),
+                };
+                self.set_selection(w, sel);
             }
             Action::ShrinkToLineBounds => {
                 let v = self.view(w);
@@ -1145,29 +1149,32 @@ impl Session {
             Action::Later(n) => self.step_history(w, Hist::Later, n.saturating_mul(count))?,
 
             Action::SelectAll => {
-                let len = self.view(w).text.len_chars();
-                self.set_selection(w, Selection::single(Range::new(0, len)));
+                let v = self.view(w);
+                let len = v.text.len_chars();
+                if let Some(cs) = self.term_cmd_start(w).filter(|&cs| cs > 0) {
+                    let half = if v.sel.primary().from() < cs {
+                        Range::new(0, cs)
+                    } else {
+                        Range::new(cs, len)
+                    };
+                    let was_split = self.pane(focus).is_some_and(|p| p.select_all_split);
+                    if was_split && v.sel.ranges() == [half] {
+                        self.set_selection_raw(w, Selection::single(Range::new(0, len)));
+                    } else {
+                        self.set_selection(w, Selection::single(half));
+                        self.pane_mut(focus)
+                            .expect("focused pane exists")
+                            .select_all_split = true;
+                    }
+                } else {
+                    self.set_selection(w, Selection::single(Range::new(0, len)));
+                }
             }
             Action::SelectLine => {
                 let v = self.view(w);
-                let lines = edit::select_line(&v.text, &v.sel, count);
-                // In a terminal, the command line is a line of its own.
-                let sel = match self.term_cmd_start(w) {
-                    Some(cs) => {
-                        let len = v.text.len_chars();
-                        let ranges =
-                            v.sel
-                                .ranges()
-                                .iter()
-                                .zip(lines.ranges())
-                                .map(|(r, l)| match () {
-                                    _ if r.from() < cs => *l,
-                                    _ if r.head < r.anchor => Range::new(len, cs),
-                                    _ => Range::new(cs, len),
-                                });
-                        Selection::new(ranges.collect(), lines.primary_index())
-                    }
-                    None => lines,
+                let sel = match self.term_cmd_start(w).filter(|&cs| cs > 0) {
+                    Some(cs) => edit::select_line_in_bounds(&v.text, &v.sel, count, cs),
+                    None => edit::select_line(&v.text, &v.sel, count),
                 };
                 self.set_selection(w, sel);
             }
@@ -1179,7 +1186,7 @@ impl Session {
             }
             Action::FlipSelection => {
                 let sel = self.view(w).sel.transform(Range::flip);
-                self.set_selection(w, sel);
+                self.set_selection_raw(w, sel);
             }
             Action::KeepPrimary => {
                 let sel = self.view(w).sel.keep_primary();
@@ -1637,10 +1644,28 @@ impl Session {
     }
 
     fn set_selection(&mut self, w: WindowId, sel: Selection) {
+        let mut sel = sel;
+        if self.window(w).is_some_and(|win| win.mode != Mode::Extend)
+            && let Some(cs) = self.term_cmd_start(w).filter(|&cs| cs > 0)
+        {
+            sel = sel.transform(|r| {
+                if r.from() < cs && r.to() > cs {
+                    Range::new(cs, r.head)
+                } else {
+                    r
+                }
+            });
+        }
+        self.set_selection_raw(w, sel);
+    }
+
+    fn set_selection_raw(&mut self, w: WindowId, sel: Selection) {
         let focus = self.focused_pane_id(w);
         let text = self.view(w).text;
         let sel = crlf_safe(&text, sel.clamp(text.len_chars()));
-        self.pane_mut(focus).expect("focused pane exists").selection = sel;
+        let pane = self.pane_mut(focus).expect("focused pane exists");
+        pane.selection = sel;
+        pane.select_all_split = false;
     }
 
     #[cfg(test)]
@@ -1716,7 +1741,7 @@ impl Session {
         self.term_cmd_start(w)
     }
 
-    fn term_cmd_start(&self, w: WindowId) -> Option<usize> {
+    pub(crate) fn term_cmd_start(&self, w: WindowId) -> Option<usize> {
         let b = self.buffer(self.focused_buffer(w))?;
         b.term.as_ref()?.editable_start(&b.text)
     }

@@ -99,7 +99,7 @@ pub struct Explorer {
     /// A collapsed line's id → the ids of the directories collapsed into
     /// it, top first (listed like the rest).
     pub chains: HashMap<u64, Vec<u64>>,
-    /// The whole tree's files, filtered by the query (`f`).
+    /// The whole tree's files, filtered by the query (`F`).
     pub walk: Option<ItemLayer>,
     /// The filter's query is a regex.
     pub regex: bool,

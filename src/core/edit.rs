@@ -3,7 +3,7 @@ use ropey::Rope;
 use crate::core::buffer::LineEnding;
 use crate::core::changeset::{Assoc, ChangeSet};
 use crate::core::selection::{Range, Selection};
-use crate::core::text::{char_class, first_non_ws, last_line, line_end, line_start};
+use crate::core::text::{CharClass, char_class, first_non_ws, last_line, line_end, line_start};
 use crate::core::visual::char_col;
 
 /// One replacement of `from..to` by `ins`.
@@ -218,20 +218,59 @@ pub fn delete_to_line_end(text: &Rope, sel: &Selection) -> (ChangeSet, Selection
     })
 }
 
+fn range_bounds(len: usize, r: Range, split: Option<usize>) -> (usize, usize) {
+    match split {
+        Some(cs) if cs > 0 => {
+            if r.from() < cs && r.to() > cs {
+                (0, len)
+            } else if r.from() >= cs {
+                (cs, len)
+            } else {
+                (0, cs)
+            }
+        }
+        _ => (0, len),
+    }
+}
+
 /// `X`: each selection grows by one step over the lines it touches: their
 /// text from the first non-blank, then from the line starts, then with the
 /// line ending. Whole lines stay as they are. A backward selection stays
 /// backward.
 pub fn extend_to_line_bounds(text: &Rope, sel: &Selection) -> Selection {
+    extend_to_line_bounds_inner(text, sel, None)
+}
+
+/// `X` inside a terminal buffer split at `split`: ranges stay inside
+/// `[0, split)` or `[split, len)` unless they already cross `split`.
+pub fn extend_to_line_bounds_in_bounds(text: &Rope, sel: &Selection, split: usize) -> Selection {
+    extend_to_line_bounds_inner(text, sel, Some(split))
+}
+
+fn extend_to_line_bounds_inner(text: &Rope, sel: &Selection, split: Option<usize>) -> Selection {
     let len = text.len_chars();
     sel.clone().transform(|r| {
-        let first = text.char_to_line(r.from().min(len));
-        let last = text.char_to_line(r.to().saturating_sub(1).max(r.from()).min(len));
-        let start = line_start(text, first);
+        let (min, max) = range_bounds(len, r, split);
+        if min == max {
+            return r;
+        }
+        let first = text.char_to_line(r.from().clamp(min, max));
+        let last = text.char_to_line(r.to().saturating_sub(1).max(r.from()).clamp(min, max));
+        let start = line_start(text, first).max(min);
+        let end_no_nl = line_end(text, last).min(max);
+        let end_with_nl = line_start(text, last + 1).min(max);
+        let non_ws = if min == 0 {
+            first_non_ws(text, first).min(max)
+        } else {
+            let le = line_end(text, first).min(max);
+            (start..le)
+                .find(|&i| char_class(text.char(i)) != CharClass::Whitespace)
+                .unwrap_or(le)
+        };
         let stages = [
-            (first_non_ws(text, first), line_end(text, last)),
-            (start, line_end(text, last)),
-            (start, line_start(text, last + 1)),
+            (non_ws, end_no_nl),
+            (start, end_no_nl),
+            (start, end_with_nl),
         ];
         let covered = |&(a, b): &(usize, usize)| a >= b || (r.from() <= a && b <= r.to());
         let (a, b) = stages
@@ -656,18 +695,52 @@ pub fn open_line(
 /// `x` (Helix's `extend_line`): each selection grows to whole lines, then
 /// by `count` more lines below it, or above it when it is backward.
 pub fn select_line(text: &Rope, sel: &Selection, count: usize) -> Selection {
+    select_line_inner(text, sel, count, None)
+}
+
+/// `x` inside a terminal buffer split at `split`: ranges stay inside
+/// `[0, split)` or `[split, len)` unless they already cross `split`.
+pub fn select_line_in_bounds(
+    text: &Rope,
+    sel: &Selection,
+    count: usize,
+    split: usize,
+) -> Selection {
+    select_line_inner(text, sel, count, Some(split))
+}
+
+fn select_line_inner(
+    text: &Rope,
+    sel: &Selection,
+    count: usize,
+    split: Option<usize>,
+) -> Selection {
     let count = count.max(1);
     let len = text.len_chars();
     sel.clone().transform(|r| {
-        let first = text.char_to_line(r.from().min(len));
-        let last = text.char_to_line(r.to().saturating_sub(1).max(r.from()).min(len));
-        let (start, end) = (line_start(text, first), line_start(text, last + 1));
+        let (min, max) = range_bounds(len, r, split);
+        if split.is_some() && min == max {
+            return Range::new(min, max);
+        }
+        let first = text.char_to_line(r.from().clamp(min, max));
+        let last = text.char_to_line(r.to().saturating_sub(1).max(r.from()).clamp(min, max));
+        let line_lo = |l: usize| line_start(text, l).max(min);
+        let line_hi = |l: usize| line_start(text, l + 1).min(max);
+        let (start, end) = (line_lo(first), line_hi(last));
         let n = if r.from() == start && r.to() == end {
             count
         } else {
             count - 1
         };
-        if r.head < r.anchor {
+        if split.is_some() {
+            let min_line = text.char_to_line(min);
+            let max_line = text.char_to_line(max.saturating_sub(1).max(min));
+            if r.head < r.anchor {
+                Range::new(end, line_lo(first.saturating_sub(n).max(min_line)))
+            } else {
+                Range::new(start, line_hi((last + n).min(max_line)))
+            }
+        } else if r.head < r.anchor {
             Range::new(end, line_start(text, first.saturating_sub(n)))
         } else {
             Range::new(start, line_start(text, last + 1 + n))

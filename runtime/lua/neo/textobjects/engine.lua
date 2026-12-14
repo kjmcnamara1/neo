@@ -9,9 +9,9 @@ local M = {}
 local Window = {}
 Window.__index = Window
 
--- The rows `[first, last)` of the focused buffer.
-function M.window(first, last)
-  local lines = neo.lines(first, last)
+-- The rows `[first, last)` of the focused buffer (or via `lines_fn`).
+function M.window(first, last, lines_fn)
+  local lines = (lines_fn or neo.lines)(first, last)
   local starts, off = {}, 0
   for k, line in ipairs(lines) do
     starts[k] = off

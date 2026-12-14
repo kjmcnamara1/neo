@@ -13,7 +13,7 @@
 -- delete, add lines to create (a trailing `/` makes a directory), paste
 -- yanked lines to copy or move, indent to nest; `:w` lists the file
 -- operations and `y` applies them. `enter` opens the selected files or
--- folds the selected directories, `f` filters (`alt-h`/`alt-i`/`alt-r`
+-- folds the selected directories, `F` filters (`alt-h`/`alt-i`/`alt-r`
 -- toggle hidden, ignored and regex; `esc` clears it), `alt-z` toggles
 -- collapsing, `alt-p` the preview, `backspace` goes up. Each terminal
 -- window has its own sidebar and tree, kept while the sidebar is hidden.
@@ -93,21 +93,12 @@ local function build(layout, buf)
   return spec
 end
 
--- The focused buffer's file, if it has one.
-local function current_file()
-  for _, b in ipairs(neo.buffers()) do
-    if b.current then
-      return b.path
-    end
-  end
-end
-
 -- Opens the explorer (at `opts.dir`, default the project root) in
 -- `opts.layout`, with the cursor on the current file.
 function M.open(opts)
   opts = opts or {}
-  local file = current_file()
-  local buf = neo.explorer.open(opts.dir, { private = true })
+  local file = neo.path()
+  local buf = neo.explorer.open(opts.dir, { private = true, file = file })
   local spec = build(layout_of(opts.layout or M.config.layout), buf)
   spec.enter = "list"
   local r = neo.win.open(spec)

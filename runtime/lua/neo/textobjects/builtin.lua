@@ -75,7 +75,7 @@ local function argument(ctx)
   if cache[ctx.window] then
     return cache[ctx.window]
   end
-  local win = engine.window(ctx.window.first_row, ctx.window.last_row)
+  local win = engine.window(ctx.window.first_row, ctx.window.last_row, ctx.lines)
   local text, out = win.text, {}
   for open, close in pairs(OPEN) do
     matchers.each_match(text, "%b" .. open .. close, function(s, e)
@@ -146,12 +146,11 @@ local function blank(line)
   return not line:find("%S")
 end
 
--- Runs of non-blank (or blank) lines as whole lines, above row `stop`
--- when given; a paragraph's `a` adds the blank lines after it, or before
--- it at the end.
-local function paragraphs(ctx, stop)
+-- Runs of non-blank (or blank) lines as whole lines; a paragraph's `a`
+-- adds the blank lines after it, or before it at the end.
+local function paragraphs(ctx)
   local first, last_row = ctx.window.first_row, ctx.buffer_range[3]
-  local lines = ctx.lines(first, math.min(ctx.window.last_row, stop or math.huge))
+  local lines = ctx.lines(first, ctx.window.last_row)
   local runs, k = {}, 1
   while k <= #lines do
     local j = k
@@ -203,26 +202,31 @@ local defs = {
     end,
   },
   w = { find = subwords },
-  -- A paragraph; in a terminal's command line, the prompt and command
-  -- (`a`: prompt + command, `i`: command), and the history above it
-  -- holds the paragraphs.
-  p = {
+  -- A paragraph (`a` adds trailing blank lines, or leading ones at EOF).
+  p = { find = paragraphs },
+  -- A terminal prompt / command (`a`: prompt + command; `i`: command).
+  -- On an editable command line, keep `a` and `i` inside the command
+  -- (or prompt when empty) so selections never cross editable_start.
+  P = {
+    terminal_zones = true,
     find = function(ctx)
-      local ref = ctx.reference
+      local out = {}
       for _, z in ipairs(neo.terminal.zones(ctx.window.first_row, ctx.window.last_row)) do
         if z.editable then
-          local at = z.prompt
-          if ref[1] > at[1] or (ref[1] == at[1] and ref[2] >= at[2]) then
-            return { { a = z.prompt, i = z.command or z.prompt } }
-          end
-          return paragraphs(ctx, at[1])
+          local c = z.command
+          local has_cmd = c and (c[1] < c[3] or c[2] < c[4])
+          local r = has_cmd and c or z.prompt
+          out[#out + 1] = { a = r, i = r }
+        else
+          out[#out + 1] = { a = z.prompt, i = z.command or z.prompt }
         end
       end
-      return paragraphs(ctx)
+      return out
     end,
   },
   -- A terminal command's output (`a`: full output lines, `i`: trimmed output).
-  o = {
+  O = {
+    terminal_zones = true,
     find = function(ctx)
       local out = {}
       for _, z in ipairs(neo.terminal.zones(ctx.window.first_row, ctx.window.last_row)) do
