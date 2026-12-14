@@ -201,6 +201,7 @@ local function run(ai, id, def, opts, side)
     split = nil
   end
   local out, matched, empty = {}, false, false
+  local hits = {}
 
   local function run_slice(indices, v_count, v_buf_range, v_lines, to_virt, from_virt)
     if #indices == 0 or v_count == 0 then
@@ -284,6 +285,8 @@ local function run(ai, id, def, opts, side)
           matched = true
         elseif found and found[1] == found[2] then
           empty = true
+          local p = from_virt(win:pos(found[1]))
+          hits[k] = { anchor = p, head = p }
         elseif found then
           local range = win:range(found)
           local a = from_virt({ range[1], range[2] })
@@ -292,6 +295,15 @@ local function run(ai, id, def, opts, side)
             out[k] = { anchor = b, head = a }
           else
             out[k] = { anchor = a, head = b }
+          end
+          hits[k] = { anchor = out[k].anchor, head = out[k].head }
+          -- The `i` region of the same object, for surround.
+          for _, c in ipairs(cs) do
+            if c[ai] == found and c.i then
+              local ir = win:range(c.i)
+              hits[k].inner = { from_virt({ ir[1], ir[2] }), from_virt({ ir[3], ir[4] }) }
+              break
+            end
           end
           matched = true
         end
@@ -336,6 +348,9 @@ local function run(ai, id, def, opts, side)
       return false
     end
     error(err, 0)
+  end
+  if opts.dry then
+    return hits
   end
   if matched then
     neo.set_selections(out, sels.primary)
@@ -384,6 +399,9 @@ local function dispatch(ai, id, opts, side)
     return false
   end
   if def.input and not opts.input then
+    if opts.dry then
+      return {}
+    end
     ask(def.input, function(answers)
       run(ai, id, def, { count = opts.count, search = opts.search, input = answers }, side)
     end)
@@ -398,6 +416,16 @@ end
 -- returns false and selects once the prompts are answered.
 function M.select(ai, id, opts)
   return dispatch(ai, id, opts, nil)
+end
+
+-- The ranges `select` would set, without setting them: a table from
+-- selection index to `{ anchor, head, inner? }` (anchor equal to head for
+-- an empty object), with no entry where nothing was found. `inner` is the
+-- object's `i` region as `{ start, end }`. Objects that prompt need
+-- `opts.input`.
+function M.find(ai, id, opts)
+  opts = setmetatable({ dry = true }, { __index = opts or {} })
+  return dispatch(ai, id, opts, nil) or {}
 end
 
 -- Moves each cursor to the `side` ("left" or "right") edge of object `id`,

@@ -548,6 +548,52 @@ fn with_host<R>(
                 },
             )?,
         )?;
+        ts.set(
+            "lang_at",
+            scope.create_function(move |_, (row, col): (usize, usize)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let b = focused_buffer(s, w)?;
+                let Some(syn) = &b.syntax else {
+                    return Ok(None);
+                };
+                let at = text::pos_to_char(&b.text, row, col).map_err(rt)?;
+                let byte = b.text.char_to_byte(at);
+                // The deepest layer covering `byte` (the root covers all).
+                let lang = syn
+                    .layers
+                    .iter()
+                    .filter(|l| {
+                        l.ranges.is_empty()
+                            || l.ranges
+                                .iter()
+                                .any(|r| r.start_byte <= byte && byte < r.end_byte)
+                    })
+                    .max_by_key(|l| l.depth)
+                    .map(|l| l.lang.clone());
+                Ok(lang)
+            })?,
+        )?;
+        neo.set(
+            "highlight",
+            scope.create_function(move |_, (list, ms): (Table, Option<u64>)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let t = &focused_buffer(s, w)?.text;
+                let mut ranges = Vec::with_capacity(list.raw_len());
+                for r in list.sequence_values::<Table>() {
+                    let r = r?;
+                    let (sr, sc, er, ec): (usize, usize, usize, usize) =
+                        (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+                    let a = text::pos_to_char(t, sr, sc).map_err(rt)?;
+                    let b = text::pos_to_char(t, er, ec).map_err(rt)?;
+                    ranges.push((a.min(b), a.max(b)));
+                }
+                let dur = std::time::Duration::from_millis(ms.unwrap_or(500));
+                s.flash_ranges(w, ranges, dur);
+                Ok(())
+            })?,
+        )?;
         let flash: Table = neo.get("flash")?;
         flash.set(
             "show",

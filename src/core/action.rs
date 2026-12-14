@@ -1891,10 +1891,21 @@ impl Session {
 
     /// Highlights window `w`'s selection for `YANK_FLASH`.
     fn flash_yank(&mut self, w: WindowId) {
-        let pane = self.focused_pane_id(w);
-        let buffer = self.focused_buffer(w);
         let v = self.view(w);
         let ranges = v.sel.ranges().iter().map(|r| (r.from(), r.to())).collect();
+        self.flash_ranges(w, ranges, crate::core::session::YANK_FLASH);
+    }
+
+    /// Draws char `ranges` of the focused buffer with `IncSearch` for `dur`
+    /// (or until the buffer changes): the yank flash, also `neo.highlight`.
+    pub(crate) fn flash_ranges(
+        &mut self,
+        w: WindowId,
+        ranges: Vec<(usize, usize)>,
+        dur: std::time::Duration,
+    ) {
+        let pane = self.focused_pane_id(w);
+        let buffer = self.focused_buffer(w);
         let Some(version) = self.buffer(buffer).map(|b| b.version) else {
             return;
         };
@@ -1904,7 +1915,7 @@ impl Session {
                 buffer,
                 version,
                 ranges,
-                until: std::time::Instant::now() + crate::core::session::YANK_FLASH,
+                until: std::time::Instant::now() + dur,
             });
     }
 

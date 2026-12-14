@@ -3420,6 +3420,32 @@ mod tests {
     }
 
     #[test]
+    fn lua_lang_at_names_the_deepest_layer() {
+        let Some(mut f) = syntax_fx() else { return };
+        let p = f._tmp.path().join("proj/f.nt");
+        std::fs::write(&p, "(neo \"(if y 2)\")\n").unwrap();
+        f.do_(crate::core::action::Action::OpenFile {
+            path: p,
+            force: false,
+        });
+        f.s.update_syntax();
+        let layers =
+            f.s.buffer(f.buffer_of(f.focus()))
+                .unwrap()
+                .syntax
+                .as_ref()
+                .unwrap()
+                .layers
+                .len();
+        assert_eq!(layers, 2, "an injection layer");
+        f.do_(crate::core::action::Action::EvalLua(
+            "assert(neo.treesitter.lang_at(0, 0) == 'neotest')\n\
+             assert(neo.treesitter.lang_at(0, 8) == 'neotest')"
+                .into(),
+        ));
+    }
+
+    #[test]
     fn query_errors_pushed_once_to_attached_windows() {
         use crate::core::action::Action::*;
         let Some(mut f) = syntax_fx() else { return };
