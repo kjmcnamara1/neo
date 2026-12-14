@@ -947,9 +947,9 @@ impl Session {
                     let origin = v.sel.clone();
                     self.set_selection(w, sel);
                     let focus = self.focused_pane_id(w);
-                    let pane = self.pane_mut(focus).expect("focused pane exists");
-                    pane.insert_origin = Some(origin);
-                    pane.insert_after = matches!(pos, InsertPos::After | InsertPos::LineEnd);
+                    self.pane_mut(focus)
+                        .expect("focused pane exists")
+                        .insert_origin = Some(origin);
                     self.set_mode(w, Mode::Insert);
                 }
             }
@@ -1672,7 +1672,6 @@ impl Session {
         pane.selection = sel;
         pane.select_all_split = false;
         pane.insert_origin = None;
-        pane.insert_after = false;
     }
 
     #[cfg(test)]

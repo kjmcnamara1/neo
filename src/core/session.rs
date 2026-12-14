@@ -222,9 +222,6 @@ pub struct Pane {
     /// The selection `i`/`a` started from, which undo restores, until the
     /// insert session's first edit records it.
     pub(crate) insert_origin: Option<Selection>,
-    /// Inserting after the cursors (`a`, `A`): secondary blocks sit on the
-    /// char before each insertion point, so text appears to their right.
-    pub(crate) insert_after: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -461,7 +458,6 @@ impl Session {
                 title: None,
                 select_all_split: false,
                 insert_origin: None,
-                insert_after: false,
             },
         );
         id
