@@ -144,20 +144,24 @@ pub(super) fn install<'s>(
     )?;
     buf.set(
         "lines",
-        run_fn!(|lua, s, _w, id: u64| {
-            let b = s
-                .buffer(BufferId(id))
-                .ok_or_else(|| rt(format!("no buffer {id}")))?;
-            let t = &b.text;
-            let out = lua.create_table()?;
-            for row in 0..t.len_lines() {
-                out.push(
-                    t.slice(text::line_start(t, row)..text::line_end(t, row))
-                        .to_string(),
-                )?;
+        run_fn!(
+            |lua, s, _w, (id, first, last): (u64, Option<usize>, Option<usize>)| {
+                let b = s
+                    .buffer(BufferId(id))
+                    .ok_or_else(|| rt(format!("no buffer {id}")))?;
+                let t = &b.text;
+                let out = lua.create_table()?;
+                // Rows `[first, last)`, clamped; all of them by default.
+                let last = last.unwrap_or(usize::MAX).min(t.len_lines());
+                for row in first.unwrap_or(0).min(last)..last {
+                    out.push(
+                        t.slice(text::line_start(t, row)..text::line_end(t, row))
+                            .to_string(),
+                    )?;
+                }
+                Ok(out)
             }
-            Ok(out)
-        }),
+        ),
     )?;
     buf.set(
         "delete",
@@ -307,6 +311,26 @@ pub(super) fn install<'s>(
             let first = pane.scroll.min(line_count);
             let last = first.saturating_add(height).min(line_count);
             lua.create_sequence_from([first, last])
+        }),
+    )?;
+    win.set(
+        "list",
+        run_fn!(|lua, s, w, _args: ()| {
+            // Shown tiled and docked panes, focused first: what flash searches.
+            let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+            let area = s.window_area(w);
+            let mut out: Vec<u64> = vec![win.focus.0];
+            for (p, _) in win.layout.rects(area) {
+                let float = win
+                    .layout
+                    .panel_of(p)
+                    .and_then(|id| win.layout.panel(id))
+                    .is_some_and(|panel| panel.is_float());
+                if !float && !out.contains(&p.0) {
+                    out.push(p.0);
+                }
+            }
+            lua.create_sequence_from(out)
         }),
     )?;
     neo.set("win", win)?;

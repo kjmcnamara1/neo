@@ -2175,15 +2175,16 @@ impl Session {
                 found
             };
             matches.push(FlashMatch {
+                pane: pane_id,
                 start: r.from(),
                 end: r.to(),
                 label,
                 current,
+                rainbow: None,
             });
         }
         self.window_mut(w).expect("window exists").flash = Some(Flash {
-            pane: pane_id,
-            buffer: buf,
+            panes: vec![(pane_id, buf)],
             backdrop: false,
             matches,
         });

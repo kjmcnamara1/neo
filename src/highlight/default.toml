@@ -27,6 +27,36 @@ fg = "black"
 bg = "red"
 bold = true
 
+[FlashRainbow1]
+fg = "black"
+bg = "red"
+bold = true
+
+[FlashRainbow2]
+fg = "black"
+bg = "green"
+bold = true
+
+[FlashRainbow3]
+fg = "black"
+bg = "yellow"
+bold = true
+
+[FlashRainbow4]
+fg = "black"
+bg = "blue"
+bold = true
+
+[FlashRainbow5]
+fg = "black"
+bg = "magenta"
+bold = true
+
+[FlashRainbow6]
+fg = "black"
+bg = "cyan"
+bold = true
+
 [FlashBackdrop]
 link = "Comment"
 

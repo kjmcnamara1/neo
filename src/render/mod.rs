@@ -1164,12 +1164,12 @@ fn render_pane(
             }
         }
     }
-    let flash = flash.filter(|f| f.pane == pane.id && f.buffer == buffer.id);
+    let flash = flash.filter(|f| f.panes.contains(&(pane.id, buffer.id)));
     let mut flashed = vec![false; if flash.is_some() { visible.len() } else { 0 }];
     let mut flashed_current = vec![false; if flash.is_some() { visible.len() } else { 0 }];
-    let mut flash_labels: HashMap<usize, char> = HashMap::new();
+    let mut flash_labels: HashMap<usize, (char, Option<u8>)> = HashMap::new();
     if let Some(f) = flash {
-        for m in &f.matches {
+        for m in f.matches.iter().filter(|m| m.pane == pane.id) {
             let (a, b) = (m.start.max(visible.start), m.end.min(visible.end));
             if a < b {
                 for slot in &mut flashed[a - visible.start..b - visible.start] {
@@ -1184,13 +1184,16 @@ fn render_pane(
             // The label sits just after the match (`label.after`): over
             // the following char, or a virtual cell at the line end.
             if let Some(l) = m.label.filter(|_| m.end <= visible.end) {
-                flash_labels.entry(m.end).or_insert(l);
+                flash_labels.entry(m.end).or_insert((l, m.rainbow));
             }
         }
     }
     let flash_match_style = hl.resolve(pane.hl_ns, "FlashMatch");
     let flash_current_style = hl.resolve(pane.hl_ns, "FlashCurrent");
-    let flash_label_style = hl.resolve(pane.hl_ns, "FlashLabel");
+    let flash_label_style = |rainbow: Option<u8>| match rainbow {
+        Some(n) => hl.resolve(pane.hl_ns, &format!("FlashRainbow{}", n % 6 + 1)),
+        None => hl.resolve(pane.hl_ns, "FlashLabel"),
+    };
     let backdrop_style = hl.resolve(pane.hl_ns, "FlashBackdrop");
     let backdrop = flash.is_some_and(|f| f.backdrop);
     let search_style = hl.resolve(pane.hl_ns, "Search");
@@ -1334,7 +1337,7 @@ fn render_pane(
                 style
             };
             let style = match label {
-                Some(_) => style.overlaid(flash_label_style),
+                Some((_, rainbow)) => style.overlaid(flash_label_style(rainbow)),
                 None => style,
             };
             if g.col < hscroll {
@@ -1350,7 +1353,7 @@ fn render_pane(
             }
             let label_text;
             let symbol = match label {
-                Some(l) => {
+                Some((l, _)) => {
                     label_text = l.to_string();
                     label_text.as_str()
                 }
@@ -1371,14 +1374,14 @@ fn render_pane(
 
         // A label after a match that ends the line goes in the virtual
         // cell just past the last glyph.
-        if let Some(l) = flash_labels.get(&line_end) {
+        if let Some(&(l, rainbow)) = flash_labels.get(&line_end) {
             let col = glyphs.last().map_or(0, |g| g.col + g.width);
             if col >= hscroll && col - hscroll < width {
                 grid.put(
                     rect.x + (col - hscroll) as u16,
                     y,
                     &l.to_string(),
-                    flash_label_style,
+                    flash_label_style(rainbow),
                 );
             }
         }

@@ -159,23 +159,28 @@ pub struct UnsavedConfirm {
 /// plugin uses the same string.
 pub const FLASH_LABELS: &str = "asdfghjklqwertyuiopzxcvbnmASDFGHJKLQWERTYUIOPZXCVBNM";
 
-/// A flash match awaiting its label key: a char range of `buffer` in
-/// `pane`, drawn with `label` over the char just after it (a virtual
-/// cell at the line end) when it has one. The current (first) match is
-/// drawn with `FlashCurrent` and has no label (`label.current = false`).
+/// A flash match awaiting its label key: a char range of `pane`'s buffer,
+/// drawn with `label` over the char just after it (a virtual cell at the
+/// line end) when it has one. A zero-width match draws only its label.
+/// The current (first) match is drawn with `FlashCurrent` and has no label
+/// (`label.current = false`). `rainbow` paints the label with
+/// `FlashRainbow<n % 6 + 1>` instead of `FlashLabel`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlashMatch {
+    pub pane: PaneId,
     pub start: usize,
     pub end: usize,
     pub label: Option<char>,
     pub current: bool,
+    pub rainbow: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Flash {
-    pub pane: PaneId,
-    pub buffer: BufferId,
-    /// Dim everything that is not a match (`FlashBackdrop`).
+    /// The panes searched and the buffer each showed: a pane showing
+    /// another buffer since draws no matches.
+    pub panes: Vec<(PaneId, BufferId)>,
+    /// Dim everything that is not a match (`FlashBackdrop`) in `panes`.
     pub backdrop: bool,
     pub matches: Vec<FlashMatch>,
 }

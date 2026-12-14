@@ -20,7 +20,7 @@ use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value, Variadic};
 use crate::config::one_line;
 use crate::core::action::{Action, ActionError, Ctx};
 use crate::core::bindings::{KeyEntry, SCOPES, Scope, binding_by_name, check_entry};
-use crate::core::ids::{BufferId, WindowId};
+use crate::core::ids::{BufferId, PaneId, WindowId};
 use crate::core::keymap::{Binding, CharAction};
 use crate::core::keyparse::parse_keys;
 use crate::core::mode::Mode;
@@ -600,24 +600,41 @@ fn with_host<R>(
             scope.create_function(move |_, (list, backdrop): (Table, Option<bool>)| {
                 let mut h = borrow()?;
                 let (s, w) = h.run()?;
-                let win = s.window(w).ok_or_else(|| rt("window closed"))?;
-                let pane_id = win.focus;
-                let buf = s.pane(pane_id).ok_or_else(|| rt("no focused pane"))?.buffer;
-                let t = &s.buffer(buf).ok_or_else(|| rt("no focused pane"))?.text;
+                let focus = s.window(w).ok_or_else(|| rt("window closed"))?.focus;
+                let mut panes: Vec<(PaneId, BufferId)> = Vec::new();
                 let mut matches = Vec::with_capacity(list.raw_len());
                 for i in 1..=list.raw_len() {
                     let e: Table = list.get(i)?;
                     let (row, col, end_col): (usize, usize, usize) =
                         (e.get("row")?, e.get("col")?, e.get("end_col")?);
+                    let end_row: Option<usize> = e.get("end_row")?;
                     let label: Option<String> = e.get("label")?;
                     let current: Option<bool> = e.get("current")?;
+                    let rainbow: Option<u8> = e.get("rainbow")?;
+                    let pane = e.get::<Option<u64>>("pane")?.map_or(focus, PaneId);
+                    if !s
+                        .window(w)
+                        .is_some_and(|win| win.layout.panes().contains(&pane))
+                    {
+                        return Err(rt(format!(
+                            "flash.show: pane {} is not in this window",
+                            pane.0
+                        )));
+                    }
+                    let buf = s.pane(pane).ok_or_else(|| rt("no such pane"))?.buffer;
+                    let t = &s.buffer(buf).ok_or_else(|| rt("no such buffer"))?.text;
                     let start = text::pos_to_char(t, row, col).map_err(rt)?;
-                    let end = text::pos_to_char(t, row, end_col).map_err(rt)?;
+                    let end = text::pos_to_char(t, end_row.unwrap_or(row), end_col).map_err(rt)?;
+                    if !panes.iter().any(|(p, _)| *p == pane) {
+                        panes.push((pane, buf));
+                    }
                     matches.push(FlashMatch {
+                        pane,
                         start,
                         end: end.max(start),
                         label: label.and_then(|l| l.chars().next()),
                         current: current.unwrap_or(false),
+                        rainbow,
                     });
                 }
                 if matches.is_empty() {
@@ -625,8 +642,7 @@ fn with_host<R>(
                 }
                 let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
                 win.flash = Some(Flash {
-                    pane: pane_id,
-                    buffer: buf,
+                    panes,
                     backdrop: backdrop.unwrap_or(true),
                     matches,
                 });

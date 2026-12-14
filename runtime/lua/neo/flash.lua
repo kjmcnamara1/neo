@@ -5,7 +5,9 @@
 -- characters that cannot continue the pattern, so typing is never
 -- mistaken for a label; the first match is current (`FlashCurrent`,
 -- unlabelled: `label.current = false`, no autojump). Labels sit over
--- the character after their match. Extend mode extends.
+-- the character after their match. Extend mode extends. Every tiled and
+-- docked pane of the window is searched (`neo.win.list()`), the focused
+-- one first; a label in another pane focuses it.
 --
 --   local flash = require("neo.flash")
 --   flash.jump()        -- `f`: exact text, backdrop on
@@ -114,6 +116,23 @@ local function fuzzy_matches(lines, first_row, text, first_only, insensitive)
   return out
 end
 
+-- Each pane to search with its visible lines: the focused pane first.
+local function visible_panes(multi)
+  local out = {}
+  for i, pane in ipairs(neo.win.list()) do
+    if i > 1 and not multi then
+      break
+    end
+    local vis = neo.win.visible_rows(pane)
+    out[#out + 1] = {
+      pane = pane,
+      first_row = vis[1],
+      lines = neo.buf.lines(neo.win.buf(pane), vis[1], vis[2]),
+    }
+  end
+  return out
+end
+
 local function run(opts)
   opts = opts or {}
   local matcher = opts.fuzzy and fuzzy_matches or plain_matches
@@ -123,9 +142,9 @@ local function run(opts)
   local function insensitive(pattern)
     return ignorecase and (not smartcase or pattern == pattern:lower())
   end
-  local vis = neo.win.visible_rows()
-  local first_row = vis[1]
-  local lines = neo.lines(vis[1], vis[2])
+  local panes = visible_panes(opts.multi_window ~= false)
+  local focus = panes[1].pane
+  local first_row, lines = panes[1].first_row, panes[1].lines
   local sels = neo.selections()
   local sel = sels[sels.primary]
   local head = { row = sel.head[1], col = sel.head[2] }
@@ -138,6 +157,9 @@ local function run(opts)
   local function goto_match(m)
     neo.flash.clear()
     neo.notify("")
+    if m.pane ~= focus then
+      neo.win.focus(m.pane)
+    end
     neo.set_selections({ { cursor = { m.row, m.col } } })
   end
 
@@ -150,6 +172,7 @@ local function run(opts)
       local ins = insensitive(pattern)
       matches = matcher(lines, first_row, pattern, false, ins)
       for _, m in ipairs(matches) do
+        m.pane = focus
         m.current = m.row == cur.row and m.col <= cur.col and cur.col < m.end_col
       end
       -- Nearest matches first regardless of direction (before or after cursor).
@@ -167,6 +190,14 @@ local function run(opts)
         end
         return before(x, y)
       end)
+      -- Then the other panes', top to bottom.
+      for i = 2, #panes do
+        local p = panes[i]
+        for _, m in ipairs(matcher(p.lines, p.first_row, pattern, false, ins)) do
+          m.pane = p.pane
+          matches[#matches + 1] = m
+        end
+      end
       -- With no match at the cursor, the first (nearest) is current.
       local has_current = false
       for _, m in ipairs(matches) do
@@ -185,7 +216,14 @@ local function run(opts)
           while li <= #LABELS do
             local c = LABELS:sub(li, li)
             li = li + 1
-            if #matcher(lines, first_row, pattern .. c, true, ins) == 0 then
+            local continues = false
+            for _, p in ipairs(panes) do
+              if #matcher(p.lines, p.first_row, pattern .. c, true, ins) > 0 then
+                continues = true
+                break
+              end
+            end
+            if not continues then
               m.label = c
               break
             end

@@ -280,3 +280,34 @@ fn f_labels_backward_and_visible_matches_equally() {
     typed(&mut f, &label49.to_string());
     assert_eq!(prim(&f), Range::new(line49, line49 + 1));
 }
+
+#[test]
+fn f_labels_matches_in_other_panes_and_jumps_there() {
+    let mut f = bx("zz\n");
+    let left = f.win().focus;
+    keys(&mut f, "ctrl-w v");
+    let other = f._tmp.path().join("g.txt");
+    std::fs::write(&other, "x zq\n").unwrap();
+    f.do_(crate::core::action::Action::OpenFile {
+        path: other,
+        force: false,
+    });
+    let right = f.win().focus;
+    assert_ne!(left, right);
+    keys(&mut f, "f");
+    typed(&mut f, "z");
+    let ms = flash(&f);
+    // The focused pane's match comes first; the other pane's are labelled.
+    assert_eq!(ms[0].pane, right);
+    assert!(ms.iter().any(|m| m.pane == left && m.label.is_some()));
+    // `z` continues `zz` in the left pane, so it is no label.
+    assert!(
+        ms.iter()
+            .all(|m| m.label != Some('q') && m.label != Some('z'))
+    );
+    let label = ms.iter().find(|m| m.pane == left).unwrap().label.unwrap();
+    typed(&mut f, &label.to_string());
+    assert_eq!(f.win().focus, left);
+    assert!(f.win().flash.is_none());
+    assert_eq!(prim(&f).cursor(), 0);
+}
