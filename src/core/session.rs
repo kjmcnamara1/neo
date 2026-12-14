@@ -2879,6 +2879,7 @@ mod tests {
         let w2 = s.attach(&root, &New, 80, 24);
         let scratch = focused_buffer(&s, w1);
         type_char(&mut s, w1, 'x');
+        s.buffer_mut(scratch).unwrap().ephemeral = true;
         // Show the scratch in a pane of the other window too.
         let p2 = s.window(w2).unwrap().focus;
         s.panes.get_mut(&p2).unwrap().buffer = scratch;

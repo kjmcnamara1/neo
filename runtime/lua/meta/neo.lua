@@ -36,6 +36,7 @@
 
 ---@class NeoBufOptions : NeoOptions
 ---@field filetype string
+---@field ephemeral boolean drop this unnamed buffer, text and all, once no pane shows it
 
 ---@class NeoSelectionEnd
 ---@field row integer 0-based line index

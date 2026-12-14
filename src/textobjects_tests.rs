@@ -726,6 +726,20 @@ fn paragraph() {
 }
 
 #[test]
+fn brackets_select_next_and_previous() {
+    let mut f = bx("a\n\nb\n\nc\n\nd");
+    cursor(&mut f, 3);
+    keys(&mut f, "] p");
+    assert_eq!(prim(&f), Range::new(6, 9));
+    keys(&mut f, "[ p");
+    assert_eq!(prim(&f), Range::new(3, 6));
+    let mut f = bx("f(a) g(b) h(c)");
+    cursor(&mut f, 0);
+    keys(&mut f, "2 ] b");
+    assert_eq!(prim(&f), Range::new(6, 9));
+}
+
+#[test]
 fn prompt_object() {
     let mut f = bx("x <y> z");
     cursor(&mut f, 3);

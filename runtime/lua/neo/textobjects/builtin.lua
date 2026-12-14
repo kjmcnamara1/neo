@@ -146,11 +146,12 @@ local function blank(line)
   return not line:find("%S")
 end
 
--- Runs of non-blank (or blank) lines as whole lines; a paragraph's `a`
--- adds the blank lines after it, or before it at the end.
-local function paragraphs(ctx)
+-- Runs of non-blank (or blank) lines as whole lines, above row `stop`
+-- when given; a paragraph's `a` adds the blank lines after it, or before
+-- it at the end.
+local function paragraphs(ctx, stop)
   local first, last_row = ctx.window.first_row, ctx.buffer_range[3]
-  local lines = ctx.lines(first, ctx.window.last_row)
+  local lines = ctx.lines(first, math.min(ctx.window.last_row, stop or math.huge))
   local runs, k = {}, 1
   while k <= #lines do
     local j = k
@@ -175,7 +176,11 @@ local function paragraphs(ctx)
     elseif not r[3] and runs[n - 1] then
       t = runs[n - 1][1]
     end
-    out[#out + 1] = { a = range(t, b), i = range(r[1], r[2]) }
+    -- Blank runs count only under the cursor, so `] p` skips them.
+    local row = ctx.reference[1] - first + 1
+    if not r[3] or (row >= r[1] and row <= r[2]) then
+      out[#out + 1] = { a = range(t, b), i = range(r[1], r[2]) }
+    end
   end
   return out
 end
@@ -198,18 +203,22 @@ local defs = {
     end,
   },
   w = { find = subwords },
-  -- A terminal prompt / command (`a`: prompt + command, `i`: command);
-  -- outside a terminal with prompt zones, a paragraph.
+  -- A paragraph; in a terminal's command line, the prompt and command
+  -- (`a`: prompt + command, `i`: command), and the history above it
+  -- holds the paragraphs.
   p = {
     find = function(ctx)
-      local out = {}
+      local ref = ctx.reference
       for _, z in ipairs(neo.terminal.zones(ctx.window.first_row, ctx.window.last_row)) do
-        out[#out + 1] = { a = z.prompt, i = z.command or z.prompt }
+        if z.editable then
+          local at = z.prompt
+          if ref[1] > at[1] or (ref[1] == at[1] and ref[2] >= at[2]) then
+            return { { a = z.prompt, i = z.command or z.prompt } }
+          end
+          return paragraphs(ctx, at[1])
+        end
       end
-      if #out == 0 then
-        return paragraphs(ctx)
-      end
-      return out
+      return paragraphs(ctx)
     end,
   },
   -- A terminal command's output (`a`: full output lines, `i`: trimmed output).

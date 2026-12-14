@@ -58,6 +58,21 @@ local function check(id, def)
 end
 
 -- Adds, replaces (whole) or, with `false`, removes objects.
+-- `] <id>` / `[ <id>` select the next / previous `a` object (Helix's
+-- `]p`), for letter and digit ids; `] d` / `[ d` stay diagnostic jumps.
+local KEEP = { d = true, D = true }
+local keyed = false
+local function bind_brackets(id)
+  if not keyed or KEEP[id] or not id:match("^%w$") then
+    return
+  end
+  for key, search in pairs({ ["]"] = "next", ["["] = "prev" }) do
+    neo.keys.normal[key .. " " .. id] = function(count)
+      M.select("a", id, { count = count, search = search })
+    end
+  end
+end
+
 function M.add(list)
   if type(list) ~= "table" then
     error("textobjects: add expects a table of definitions", 2)
@@ -72,6 +87,9 @@ function M.add(list)
   end
   for id, def in pairs(list) do
     defs[id] = def or nil
+    if def then
+      bind_brackets(id)
+    end
   end
 end
 
@@ -346,6 +364,10 @@ function M.setup_keys()
   neo.keys.normal["m i"] = M.inside
   neo.keys.normal["g ["] = M.goto_left
   neo.keys.normal["g ]"] = M.goto_right
+  keyed = true
+  for id in pairs(defs) do
+    bind_brackets(id)
+  end
 end
 
 M.add(require("neo.textobjects.builtin"))

@@ -138,7 +138,7 @@ fn cmdline_supports_full_normal_mode_edits_and_undo() {
     assert!(f.text().ends_with("$ echo foo \"bar\" 1"));
 
     // `I` -> `c` inside command line edits cleanly and `P` pastes.
-    keys(&mut f, "g h 2 l w c z z");
+    keys(&mut f, "g h w c z z"); // `g h` stops at the command start
     press(&mut f, KeyCode::Esc);
     keys(&mut f, "p");
     assert!(f.text().contains("$ zz"));
@@ -151,7 +151,7 @@ fn cmdline_multicursor_textobjects_macros_and_dot() {
     feed_prompt_and_output(&mut f, buf);
 
     // Textobject `m i "` inside the command line: replace "bar" -> "baz".
-    keys(&mut f, "g e m i \" c b a z");
+    keys(&mut f, "g e g h m i \" c b a z");
     press(&mut f, KeyCode::Esc);
     assert!(f.text().ends_with("$ foo \"baz\" 1"));
     // Dot repeats last insert.
@@ -347,15 +347,27 @@ fn prompt_and_output_jumps_and_textobjects() {
     keys(&mut f, "[ o");
     assert_eq!(f.sel().primary().cursor(), line_of("out1"));
 
-    // Textobjects `m i p`, `m a p`, `m i o`, `m a o`, `g [ p`, `g ] o`.
+    // In the history, `p` is a paragraph (here every line above the
+    // command line); in the command line, the prompt and command.
     keys(&mut f, "m i p");
     let slice = |r: Range| text[r.from()..r.to()].to_string();
-    assert_eq!(slice(f.sel().primary()), "cd /tmp"); // nearest cover_or_next from out1? Let's verify exact:
-    // Actually `out1` is inside zone 0's output; next prompt after out1 is `cd /tmp`!
-    keys(&mut f, "g g m a p");
-    assert_eq!(slice(f.sel().primary()), "$ echo one");
-    keys(&mut f, "g g m i p");
-    assert_eq!(slice(f.sel().primary()), "echo one");
+    let history = &text[..text.rfind("$ tail").unwrap()];
+    assert_eq!(slice(f.sel().primary()), history.trim_start_matches('\n'));
+    keys(&mut f, "g e m a p");
+    assert_eq!(slice(f.sel().primary()), "$ tail");
+    keys(&mut f, "g e m i p");
+    assert_eq!(slice(f.sel().primary()), "tail");
+    // `x` there selects just the command; `g h` twice reaches the prompt.
+    keys(&mut f, "g e x");
+    assert_eq!(slice(f.sel().primary()), "tail");
+    keys(&mut f, "g l g h");
+    assert_eq!(f.sel().primary().cursor(), line_of("tail"));
+    keys(&mut f, "g h");
+    assert_eq!(f.sel().primary().cursor(), line_of("$ tail"));
+    keys(&mut f, "g l");
+    assert_eq!(f.sel().primary().cursor(), line_of("$ tail") + 1);
+    keys(&mut f, "g l");
+    assert_eq!(f.sel().primary().cursor(), line_of("tail") + 3);
     keys(&mut f, "g g m i o");
     assert_eq!(slice(f.sel().primary()), "out1");
     keys(&mut f, "g g ] o m i n o");
@@ -364,8 +376,6 @@ fn prompt_and_output_jumps_and_textobjects() {
     assert_eq!(slice(f.sel().primary()), "out1");
     keys(&mut f, "g ] o");
     assert_eq!(f.sel().primary().cursor(), line_of("out1") + "out1".len());
-    keys(&mut f, "g [ l p");
-    assert_eq!(f.sel().primary().cursor(), line_of("$ echo one"));
 }
 
 #[test]

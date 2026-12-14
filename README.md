@@ -712,6 +712,7 @@ Textobjects follow [mini.ai](https://github.com/echasnovski/mini.nvim/blob/main/
 | `m i <id>` | select inside the object |
 | `g [ <id>` | move to the left edge of the object (Extend: extend there) |
 | `g ] <id>` | move to the right edge of the object (Extend: extend there) |
+| `] <id>` / `[ <id>` | select the next / previous `a` object (letter and digit ids; `] d` stays the diagnostic jump) |
 | `n` or `l` after the prefix | search the **n**ext or **l**ast object instead of the one around the cursor: `m a n f`, `g ] l q` |
 | `esc` | cancel |
 
@@ -730,7 +731,7 @@ Textobjects follow [mini.ai](https://github.com/echasnovski/mini.nvim/blob/main/
 | `?` | prompts for the left and right edges, then selects between them |
 | `d` | a language server diagnostic |
 | `w` | a subword: a camelCase or snake_case part. `a` adds the `_`s after it (before it for the last part) |
-| `p` | a paragraph (`a` adds the blank lines after it); in a terminal, a prompt (`a`: prompt + command; `i`: command) |
+| `p` | a paragraph (`a` adds the blank lines after it); on a terminal's command line, the prompt (`a`: prompt + command; `i`: command) |
 | `o` | a terminal command's output (`a`: full output lines; `i`: trimmed output) |
 | other punctuation or space | the text between two of that character, e.g. `m i ,`; `a` adds only the second one |
 

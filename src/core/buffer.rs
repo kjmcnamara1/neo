@@ -96,6 +96,9 @@ pub struct Buffer {
     /// A pathless buffer that stays when no pane shows it, until
     /// `neo.buf.delete`.
     pub keep: bool,
+    /// A pathless buffer the user marked to drop, even with text, once no
+    /// pane shows it (`neo.bo.ephemeral`).
+    pub ephemeral: bool,
     /// Loaded only to preview it: no language server, dropped once no
     /// pane shows it, until something shows it for real.
     pub transient: bool,
@@ -149,6 +152,7 @@ impl Buffer {
             nofile: false,
             readonly: false,
             keep: false,
+            ephemeral: false,
             transient: false,
             keymaps: Keymaps::default(),
             options: OptionsLayer::default(),
@@ -190,6 +194,7 @@ impl Buffer {
             nofile: false,
             readonly: false,
             keep: false,
+            ephemeral: false,
             transient: false,
             keymaps: Keymaps::default(),
             options: OptionsLayer::default(),
@@ -212,7 +217,13 @@ impl Buffer {
         match (&self.explorer, &self.term) {
             (Some(ex), _) => !self.modified() && ex.owner.is_none(),
             (_, Some(term)) => term.exited && !self.keep,
-            (None, None) => (self.path.is_none() && !self.keep) || self.transient,
+            // A user's scratch with text stays unless marked ephemeral.
+            (None, None) => {
+                self.transient
+                    || (self.path.is_none()
+                        && !self.keep
+                        && (self.nofile || self.ephemeral || self.text.len_chars() == 0))
+            }
         }
     }
 

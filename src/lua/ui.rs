@@ -703,6 +703,10 @@ pub(super) fn install<'s>(
                 let last = last.unwrap_or(usize::MAX);
                 let t = &b.text;
                 let zones = term.screen.zone_ranges(t);
+                // The last zone holds the command line while the shell waits.
+                let editable = term
+                    .editable_start(t)
+                    .map(|_| zones.len().saturating_sub(1));
                 let to_range = |r: std::ops::Range<usize>| -> mlua::Result<Table> {
                     let (sr, sc) = text::char_to_pos(t, r.start);
                     let (er, ec) = text::char_to_pos(t, r.end);
@@ -751,6 +755,9 @@ pub(super) fn install<'s>(
                     }
                     if let Some(code) = z.exit_code {
                         entry.set("exit_code", code)?;
+                    }
+                    if editable == Some(idx) {
+                        entry.set("editable", true)?;
                     }
                     out.push(entry)?;
                 }
@@ -1352,7 +1359,7 @@ mod tests {
         f.s.handle_key(f.w, Key::char('q'));
         assert_eq!(f.message().unwrap().text, "hit");
         f.s.handle_key(f.w, Key::char('Z'));
-        assert_eq!(f.sel().primary().cursor(), 4);
+        assert_eq!(f.sel().primary().cursor(), 6);
         assert_eq!(
             lua(&mut f, "neo.buf.keys(B, 'visual', 'q', false)").unwrap_err(),
             "lua: unknown mode \"visual\""

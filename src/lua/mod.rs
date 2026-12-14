@@ -944,6 +944,9 @@ pub(super) fn get_buf_option(
     if s.buffer(buf).is_none() {
         return Err(rt(format!("no buffer {}", buf.0)));
     }
+    if name == "ephemeral" {
+        return Ok(Value::Boolean(s.buffer(buf).is_some_and(|b| b.ephemeral)));
+    }
     if name == "filetype" {
         let ft = s.buffer_language(buf).unwrap_or_default();
         return Ok(Value::String(lua.create_string(&ft)?));
@@ -962,6 +965,17 @@ pub(super) fn set_buf_option(
     name: &str,
     v: Value,
 ) -> mlua::Result<()> {
+    if name == "ephemeral" {
+        let on = match v {
+            Value::Nil | Value::Boolean(false) => false,
+            Value::Boolean(true) => true,
+            _ => return Err(rt("ephemeral must be a boolean")),
+        };
+        s.buffer_mut(buf)
+            .ok_or_else(|| rt(format!("no buffer {}", buf.0)))?
+            .ephemeral = on;
+        return Ok(());
+    }
     if name == "filetype" {
         let override_ft = match lua_opt_string(lua, name, v)? {
             None => None,
@@ -2515,6 +2529,13 @@ mod tests {
         assert_eq!(f.s.buffer_options(f.w, buf_id).tab_width, 6);
         lua(&mut f, "neo.bo.tab_width = nil").unwrap();
         assert_eq!(f.s.buffer_options(f.w, buf_id).tab_width, 2);
+
+        lua(
+            &mut f,
+            "assert(not neo.bo.ephemeral); neo.bo.ephemeral = true",
+        )
+        .unwrap();
+        assert!(f.s.buffer(buf_id).unwrap().ephemeral);
 
         // `neo.bo.filetype` overrides detection and triggers re-detection on `update_syntax`.
         lua(

@@ -1150,7 +1150,26 @@ impl Session {
             }
             Action::SelectLine => {
                 let v = self.view(w);
-                self.set_selection(w, edit::select_line(&v.text, &v.sel, count));
+                let lines = edit::select_line(&v.text, &v.sel, count);
+                // In a terminal, the command line is a line of its own.
+                let sel = match self.term_cmd_start(w) {
+                    Some(cs) => {
+                        let len = v.text.len_chars();
+                        let ranges =
+                            v.sel
+                                .ranges()
+                                .iter()
+                                .zip(lines.ranges())
+                                .map(|(r, l)| match () {
+                                    _ if r.from() < cs => *l,
+                                    _ if r.head < r.anchor => Range::new(len, cs),
+                                    _ => Range::new(cs, len),
+                                });
+                        Selection::new(ranges.collect(), lines.primary_index())
+                    }
+                    None => lines,
+                };
+                self.set_selection(w, sel);
             }
             Action::CollapseSelection => {
                 let v = self.view(w);
@@ -1666,6 +1685,8 @@ impl Session {
             );
             cols = Some(c);
             moved
+        } else if let Some(split) = self.term_split(w, m) {
+            crate::core::motion::split_line_motion(&v.text, &base, m, extend, split)
         } else {
             apply_motion(&v.text, &base, m, count, extend)
         };
@@ -1681,6 +1702,23 @@ impl Session {
         if let Some(pane) = self.pane_mut(focus) {
             pane.sticky = cols.map(|c| (pane.selection.clone(), c));
         }
+    }
+
+    /// Where the focused terminal's command line starts, for the line
+    /// motions that treat it as a line of its own.
+    fn term_split(&self, w: WindowId, m: Motion) -> Option<usize> {
+        if !matches!(
+            m,
+            Motion::LineStart | Motion::LineEnd | Motion::FirstNonWhitespace
+        ) {
+            return None;
+        }
+        self.term_cmd_start(w)
+    }
+
+    fn term_cmd_start(&self, w: WindowId) -> Option<usize> {
+        let b = self.buffer(self.focused_buffer(w))?;
+        b.term.as_ref()?.editable_start(&b.text)
     }
 
     fn window_options(&self, w: WindowId) -> Options {
@@ -2912,10 +2950,16 @@ pub(crate) mod tests {
         let mut f = fx(80, 24);
         let w2 = f.second_window();
         f.type_in(w2, 'x');
+        let scratch = f.focused_buffer(w2);
+        f.s.buffer_mut(scratch).unwrap().ephemeral = true;
         assert!(matches!(
             f.s.apply(w2, CloseWindow { force: false }),
             Err(ActionError::Failed(m)) if m.contains("[scratch]")
         ));
+        // Unmarked, it outlives its window in the space.
+        f.s.buffer_mut(scratch).unwrap().ephemeral = false;
+        f.s.apply(w2, CloseWindow { force: false }).unwrap();
+        assert!(f.s.buffer(scratch).is_some());
     }
 
     #[test]
@@ -3009,6 +3053,7 @@ pub(crate) mod tests {
         let mut f = fx(80, 24);
         type_into_scratch(&mut f);
         let scratch = f.buffer_of(f.focus());
+        f.s.buffer_mut(scratch).unwrap().ephemeral = true;
         let p = other_file(&f);
         let e = f.do_err(OpenFile {
             path: p.clone(),
@@ -3696,6 +3741,8 @@ pub(crate) mod tests {
         f.do_(EnterInsert(InsertPos::Before));
         f.do_(InsertChar('a'));
         f.do_(ExitInsert);
+        let b = f.buffer_of(f.focus());
+        f.s.buffer_mut(b).unwrap().ephemeral = true;
         let err = f.s.apply(f.w, NewBuffer { force: false }).unwrap_err();
         assert!(err.to_string().contains("unsaved changes"), "{err}");
         f.do_(NewBuffer { force: true });
@@ -3776,6 +3823,8 @@ pub(crate) mod tests {
         f.do_(EnterInsert(InsertPos::Before));
         f.do_(InsertChar('D'));
         f.do_(ExitInsert);
+        let b = f.buffer_of(f.focus());
+        f.s.buffer_mut(b).unwrap().ephemeral = true;
         f.do_(NewBuffer { force: false });
         f.s.handle_key(f.w, Key::char('n'));
         assert_eq!(f.text(), "");
@@ -3784,6 +3833,8 @@ pub(crate) mod tests {
         f.do_(EnterInsert(InsertPos::Before));
         f.do_(InsertChar('S'));
         f.do_(ExitInsert);
+        let b = f.buffer_of(f.focus());
+        f.s.buffer_mut(b).unwrap().ephemeral = true;
         f.do_(NewBuffer { force: false });
         f.s.handle_key(f.w, Key::char('y'));
         assert!(f.win().prompt.is_some());
