@@ -114,9 +114,6 @@ pub enum Action {
     CloseSpace {
         force: bool,
     },
-    QuitSession {
-        force: bool,
-    },
     Detach,
     ReloadConfig,
     /// Calls the Lua function registered at this index, passing the count.
@@ -401,18 +398,14 @@ impl Session {
             }
             Action::ClosePane { force } => {
                 let panel = win.layout.panel_of(focus);
-                let last = panel.is_none() && win.layout.tiled_panes().len() <= 1;
-                if !force {
-                    let closing = if last {
-                        Closing::Window(w)
-                    } else {
-                        Closing::Pane(w, focus)
-                    };
-                    self.check_unsaved(closing)?;
-                }
-                if last {
-                    self.close_window(w);
+                // Quitting the last pane detaches, like tmux: the window,
+                // its layout and its terminals stay for the next `neo`.
+                if panel.is_none() && win.layout.tiled_panes().len() <= 1 {
+                    self.detach(w);
                     return Ok(());
+                }
+                if !force {
+                    self.check_unsaved(Closing::Pane(w, focus))?;
                 }
                 // A panel is one unit: closing any of its panes closes it.
                 if let Some(id) = panel {
@@ -711,12 +704,6 @@ impl Session {
                     self.check_unsaved(Closing::Space(space))?;
                 }
                 self.close_space(space);
-            }
-            Action::QuitSession { force } => {
-                if !force {
-                    self.check_unsaved(Closing::Session)?;
-                }
-                self.quit();
             }
             Action::Detach => self.detach(w),
             Action::ReloadConfig => self.reload_config(w),
@@ -1962,13 +1949,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn last_tiled_pane_closes_window_despite_panel() {
+    fn last_tiled_pane_detaches_despite_panel() {
         let mut f = fx(80, 24);
         let origin = f.focus();
         open_float(&mut f);
         f.s.window_mut(f.w).unwrap().focus = origin;
         f.s.apply(f.w, ClosePane { force: false }).unwrap();
-        assert!(f.s.window(f.w).is_none());
+        assert!(!f.s.window(f.w).unwrap().is_attached());
     }
 
     #[test]
@@ -1995,10 +1982,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn close_last_pane_closes_window() {
+    fn close_last_pane_detaches() {
         let mut f = fx(80, 24);
         f.s.apply(f.w, ClosePane { force: false }).unwrap();
-        assert!(f.s.window(f.w).is_none());
+        assert!(!f.s.window(f.w).unwrap().is_attached());
     }
 
     #[test]
@@ -2076,13 +2063,6 @@ pub(crate) mod tests {
         f.s.apply(f.w, CloseSpace { force: false }).unwrap();
         assert!(f.s.window(w2).is_none());
         assert!(f.s.window(f.w).is_none());
-    }
-
-    #[test]
-    fn quit_session_action() {
-        let mut f = fx(80, 24);
-        f.s.apply(f.w, QuitSession { force: false }).unwrap();
-        assert!(f.s.is_finished());
     }
 
     #[test]
@@ -2525,7 +2505,7 @@ pub(crate) mod tests {
     }
 
     impl Fx {
-        fn root(&self) -> PathBuf {
+        pub(crate) fn root(&self) -> PathBuf {
             self._tmp.path().join("proj")
         }
         fn focused_buffer(&self, w: WindowId) -> crate::core::ids::BufferId {
@@ -2533,7 +2513,7 @@ pub(crate) mod tests {
             self.s.pane(focus).unwrap().buffer
         }
         /// Opens a file in window `w` and types `x` into it, leaving it modified.
-        fn dirty_file(&mut self, w: WindowId, name: &str) {
+        pub(crate) fn dirty_file(&mut self, w: WindowId, name: &str) {
             let p = self.root().join(name);
             std::fs::write(&p, "a\n").unwrap();
             self.s
@@ -2564,12 +2544,12 @@ pub(crate) mod tests {
     fn dirty_close_refused_unless_forced() {
         let mut f = fx(80, 24);
         f.dirty_file(f.w, "f.txt");
-        assert!(matches!(
-            f.do_err(QuitSession { force: false }),
-            ActionError::Failed(m) if m == "unsaved changes: f.txt; add ! to override"
-        ));
+        assert_eq!(
+            f.s.try_shutdown(false),
+            Err("unsaved changes: f.txt; use --force to override".to_string())
+        );
         assert!(!f.s.is_finished());
-        f.do_(QuitSession { force: true });
+        f.s.try_shutdown(true).unwrap();
         assert!(f.s.is_finished());
     }
 
@@ -2593,11 +2573,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn closing_last_pane_with_modified_file_refused() {
+    fn quitting_last_pane_keeps_modified_file() {
         let mut f = fx(80, 24);
         f.dirty_file(f.w, "f.txt");
-        assert!(f.s.apply(f.w, ClosePane { force: false }).is_err());
-        assert!(f.s.window(f.w).is_some());
+        f.s.apply(f.w, ClosePane { force: false }).unwrap();
+        let b = f.focused_buffer(f.w);
+        assert!(f.s.buffer(b).unwrap().modified());
+        // Reattaching in the same project gets the same window back.
+        let root = f.root();
+        assert_eq!(f.s.attach(&root, &SpaceRequest::Auto, 80, 24), f.w);
     }
 
     #[test]
@@ -2674,11 +2658,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn write_quit_closes_after_save() {
+    fn write_quit_detaches_after_save() {
         let mut f = fx(80, 24);
         f.dirty_file(f.w, "f.txt");
         f.do_(WriteQuit { force: false });
-        assert!(f.s.window(f.w).is_none());
+        assert!(!f.s.window(f.w).unwrap().is_attached());
         assert_eq!(
             std::fs::read_to_string(f.root().join("f.txt")).unwrap(),
             "xa\n"

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod lsp;
 mod term;
@@ -67,8 +67,62 @@ pub struct Server {
     listener: UnixListener,
     socket: PathBuf,
     session: Session,
+    snapshot: Option<PathBuf>,
     /// Held for the server's lifetime; the lock is released on drop/exit.
     _lock: File,
+}
+
+/// How long after a change the session is saved: one write per burst of
+/// keys, and at most this much lost to a hard kill.
+const SAVE_DELAY: Duration = Duration::from_secs(1);
+
+/// Writes the session snapshot `SAVE_DELAY` after events, when it changed.
+struct Saver {
+    path: PathBuf,
+    last: Vec<u8>,
+    due: Option<Instant>,
+}
+
+impl Saver {
+    fn new(path: PathBuf) -> Saver {
+        Saver {
+            path,
+            last: Vec::new(),
+            due: None,
+        }
+    }
+
+    fn tick(&mut self, session: &Session, changed: bool) {
+        if changed && self.due.is_none() {
+            self.due = Some(Instant::now() + SAVE_DELAY);
+        }
+        if self.due.is_some_and(|d| d <= Instant::now()) {
+            self.save(session);
+        }
+    }
+
+    fn save(&mut self, session: &Session) {
+        self.due = None;
+        let bytes = serde_json::to_vec(&session.snapshot()).expect("snapshot serializes");
+        if bytes == self.last {
+            return;
+        }
+        // Temp-and-rename: a crash mid-write keeps the previous snapshot.
+        // 0600: it holds the text of unsaved buffers.
+        let tmp = self.path.with_extension("json.tmp");
+        let written = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(&bytes))
+            .and_then(|()| std::fs::rename(&tmp, &self.path));
+        match written {
+            Ok(()) => self.last = bytes,
+            Err(e) => eprintln!("session: {}: {e}", self.path.display()),
+        }
+    }
 }
 
 impl Server {
@@ -111,8 +165,23 @@ impl Server {
             listener,
             socket: socket.to_path_buf(),
             session: Session::new(session_name),
+            snapshot: None,
             _lock: lock,
         })
+    }
+
+    /// Restores the session saved at `path` (if any) and keeps saving it
+    /// there while the server runs.
+    pub fn persist_to(&mut self, path: PathBuf) {
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(snap) => self.session.restore(snap),
+                Err(e) => eprintln!("session: {}: {e}", path.display()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!("session: {}: {e}", path.display()),
+        }
+        self.snapshot = Some(path);
     }
 
     pub fn run(self) -> io::Result<()> {
@@ -120,8 +189,10 @@ impl Server {
             listener,
             socket,
             mut session,
+            snapshot,
             _lock,
         } = self;
+        let mut saver = snapshot.map(Saver::new);
         let (events_tx, events) = mpsc::channel::<Event>();
         // The accept thread may stay blocked in accept() after run returns.
         let installs_tx = events_tx.clone();
@@ -148,7 +219,8 @@ impl Server {
         loop {
             // A held-back preview or an ending yank highlight wakes the loop when it is due, with no
             // event to handle.
-            let first = match session.next_wake() {
+            let wake = [session.next_wake(), saver.as_ref().and_then(|s| s.due)];
+            let first = match wake.into_iter().flatten().min() {
                 Some(at) => {
                     let wait = at.saturating_duration_since(std::time::Instant::now());
                     match events.recv_timeout(wait) {
@@ -198,6 +270,12 @@ impl Server {
             }
             drain_lsp(&mut session, &mut procs);
             drain_term(&mut session, &mut terms);
+            if let Some(s) = &mut saver {
+                s.tick(&session, handled > 0);
+            }
+        }
+        if let Some(s) = &mut saver {
+            s.save(&session);
         }
         // Unlink first: a client told "done" must not find the dying server.
         let _ = std::fs::remove_file(&socket);

@@ -72,6 +72,7 @@ fn run_server(session: &str) -> ExitCode {
         if let Some(dir) = config_dir() {
             server.session_mut().load_config(dir);
         }
+        server.persist_to(neo::paths::snapshot_path(session)?);
         server.run()
     });
     match result {
