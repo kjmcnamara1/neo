@@ -20,7 +20,7 @@ use crate::core::multi::{Multi, Row};
 use crate::core::popup::{Popup, wrap};
 use crate::core::prompt::{Completion, PromptKind};
 use crate::core::session::{Flash, Pane, Session, Window};
-use crate::core::text::inside_crlf;
+use crate::core::text::{inside_crlf, last_line};
 use crate::core::visual::{char_col, layout_line};
 use crate::highlight::Highlights;
 use crate::syntax::SyntaxLoader;
@@ -114,10 +114,25 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
                 session.lua.as_ref(),
             );
         }
+        let opts = session.buffer_options(w, buffer.id);
+        let pane_ctx = PaneCtx {
+            tab_width: opts.tab_width,
+            cursorline: opts.cursorline,
+            number: opts.number,
+            relativenumber: opts.relativenumber,
+            ..ctx
+        };
         let rect = session.pane_body(w, pane_id, rect);
         let chrome = session.pane_chrome(w, pane_id);
-        if let Some(pos) = render_pane(grid, rect, chrome, pane, buffer, pane_id == win.focus, &ctx)
-        {
+        if let Some(pos) = render_pane(
+            grid,
+            rect,
+            chrome,
+            pane,
+            buffer,
+            pane_id == win.focus,
+            &pane_ctx,
+        ) {
             cursor = Some(pos);
         }
         if chrome.1 > 0 {
@@ -258,7 +273,12 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         let y = win.height - 1;
         if let Some(prompt) = win.prompt.as_ref().filter(|_| in_row.is_none()) {
             let prefix = prompt.prefix_text();
-            let text = format!("{prefix}{}", prompt.line);
+            let shown_line = if prompt.secret {
+                "*".repeat(prompt.line.chars().count())
+            } else {
+                prompt.line.clone()
+            };
+            let text = format!("{prefix}{shown_line}");
             // Measured on the drawn text: wide label chars and tab stops
             // after the label count as `put_line` lays them out.
             let col = char_col(&text, prefix.chars().count() + prompt.cursor, tab_width);
@@ -349,25 +369,32 @@ fn render_bufferline(grid: &mut Grid, session: &Session, w: WindowId, tab_width:
     }
 }
 
-/// The explorer's confirmation: a centred box titled with the count,
-/// one row per operation, cut with `… N more`, above the message row.
+/// Confirmation overlay: explorer file ops or unsaved buffers prompt.
 fn render_confirm(
     grid: &mut Grid,
     width: u16,
     height: u16,
-    c: &crate::core::explorer_buffers::Confirm,
+    c: &crate::core::session::Confirm,
     hl: &Highlights,
 ) {
     let avail = height.saturating_sub(1);
     if width < 6 || avail < 3 {
         return;
     }
-    let title = format!(
-        " Apply {}? [y/N] ",
-        crate::core::explorer_buffers::changes(c.ops.len())
-    );
+    let (title, mut rows) = match c {
+        crate::core::session::Confirm::Explorer(c) => (
+            format!(
+                " Apply {}? [y/N] ",
+                crate::core::explorer_buffers::changes(c.ops.len())
+            ),
+            c.lines.clone(),
+        ),
+        crate::core::session::Confirm::Unsaved(u) => (
+            " Save changes? [y]es / [n]o / [c]ancel ".to_string(),
+            u.names.clone(),
+        ),
+    };
     let fit_rows = (avail - 2) as usize;
-    let mut rows = c.lines.clone();
     if rows.len() > fit_rows {
         let keep = fit_rows - 1;
         let more = rows.len() - keep;
@@ -1012,6 +1039,7 @@ fn term_styles(
 }
 
 /// What every pane of a window is drawn with.
+#[derive(Clone, Copy)]
 struct PaneCtx<'a> {
     session: &'a Session,
     mode: Mode,
@@ -1044,7 +1072,11 @@ fn search_regex(session: &Session, win: &crate::core::session::Window) -> Option
     if pattern.is_empty() {
         return None;
     }
-    crate::core::search::regex(&pattern, win.options.ignorecase, win.options.smartcase).ok()
+    let opts = session
+        .pane(win.focus)
+        .map(|p| session.buffer_options(win.id, p.buffer))
+        .unwrap_or_else(|| win.options.clone());
+    crate::core::search::regex(&pattern, opts.ignorecase, opts.smartcase).ok()
 }
 
 /// Draws one pane; returns the terminal cursor position when `focused` and
@@ -1152,7 +1184,7 @@ fn render_pane(
             // The label sits just after the match (`label.after`): over
             // the following char, or a virtual cell at the line end.
             if let Some(l) = m.label.filter(|_| m.end <= visible.end) {
-                flash_labels.insert(m.end, l);
+                flash_labels.entry(m.end).or_insert(l);
             }
         }
     }
@@ -1213,10 +1245,17 @@ fn render_pane(
         .as_ref()
         .map(|ex| crate::core::explorer::decor_rows(&buffer.text, ex, first..last));
 
+    // The empty line after a final line ending is drawn only while the
+    // cursor is on it (Insert at the end of the file).
+    let shown = if buffer.term.is_none() && num_cursor <= last_line(&buffer.text) {
+        last_line(&buffer.text) + 1
+    } else {
+        buffer.line_count()
+    };
     for row in 0..rect.height {
         let idx = pane.scroll.saturating_add(row as usize);
         let y = rect.y + row;
-        if idx >= buffer.line_count() {
+        if idx >= shown {
             grid.put_line(full.x, y, full.width, "", normal, tab_width);
             continue;
         }
@@ -1432,6 +1471,7 @@ fn render_pane(
             }
         }
 
+        let mut row_cursors = Vec::new();
         for (i, r) in ranges.iter().enumerate() {
             let mut pos = if mode == Mode::Insert {
                 r.head
@@ -1458,24 +1498,31 @@ fn render_pane(
                 continue;
             }
             let x = rect.x + (col - hscroll) as u16;
-            let cursor_style = match (focused, i == primary) {
-                (true, true) => {
-                    terminal_cursor = Some((x, y));
-                    if live_term {
-                        continue;
-                    }
-                    primary_style
-                }
-                (true, false) => secondary_style,
-                (false, _) => inactive_style,
-            };
+            row_cursors.push((i, x, cw));
+        }
+
+        let paint_block = |grid: &mut Grid, x: u16, cw: usize, over: Style| {
             for c in 0..cw {
                 let cx = x + c as u16;
                 if cx >= rect.x + rect.width {
                     break;
                 }
-                let style = grid.get(cx, y).style.overlaid(cursor_style);
+                let style = grid.get(cx, y).style.overlaid(over);
                 grid.set_style(cx, y, style);
+            }
+        };
+        for &(i, x, cw) in &row_cursors {
+            match (focused, i == primary) {
+                (true, true) => {
+                    terminal_cursor = Some((x, y));
+                    if !live_term {
+                        paint_block(grid, x, cw, primary_style);
+                    }
+                }
+                (false, _) => paint_block(grid, x, cw, inactive_style),
+                // Secondary cursors are blocks in every mode; only the
+                // primary takes the mode's shape and colour.
+                (true, false) => paint_block(grid, x, cw, secondary_style),
             }
         }
     }
@@ -1819,6 +1866,8 @@ mod tests {
         assert!(rows[2].starts_with("3 c"), "{rows:?}");
         assert!(rows[3].starts_with("1 d"), "{rows:?}");
         assert!(rows[4].starts_with("2 e"), "{rows:?}");
+        // The empty line after the final line ending is not drawn.
+        assert_eq!(row_of(&frame(&f), 5).trim(), "");
 
         f.s.window_mut(f.w).unwrap().options.relativenumber = false;
         let fr = frame(&f);
@@ -2049,7 +2098,7 @@ mod tests {
         // filtered; `esc` in it clears the filter and hides it.
         f.s.window_mut(f.w).unwrap().prompt = None;
         assert!(row_of(&frame(&f), 1).starts_with("│> mai"));
-        for k in crate::core::keyparse::parse_keys("f esc").unwrap() {
+        for k in crate::core::keyparse::parse_keys("F esc").unwrap() {
             f.s.handle_key(f.w, k);
         }
         assert!(!row_of(&frame(&f), 1).contains("> mai"));
@@ -2068,12 +2117,13 @@ mod tests {
                 f.s.window(f.w)
                     .map(|w| f.s.pane(w.focus).unwrap().buffer)
                     .unwrap();
-            f.s.window_mut(f.w).unwrap().confirm = Some(Confirm {
-                buf,
-                ops,
-                lines,
-                close: None,
-            });
+            f.s.window_mut(f.w).unwrap().confirm =
+                Some(crate::core::session::Confirm::Explorer(Confirm {
+                    buf,
+                    ops,
+                    lines,
+                    close: None,
+                }));
         };
         set(&mut f, 2);
         let fr = frame(&f);
@@ -2621,6 +2671,7 @@ mod tests {
             cursor: line.chars().count(),
             line,
             completion: None,
+            secret: false,
         });
         let fr = frame(&f);
         // ":" + 25 chars + the cursor cell = 27 columns; 7 scroll away.
@@ -2662,6 +2713,7 @@ mod tests {
             line: "wq".into(),
             cursor: 2,
             completion: None,
+            secret: false,
         });
         let fr = frame(&f);
         assert!(fr.grid.lines()[3].starts_with(":wq"));
@@ -2693,6 +2745,7 @@ mod tests {
                 selected: 0,
                 start: 4,
             }),
+            secret: false,
         });
         let fr = frame(&f);
         // `:` + "set " = column 5; box width = 1 + 11 + 2 + 5 + 1 = 20.
@@ -2734,6 +2787,7 @@ mod tests {
                     selected: 3,
                     start: 0,
                 }),
+                secret: false,
             });
         }
         let fr = frame(&f);
@@ -2748,6 +2802,20 @@ mod tests {
         // Row 0 keeps the bufferline, not overwritten by completion.
         assert!(!fr.grid.lines()[0].contains("aaaa"));
         assert!(fr.grid.get(1, 3).style.bold);
+    }
+
+    #[test]
+    fn secret_prompt_masks_input() {
+        let mut f = fx(24, 4, "abc");
+        let mut p = Prompt::lua_secret(1, "Password: ".into(), true);
+        p.line = "hunter2".into();
+        p.cursor = 7;
+        f.s.window_mut(f.w).unwrap().prompt = Some(p);
+        let fr = frame(&f);
+        let line = &fr.grid.lines()[3];
+        assert!(line.starts_with("Password: *******"), "{line:?}");
+        assert!(!line.contains("hunter2"), "{line:?}");
+        assert_eq!(fr.cursor, Some((17, 3)));
     }
 
     #[test]
@@ -3148,5 +3216,29 @@ mod tests {
         let fr = frame(&f);
         assert!(fr.cursor.is_some());
         assert_eq!(fr.cursor_shape, CursorShape::Underline);
+    }
+
+    #[test]
+    fn secondary_cursors_stay_blocks_in_every_mode() {
+        let sec = |f: &Fx| f.s.highlights.ui("CursorSecondary").bg;
+        let mut f = fx(20, 4, "abc def\nxy z");
+        set_sel(&mut f, vec![Range::point(4, 12), Range::point(8, 12)], 1);
+        let fr = frame(&f);
+        assert_eq!(fr.cursor_shape, CursorShape::Block);
+        assert_eq!(fr.grid.get(4, 0).style.bg, sec(&f));
+
+        f.s.apply(f.w, Action::ToggleExtend).unwrap();
+        let fr = frame(&f);
+        assert_eq!(fr.cursor_shape, CursorShape::Underline);
+        assert_eq!(fr.grid.get(4, 0).style.bg, sec(&f));
+
+        f.s.apply(f.w, Action::ToggleExtend).unwrap();
+        f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
+            .unwrap();
+        set_sel(&mut f, vec![Range::new(4, 4), Range::new(8, 8)], 1);
+        let fr = frame(&f);
+        assert_eq!(fr.cursor_shape, CursorShape::Bar);
+        assert_eq!(fr.grid.get(4, 0).symbol, "d");
+        assert_eq!(fr.grid.get(4, 0).style.bg, sec(&f));
     }
 }

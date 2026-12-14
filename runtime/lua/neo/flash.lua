@@ -23,7 +23,7 @@ local function before(p, q)
 end
 
 -- The char before `p` (a byte position), for a forward selection's cursor.
-local function prev_pos(lines, p)
+local function prev_pos(lines, first_row, p)
   local function last_char_start(line, from)
     local j = from
     while j > 1 and line:byte(j) >= 128 and line:byte(j) < 192 do
@@ -31,10 +31,16 @@ local function prev_pos(lines, p)
     end
     return j - 1
   end
+  local function line_at(r)
+    return lines[r - first_row + 1] or neo.lines(r, r + 1)[1] or ""
+  end
   if p.col > 0 then
-    return { row = p.row, col = last_char_start(lines[p.row + 1], p.col) }
-  elseif p.row > 0 and #lines[p.row] > 0 then
-    return { row = p.row - 1, col = last_char_start(lines[p.row], #lines[p.row]) }
+    return { row = p.row, col = last_char_start(line_at(p.row), p.col) }
+  elseif p.row > 0 then
+    local prev = line_at(p.row - 1)
+    if #prev > 0 then
+      return { row = p.row - 1, col = last_char_start(prev, #prev) }
+    end
   end
   return p
 end
@@ -50,10 +56,10 @@ local function utf8_chars(s)
   return chars
 end
 
-local function plain_matches(lines, text, first_only, insensitive)
+local function plain_matches(lines, first_row, text, first_only, insensitive)
   local needle = insensitive and text:lower() or text
   local out = {}
-  for row, line in ipairs(lines) do
+  for i, line in ipairs(lines) do
     local hay = insensitive and line:lower() or line
     local init = 1
     while true do
@@ -61,7 +67,7 @@ local function plain_matches(lines, text, first_only, insensitive)
       if not a then
         break
       end
-      out[#out + 1] = { row = row - 1, col = a - 1, end_col = b }
+      out[#out + 1] = { row = first_row + i - 1, col = a - 1, end_col = b }
       if first_only then
         return out
       end
@@ -71,7 +77,7 @@ local function plain_matches(lines, text, first_only, insensitive)
   return out
 end
 
-local function fuzzy_matches(lines, text, first_only, insensitive)
+local function fuzzy_matches(lines, first_row, text, first_only, insensitive)
   local chars = utf8_chars(text)
   if insensitive then
     for i, c in ipairs(chars) do
@@ -79,7 +85,7 @@ local function fuzzy_matches(lines, text, first_only, insensitive)
     end
   end
   local out = {}
-  for row, line in ipairs(lines) do
+  for i, line in ipairs(lines) do
     local hay = insensitive and line:lower() or line
     local init = 1
     while init <= #hay do
@@ -97,7 +103,7 @@ local function fuzzy_matches(lines, text, first_only, insensitive)
         last = y
       end
       if ok then
-        out[#out + 1] = { row = row - 1, col = a - 1, end_col = last }
+        out[#out + 1] = { row = first_row + i - 1, col = a - 1, end_col = last }
         if first_only then
           return out
         end
@@ -117,13 +123,15 @@ local function run(opts)
   local function insensitive(pattern)
     return ignorecase and (not smartcase or pattern == pattern:lower())
   end
-  local lines = neo.lines(0, neo.line_count())
+  local vis = neo.win.visible_rows()
+  local first_row = vis[1]
+  local lines = neo.lines(vis[1], vis[2])
   local sels = neo.selections()
   local sel = sels[sels.primary]
   local head = { row = sel.head[1], col = sel.head[2] }
   local anchor = { row = sel.anchor[1], col = sel.anchor[2] }
   -- A forward selection's cursor sits on the char before its head.
-  local cur = before(anchor, head) and prev_pos(lines, head) or head
+  local cur = before(anchor, head) and prev_pos(lines, first_row, head) or head
   local chars = opts.pattern and utf8_chars(opts.pattern) or {}
   local matches = {}
 
@@ -140,20 +148,24 @@ local function run(opts)
       neo.flash.clear()
     else
       local ins = insensitive(pattern)
-      matches = matcher(lines, pattern, false, ins)
+      matches = matcher(lines, first_row, pattern, false, ins)
       for _, m in ipairs(matches) do
         m.current = m.row == cur.row and m.col <= cur.col and cur.col < m.end_col
       end
-      -- Forward matches first, nearest first in each direction.
+      -- Nearest matches first regardless of direction (before or after cursor).
+      local function dist(m)
+        return math.abs(m.row - cur.row), math.abs(m.col - cur.col)
+      end
       table.sort(matches, function(x, y)
-        local xf, yf = before(cur, x), before(cur, y)
-        if xf ~= yf then
-          return xf
+        local xdr, xdc = dist(x)
+        local ydr, ydc = dist(y)
+        if xdr ~= ydr then
+          return xdr < ydr
         end
-        if xf then
-          return before(x, y)
+        if xdc ~= ydc then
+          return xdc < ydc
         end
-        return before(y, x)
+        return before(x, y)
       end)
       -- With no match at the cursor, the first (nearest) is current.
       local has_current = false
@@ -173,7 +185,7 @@ local function run(opts)
           while li <= #LABELS do
             local c = LABELS:sub(li, li)
             li = li + 1
-            if #matcher(lines, pattern .. c, true, ins) == 0 then
+            if #matcher(lines, first_row, pattern .. c, true, ins) == 0 then
               m.label = c
               break
             end

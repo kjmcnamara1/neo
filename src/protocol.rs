@@ -9,7 +9,7 @@ use crate::core::session::SpaceRequest;
 use crate::render::{CellUpdate, Color, CursorShape};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -49,6 +49,10 @@ pub enum ServerMsg {
     },
     Exit {
         error: Option<String>,
+    },
+    ClipboardSet {
+        primary: bool,
+        text: String,
     },
 }
 
@@ -178,6 +182,14 @@ mod tests {
             },
         )
         .unwrap();
+        write_msg(
+            &mut buf,
+            &ServerMsg::ClipboardSet {
+                primary: true,
+                text: "clip".into(),
+            },
+        )
+        .unwrap();
         let mut cur = Cursor::new(buf);
         assert_eq!(
             read_msg::<ClientMsg>(&mut cur).unwrap(),
@@ -198,13 +210,20 @@ mod tests {
                 error: Some("e".into())
             })
         );
+        assert_eq!(
+            read_msg::<ServerMsg>(&mut cur).unwrap(),
+            Some(ServerMsg::ClipboardSet {
+                primary: true,
+                text: "clip".into(),
+            })
+        );
         assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), None);
     }
 
     /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
     #[test]
     fn wire_format_snapshot() {
-        assert_eq!(PROTOCOL_VERSION, 8);
+        assert_eq!(PROTOCOL_VERSION, 9);
         let enc = |m: &dyn erased::Ser| m.bytes();
         let hello = ClientMsg::Hello {
             cwd: "/p".into(),
@@ -266,6 +285,14 @@ mod tests {
             "Draw"
         );
         assert_eq!(enc(&ServerMsg::Exit { error: None }), &[1, 0][..], "Exit");
+        assert_eq!(
+            enc(&ServerMsg::ClipboardSet {
+                primary: false,
+                text: "hi".into(),
+            }),
+            &[2, 0, 2, 104, 105][..],
+            "ClipboardSet"
+        );
     }
 
     mod erased {

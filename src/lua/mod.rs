@@ -10,7 +10,7 @@ mod ui;
 pub(crate) use ui::drop_items;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,11 +20,11 @@ use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value, Variadic};
 use crate::config::one_line;
 use crate::core::action::{Action, ActionError, Ctx};
 use crate::core::bindings::{KeyEntry, SCOPES, Scope, binding_by_name, check_entry};
-use crate::core::ids::WindowId;
+use crate::core::ids::{BufferId, WindowId};
 use crate::core::keymap::{Binding, CharAction};
 use crate::core::keyparse::parse_keys;
 use crate::core::mode::Mode;
-use crate::core::options::{Options, OptionsLayer, is_bool_option};
+use crate::core::options::{OptionValue, Options, OptionsLayer};
 use crate::core::prompt::Prompt;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Flash, FlashMatch, Session};
@@ -44,6 +44,8 @@ pub struct LuaLayer {
     pub highlights: std::collections::BTreeMap<u32, crate::highlight::Groups>,
     /// Filetypes added from Lua; win over `config.toml`'s.
     pub filetype: crate::syntax::filetype::Filetypes,
+    /// Per-filetype option overrides set from Lua; win over `config.toml`'s.
+    pub filetype_options: BTreeMap<String, OptionsLayer>,
     /// Grammars added from Lua; win over `config.toml`'s by name.
     pub grammar: std::collections::BTreeMap<String, crate::config::GrammarSpec>,
     pub auto_install: Option<bool>,
@@ -67,10 +69,15 @@ pub enum LuaCall {
 const FNS: &str = "neo.fns";
 /// Registry table of one-shot `getkey`/`prompt` callbacks by id.
 const PENDING: &str = "neo.pending";
+/// Registry table of autocmd entries `{ id, event, pattern, fn }` keyed by id.
+const AUTOCMDS: &str = "neo.autocmds";
+/// Registry table of custom `neo.icons.add` overrides.
+pub(super) const ICONS_REG: &str = "neo.icons";
 /// The last pending id handed out. Process-wide, so an id never repeats
 /// across states: a window still waiting on an old state's callback (an
 /// open prompt survives a reload) can't run a new state's.
 static PENDING_NEXT: AtomicU32 = AtomicU32::new(0);
+static AUTOCMD_NEXT: AtomicU32 = AtomicU32::new(0);
 const INIT: &str = "init.lua";
 const CHUNK: &str = ":lua";
 
@@ -128,16 +135,18 @@ impl Host<'_> {
         }
     }
 
-    fn option(&self, name: &str) -> Option<usize> {
+    fn option(&self, name: &str) -> Option<OptionValue> {
         match self {
-            Host::Init { layer, base, .. } => Options::resolve(&[base, &layer.options]).get(name),
+            Host::Init { layer, base, .. } => {
+                Options::resolve(&[base, &layer.options]).get_value(name)
+            }
             Host::Run {
                 session,
                 w,
                 switch_pos,
             } => {
                 let w = session.window_after(*w, *switch_pos);
-                session.window(w)?.options.get(name)
+                session.window(w)?.options.get_value(name)
             }
         }
     }
@@ -219,6 +228,7 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     let lua = Lua::new();
     let neo = lua.create_table()?;
     neo.set("o", proxy(&lua)?)?;
+    neo.set("bo", proxy(&lua)?)?;
     let keys = lua.create_table()?;
     for (name, _) in SCOPES {
         keys.set(name, proxy(&lua)?)?;
@@ -238,12 +248,17 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     neo.set("api", api)?;
     neo.set("treesitter", lua.create_table()?)?;
     neo.set("flash", lua.create_table()?)?;
+    neo.set("on", lua.create_function(register_autocmd)?)?;
+    neo.set("off", lua.create_function(unregister_autocmd)?)?;
     let g = lua.globals();
     g.set("neo", neo)?;
     lua.set_named_registry_value(FNS, lua.create_table()?)?;
     lua.set_named_registry_value(PENDING, lua.create_table()?)?;
+    lua.set_named_registry_value(AUTOCMDS, lua.create_table()?)?;
+    lua.set_named_registry_value(ICONS_REG, lua.create_table()?)?;
     lua.set_named_registry_value(PREDICATES, lua.create_table()?)?;
     lua.set_named_registry_value(ui::ITEMS, lua.create_table()?)?;
+    ui::install_stateless(&lua)?;
     // The server's stdout is /dev/null; stderr is the session log.
     let print = lua.create_function(|_, args: Variadic<Value>| {
         let parts: mlua::Result<Vec<String>> = args.iter().map(|v| v.to_string()).collect();
@@ -310,30 +325,17 @@ fn with_host<R>(
         let o = metatable(&neo.get("o")?)?;
         o.set(
             "__index",
-            scope.create_function(move |_, (_, name): (Table, String)| {
-                let n = borrow()?
+            scope.create_function(move |lua, (_, name): (Table, String)| {
+                let v = borrow()?
                     .option(&name)
                     .ok_or_else(|| rt(format!("unknown option: {name}")))?;
-                Ok(if is_bool_option(&name) {
-                    Value::Boolean(n != 0)
-                } else {
-                    Value::Integer(n as i64)
-                })
+                option_to_lua(lua, v)
             })?,
         )?;
         o.set(
             "__newindex",
             scope.create_function(move |lua, (_, name, v): (Table, String, Value)| {
-                let value = match v {
-                    Value::Nil => None,
-                    Value::Boolean(b) => Some(b.to_string()),
-                    v => Some(
-                        lua.coerce_string(v)?
-                            .ok_or_else(|| rt(format!("invalid value for {name}")))?
-                            .to_str()?
-                            .to_string(),
-                    ),
-                };
+                let value = lua_opt_string(lua, &name, v)?;
                 let mut h = borrow()?;
                 let prev = h.layer().options.clone();
                 let layer = &mut h.layer().options;
@@ -344,6 +346,26 @@ fn with_host<R>(
                 .map_err(rt)?;
                 // A rejected change must not stay in the layer.
                 h.changed().inspect_err(|_| h.layer().options = prev)
+            })?,
+        )?;
+
+        let bo = metatable(&neo.get("bo")?)?;
+        bo.set(
+            "__index",
+            scope.create_function(move |lua, (_, name): (Table, String)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let buf = focused_buf_id(s, w)?;
+                get_buf_option(lua, s, w, buf, &name)
+            })?,
+        )?;
+        bo.set(
+            "__newindex",
+            scope.create_function(move |lua, (_, name, v): (Table, String, Value)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let buf = focused_buf_id(s, w)?;
+                set_buf_option(lua, s, buf, &name, v)
             })?,
         )?;
 
@@ -407,12 +429,24 @@ fn with_host<R>(
         )?;
         neo.set(
             "prompt",
-            scope.create_function(move |lua, (label, f): (String, Function)| {
+            scope.create_function(move |lua, (spec, f): (Value, Function)| {
+                let (label, secret) = match spec {
+                    Value::String(s) => (s.to_str()?.to_string(), false),
+                    Value::Table(t) => (
+                        t.get::<String>("label")?,
+                        t.get::<Option<bool>>("secret")?.unwrap_or(false),
+                    ),
+                    _ => {
+                        return Err(rt(
+                            "neo.prompt: expected label string or { label, secret? }",
+                        ));
+                    }
+                };
                 let mut h = borrow()?;
                 let (s, w) = h.run()?;
                 let id = add_pending(lua, f)?;
                 let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
-                win.prompt = Some(Prompt::lua(id, label));
+                win.prompt = Some(Prompt::lua_secret(id, label, secret));
                 Ok(())
             })?,
         )?;
@@ -631,11 +665,68 @@ fn with_host<R>(
                     });
                 }
                 let primary = primary.unwrap_or(1).clamp(1, n) - 1;
-                let sel = text::crlf_safe(t, Selection::new(ranges, primary).clamp(len));
-                s.pane_mut(focus)
-                    .ok_or_else(|| rt("no focused pane"))?
-                    .selection = sel;
+                let mut sel = text::crlf_safe(t, Selection::new(ranges, primary).clamp(len));
+                if !extend && let Some(cs) = s.term_cmd_start(w).filter(|&cs| cs > 0) {
+                    sel = text::crlf_safe(
+                        t,
+                        sel.transform(|r| {
+                            if r.from() < cs && r.to() > cs {
+                                Range::new(cs, r.head)
+                            } else {
+                                r
+                            }
+                        })
+                        .clamp(len),
+                    );
+                }
+                let pane = s.pane_mut(focus).ok_or_else(|| rt("no focused pane"))?;
+                pane.selection = sel;
+                pane.select_all_split = false;
                 s.ensure_cursor_visible(w);
+                Ok(())
+            })?,
+        )?;
+        neo.set(
+            "replace_selections",
+            scope.create_function(move |_, values: Value| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let vals = match values {
+                    Value::String(st) => vec![st.to_str()?.to_string()],
+                    Value::Table(tbl) => {
+                        let mut out = Vec::with_capacity(tbl.raw_len());
+                        for v in tbl.sequence_values::<Value>() {
+                            match v? {
+                                Value::String(st) => out.push(st.to_str()?.to_string()),
+                                _ => {
+                                    return Err(rt(
+                                        "replace_selections: array entries must be strings",
+                                    ));
+                                }
+                            }
+                        }
+                        if out.is_empty() {
+                            return Err(rt(
+                                "replace_selections: expected a string or non-empty array",
+                            ));
+                        }
+                        out
+                    }
+                    _ => {
+                        return Err(rt(
+                            "replace_selections: expected a string or non-empty array",
+                        ));
+                    }
+                };
+                let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+                let pane = s.pane(win.focus).ok_or_else(|| rt("no focused pane"))?;
+                let sel = pane.selection.clone();
+                let b = s.buffer(pane.buffer).ok_or_else(|| rt("no buffer"))?;
+                let (cs, after) =
+                    crate::core::edit::replace_selections(&b.text, &sel, &vals, b.line_ending);
+                if !s.edit(w, cs, after, None) {
+                    return Err(rt("buffer cannot be edited"));
+                }
                 Ok(())
             })?,
         )?;
@@ -706,12 +797,29 @@ fn with_host<R>(
         )?;
         api.set(
             "filetype_add",
-            scope.create_function(move |_, spec: Table| {
+            scope.create_function(move |lua, spec: Table| {
                 let mut h = borrow()?;
-                let add = filetypes_from_lua(&spec)?;
+                let (add, opts) = filetypes_from_lua(lua, &spec)?;
                 add.validate()
                     .map_err(|e| rt(format!("filetype_add: {e}")))?;
                 h.layer().filetype.extend(&add);
+                for (lang, layer) in opts {
+                    apply_ft_options(&mut h.layer().filetype_options, lang, &layer);
+                }
+                Ok(())
+            })?,
+        )?;
+        api.set(
+            "filetype_options",
+            scope.create_function(move |lua, (lang, spec): (String, Table)| {
+                if !crate::syntax::language::valid_lang_name(&lang) {
+                    return Err(rt(format!(
+                        "filetype_options: invalid language name \"{lang}\""
+                    )));
+                }
+                let layer = options_layer_from_lua(lua, &spec)?;
+                let mut h = borrow()?;
+                apply_ft_options(&mut h.layer().filetype_options, lang, &layer);
                 Ok(())
             })?,
         )?;
@@ -769,11 +877,36 @@ fn with_host<R>(
     })
 }
 
-/// `filetype_add` spec: `{ extension = {k = lang}, filename = {k = lang} }`.
-fn filetypes_from_lua(spec: &Table) -> mlua::Result<crate::syntax::filetype::Filetypes> {
+/// `filetype_add` spec: `{ extension = {k = lang}, filename = {k = lang}, options = {lang = {...}} }`.
+fn filetypes_from_lua(
+    lua: &Lua,
+    spec: &Table,
+) -> mlua::Result<(
+    crate::syntax::filetype::Filetypes,
+    BTreeMap<String, OptionsLayer>,
+)> {
     let mut out = crate::syntax::filetype::Filetypes::default();
+    let mut opts = BTreeMap::new();
     for pair in spec.pairs::<String, Value>() {
         let (table, v) = pair?;
+        if table == "options" {
+            let Value::Table(t) = v else {
+                return Err(rt("filetype_add: options must be a table"));
+            };
+            for kv in t.pairs::<String, Value>() {
+                let (lang, val) = kv?;
+                if !crate::syntax::language::valid_lang_name(&lang) {
+                    return Err(rt(format!(
+                        "filetype_add: invalid language name \"{lang}\""
+                    )));
+                }
+                let Value::Table(opt_tbl) = val else {
+                    return Err(rt(format!("filetype_add: options.{lang} must be a table")));
+                };
+                opts.insert(lang, options_layer_from_lua(lua, &opt_tbl)?);
+            }
+            continue;
+        }
         let target = match table.as_str() {
             "extension" => &mut out.extension,
             "filename" => &mut out.filename,
@@ -787,7 +920,121 @@ fn filetypes_from_lua(spec: &Table) -> mlua::Result<crate::syntax::filetype::Fil
             target.insert(k, lang);
         }
     }
-    Ok(out)
+    Ok((out, opts))
+}
+
+fn option_to_lua(lua: &Lua, v: OptionValue) -> mlua::Result<Value> {
+    Ok(match v {
+        OptionValue::Int(n) => Value::Integer(n as i64),
+        OptionValue::Bool(b) => Value::Boolean(b),
+        OptionValue::Str(s) => Value::String(lua.create_string(&s)?),
+    })
+}
+
+fn lua_opt_string(lua: &Lua, name: &str, v: Value) -> mlua::Result<Option<String>> {
+    match v {
+        Value::Nil => Ok(None),
+        Value::Boolean(b) => Ok(Some(b.to_string())),
+        v => Ok(Some(
+            lua.coerce_string(v)?
+                .ok_or_else(|| rt(format!("invalid value for {name}")))?
+                .to_str()?
+                .to_string(),
+        )),
+    }
+}
+
+fn options_layer_from_lua(lua: &Lua, t: &Table) -> mlua::Result<OptionsLayer> {
+    let mut layer = OptionsLayer::default();
+    for pair in t.pairs::<String, Value>() {
+        let (k, v) = pair?;
+        let Some(val) = lua_opt_string(lua, &k, v)? else {
+            continue;
+        };
+        layer.set(&k, &val).map_err(rt)?;
+    }
+    Ok(layer)
+}
+
+fn apply_ft_options(map: &mut BTreeMap<String, OptionsLayer>, lang: String, src: &OptionsLayer) {
+    map.entry(lang).or_default().overlay(src);
+}
+
+pub(super) fn focused_buf_id(s: &Session, w: WindowId) -> mlua::Result<BufferId> {
+    let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+    let pane = s.pane(win.focus).ok_or_else(|| rt("no focused pane"))?;
+    Ok(pane.buffer)
+}
+
+pub(super) fn get_buf_option(
+    lua: &Lua,
+    s: &Session,
+    w: WindowId,
+    buf: BufferId,
+    name: &str,
+) -> mlua::Result<Value> {
+    if s.buffer(buf).is_none() {
+        return Err(rt(format!("no buffer {}", buf.0)));
+    }
+    if name == "ephemeral" {
+        return Ok(Value::Boolean(s.buffer(buf).is_some_and(|b| b.ephemeral)));
+    }
+    if name == "filetype" {
+        let ft = s.buffer_language(buf).unwrap_or_default();
+        return Ok(Value::String(lua.create_string(&ft)?));
+    }
+    let v = s
+        .buffer_options(w, buf)
+        .get_value(name)
+        .ok_or_else(|| rt(format!("unknown option: {name}")))?;
+    option_to_lua(lua, v)
+}
+
+pub(super) fn set_buf_option(
+    lua: &Lua,
+    s: &mut Session,
+    buf: BufferId,
+    name: &str,
+    v: Value,
+) -> mlua::Result<()> {
+    if name == "ephemeral" {
+        let on = match v {
+            Value::Nil | Value::Boolean(false) => false,
+            Value::Boolean(true) => true,
+            _ => return Err(rt("ephemeral must be a boolean")),
+        };
+        s.buffer_mut(buf)
+            .ok_or_else(|| rt(format!("no buffer {}", buf.0)))?
+            .ephemeral = on;
+        return Ok(());
+    }
+    if name == "filetype" {
+        let override_ft = match lua_opt_string(lua, name, v)? {
+            None => None,
+            Some(ft) if ft.is_empty() => None,
+            Some(ft) => {
+                if !crate::syntax::language::valid_lang_name(&ft) {
+                    return Err(rt(format!("invalid language name \"{ft}\"")));
+                }
+                Some(ft)
+            }
+        };
+        let b = s
+            .buffer_mut(buf)
+            .ok_or_else(|| rt(format!("no buffer {}", buf.0)))?;
+        b.filetype_override = override_ft;
+        b.syntax = None;
+        return Ok(());
+    }
+    let val = lua_opt_string(lua, name, v)?;
+    let b = s
+        .buffer_mut(buf)
+        .ok_or_else(|| rt(format!("no buffer {}", buf.0)))?;
+    match val {
+        None => b.options.clear(name),
+        Some(v) => b.options.set(name, &v),
+    }
+    .map_err(rt)
 }
 
 /// An `add_grammar` table as TOML, so serde checks keys and types.
@@ -1056,7 +1303,256 @@ impl Session {
             },
         );
         self.in_lua = false;
+        flush_events(self);
         result.map_err(|e| fail(flatten(&e, chunk)))
+    }
+}
+
+fn register_autocmd(lua: &Lua, (event, spec): (String, Value)) -> mlua::Result<u32> {
+    if !crate::core::session::AUTOCMD_EVENTS.contains(&event.as_str()) {
+        return Err(rt(format!("neo.on: unknown event \"{event}\"")));
+    }
+    let (pattern, f) = match spec {
+        Value::Function(f) => (None, f),
+        Value::Table(t) => {
+            let pattern: Option<String> = t.get("pattern")?;
+            let cb = match t.get::<Value>("callback")? {
+                Value::Function(f) => f,
+                Value::Nil => match t.get::<Value>(1)? {
+                    Value::Function(f) => f,
+                    _ => return Err(rt("neo.on: expected callback function")),
+                },
+                _ => return Err(rt("neo.on: callback must be a function")),
+            };
+            (pattern, cb)
+        }
+        _ => return Err(rt("neo.on: expected function or { pattern?, callback }")),
+    };
+    let id = AUTOCMD_NEXT.fetch_add(1, Ordering::Relaxed) + 1;
+    let tbl: Table = lua.named_registry_value(AUTOCMDS)?;
+    let entry = lua.create_table()?;
+    entry.set("id", id)?;
+    entry.set("event", event)?;
+    entry.set("pattern", pattern)?;
+    entry.set("fn", f)?;
+    tbl.raw_set(id, entry)?;
+    Ok(id)
+}
+
+fn unregister_autocmd(lua: &Lua, id: u32) -> mlua::Result<bool> {
+    let tbl: Table = lua.named_registry_value(AUTOCMDS)?;
+    let existed = !matches!(tbl.raw_get::<Value>(id)?, Value::Nil);
+    tbl.raw_set(id, Value::Nil)?;
+    Ok(existed)
+}
+
+fn glob_match(pat: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star, mut match_ti) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            match_ti = ti;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn matches_autocmd_pattern(
+    pat: &str,
+    event: &str,
+    path: Option<&str>,
+    filetype: Option<&str>,
+    detail: Option<&str>,
+) -> bool {
+    let target = match event {
+        "FileType" => filetype.or(detail).or(path),
+        "ModeChanged" => detail,
+        _ => path,
+    };
+    let Some(t) = target else {
+        return false;
+    };
+    if glob_match(pat, t) {
+        return true;
+    }
+    if event != "FileType"
+        && event != "ModeChanged"
+        && !pat.contains('/')
+        && let Some(name) = Path::new(t).file_name().and_then(|n| n.to_str())
+    {
+        return glob_match(pat, name);
+    }
+    false
+}
+
+pub(crate) fn flush_events(session: &mut Session) {
+    if session.in_lua || session.pending_events.is_empty() {
+        return;
+    }
+    if session.autocmd_depth >= 16 {
+        session.pending_events.clear();
+        return;
+    }
+    session.autocmd_depth += 1;
+    let mut processed = 0usize;
+    while processed < 64 {
+        let Some(ev) = session.pending_events.pop_front() else {
+            break;
+        };
+        processed += 1;
+        let Some(lua) = session.lua.clone() else {
+            break;
+        };
+        let Some(w) =
+            ev.w.filter(|id| session.window(*id).is_some())
+                .or_else(|| session.windows_iter().map(|w| w.id).next())
+        else {
+            continue;
+        };
+        let buf_id = ev.buf;
+        if let Some(b) = buf_id
+            && session.buffer(b).is_none()
+        {
+            continue;
+        }
+        let path = buf_id
+            .and_then(|b| session.buffer(b))
+            .and_then(|b| b.path.as_ref())
+            .map(|p| p.display().to_string());
+        let filetype = buf_id.and_then(|b| session.buffer_language(b));
+        let mode = session
+            .window(w)
+            .map(|win| format!("{:?}", win.mode).to_lowercase());
+
+        let Ok(tbl) = lua.named_registry_value::<Table>(AUTOCMDS) else {
+            continue;
+        };
+        let mut callbacks: Vec<(u32, Function)> = Vec::new();
+        for pair in tbl.pairs::<u32, Table>() {
+            let Ok((id, entry)) = pair else { continue };
+            let Ok(name) = entry.get::<String>("event") else {
+                continue;
+            };
+            if name != ev.event {
+                continue;
+            }
+            let pat = entry.get::<Option<String>>("pattern").ok().flatten();
+            if let Some(p) = pat.as_deref()
+                && !matches_autocmd_pattern(
+                    p,
+                    ev.event,
+                    path.as_deref(),
+                    filetype.as_deref(),
+                    ev.detail.as_deref(),
+                )
+            {
+                continue;
+            }
+            if let Ok(f) = entry.get::<Function>("fn") {
+                callbacks.push((id, f));
+            }
+        }
+        callbacks.sort_by_key(|(id, _)| *id);
+
+        for (_, f) in callbacks {
+            if session.window(w).is_none() {
+                break;
+            }
+            let Ok(info) = lua.create_table() else {
+                continue;
+            };
+            let _ = info.set("event", ev.event);
+            let _ = info.set("buf", buf_id.map(|b| b.0));
+            let _ = info.set("path", path.as_deref());
+            let _ = info.set("filetype", filetype.as_deref());
+            let _ = info.set("mode", mode.as_deref());
+            let _ = info.set("win", w.0);
+            let _ = info.set("detail", ev.detail.as_deref());
+
+            session.in_lua = true;
+            let switch_pos = session.window_switches.len();
+            let res = with_host(
+                &lua,
+                Host::Run {
+                    session,
+                    w,
+                    switch_pos,
+                },
+                || f.call::<()>(info),
+            );
+            session.in_lua = false;
+            if let Err(e) = res {
+                let err_msg = format!("lua: autocmd {}: {}", ev.event, flatten(&e, INIT));
+                eprintln!("{err_msg}");
+                session.push_error(w, err_msg);
+            }
+        }
+    }
+    session.autocmd_depth -= 1;
+}
+
+/// Delivers the result of an async `neo.job` to its pending Lua callback.
+pub(crate) fn finish_job(
+    session: &mut Session,
+    w: WindowId,
+    cb_id: u32,
+    result: crate::core::session::JobResult,
+) {
+    let Some(lua) = session.lua.clone() else {
+        return;
+    };
+    let Ok(Some(f)) = take_pending(&lua, cb_id) else {
+        return;
+    };
+    let Ok(res_tbl) = lua.create_table() else {
+        return;
+    };
+    let _ = res_tbl.set("status", result.status);
+    let _ = res_tbl.set("code", result.status);
+    if let Ok(s) = lua.create_string(&result.stdout) {
+        let _ = res_tbl.set("stdout", s);
+    }
+    if let Ok(s) = lua.create_string(&result.stderr) {
+        let _ = res_tbl.set("stderr", s);
+    }
+    let _ = res_tbl.set("timed_out", result.timed_out);
+    let _ = res_tbl.set("error", result.error);
+
+    let was_in_lua = session.in_lua;
+    session.in_lua = true;
+    let switch_pos = session.window_switches.len();
+    let res = with_host(
+        &lua,
+        Host::Run {
+            session,
+            w,
+            switch_pos,
+        },
+        || f.call::<()>(res_tbl),
+    );
+    session.in_lua = was_in_lua;
+    if !session.in_lua {
+        flush_events(session);
+    }
+    if let Err(e) = res {
+        let msg = format!("lua: job: {}", flatten(&e, INIT));
+        eprintln!("{msg}");
+        session.push_error(w, msg);
     }
 }
 
@@ -1294,7 +1790,7 @@ mod tests {
             &mut f,
             "assert(neo.o.tab_width == 2)\nneo.o.tab_width = 3\nneo.o.indent_width = '6'",
         );
-        let o = f.win().options;
+        let o = f.win().options.clone();
         assert_eq!((o.tab_width, o.indent_width, o.scrolloff), (3, 6, 1));
         f.do_(SetOption {
             name: "tab_width".into(),
@@ -1862,7 +2358,7 @@ mod tests {
         let want = format!("runtime: {}/plugin/a.lua: ", sys.display());
         assert!(errors[0].starts_with(&want), "{}", errors[0]);
         assert!(errors[0].contains("boom"), "{}", errors[0]);
-        let o = f.win().options;
+        let o = f.win().options.clone();
         assert_eq!(o.indent_width, 6);
         assert_ne!(o.tab_width, 3);
         let w2 = f.s.attach(
@@ -2048,7 +2544,7 @@ mod tests {
             &mut f,
             r#"
             local opts = neo.options()
-            assert(#opts == 14)
+            assert(#opts == 25)
             local by = {}
             for _, o in ipairs(opts) do
                 by[o.name] = o
@@ -2059,6 +2555,295 @@ mod tests {
             assert(by.tab_width.min == 1 and by.tab_width.max == 16)
             assert(by.cursorline.type == "bool")
             assert(by.cursorline.value == true and by.cursorline.default == false)
+            assert(by.clipboard.type == "string" and by.clipboard.value == "none")
+            "#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn buffer_options_precedence_and_filetype_override() {
+        let mut f = fx(80, 24);
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[options]\ntab_width = 8\n\
+             [filetype.extension]\nkdl = \"kdl\"\n\
+             [filetype.options.kdl]\ntab_width = 2\ncommentstring = \"// %s\"\nindent_guides = false\n",
+        )
+        .unwrap();
+        f.s.load_config(dir);
+
+        let kdl_path = f._tmp.path().join("test.kdl");
+        std::fs::write(&kdl_path, "node {\n}\n").unwrap();
+        f.s.apply(
+            f.w,
+            OpenFile {
+                path: kdl_path,
+                force: false,
+            },
+        )
+        .unwrap();
+        let buf_id = f.s.focused_buffer(f.w);
+
+        // Precedence: [options] (8) < [filetype.options.kdl] (2)
+        assert_eq!(f.win().options.tab_width, 8);
+        assert_eq!(f.s.buffer_options(f.w, buf_id).tab_width, 2);
+        assert_eq!(f.s.buffer_options(f.w, buf_id).commentstring, "// %s");
+        assert!(!f.s.buffer_options(f.w, buf_id).indent_guides);
+
+        // neo.bo overrides [filetype.options.kdl], and nil clears back.
+        lua(
+            &mut f,
+            "assert(neo.bo.tab_width == 2)\n\
+             assert(neo.bo.commentstring == '// %s')\n\
+             assert(neo.bo.filetype == 'kdl')\n\
+             neo.bo.tab_width = 6\n\
+             assert(neo.buf.option(0, 'tab_width') == 6)",
+        )
+        .unwrap();
+        assert_eq!(f.s.buffer_options(f.w, buf_id).tab_width, 6);
+
+        // Window `:set` overrides buffer-local `neo.bo`.
+        f.do_(crate::core::action::Action::SetOption {
+            name: "tab_width".into(),
+            value: "3".into(),
+        });
+        assert_eq!(f.s.buffer_options(f.w, buf_id).tab_width, 3);
+
+        // Clearing `:set` layer returns to `neo.bo` (6); clearing `neo.bo` returns to filetype (2).
+        f.s.window_mut(f.w)
+            .unwrap()
+            .layers
+            .set
+            .clear("tab_width")
+            .unwrap();
+        f.s.recompute_options(f.w);
+        assert_eq!(f.s.buffer_options(f.w, buf_id).tab_width, 6);
+        lua(&mut f, "neo.bo.tab_width = nil").unwrap();
+        assert_eq!(f.s.buffer_options(f.w, buf_id).tab_width, 2);
+
+        lua(
+            &mut f,
+            "assert(not neo.bo.ephemeral); neo.bo.ephemeral = true",
+        )
+        .unwrap();
+        assert!(f.s.buffer(buf_id).unwrap().ephemeral);
+
+        // `neo.bo.filetype` overrides detection and triggers re-detection on `update_syntax`.
+        lua(
+            &mut f,
+            "neo.api.filetype_options('python', { commentstring = '# %s' })\n\
+             neo.bo.filetype = 'python'\n\
+             assert(neo.bo.commentstring == '# %s')",
+        )
+        .unwrap();
+        f.s.update_syntax();
+        assert_eq!(f.s.buffer_language(buf_id).as_deref(), Some("python"));
+        assert_eq!(
+            f.s.buffer(buf_id)
+                .unwrap()
+                .syntax
+                .as_ref()
+                .map(|s| s.lang.as_str()),
+            Some("python")
+        );
+        // Clearing filetype override falls back to extension detection (`kdl`).
+        lua(&mut f, "neo.bo.filetype = nil").unwrap();
+        f.s.update_syntax();
+        assert_eq!(f.s.buffer_language(buf_id).as_deref(), Some("kdl"));
+    }
+
+    #[test]
+    fn autocmds_fire_in_order_unregister_and_isolate_errors() {
+        let mut f = fx(80, 24);
+        init(
+            &mut f,
+            r#"
+            _G.events = {}
+            local bad_id = neo.on("BufOpen", function() error("boom") end)
+            neo.on("BufOpen", { pattern = "*.py", callback = function(ev)
+                _G.events[#_G.events + 1] = "open:" .. (ev.path or "")
+            end })
+            local off_id = neo.on("BufOpen", function()
+                _G.events[#_G.events + 1] = "should_not_run"
+            end)
+            assert(neo.off(off_id) == true)
+            assert(neo.off(off_id) == false)
+            neo.on("FileType", { pattern = "python", callback = function(ev)
+                _G.events[#_G.events + 1] = "ft:" .. ev.filetype
+            end })
+            neo.on("BufWritePre", function(ev)
+                _G.events[#_G.events + 1] = "pre"
+                neo.buf.edit(ev.buf, {{ start_row = 0, start_col = 0, end_row = 0, end_col = 1, text = "Y" }})
+            end)
+            neo.on("BufWritePost", function()
+                _G.events[#_G.events + 1] = "post"
+            end)
+            neo.on("ModeChanged", function(ev)
+                _G.events[#_G.events + 1] = "mode:" .. ev.detail
+            end)
+            _G.bad_id = bad_id
+            "#,
+        );
+
+        let p = f._tmp.path().join("hello.py");
+        std::fs::write(&p, "x = 1\n").unwrap();
+        f.s.apply(
+            f.w,
+            OpenFile {
+                path: p.clone(),
+                force: false,
+            },
+        )
+        .unwrap();
+        // Error in first handler reported cleanly without stopping later callbacks.
+        let m = msg(&f).unwrap().0;
+        assert!(
+            m.starts_with("lua: autocmd BufOpen:") && m.contains("boom"),
+            "{m}"
+        );
+        f.s.update_syntax();
+        // Re-running update_syntax does not re-emit FileType.
+        f.s.update_syntax();
+
+        // BufWritePre edit lands on disk.
+        f.s.apply(f.w, Write { path: None }).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "Y = 1\n");
+
+        // ModeChanged fires on mode transition.
+        f.s.apply(f.w, EnterInsert(crate::core::action::InsertPos::Before))
+            .unwrap();
+        f.s.apply(f.w, ExitInsert).unwrap();
+
+        lua(
+            &mut f,
+            &format!(
+                "assert(neo.off(_G.bad_id) == true)\n\
+                 assert(#_G.events == 6, 'got ' .. #_G.events)\n\
+                 assert(_G.events[1] == 'open:{}')\n\
+                 assert(_G.events[2] == 'ft:python')\n\
+                 assert(_G.events[3] == 'pre')\n\
+                 assert(_G.events[4] == 'post')\n\
+                 assert(_G.events[5] == 'mode:normal:insert')\n\
+                 assert(_G.events[6] == 'mode:insert:normal')",
+                p.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn replace_selections_and_buf_edit_are_single_undo_steps() {
+        let mut f = fx(80, 24);
+        f.open_text("alpha beta\n");
+        // Select "alpha" and "beta"
+        let focus = f.win().focus;
+        f.s.pane_mut(focus).unwrap().selection =
+            crate::core::selection::Selection::new(vec![Range::new(0, 5), Range::new(6, 10)], 0);
+        lua(&mut f, "neo.replace_selections({'ONE', 'TWO'})").unwrap();
+        assert_eq!(f.text(), "ONE TWO\n");
+        assert_eq!(f.sel().ranges(), &[Range::new(0, 3), Range::new(4, 7)]);
+
+        f.do_(Undo);
+        assert_eq!(f.text(), "alpha beta\n");
+
+        lua(
+            &mut f,
+            "neo.buf.edit(0, {\n\
+               { start_row = 0, start_col = 0, end_row = 0, end_col = 5, text = 'A' },\n\
+               { start_row = 0, start_col = 6, end_row = 0, end_col = 10, text = 'B' },\n\
+             })",
+        )
+        .unwrap();
+        assert_eq!(f.text(), "A B\n");
+        f.do_(Undo);
+        assert_eq!(f.text(), "alpha beta\n");
+
+        // Read-only buffer rejects both APIs.
+        let ro_id = f.s.create_scratch(Some("ro".into()), true);
+        f.s.buffer_mut(ro_id).unwrap().set_text_untracked("hi\n");
+        assert!(
+            lua(
+                &mut f,
+                &format!(
+                    "neo.buf.edit({}, {{{{ start_row=0, start_col=0, end_row=0, end_col=1, text='x' }}}})",
+                    ro_id.0
+                ),
+            )
+            .unwrap_err()
+            .contains("read-only")
+        );
+    }
+
+    #[test]
+    fn meta_stubs_parse_as_valid_lua() {
+        let src = include_str!("../../runtime/lua/meta/neo.lua");
+        let lua = mlua::Lua::new();
+        lua.load(src)
+            .set_name("meta/neo.lua")
+            .into_function()
+            .unwrap();
+    }
+
+    #[test]
+    fn save_lua_helper_prompts_unnamed_and_saves_named() {
+        let mut f = fx(80, 24);
+        f.s.set_system_runtime(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+        f.s.load_config(f._tmp.path().join("cfg"));
+        lua(&mut f, "require('neo.save').save_or_prompt()").unwrap();
+        assert!(f.win().prompt.is_some());
+        for c in "from_lua.txt".chars() {
+            press(&mut f, &[Key::char(c)]);
+        }
+        press(
+            &mut f,
+            &[crate::core::keyparse::parse_keys("enter").unwrap()[0]],
+        );
+        assert!(f._tmp.path().join("proj/from_lua.txt").exists());
+    }
+
+    #[test]
+    fn suda_lua_reads_and_writes_with_password_fallback() {
+        let mut f = fx(80, 24);
+        f.s.set_system_runtime(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+        f.s.load_config(f._tmp.path().join("cfg"));
+        f.open_text("local\n");
+        lua(
+            &mut f,
+            r#"
+            local jobs = {}
+            neo.job = function(cmd, opts_or_cb, cb)
+                local opts, fn = opts_or_cb, cb
+                if type(opts_or_cb) == "function" then opts, fn = {}, opts_or_cb end
+                table.insert(jobs, { cmd = cmd, opts = opts, fn = fn })
+                return #jobs
+            end
+            neo.prompt = function(spec, cb)
+                assert(type(spec) == "table" and spec.secret == true)
+                cb("mysecret")
+            end
+
+            local suda = require("neo.suda")
+            suda.write("/etc/protected.conf")
+            -- First attempt (`sudo -n`): fails -> triggers secret prompt + `sudo -S`.
+            assert(#jobs == 1 and jobs[1].cmd[2] == "-n")
+            jobs[1].fn({ status = 1, stdout = "", stderr = "sudo: a password is required" })
+            assert(#jobs == 2 and jobs[2].cmd[2] == "-S" and jobs[2].cmd[5] == "tee")
+            assert(jobs[2].opts.stdin == "mysecret\nlocal\n")
+            jobs[2].fn({ status = 0, stdout = "", stderr = "" })
+
+            suda.read("/etc/protected.conf")
+            assert(#jobs == 3 and jobs[3].cmd[2] == "-n" and jobs[3].cmd[3] == "cat")
+            jobs[3].fn({ status = 0, stdout = "root1\nroot2\n", stderr = "" })
+            assert(neo.text() == "root1\nroot2\n")
             "#,
         )
         .unwrap();

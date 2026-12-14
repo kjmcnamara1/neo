@@ -56,11 +56,15 @@ fn run_server(session: &str) -> ExitCode {
         // Don't pin the first client's cwd; clients send absolute paths.
         let _ = std::env::set_current_dir("/");
         let mut server = Server::bind(&sock, session)?;
+        server.session_mut().enable_system_clipboard();
         if let Some(dir) = neo::paths::site_dir() {
             server.session_mut().set_site_dir(dir);
         }
         if let Some(dir) = neo::paths::cache_dir() {
             server.session_mut().set_cache_dir(dir);
+        }
+        if let Ok(dir) = neo::paths::state_dir() {
+            server.session_mut().set_state_dir(dir);
         }
         match neo::paths::system_runtime_dir() {
             Some(dir) => server.session_mut().set_system_runtime(dir),

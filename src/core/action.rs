@@ -129,11 +129,27 @@ pub enum Action {
     Write {
         path: Option<PathBuf>,
     },
+    /// `:w --no-format` / `:write-raw`: write immediately without LSP format-on-save.
+    WriteRaw {
+        path: Option<PathBuf>,
+    },
     WriteQuit {
         force: bool,
     },
     /// `:write-all`: every modified buffer with a path.
     WriteAll,
+    /// `:suda-read [path]`: read a root-owned file via `sudo`.
+    SudaRead {
+        path: Option<PathBuf>,
+    },
+    /// `:suda-write [path]`: write current buffer via `sudo tee`.
+    SudaWrite {
+        path: Option<PathBuf>,
+    },
+    /// `:enew`: replace focused pane's buffer with a fresh scratch buffer.
+    NewBuffer {
+        force: bool,
+    },
     /// `:reload`: the focused buffer from its file.
     Reload {
         force: bool,
@@ -161,6 +177,8 @@ pub enum Action {
     Paste {
         before: bool,
     },
+    /// Insert-mode / explicit clipboard paste from register `+`.
+    PasteClipboard,
     Replace(char),
     Indent,
     Unindent,
@@ -405,7 +423,7 @@ impl Session {
                 p.jumps = jumps;
                 let win = self.window_mut(w).expect("window exists");
                 win.layout.split(focus, new, axis);
-                win.focus = new;
+                self.focus_pane(w, new);
             }
             Action::ClosePane { force } => {
                 let panel = win.layout.panel_of(focus);
@@ -415,8 +433,14 @@ impl Session {
                     self.detach(w);
                     return Ok(());
                 }
-                if !force {
-                    self.check_unsaved(Closing::Pane(w, focus))?;
+                if !force
+                    && self.check_unsaved_or_confirm(
+                        w,
+                        Closing::Pane(w, focus),
+                        Action::ClosePane { force: true },
+                    )?
+                {
+                    return Ok(());
                 }
                 // A panel is one unit: closing any of its panes closes it.
                 if let Some(id) = panel {
@@ -430,7 +454,8 @@ impl Session {
                 let idx = siblings.iter().position(|p| *p == focus).unwrap_or(0);
                 if win.layout.remove(focus) {
                     let remaining = win.layout.tiled_panes();
-                    win.focus = remaining[idx.saturating_sub(1).min(remaining.len() - 1)];
+                    let next = remaining[idx.saturating_sub(1).min(remaining.len() - 1)];
+                    self.focus_pane(w, next);
                     self.drop_pane(focus);
                 }
                 if force
@@ -443,9 +468,7 @@ impl Session {
             }
             Action::FocusPane(dir) => {
                 if let Some(next) = win.layout.neighbor(area, focus, dir) {
-                    let win = self.window_mut(w).expect("window exists");
-                    win.focus = next;
-                    win.term_escape_pending = false;
+                    self.focus_pane(w, next);
                 }
             }
             Action::ScrollLines(n) => self.scroll_lines(w, n),
@@ -458,6 +481,7 @@ impl Session {
                     Motion::LineUp
                 };
                 self.do_move(w, motion, n);
+                self.cursor_into_band(w);
             }
             Action::ScrollPage { down } => {
                 let n = self.focused_height(w).max(1) * count;
@@ -468,6 +492,7 @@ impl Session {
                     Motion::LineUp
                 };
                 self.do_move(w, motion, n);
+                self.cursor_into_band(w);
                 self.ensure_cursor_visible(w);
             }
             Action::AlignView(align) => {
@@ -508,7 +533,11 @@ impl Session {
             }
             Action::ExtendToLineBounds => {
                 let v = self.view(w);
-                self.set_selection(w, edit::extend_to_line_bounds(&v.text, &v.sel));
+                let sel = match self.term_cmd_start(w).filter(|&cs| cs > 0) {
+                    Some(cs) => edit::extend_to_line_bounds_in_bounds(&v.text, &v.sel, cs),
+                    None => edit::extend_to_line_bounds(&v.text, &v.sel),
+                };
+                self.set_selection(w, sel);
             }
             Action::ShrinkToLineBounds => {
                 let v = self.view(w);
@@ -549,6 +578,9 @@ impl Session {
                     Some(i) => list[(i + n - count % n) % n],
                     None => list[0],
                 };
+                if next != buf {
+                    self.maybe_autowrite(w, buf)?;
+                }
                 self.push_jump(w);
                 self.show_buffer(w, next);
             }
@@ -596,6 +628,10 @@ impl Session {
                     .and_then(|p| p.previous)
                     .filter(|b| self.buffer(*b).is_some())
                     .ok_or_else(|| failed("no previous buffer"))?;
+                let cur = self.focused_buffer(w);
+                if prev != cur {
+                    self.maybe_autowrite(w, cur)?;
+                }
                 self.push_jump(w);
                 self.show_buffer(w, prev);
             }
@@ -692,27 +728,86 @@ impl Session {
             }
             Action::OpenFile { path, force } => {
                 if !force {
-                    self.check_unsaved(Closing::Replace(focus))?;
+                    let cur = self.focused_buffer(w);
+                    self.maybe_autowrite(w, cur)?;
+                    if self.check_unsaved_or_confirm(
+                        w,
+                        Closing::Replace(focus),
+                        Action::OpenFile {
+                            path: path.clone(),
+                            force: true,
+                        },
+                    )? {
+                        return Ok(());
+                    }
                 }
                 let full = self.resolve_path(w, &path);
                 self.open_file(w, &full)?;
+            }
+            Action::NewBuffer { force } => {
+                if !force {
+                    let cur = self.focused_buffer(w);
+                    self.maybe_autowrite(w, cur)?;
+                    if self.check_unsaved_or_confirm(
+                        w,
+                        Closing::Replace(focus),
+                        Action::NewBuffer { force: true },
+                    )? {
+                        return Ok(());
+                    }
+                }
+                let scratch = self.add_scratch();
+                self.show_buffer(w, scratch);
             }
             Action::DeleteBuffer { target, force } => {
                 let buf = match target {
                     Some(arg) => self.resolve_buffer_target(w, &arg).map_err(failed)?,
                     None => self.focused_buffer(w),
                 };
+                if !force
+                    && self.buffer(buf).is_some_and(|b| b.modified())
+                    && self.buffer_options(w, buf).confirm
+                {
+                    let name = self
+                        .buffer(buf)
+                        .map(|b| b.display_name())
+                        .unwrap_or_default();
+                    self.window_mut(w).expect("window exists").confirm =
+                        Some(crate::core::session::Confirm::Unsaved(
+                            crate::core::session::UnsavedConfirm {
+                                bufs: vec![buf],
+                                names: vec![name],
+                                action: Action::DeleteBuffer {
+                                    target: Some(buf.0.to_string()),
+                                    force: true,
+                                },
+                            },
+                        ));
+                    return Ok(());
+                }
                 self.delete_buffer(buf, force).map_err(failed)?;
             }
             Action::CloseWindow { force } => {
-                if !force {
-                    self.check_unsaved(Closing::Window(w))?;
+                if !force
+                    && self.check_unsaved_or_confirm(
+                        w,
+                        Closing::Window(w),
+                        Action::CloseWindow { force: true },
+                    )?
+                {
+                    return Ok(());
                 }
                 self.close_window(w);
             }
             Action::CloseSpace { force } => {
-                if !force {
-                    self.check_unsaved(Closing::Space(space))?;
+                if !force
+                    && self.check_unsaved_or_confirm(
+                        w,
+                        Closing::Space(space),
+                        Action::CloseSpace { force: true },
+                    )?
+                {
+                    return Ok(());
                 }
                 self.close_space(space);
             }
@@ -725,8 +820,13 @@ impl Session {
             Action::EvalLua(code) => self.run_lua(w, LuaCall::Chunk(code))?,
             Action::SetOption { name, value } => self.set_option(w, &name, &value)?,
             Action::Write { path } => {
-                self.save(w, path, None)?;
+                self.save_with(w, path, None, false)?;
             }
+            Action::WriteRaw { path } => {
+                self.save_with(w, path, None, true)?;
+            }
+            Action::SudaRead { path } => self.run_suda(w, false, path)?,
+            Action::SudaWrite { path } => self.run_suda(w, true, path)?,
             Action::WriteQuit { force } => {
                 if !self.save(w, None, Some(force))? {
                     return self.dispatch(w, Action::ClosePane { force }, ctx);
@@ -775,8 +875,8 @@ impl Session {
                 self.set_selection(w, select::trim(&v.text, &v.sel));
             }
             Action::ReplaceWithYanked => {
-                let values = match self.registers().get(ctx.register) {
-                    Some(v) if !v.is_empty() => v.to_vec(),
+                let values = match self.read_register(w, ctx.register) {
+                    Some(v) if !v.is_empty() => v,
                     _ => return Err(failed("register is empty")),
                 };
                 let v = self.view(w);
@@ -870,7 +970,12 @@ impl Session {
                         }
                         InsertPos::LineEnd => line_end(&v.text, v.text.char_to_line(r.cursor())),
                     });
+                    let origin = v.sel.clone();
                     self.set_selection(w, sel);
+                    let focus = self.focused_pane_id(w);
+                    self.pane_mut(focus)
+                        .expect("focused pane exists")
+                        .insert_origin = Some(origin);
                     self.set_mode(w, Mode::Insert);
                 }
             }
@@ -913,6 +1018,7 @@ impl Session {
                             && b.pending_owner() == Some(w)
                         {
                             b.commit_pending();
+                            self.trim_buffer_history(Some(w), buf);
                         }
                         self.multi_exit_insert(w, buf);
                         self.set_selection(w, edit::gaps_to_points(&v.text, &v.sel));
@@ -934,7 +1040,14 @@ impl Session {
             }
             Action::InsertTab => {
                 let v = self.view(w);
-                let (cs, after) = edit::insert_text(&v.text, &v.sel, "\t");
+                let opts = self.window_options(w);
+                let (cs, after) = edit::insert_tab(
+                    &v.text,
+                    &v.sel,
+                    opts.tab_width,
+                    opts.indent_width,
+                    opts.expandtab,
+                );
                 self.edit(w, cs, after, Some(w));
             }
             Action::InsertNewline => {
@@ -948,10 +1061,14 @@ impl Session {
                 let explorer = self
                     .buffer(self.focused_buffer(w))
                     .is_some_and(|b| b.explorer.is_some());
+                let opts = self.window_options(w);
                 // An explorer's indentation is its tree: one level at a time.
-                let (cs, after) = match explorer {
-                    true => edit::delete_indent_backward(&v.text, &v.sel, 2),
-                    false => edit::delete_backward(&v.text, &v.sel),
+                let (cs, after) = if explorer {
+                    edit::delete_indent_backward(&v.text, &v.sel, 2)
+                } else if opts.expandtab {
+                    edit::delete_indent_backward(&v.text, &v.sel, opts.indent_width)
+                } else {
+                    edit::delete_backward(&v.text, &v.sel)
                 };
                 let (cs, after) = self.clamp_term_edit(w, cs, after);
                 self.edit(w, cs, after, Some(w));
@@ -966,7 +1083,7 @@ impl Session {
                 let v = self.view(w);
                 let (cs, after) = edit::delete_selection(&v.text, &v.sel);
                 if self.edit(w, cs, after, None) {
-                    self.store_yank(ctx.register, values)?;
+                    self.store_yank(w, ctx.register, values, false)?;
                 }
             }
             Action::Change => {
@@ -974,7 +1091,7 @@ impl Session {
                 let v = self.view(w);
                 let (cs, after) = edit::delete_selection_to_gaps(&v.text, &v.sel);
                 if self.edit(w, cs, after, Some(w)) {
-                    self.store_yank(ctx.register, values)?;
+                    self.store_yank(w, ctx.register, values, false)?;
                     let buf = self.focused_buffer(w);
                     if let Some(t) = self.buffer_mut(buf).and_then(|b| b.term.as_mut()) {
                         t.local_insert = true;
@@ -987,8 +1104,8 @@ impl Session {
                 self.flash_yank(w);
             }
             Action::Paste { before } => {
-                let values = match self.registers().get(ctx.register) {
-                    Some(v) if !v.is_empty() => v.to_vec(),
+                let values = match self.read_register(w, ctx.register) {
+                    Some(v) if !v.is_empty() => v,
                     _ => return Err(failed("register is empty")),
                 };
                 let v = self.view(w);
@@ -996,22 +1113,66 @@ impl Session {
                 let (cs, after) = edit::paste(&v.text, &v.sel, &values, before, count, v.le);
                 self.edit(w, cs, after, None);
             }
+            Action::PasteClipboard => {
+                let values = match self.read_register(w, '+') {
+                    Some(v) if !v.is_empty() => v,
+                    _ => return Err(failed("clipboard is empty")),
+                };
+                let v = self.view(w);
+                let count = count.min(MAX_EDIT_REPEAT);
+                if v.mode == Mode::Insert {
+                    let (cs, after) = edit::insert_values(&v.text, &v.sel, &values, count, v.le);
+                    self.edit(w, cs, after, Some(w));
+                } else {
+                    let (cs, after) = edit::paste(&v.text, &v.sel, &values, false, count, v.le);
+                    self.edit(w, cs, after, None);
+                }
+            }
             Action::Replace(c) => {
                 let v = self.view(w);
                 let (cs, after) = edit::replace(&v.text, &v.sel, c);
                 self.edit(w, cs, after, None);
             }
             Action::Indent => {
-                let width = self.indent_width(w);
-                self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
-                    edit::indent(t, s, width)
-                })
+                let explorer = self
+                    .buffer(self.focused_buffer(w))
+                    .is_some_and(|b| b.explorer.is_some());
+                if explorer {
+                    self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| edit::indent(t, s, 2));
+                } else {
+                    let opts = self.window_options(w);
+                    self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
+                        edit::indent_opts(
+                            t,
+                            s,
+                            opts.indent_width,
+                            opts.tab_width,
+                            opts.expandtab,
+                            opts.shiftround,
+                        )
+                    });
+                }
             }
             Action::Unindent => {
-                let width = self.indent_width(w);
-                self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
-                    edit::unindent(t, s, width)
-                })
+                let explorer = self
+                    .buffer(self.focused_buffer(w))
+                    .is_some_and(|b| b.explorer.is_some());
+                if explorer {
+                    self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
+                        edit::unindent(t, s, 2)
+                    });
+                } else {
+                    let opts = self.window_options(w);
+                    self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
+                        edit::unindent_opts(
+                            t,
+                            s,
+                            opts.indent_width,
+                            opts.tab_width,
+                            opts.shiftround,
+                        )
+                    });
+                }
             }
             Action::Undo => self.step_history(w, Hist::Undo, count)?,
             Action::Redo => self.step_history(w, Hist::Redo, count)?,
@@ -1019,12 +1180,34 @@ impl Session {
             Action::Later(n) => self.step_history(w, Hist::Later, n.saturating_mul(count))?,
 
             Action::SelectAll => {
-                let len = self.view(w).text.len_chars();
-                self.set_selection(w, Selection::single(Range::new(0, len)));
+                let v = self.view(w);
+                let len = v.text.len_chars();
+                if let Some(cs) = self.term_cmd_start(w).filter(|&cs| cs > 0) {
+                    let half = if v.sel.primary().from() < cs {
+                        Range::new(0, cs)
+                    } else {
+                        Range::new(cs, len)
+                    };
+                    let was_split = self.pane(focus).is_some_and(|p| p.select_all_split);
+                    if was_split && v.sel.ranges() == [half] {
+                        self.set_selection_raw(w, Selection::single(Range::new(0, len)));
+                    } else {
+                        self.set_selection(w, Selection::single(half));
+                        self.pane_mut(focus)
+                            .expect("focused pane exists")
+                            .select_all_split = true;
+                    }
+                } else {
+                    self.set_selection(w, Selection::single(Range::new(0, len)));
+                }
             }
             Action::SelectLine => {
                 let v = self.view(w);
-                self.set_selection(w, edit::select_line(&v.text, &v.sel, count));
+                let sel = match self.term_cmd_start(w).filter(|&cs| cs > 0) {
+                    Some(cs) => edit::select_line_in_bounds(&v.text, &v.sel, count, cs),
+                    None => edit::select_line(&v.text, &v.sel, count),
+                };
+                self.set_selection(w, sel);
             }
             Action::CollapseSelection => {
                 let v = self.view(w);
@@ -1034,7 +1217,7 @@ impl Session {
             }
             Action::FlipSelection => {
                 let sel = self.view(w).sel.transform(Range::flip);
-                self.set_selection(w, sel);
+                self.set_selection_raw(w, sel);
             }
             Action::KeepPrimary => {
                 let sel = self.view(w).sel.keep_primary();
@@ -1205,11 +1388,122 @@ impl Session {
         }
     }
 
+    pub(crate) fn maybe_autowrite(
+        &mut self,
+        w: WindowId,
+        buf: BufferId,
+    ) -> Result<(), ActionError> {
+        if !self.buffer_options(w, buf).autowrite {
+            return Ok(());
+        }
+        let save = self.buffer(buf).is_some_and(|b| {
+            b.modified() && b.path.is_some() && b.explorer.is_none() && b.term.is_none()
+        });
+        if save {
+            self.write_buffer(Some(w), buf, None)?;
+        }
+        Ok(())
+    }
+
+    fn check_unsaved_or_confirm(
+        &mut self,
+        w: WindowId,
+        closing: Closing,
+        action: Action,
+    ) -> Result<bool, ActionError> {
+        let lost = self.unsaved_lost_by(closing);
+        if lost.is_empty() {
+            return Ok(false);
+        }
+        let names: Vec<String> = lost
+            .iter()
+            .filter_map(|b| self.buffer(*b))
+            .map(|b| b.display_name())
+            .collect();
+        if !self.window_options(w).confirm {
+            return Err(failed(format!(
+                "unsaved changes: {}; add ! to override",
+                names.join(", ")
+            )));
+        }
+        self.window_mut(w).expect("window exists").confirm = Some(
+            crate::core::session::Confirm::Unsaved(crate::core::session::UnsavedConfirm {
+                bufs: lost,
+                names,
+                action,
+            }),
+        );
+        Ok(true)
+    }
+
+    pub(crate) fn confirm_unsaved_key(
+        &mut self,
+        w: WindowId,
+        u: crate::core::session::UnsavedConfirm,
+        key: crate::core::key::Key,
+    ) {
+        use crate::core::key::Key;
+        if key == Key::char('y') || key == Key::char('Y') {
+            let mut unnamed = None;
+            for b in &u.bufs {
+                let Some(buf) = self.buffer(*b) else {
+                    continue;
+                };
+                if !buf.modified() || buf.explorer.is_some() {
+                    continue;
+                }
+                if buf.path.is_none() {
+                    unnamed = Some(*b);
+                    continue;
+                }
+                if let Err(e) = self.write_buffer(Some(w), *b, None) {
+                    self.set_message(w, e.to_string(), true);
+                    return;
+                }
+            }
+            if let Some(buf) = unnamed {
+                if let Some(win) = self.window_mut(w) {
+                    win.after_save = Some((buf, u.action));
+                    win.prompt = Some(Prompt::save_as());
+                }
+                return;
+            }
+            if let Err(e) = self.apply(w, u.action) {
+                self.set_message(w, e.to_string(), true);
+            }
+        } else if key == Key::char('n') || key == Key::char('N') {
+            if let Err(e) = self.apply(w, u.action) {
+                self.set_message(w, e.to_string(), true);
+            }
+        } else {
+            self.set_message(w, "cancelled", false);
+        }
+    }
+
     /// Makes `p` absolute against the window's space root.
-    fn resolve_path(&self, w: WindowId, p: &Path) -> PathBuf {
+    pub(crate) fn resolve_path(&self, w: WindowId, p: &Path) -> PathBuf {
         let space = self.window(w).expect("window exists").space;
         let root = &self.space(space).expect("space exists").root;
         crate::paths::normalize_path(root, p)
+    }
+
+    fn run_suda(
+        &mut self,
+        w: WindowId,
+        write: bool,
+        path: Option<PathBuf>,
+    ) -> Result<(), ActionError> {
+        let method = if write { "write" } else { "read" };
+        let arg = match path {
+            Some(p) => {
+                let full = self.resolve_path(w, &p);
+                serde_json::to_string(&full.display().to_string())
+                    .map_err(|e| failed(e.to_string()))?
+            }
+            None => "nil".to_string(),
+        };
+        let code = format!("require('neo.suda').{method}({arg})");
+        self.run_lua(w, LuaCall::Chunk(code))
     }
 
     /// Replaces `buf`'s text with its file's, as one undoable change, and
@@ -1238,6 +1532,16 @@ impl Session {
         path: Option<PathBuf>,
         close: Option<bool>,
     ) -> Result<bool, ActionError> {
+        self.save_with(w, path, close, false)
+    }
+
+    fn save_with(
+        &mut self,
+        w: WindowId,
+        path: Option<PathBuf>,
+        close: Option<bool>,
+        no_format: bool,
+    ) -> Result<bool, ActionError> {
         let buf = self.focused_buffer(w);
         if self.buffer(buf).is_some_and(|b| b.explorer.is_some()) {
             return self.explorer_write(w, buf, close).map_err(failed);
@@ -1255,7 +1559,7 @@ impl Session {
             return Ok(false);
         }
         let path = self.write_path(w, buf, path)?;
-        if self.park_write(w, buf, path.clone(), close) {
+        if !no_format && self.park_write(w, buf, path.clone(), close) {
             return Ok(true);
         }
         self.write_buffer(Some(w), buf, path)?;
@@ -1310,10 +1614,15 @@ impl Session {
         buf: BufferId,
         path: Option<PathBuf>,
     ) -> Result<(), ActionError> {
+        let target = {
+            let b = self.buffer(buf).ok_or_else(|| failed("buffer is gone"))?;
+            path.clone().or_else(|| b.path.clone())
+        };
+        let detail = target.as_ref().map(|p| p.display().to_string());
+        self.emit_event("BufWritePre", w, Some(buf), detail.clone());
         let b = self
             .buffer_mut(buf)
             .ok_or_else(|| failed("buffer is gone"))?;
-        let target = path.clone().or_else(|| b.path.clone());
         let fresh = target.as_deref().is_some_and(|p| !p.exists());
         let (lines, bytes) = b
             .write(path.as_deref())
@@ -1328,16 +1637,9 @@ impl Session {
         if let Some(w) = w {
             self.set_message(w, format!("written \"{name}\" {lines}L {bytes}B"), false);
         }
+        self.save_buffer_undo(w, buf);
+        self.emit_event("BufWritePost", w, Some(buf), detail);
         Ok(())
-    }
-
-    /// `>`/`<` width: the option, or one level (2) in an explorer.
-    fn indent_width(&self, w: WindowId) -> usize {
-        let buf = self.focused_buffer(w);
-        match self.buffer(buf).is_some_and(|b| b.explorer.is_some()) {
-            true => 2,
-            false => self.window_options(w).indent_width,
-        }
     }
 
     pub(crate) fn focused_pane_id(&self, w: WindowId) -> PaneId {
@@ -1362,15 +1664,40 @@ impl Session {
         }
     }
 
-    fn set_mode(&mut self, w: WindowId, mode: Mode) {
+    pub(crate) fn set_mode(&mut self, w: WindowId, mode: Mode) {
+        let prev = self.window(w).map(|win| win.mode);
         self.window_mut(w).expect("window exists").mode = mode;
+        if let Some(old) = prev.filter(|&o| o != mode) {
+            let buf = Some(self.focused_buffer(w));
+            let detail = format!("{old:?}:{mode:?}").to_lowercase();
+            self.emit_event("ModeChanged", Some(w), buf, Some(detail));
+        }
     }
 
     fn set_selection(&mut self, w: WindowId, sel: Selection) {
+        let mut sel = sel;
+        if self.window(w).is_some_and(|win| win.mode != Mode::Extend)
+            && let Some(cs) = self.term_cmd_start(w).filter(|&cs| cs > 0)
+        {
+            sel = sel.transform(|r| {
+                if r.from() < cs && r.to() > cs {
+                    Range::new(cs, r.head)
+                } else {
+                    r
+                }
+            });
+        }
+        self.set_selection_raw(w, sel);
+    }
+
+    fn set_selection_raw(&mut self, w: WindowId, sel: Selection) {
         let focus = self.focused_pane_id(w);
         let text = self.view(w).text;
         let sel = crlf_safe(&text, sel.clamp(text.len_chars()));
-        self.pane_mut(focus).expect("focused pane exists").selection = sel;
+        let pane = self.pane_mut(focus).expect("focused pane exists");
+        pane.selection = sel;
+        pane.select_all_split = false;
+        pane.insert_origin = None;
     }
 
     #[cfg(test)]
@@ -1415,6 +1742,8 @@ impl Session {
             );
             cols = Some(c);
             moved
+        } else if let Some(split) = self.term_split(w, m) {
+            crate::core::motion::split_line_motion(&v.text, &base, m, extend, split)
         } else {
             apply_motion(&v.text, &base, m, count, extend)
         };
@@ -1432,9 +1761,31 @@ impl Session {
         }
     }
 
+    /// Where the focused terminal's command line starts, for the line
+    /// motions that treat it as a line of its own.
+    fn term_split(&self, w: WindowId, m: Motion) -> Option<usize> {
+        if !matches!(
+            m,
+            Motion::LineStart | Motion::LineEnd | Motion::FirstNonWhitespace
+        ) {
+            return None;
+        }
+        self.term_cmd_start(w)
+    }
+
+    pub(crate) fn term_cmd_start(&self, w: WindowId) -> Option<usize> {
+        let b = self.buffer(self.focused_buffer(w))?;
+        b.term.as_ref()?.editable_start(&b.text)
+    }
+
     fn window_options(&self, w: WindowId) -> Options {
-        self.window(w)
-            .map_or_else(Options::default, |win| win.options)
+        let Some(win) = self.window(w) else {
+            return Options::default();
+        };
+        match self.pane(win.focus) {
+            Some(p) => self.buffer_options(w, p.buffer),
+            None => win.options.clone(),
+        }
     }
 
     fn scroll_by(&mut self, w: WindowId, delta: isize) {
@@ -1448,6 +1799,13 @@ impl Session {
     /// cursor into the scrolloff band if it fell outside.
     fn scroll_lines(&mut self, w: WindowId, delta: isize) {
         self.scroll_by(w, delta);
+        self.cursor_into_band(w);
+    }
+
+    /// Moves the primary cursor into the scrolloff band of the focused
+    /// pane's view; the band reaches the view's edge only at the file's
+    /// first or last line.
+    fn cursor_into_band(&mut self, w: WindowId) {
         let h = self.focused_height(w);
         if h == 0 {
             return;
@@ -1457,9 +1815,18 @@ impl Session {
         let so = self.window_options(w).scrolloff.min((h - 1) / 2);
         let cursor = v.sel.primary().cursor().min(v.text.len_chars());
         let cursor_line = v.text.char_to_line(cursor);
-        let target = cursor_line
-            .clamp(scroll + so, scroll + h - 1 - so)
-            .min(last_line(&v.text));
+        let last = last_line(&v.text);
+        let lo = if scroll == 0 {
+            0
+        } else {
+            (scroll + so).min(last)
+        };
+        let hi = if scroll + h > last {
+            last
+        } else {
+            scroll + h - 1 - so
+        };
+        let target = cursor_line.clamp(lo, hi.max(lo));
         match target.cmp(&cursor_line) {
             std::cmp::Ordering::Greater => self.do_move(w, Motion::LineDown, target - cursor_line),
             std::cmp::Ordering::Less => self.do_move(w, Motion::LineUp, cursor_line - target),
@@ -1504,7 +1871,7 @@ impl Session {
 
     fn collect_yank(&self, w: WindowId, register: char) -> Result<Vec<String>, ActionError> {
         // Validate register name before applying the edit (matches Registers::set).
-        if !matches!(register, '_' | '"' | '/' | '@' | 'a'..='z') {
+        if !matches!(register, '_' | '"' | '/' | '@' | '+' | '*' | 'a'..='z') {
             return Err(failed(format!("invalid register: {register}")));
         }
         let v = self.view(w);
@@ -1515,15 +1882,33 @@ impl Session {
             .collect())
     }
 
-    fn store_yank(&mut self, register: char, values: Vec<String>) -> Result<(), ActionError> {
-        self.registers_mut()
-            .set(register, values)
-            .map_err(|c| failed(format!("invalid register: {c}")))
+    fn store_yank(
+        &mut self,
+        w: WindowId,
+        register: char,
+        values: Vec<String>,
+        is_yank: bool,
+    ) -> Result<(), ActionError> {
+        self.write_clipboard(w, register, values.clone())
+            .map_err(|c| failed(format!("invalid register: {c}")))?;
+        if register == '"' {
+            let mode = self.window_options(w).clipboard;
+            let mirror = match mode {
+                crate::core::options::ClipboardMode::None => false,
+                crate::core::options::ClipboardMode::UnnamedPlus => true,
+                crate::core::options::ClipboardMode::YankOnly => is_yank,
+            };
+            if mirror {
+                self.write_clipboard(w, '+', values)
+                    .map_err(|c| failed(format!("invalid register: {c}")))?;
+            }
+        }
+        Ok(())
     }
 
     fn yank(&mut self, w: WindowId, register: char) -> Result<(), ActionError> {
         let values = self.collect_yank(w, register)?;
-        self.store_yank(register, values)
+        self.store_yank(w, register, values, true)
     }
 
     /// Runs an edit builder `count` times as a single revision.
@@ -1576,11 +1961,18 @@ impl Session {
                 Hist::Later => b.later(n),
             };
             let Some((cs, sel)) = step else { break };
-            // Insert mode works on gaps, not one-char selections.
+            // Insert mode works on gaps, Normal on one-char selections.
             let sel = if insert {
                 edit::gaps_at(&sel, |r| r.cursor())
             } else {
-                sel
+                let text = &self.buffer(buf).expect("buffer exists").text;
+                sel.transform(|r| {
+                    if r.is_empty() {
+                        Range::point(r.head, text.len_chars())
+                    } else {
+                        r
+                    }
+                })
             };
             self.sync_panes(Some((focus, sel)), buf, &cs);
             if let Some(b) = self.buffer_mut(buf)
@@ -1634,7 +2026,7 @@ impl Session {
         } else {
             primary.from()
         };
-        let opts = win.options;
+        let opts = self.window_options(w);
         let Ok(Some((range, _))) = find(
             &v.text,
             &prompt.line,
@@ -1668,14 +2060,19 @@ impl Session {
         }
         let pattern = prompt.line.clone();
         let pane_id = win.focus;
-        let opts = win.options;
+        let opts = self.window_options(w);
         if pattern.is_empty() {
             self.window_mut(w).expect("window exists").flash = None;
             return;
         }
+        let scroll = self.pane(pane_id).map_or(0, |p| p.scroll);
+        let height = self.text_rect(w, pane_id).map_or(0, |r| r.height as usize);
         let v = self.view(w);
         let cur = v.sel.primary().cursor();
         let text = &v.text;
+        let last_row = scroll.saturating_add(height).min(text.len_lines());
+        let vis_start = text.line_to_char(scroll.min(text.len_lines()));
+        let vis_end = text.line_to_char(last_row);
         let buf = self.focused_buffer(w);
         let clear = |s: &mut Session| {
             if let Some(win) = s.window_mut(w) {
@@ -1687,18 +2084,12 @@ impl Session {
             clear(self);
             return;
         };
-        let mut ms = matches_in(text, &re, 0..text.len_chars());
+        let mut ms = matches_in(text, &re, vis_start..vis_end);
         if ms.is_empty() {
             clear(self);
             return;
         }
-        let fwd = |r: &Range| r.from() > cur;
-        ms.sort_by(|a, b| match (fwd(a), fwd(b)) {
-            (true, true) => a.from().cmp(&b.from()),
-            (false, false) => b.from().cmp(&a.from()),
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-        });
+        ms.sort_by_key(|r| (r.from().abs_diff(cur), r.from()));
         let mut matches = Vec::with_capacity(ms.len());
         let mut cand = FLASH_LABELS.chars();
         for r in ms {
@@ -1709,7 +2100,7 @@ impl Session {
                 let mut found = None;
                 for c in cand.by_ref() {
                     let cont = crate::core::search::build(&format!("{pattern}{c}"), ins)
-                        .is_ok_and(|re2| !matches_in(text, &re2, 0..text.len_chars()).is_empty());
+                        .is_ok_and(|re2| !matches_in(text, &re2, vis_start..vis_end).is_empty());
                     if !cont {
                         found = Some(c);
                         break;
@@ -1774,7 +2165,7 @@ impl Session {
 
     fn search(&mut self, w: WindowId, pattern: &str, forward: bool) -> Result<(), ActionError> {
         let v = self.view(w);
-        let opts = self.window(w).expect("window exists").options;
+        let opts = self.window_options(w);
         let primary = v.sel.primary();
         let from = if forward {
             primary.cursor()
@@ -2689,10 +3080,16 @@ pub(crate) mod tests {
         let mut f = fx(80, 24);
         let w2 = f.second_window();
         f.type_in(w2, 'x');
+        let scratch = f.focused_buffer(w2);
+        f.s.buffer_mut(scratch).unwrap().ephemeral = true;
         assert!(matches!(
             f.s.apply(w2, CloseWindow { force: false }),
             Err(ActionError::Failed(m)) if m.contains("[scratch]")
         ));
+        // Unmarked, it outlives its window in the space.
+        f.s.buffer_mut(scratch).unwrap().ephemeral = false;
+        f.s.apply(w2, CloseWindow { force: false }).unwrap();
+        assert!(f.s.buffer(scratch).is_some());
     }
 
     #[test]
@@ -2786,6 +3183,7 @@ pub(crate) mod tests {
         let mut f = fx(80, 24);
         type_into_scratch(&mut f);
         let scratch = f.buffer_of(f.focus());
+        f.s.buffer_mut(scratch).unwrap().ephemeral = true;
         let p = other_file(&f);
         let e = f.do_err(OpenFile {
             path: p.clone(),
@@ -3066,7 +3464,7 @@ pub(crate) mod tests {
         let w2 = f.s.attach(&root, &SpaceRequest::Auto, 80, 24);
         assert_eq!(w2, f.w);
         f.s.set_overrides(w2, &[], &pair("scrolloff", "1"));
-        let o = f.win().options;
+        let o = f.win().options.clone();
         assert_eq!((o.tab_width, o.indent_width, o.scrolloff), (4, 2, 1));
     }
 
@@ -3308,5 +3706,282 @@ pub(crate) mod tests {
             force: false,
         });
         assert!(f.s.buffer(mb_id).is_none());
+    }
+
+    #[test]
+    fn clipboard_modes_and_paste_clipboard() {
+        // 1. Default (`none`): y/d/c leave `+` untouched; explicit `"+` works.
+        let mut f = fx(80, 24);
+        f.open_text("alpha beta gamma");
+        f.do_(Move(Motion::NextWordEnd));
+        f.do_(Yank);
+        assert!(f.s.registers().get('+').is_none());
+        f.with(Yank, 1, '+').unwrap();
+        assert_eq!(f.s.registers().get('+').unwrap(), ["alpha"]);
+
+        // 2. `yank_only`: Yank mirrors to `+`; Delete/Change/Paste do not touch or read `+`.
+        let mut f = fx(80, 24);
+        f.open_text("one two three");
+        f.do_(SetOption {
+            name: "clipboard".into(),
+            value: "yank_only".into(),
+        });
+        f.do_(Move(Motion::NextWordEnd));
+        f.do_(Yank);
+        assert_eq!(f.s.registers().get('+').unwrap(), ["one"]);
+        assert_eq!(f.s.registers().get('"').unwrap(), ["one"]);
+
+        // Move to "two" and delete it: `"` updates, `+` stays "one".
+        f.do_(Move(Motion::NextWordStart));
+        f.do_(Move(Motion::NextWordEnd));
+        f.do_(Delete);
+        assert_eq!(f.s.registers().get('"').unwrap(), ["two"]);
+        assert_eq!(f.s.registers().get('+').unwrap(), ["one"]);
+
+        // Change "three": `"` updates, `+` still stays "one".
+        f.do_(Move(Motion::NextWordEnd));
+        f.do_(Change);
+        f.do_(ExitInsert);
+        assert_eq!(f.s.registers().get('"').unwrap(), ["three"]);
+        assert_eq!(f.s.registers().get('+').unwrap(), ["one"]);
+
+        // Default Paste uses `"` (not `+`); explicit `"+p` and PasteClipboard use `+`.
+        let p2 = f._tmp.path().join("f2.txt");
+        std::fs::write(&p2, "a").unwrap();
+        f.do_(OpenFile {
+            path: p2,
+            force: true,
+        });
+        f.s.registers_mut().set('"', vec!["Q".into()]).unwrap();
+        f.do_(Paste { before: false });
+        assert_eq!(f.text(), "aQ");
+        f.with(Paste { before: false }, 1, '+').unwrap();
+        assert_eq!(f.text(), "aQone");
+
+        // 3. `unnamedplus`: Yank/Delete/Change mirror to `+`; default Paste reads `+`.
+        let mut f = fx(80, 24);
+        f.open_text("hi bye");
+        f.do_(SetOption {
+            name: "clipboard".into(),
+            value: "unnamedplus".into(),
+        });
+        f.do_(Move(Motion::NextWordEnd));
+        f.do_(Delete);
+        assert_eq!(f.s.registers().get('+').unwrap(), ["hi"]);
+        f.s.registers_mut().set('+', vec!["X".into()]).unwrap();
+        f.do_(Paste { before: true });
+        assert_eq!(f.text(), "X bye");
+
+        // 4. `PasteClipboard` in Insert mode (multi-cursor) stays in Insert and advances cursors.
+        let mut f = fx(80, 24);
+        f.open_text("aa\nbb");
+        f.do_(CopySelectionBelow);
+        f.do_(EnterInsert(InsertPos::After));
+        f.s.registers_mut().set('+', vec!["!".into()]).unwrap();
+        f.do_(PasteClipboard);
+        assert_eq!(f.win().mode, Mode::Insert);
+        assert_eq!(f.text(), "a!a\nb!b");
+        assert_eq!(f.sel().ranges(), &[Range::new(2, 2), Range::new(6, 6)]);
+    }
+
+    #[test]
+    fn expandtab_backspace_shiftround_and_sidescrolloff() {
+        let mut f = fx(20, 10);
+        f.open_text("abc");
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertTab);
+        assert_eq!(f.text(), "    abc");
+        f.do_(DeleteBackward);
+        assert_eq!(f.text(), "abc");
+
+        // `expandtab = false` inserts raw tab and deletes 1 char on backspace.
+        f.do_(SetOption {
+            name: "expandtab".into(),
+            value: "false".into(),
+        });
+        f.do_(InsertTab);
+        assert_eq!(f.text(), "\tabc");
+        f.do_(DeleteBackward);
+        assert_eq!(f.text(), "abc");
+
+        // `shiftround` rounds indent to multiple of indent_width.
+        let mut f = fx(20, 10);
+        f.open_text("  foo");
+        f.do_(Indent);
+        assert_eq!(f.text(), "    foo");
+
+        // `sidescrolloff` keeps horizontal margin around cursor.
+        let mut f = fx(20, 10);
+        f.open_text(&"x".repeat(40));
+        f.do_(SetOption {
+            name: "sidescrolloff".into(),
+            value: "3".into(),
+        });
+        f.with(Move(Motion::CharRight), 17, '"').unwrap();
+        assert_eq!(f.focused_pane().hscroll, 3);
+    }
+
+    #[test]
+    fn autoreload_clean_modified_and_unchanged() {
+        let mut f = fx(80, 24);
+        f.open_text("hello\n");
+        let buf = f.s.focused_buffer(f.w);
+        let p = f.s.buffer(buf).unwrap().path.clone().unwrap();
+        let v0 = f.s.buffer(buf).unwrap().version;
+
+        // Unchanged disk file leaves version and message untouched.
+        f.s.check_disk_changes();
+        assert_eq!(f.s.buffer(buf).unwrap().version, v0);
+        assert_eq!(msg(&f), None);
+
+        // External edit on clean buffer reloads cleanly and supports Undo.
+        std::fs::write(&p, "hello world!\n").unwrap();
+        f.s.check_disk_changes();
+        assert_eq!(f.text(), "hello world!\n");
+        assert!(!f.s.buffer(buf).unwrap().modified());
+        assert!(msg(&f).unwrap().0.contains("reloaded"));
+
+        f.do_(Undo);
+        assert_eq!(f.text(), "hello\n");
+
+        // Reload clean, then edit locally; external change warns once without overwriting edits.
+        f.do_(Redo);
+        assert!(!f.s.buffer(buf).unwrap().modified());
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('X'));
+        f.do_(ExitInsert);
+        assert!(f.s.buffer(buf).unwrap().modified());
+
+        std::fs::write(&p, "external longer content\n").unwrap();
+        f.s.check_disk_changes();
+        assert_eq!(f.text(), "Xhello world!\n");
+        let warn = msg(&f).unwrap();
+        assert!(warn.1 && warn.0.contains("changed on disk"), "{warn:?}");
+
+        // Second check on same mtime/size does not repeat the warning.
+        f.s.window_mut(f.w).unwrap().message = None;
+        f.s.check_disk_changes();
+        assert_eq!(msg(&f), None);
+    }
+
+    #[test]
+    fn save_mkdir_enew_autowrite_and_confirm() {
+        // 1. `:enew` refuses when replacing an unnamed modified scratch unless `!`.
+        let mut f = fx(80, 24);
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('a'));
+        f.do_(ExitInsert);
+        let b = f.buffer_of(f.focus());
+        f.s.buffer_mut(b).unwrap().ephemeral = true;
+        let err = f.s.apply(f.w, NewBuffer { force: false }).unwrap_err();
+        assert!(err.to_string().contains("unsaved changes"), "{err}");
+        f.do_(NewBuffer { force: true });
+        assert_eq!(
+            f.s.buffer(f.s.focused_buffer(f.w)).unwrap().display_name(),
+            "[scratch]"
+        );
+        assert_eq!(f.text(), "");
+
+        // 2. `:w nested/dir/file.txt` creates missing parent dirs.
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('z'));
+        f.do_(ExitInsert);
+        f.do_(Write {
+            path: Some("nested/sub/out.txt".into()),
+        });
+        assert!(f._tmp.path().join("proj/nested/sub/out.txt").exists());
+
+        // 3. `autowrite` saves modified file automatically on `:bn` (`CycleBuffer`).
+        let mut f = fx(80, 24);
+        f.do_(SetOption {
+            name: "autowrite".into(),
+            value: "true".into(),
+        });
+        let p1 = f._tmp.path().join("proj/one.txt");
+        let p2 = f._tmp.path().join("proj/two.txt");
+        std::fs::write(&p1, "1\n").unwrap();
+        std::fs::write(&p2, "2\n").unwrap();
+        f.s.open_file(f.w, &p1).unwrap();
+        f.s.open_file(f.w, &p2).unwrap();
+        f.do_(GotoPreviousBuffer); // now at one.txt
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('!'));
+        f.do_(ExitInsert);
+        f.do_(CycleBuffer { forward: true });
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "!1\n");
+
+        // 4. `confirm` handles c/cancel, n/discard, y/save, and SaveAs on unnamed buffer.
+        let mut f = fx(80, 24);
+        f.do_(SetOption {
+            name: "confirm".into(),
+            value: "true".into(),
+        });
+        f.open_text("base\n");
+        let p =
+            f.s.buffer(f.s.focused_buffer(f.w))
+                .unwrap()
+                .path
+                .clone()
+                .unwrap();
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('M'));
+        f.do_(ExitInsert);
+
+        // Cancel leaves modified buffer open (`:bd`).
+        f.do_(DeleteBuffer {
+            target: None,
+            force: false,
+        });
+        assert!(f.win().confirm.is_some());
+        f.s.handle_key(f.w, Key::char('c'));
+        assert!(f.win().confirm.is_none());
+        assert_eq!(f.text(), "Mbase\n");
+
+        // `y` writes file and finishes `:bd`.
+        f.do_(DeleteBuffer {
+            target: None,
+            force: false,
+        });
+        f.s.handle_key(f.w, Key::char('y'));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "Mbase\n");
+        assert_eq!(
+            f.s.buffer(f.s.focused_buffer(f.w)).unwrap().display_name(),
+            "[scratch]"
+        );
+
+        // `n` discards unnamed modified buffer on `:enew`.
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('D'));
+        f.do_(ExitInsert);
+        let b = f.buffer_of(f.focus());
+        f.s.buffer_mut(b).unwrap().ephemeral = true;
+        f.do_(NewBuffer { force: false });
+        f.s.handle_key(f.w, Key::char('n'));
+        assert_eq!(f.text(), "");
+
+        // `y` on unnamed modified buffer opens SaveAs prompt and runs action on submit.
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('S'));
+        f.do_(ExitInsert);
+        let b = f.buffer_of(f.focus());
+        f.s.buffer_mut(b).unwrap().ephemeral = true;
+        f.do_(NewBuffer { force: false });
+        f.s.handle_key(f.w, Key::char('y'));
+        assert!(f.win().prompt.is_some());
+        for c in "saved_as.txt".chars() {
+            f.s.handle_key(f.w, Key::char(c));
+        }
+        f.s.handle_key(
+            f.w,
+            Key {
+                code: KeyCode::Enter,
+                mods: Default::default(),
+            },
+        );
+        assert_eq!(
+            std::fs::read_to_string(f._tmp.path().join("proj/saved_as.txt")).unwrap(),
+            "S"
+        );
+        assert_eq!(f.text(), "");
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -48,6 +48,8 @@ enum Event {
     Finder(crate::finder::FinderId, crate::finder::FinderMsg),
     /// A git query ended.
     Git(u64, crate::git::GitReply),
+    /// An async `neo.job` child process finished.
+    Job(u64, crate::core::session::JobResult),
     /// A PTY terminal sent output, exited, or failed to spawn.
     Term(crate::core::ids::BufferId, crate::term::TermIn),
 }
@@ -75,6 +77,8 @@ pub struct Server {
 /// How long after a change the session is saved: one write per burst of
 /// keys, and at most this much lost to a hard kill.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// How often background disk changes are polled while file buffers are open.
+const DISK_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Writes the session snapshot `SAVE_DELAY` after events, when it changed.
 struct Saver {
@@ -216,10 +220,17 @@ impl Server {
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
         let mut installs =
             InstallQueue::new(move |req: &InstallRequest| spawn_install(req, installs_tx.clone()));
+        let mut disk_check_due = session
+            .has_file_buffers()
+            .then(|| Instant::now() + DISK_CHECK_INTERVAL);
         loop {
             // A held-back preview or an ending yank highlight wakes the loop when it is due, with no
             // event to handle.
-            let wake = [session.next_wake(), saver.as_ref().and_then(|s| s.due)];
+            let wake = [
+                session.next_wake(),
+                saver.as_ref().and_then(|s| s.due),
+                disk_check_due,
+            ];
             let first = match wake.into_iter().flatten().min() {
                 Some(at) => {
                     let wait = at.saturating_duration_since(std::time::Instant::now());
@@ -251,8 +262,17 @@ impl Server {
                     next = events.try_recv().ok();
                 }
             }
+            if disk_check_due.is_some_and(|d| d <= Instant::now()) {
+                session.check_disk_changes();
+                disk_check_due = None;
+            }
             if reconcile(&mut session, &mut clients) {
                 break;
+            }
+            if session.has_file_buffers() {
+                disk_check_due.get_or_insert_with(|| Instant::now() + DISK_CHECK_INTERVAL);
+            } else {
+                disk_check_due = None;
             }
             for lang in finished {
                 installs.finished(&lang);
@@ -267,6 +287,13 @@ impl Server {
                 let tx = finders_tx.clone();
                 thread::spawn(move || {
                     let _ = tx.send(Event::Git(job.id, job.run()));
+                });
+            }
+            for job in session.take_job_spawns() {
+                let tx = finders_tx.clone();
+                thread::spawn(move || {
+                    let id = job.id;
+                    let _ = tx.send(Event::Job(id, run_job(job)));
                 });
             }
             drain_lsp(&mut session, &mut procs);
@@ -304,6 +331,105 @@ fn spawn_finder(job: crate::finder::FinderJob, events: Sender<Event>) {
         .unwrap_or_else(|_| Err("finder crashed".to_string()));
         let _ = events.send(Event::Finder(id, FinderMsg::Done(result)));
     });
+}
+
+const MAX_JOB_OUTPUT: usize = 16 * 1024 * 1024;
+
+fn read_capped(mut r: impl Read) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    while let Ok(n) = r.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        let rem = MAX_JOB_OUTPUT.saturating_sub(out.len());
+        if rem > 0 {
+            out.extend_from_slice(&buf[..n.min(rem)]);
+        }
+    }
+    out
+}
+
+/// Executes an external command directly (without a shell) with optional stdin and timeout.
+pub(crate) fn run_job(req: crate::core::session::JobRequest) -> crate::core::session::JobResult {
+    use crate::core::session::JobResult;
+    let Some((prog, args)) = req.cmd.split_first() else {
+        return JobResult {
+            status: -1,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            timed_out: false,
+            error: Some("empty command".into()),
+        };
+    };
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .envs(req.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(if req.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(cwd) = &req.cwd {
+        cmd.current_dir(cwd);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return JobResult {
+                status: -1,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+                error: Some(e.to_string()),
+            };
+        }
+    };
+    let stdin_handle = req.stdin.zip(child.stdin.take()).map(|(bytes, mut pipe)| {
+        thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        })
+    });
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|r| thread::spawn(|| read_capped(r)));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|r| thread::spawn(|| read_capped(r)));
+    let deadline = req.timeout.map(|d| Instant::now() + d);
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let status = loop {
+        if !cancelled && req.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            cancelled = true;
+            let _ = child.kill();
+        }
+        if !timed_out && deadline.is_some_and(|dl| Instant::now() >= dl) {
+            timed_out = true;
+            let _ = child.kill();
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st.code().unwrap_or(-1),
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+            Err(_) => break -1,
+        }
+    };
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    JobResult {
+        status,
+        stdout,
+        stderr,
+        timed_out,
+        error: None,
+    }
 }
 
 /// Starts requested servers, then writes queued messages, then closes the
@@ -401,6 +527,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
         Event::Lsp(id, input) => session.lsp_input(id, input),
         Event::Finder(id, msg) => session.finder_input(id, msg),
         Event::Git(id, result) => session.git_done(id, result),
+        Event::Job(id, result) => session.job_done(id, result),
         Event::Term(buf, input) => session.term_input(buf, input),
         Event::Msg(id, msg) => {
             let Some(client) = clients.get_mut(&id) else {
@@ -490,6 +617,16 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     session.update_syntax();
     session.update_lsp();
     session.update_terminals();
+    for (w, primary, text) in session.take_clipboard_outbox() {
+        for client in clients.values() {
+            if client.window == Some(w) {
+                let _ = client.tx.send(ServerMsg::ClipboardSet {
+                    primary,
+                    text: text.clone(),
+                });
+            }
+        }
+    }
     for client in clients.values_mut() {
         let Some(w) = client.window else { continue };
         let frame = render_window(session, w);
@@ -859,5 +996,34 @@ mod tests {
             }
             _ => panic!("expected InstallDone"),
         }
+    }
+
+    #[test]
+    fn run_job_handles_stdout_stdin_and_timeout() {
+        use std::sync::atomic::AtomicBool;
+        let ok = run_job(crate::core::session::JobRequest {
+            id: 1,
+            cmd: vec!["/bin/sh".into(), "-c".into(), "cat; echo err >&2".into()],
+            cwd: None,
+            stdin: Some(b"hello stdin\n".to_vec()),
+            env: vec![],
+            timeout: Some(Duration::from_secs(5)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert_eq!(ok.status, 0);
+        assert!(!ok.timed_out);
+        assert_eq!(String::from_utf8_lossy(&ok.stdout), "hello stdin\n");
+        assert_eq!(String::from_utf8_lossy(&ok.stderr), "err\n");
+
+        let slow = run_job(crate::core::session::JobRequest {
+            id: 2,
+            cmd: vec!["/bin/sleep".into(), "5".into()],
+            cwd: None,
+            stdin: None,
+            env: vec![],
+            timeout: Some(Duration::from_millis(30)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(slow.timed_out);
     }
 }

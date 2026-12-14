@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 
 use mlua::{Lua, Table, Value};
 
-use super::{FNS, Host, rt};
+use super::{
+    FNS, Host, ICONS_REG, add_pending, focused_buf_id, get_buf_option, rt, set_buf_option,
+};
 use crate::core::bindings::{Scope, binding_by_name};
-use crate::core::explorer::Preview;
+use crate::core::explorer::{Preview, devicon, folder_icon};
 use crate::core::ids::{BufferId, PaneId, PanelId, SpaceId, WindowId};
 use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line, pos_char};
 use crate::core::keymap::Binding;
@@ -101,6 +103,46 @@ pub(super) fn install<'s>(
         }),
     )?;
     buf.set(
+        "edit",
+        run_fn!(|_lua, s, w, (id, edits): (u64, Table)| {
+            let buf_id = if id == 0 {
+                focused_buf_id(s, w)?
+            } else {
+                BufferId(id)
+            };
+            let b = s
+                .buffer(buf_id)
+                .ok_or_else(|| rt(format!("no buffer {id}")))?;
+            if b.readonly {
+                return Err(rt("buf.edit: buffer is read-only"));
+            }
+            if b.items.is_some() || b.multi.is_some() || b.term.is_some() {
+                return Err(rt("buf.edit: special buffers cannot be edited here"));
+            }
+            let len = b.text.len_chars();
+            let le = b.line_ending;
+            let mut raw = Vec::with_capacity(edits.raw_len());
+            for item in edits.sequence_values::<Table>() {
+                let e = item?;
+                let sr: usize = e.get("start_row")?;
+                let sc: usize = e.get("start_col")?;
+                let er: usize = e.get("end_row")?;
+                let ec: usize = e.get("end_col")?;
+                let txt: String = e.get("text")?;
+                let from = text::pos_to_char(&b.text, sr, sc).map_err(rt)?;
+                let to = text::pos_to_char(&b.text, er, ec).map_err(rt)?;
+                if from > to {
+                    return Err(rt("buf.edit: start position after end"));
+                }
+                let val = txt.replace("\r\n", "\n").replace('\n', le.as_str());
+                raw.push((from, to, val));
+            }
+            let (cs, _) = crate::core::edit::build(len, &raw);
+            s.edit_buffer(buf_id, cs);
+            Ok(())
+        }),
+    )?;
+    buf.set(
         "lines",
         run_fn!(|lua, s, _w, id: u64| {
             let b = s
@@ -133,6 +175,28 @@ pub(super) fn install<'s>(
     buf.set(
         "valid",
         run_fn!(|_lua, s, _w, id: u64| Ok(s.buffer(BufferId(id)).is_some())),
+    )?;
+    buf.set(
+        "option",
+        run_fn!(|lua, s, w, (id, name): (u64, String)| {
+            let b = if id == 0 {
+                focused_buf_id(s, w)?
+            } else {
+                BufferId(id)
+            };
+            get_buf_option(lua, s, w, b, &name)
+        }),
+    )?;
+    buf.set(
+        "set_option",
+        run_fn!(|lua, s, w, (id, name, v): (u64, String, Value)| {
+            let b = if id == 0 {
+                focused_buf_id(s, w)?
+            } else {
+                BufferId(id)
+            };
+            set_buf_option(lua, s, b, &name, v)
+        }),
     )?;
     buf.set(
         "keys",
@@ -187,11 +251,11 @@ pub(super) fn install<'s>(
     win.set(
         "focus",
         run_fn!(|_lua, s, w, pane: u64| {
-            let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
+            let win = s.window(w).ok_or_else(|| rt("window closed"))?;
             if !win.layout.panes().contains(&PaneId(pane)) {
                 return Err(rt(format!("no pane {pane} in this window")));
             }
-            win.focus = PaneId(pane);
+            s.focus_pane(w, PaneId(pane));
             Ok(())
         }),
     )?;
@@ -231,6 +295,18 @@ pub(super) fn install<'s>(
                 .ok_or_else(|| rt(format!("no pane {pane}")))?;
             p.title = title;
             Ok(())
+        }),
+    )?;
+    win.set(
+        "visible_rows",
+        run_fn!(|lua, s, w, pane: Option<u64>| {
+            let p = pane_or_focus(s, w, pane)?;
+            let pane = s.pane(p).ok_or_else(|| rt("no pane"))?;
+            let line_count = s.buffer(pane.buffer).map_or(0, |b| b.line_count());
+            let height = s.text_rect(w, p).map_or(0, |r| r.height as usize);
+            let first = pane.scroll.min(line_count);
+            let last = first.saturating_add(height).min(line_count);
+            lua.create_sequence_from([first, last])
         }),
     )?;
     neo.set("win", win)?;
@@ -436,6 +512,13 @@ pub(super) fn install<'s>(
                 }),
                 None => None,
             };
+            let in_panel = s
+                .window(w)
+                .is_some_and(|win| win.layout.panel_of(win.focus).is_some());
+            if !in_panel {
+                let cur = s.focused_buffer(w);
+                s.maybe_autowrite(w, cur).map_err(|e| rt(e.to_string()))?;
+            }
             let buf = match target {
                 Value::Integer(id) => {
                     let id = BufferId(id as u64);
@@ -534,6 +617,11 @@ pub(super) fn install<'s>(
                         e.set("default", def)?;
                         e.set("min", min)?;
                         e.set("max", max)?;
+                    }
+                    OptionKind::Str => {
+                        e.set("type", "string")?;
+                        e.set("value", win.options.display_value(info.name))?;
+                        e.set("default", defaults.display_value(info.name))?;
                     }
                 }
                 out.push(e)?;
@@ -641,15 +729,28 @@ pub(super) fn install<'s>(
     explorer.set(
         "open",
         run_fn!(|_lua, s, w, (dir, opts): (Option<String>, Option<Table>)| {
-            let root = space_root(s, w)?;
-            let path = match dir {
-                Some(d) => crate::paths::normalize_path(&root, std::path::Path::new(&d)),
-                None => root,
+            let root = crate::paths::normalize_path(&space_root(s, w)?, std::path::Path::new("."));
+            let mut path = match &dir {
+                Some(d) => crate::paths::normalize_path(&root, std::path::Path::new(d)),
+                None => root.clone(),
             };
-            let private = match opts {
-                Some(o) => o.get::<Option<bool>>("private")?.unwrap_or(false),
-                None => false,
+            let (private, file) = match opts {
+                Some(o) => (
+                    o.get::<Option<bool>>("private")?.unwrap_or(false),
+                    o.get::<Option<String>>("file")?,
+                ),
+                None => (false, None),
             };
+            if dir.is_none()
+                && let Some(f) = file
+            {
+                let f = crate::paths::normalize_path(&root, std::path::Path::new(&f));
+                if !f.starts_with(&root)
+                    && let Some(parent) = f.parent().filter(|p| p.is_dir())
+                {
+                    path = crate::paths::normalize_path(&root, parent);
+                }
+            }
             let owner = private.then_some(w);
             let b = s
                 .open_explorer_for(&path, owner)
@@ -660,9 +761,14 @@ pub(super) fn install<'s>(
     explorer.set(
         "reveal",
         run_fn!(|_lua, s, w, (pane, path): (u64, String)| {
-            let root = space_root(s, w)?;
-            let path = crate::paths::normalize_path(&root, std::path::Path::new(&path));
             let pane = pane_or_focus(s, w, Some(pane))?;
+            let root = s
+                .pane(pane)
+                .and_then(|p| s.buffer(p.buffer))
+                .and_then(|b| b.explorer.as_ref())
+                .map(|e| e.root.clone())
+                .unwrap_or(space_root(s, w)?);
+            let path = crate::paths::normalize_path(&root, std::path::Path::new(&path));
             s.explorer_reveal(pane, &path);
             if s.window(w).is_some_and(|x| x.focus == pane) {
                 s.ensure_cursor_visible(w);
@@ -759,6 +865,10 @@ pub(super) fn install<'s>(
                 let last = last.unwrap_or(usize::MAX);
                 let t = &b.text;
                 let zones = term.screen.zone_ranges(t);
+                // The last zone holds the command line while the shell waits.
+                let editable = term
+                    .editable_start(t)
+                    .map(|_| zones.len().saturating_sub(1));
                 let to_range = |r: std::ops::Range<usize>| -> mlua::Result<Table> {
                     let (sr, sc) = text::char_to_pos(t, r.start);
                     let (er, ec) = text::char_to_pos(t, r.end);
@@ -808,6 +918,9 @@ pub(super) fn install<'s>(
                     if let Some(code) = z.exit_code {
                         entry.set("exit_code", code)?;
                     }
+                    if editable == Some(idx) {
+                        entry.set("editable", true)?;
+                    }
                     out.push(entry)?;
                 }
                 Ok(out)
@@ -836,8 +949,233 @@ pub(super) fn install<'s>(
             Ok(())
         }),
     )?;
+    terminal.set(
+        "editable_start",
+        run_fn!(|lua, s, w, buf: Option<u64>| {
+            let buf_id = match buf {
+                Some(id) => BufferId(id),
+                None => s.focused_buffer(w),
+            };
+            let Some(b) = s.buffer(buf_id) else {
+                return Ok(Value::Nil);
+            };
+            let Some(cs) = b.term.as_ref().and_then(|t| t.editable_start(&b.text)) else {
+                return Ok(Value::Nil);
+            };
+            let (row, col) = text::char_to_pos(&b.text, cs);
+            Ok(Value::Table(lua.create_sequence_from([row, col])?))
+        }),
+    )?;
     neo.set("terminal", terminal)?;
+    neo.set(
+        "job",
+        scope.create_function(
+            move |lua, (cmd, opts_or_cb, cb): (Table, Value, Option<mlua::Function>)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let mut argv = Vec::with_capacity(cmd.raw_len());
+                for item in cmd.sequence_values::<Value>() {
+                    match item? {
+                        Value::String(st) => argv.push(st.to_str()?.to_string()),
+                        _ => return Err(rt("neo.job: cmd entries must be strings")),
+                    }
+                }
+                if argv.is_empty() {
+                    return Err(rt("neo.job: cmd must not be empty"));
+                }
+                let (opts, callback) = match opts_or_cb {
+                    Value::Function(f) if cb.is_none() => (None, f),
+                    Value::Table(t) => (
+                        Some(t),
+                        cb.ok_or_else(|| rt("neo.job: expected on_exit callback"))?,
+                    ),
+                    Value::Nil => (
+                        None,
+                        cb.ok_or_else(|| rt("neo.job: expected on_exit callback"))?,
+                    ),
+                    _ => return Err(rt("neo.job: expected opts table or callback")),
+                };
+                let (cwd, stdin, env, timeout) = parse_job_opts(s, w, opts.as_ref())?;
+                let cb_id = add_pending(lua, callback)?;
+                Ok(s.start_job(w, cb_id, argv, cwd, stdin, env, timeout))
+            },
+        )?,
+    )?;
+    neo.set(
+        "job_cancel",
+        run_fn!(|_lua, s, _w, id: u64| Ok(s.cancel_job(id))),
+    )?;
     Ok(())
+}
+
+/// Stateless helpers registered directly in `new_state` (available in `init.lua`).
+pub(super) fn install_stateless(lua: &Lua) -> mlua::Result<()> {
+    let neo: Table = lua.globals().get("neo")?;
+    let icons = lua.create_table()?;
+    icons.set(
+        "get",
+        lua.create_function(|lua, (name, kind): (String, Option<String>)| {
+            let tbl: Table = lua.named_registry_value(ICONS_REG)?;
+            let (glyph, color) = lookup_icon(&tbl, &name, kind.as_deref())?;
+            let out = lua.create_table()?;
+            out.set("glyph", glyph)?;
+            out.set("color", color)?;
+            Ok(out)
+        })?,
+    )?;
+    icons.set(
+        "add",
+        lua.create_function(|lua, overrides: Table| {
+            let tbl: Table = lua.named_registry_value(ICONS_REG)?;
+            for pair in overrides.pairs::<String, Table>() {
+                let (key, spec) = pair?;
+                let glyph: Option<String> = spec.get("glyph")?;
+                let color = match spec.get::<Value>("color")? {
+                    Value::Nil => None,
+                    Value::String(s) => Some(s.to_str()?.to_string()),
+                    Value::Integer(c) => Some(format!("#{:06x}", c as u32 & 0xff_ffff)),
+                    _ => {
+                        return Err(rt(
+                            "neo.icons.add: color must be a #rrggbb string or integer",
+                        ));
+                    }
+                };
+                let entry = lua.create_table()?;
+                if let Some(g) = glyph {
+                    entry.set("glyph", g)?;
+                }
+                if let Some(c) = color {
+                    entry.set("color", c)?;
+                }
+                tbl.set(key.to_lowercase(), entry)?;
+            }
+            Ok(())
+        })?,
+    )?;
+    neo.set("icons", icons)?;
+    Ok(())
+}
+
+fn read_icon_override(tbl: &Table, key: &str) -> Option<(Option<String>, Option<String>)> {
+    let entry: Table = tbl.get::<Option<Table>>(key).ok()??;
+    let g = entry.get::<Option<String>>("glyph").ok().flatten();
+    let c = entry.get::<Option<String>>("color").ok().flatten();
+    Some((g, c))
+}
+
+fn filetype_sample(ft: &str) -> &str {
+    match ft {
+        "rust" => "a.rs",
+        "python" => "a.py",
+        "lua" => "a.lua",
+        "markdown" => "a.md",
+        "javascript" => "a.js",
+        "typescript" => "a.ts",
+        "bash" | "sh" => "a.sh",
+        "yaml" => "a.yml",
+        "ruby" => "a.rb",
+        "toml" => "a.toml",
+        "json" => "a.json",
+        "html" => "a.html",
+        "css" => "a.css",
+        "nix" => "a.nix",
+        "c" => "a.c",
+        "cpp" => "a.cpp",
+        "go" => "a.go",
+        "fish" => "a.fish",
+        "xonsh" => "a.xsh",
+        "mojo" => "a.mojo",
+        "kdl" => "a.kdl",
+        _ => ft,
+    }
+}
+
+fn lookup_icon(tbl: &Table, name: &str, kind: Option<&str>) -> mlua::Result<(String, String)> {
+    let lower = name.to_lowercase();
+    let apply_ov = |key: &str, (dg, dc): (&str, u32)| -> (String, String) {
+        let def_c = format!("#{dc:06x}");
+        match read_icon_override(tbl, key) {
+            Some((og, oc)) => (og.unwrap_or_else(|| dg.to_string()), oc.unwrap_or(def_c)),
+            None => (dg.to_string(), def_c),
+        }
+    };
+    match kind {
+        Some("directory" | "dir") => {
+            if let Some((og, oc)) =
+                read_icon_override(tbl, &lower).or_else(|| read_icon_override(tbl, "directory"))
+            {
+                return Ok((
+                    og.unwrap_or_else(|| folder_icon(false).to_string()),
+                    oc.unwrap_or_else(|| "#7aa2f7".to_string()),
+                ));
+            }
+            Ok((folder_icon(false).to_string(), "#7aa2f7".to_string()))
+        }
+        Some("extension") => Ok(apply_ov(&lower, devicon(&format!("_.{lower}")))),
+        Some("filetype") => {
+            let sample = filetype_sample(&lower);
+            Ok(apply_ov(&lower, devicon(sample)))
+        }
+        None | Some("file") => {
+            if let Some((og, oc)) = read_icon_override(tbl, &lower) {
+                let (dg, dc) = devicon(&lower);
+                return Ok((
+                    og.unwrap_or_else(|| dg.to_string()),
+                    oc.unwrap_or_else(|| format!("#{dc:06x}")),
+                ));
+            }
+            let mut rest = lower.as_str();
+            while let Some((_, ext)) = rest.split_once('.') {
+                if let Some((og, oc)) = read_icon_override(tbl, ext) {
+                    let (dg, dc) = devicon(&lower);
+                    return Ok((
+                        og.unwrap_or_else(|| dg.to_string()),
+                        oc.unwrap_or_else(|| format!("#{dc:06x}")),
+                    ));
+                }
+                rest = ext;
+            }
+            let (dg, dc) = devicon(&lower);
+            Ok((dg.to_string(), format!("#{dc:06x}")))
+        }
+        Some(other) => Err(rt(format!(
+            "neo.icons.get: unknown kind \"{other}\" (expected file, directory, extension, or filetype)"
+        ))),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_job_opts(
+    s: &Session,
+    w: WindowId,
+    opts: Option<&Table>,
+) -> mlua::Result<(
+    Option<PathBuf>,
+    Option<Vec<u8>>,
+    Vec<(String, String)>,
+    Option<std::time::Duration>,
+)> {
+    let Some(opts) = opts else {
+        return Ok((None, None, Vec::new(), None));
+    };
+    let cwd = opts
+        .get::<Option<String>>("cwd")?
+        .map(|p| s.resolve_path(w, std::path::Path::new(&p)));
+    let stdin = match opts.get::<Value>("stdin")? {
+        Value::Nil => None,
+        Value::String(s) => Some(s.as_bytes().to_vec()),
+        _ => return Err(rt("neo.job: stdin must be a string")),
+    };
+    let mut env = Vec::new();
+    if let Some(tbl) = opts.get::<Option<Table>>("env")? {
+        for pair in tbl.pairs::<String, String>() {
+            env.push(pair?);
+        }
+    }
+    let timeout = opts
+        .get::<Option<u64>>("timeout_ms")?
+        .map(std::time::Duration::from_millis);
+    Ok((cwd, stdin, env, timeout))
 }
 
 fn space_root(s: &Session, w: WindowId) -> mlua::Result<PathBuf> {
@@ -1217,7 +1555,7 @@ mod tests {
         f.s.handle_key(f.w, Key::char('q'));
         assert_eq!(f.message().unwrap().text, "hit");
         f.s.handle_key(f.w, Key::char('Z'));
-        assert_eq!(f.sel().primary().cursor(), 4);
+        assert_eq!(f.sel().primary().cursor(), 6);
         assert_eq!(
             lua(&mut f, "neo.buf.keys(B, 'visual', 'q', false)").unwrap_err(),
             "lua: unknown mode \"visual\""
@@ -1585,5 +1923,146 @@ mod tests {
         }
         assert_eq!(f.s.space(f.win().space).unwrap().name, "proj");
         assert!(lua(&mut f, "neo.space.close('proj')").is_err());
+    }
+
+    #[test]
+    fn lua_job_queue_and_icons_work() {
+        let mut f = fx(80, 24);
+        lua(
+            &mut f,
+            r#"
+            _G.job_res = nil
+            local jid = neo.job({"echo", "hi"}, { stdin = "in\n", timeout_ms = 500 }, function(res)
+                _G.job_res = res
+            end)
+            assert(type(jid) == "number" and jid > 0)
+            "#,
+        )
+        .unwrap();
+        let spawns = f.s.take_job_spawns();
+        assert_eq!(spawns.len(), 1);
+        assert_eq!(spawns[0].cmd, ["echo", "hi"]);
+        assert_eq!(spawns[0].stdin.as_deref(), Some(b"in\n".as_slice()));
+        f.s.job_done(
+            spawns[0].id,
+            crate::core::session::JobResult {
+                status: 0,
+                stdout: b"hi\n".to_vec(),
+                stderr: b"".to_vec(),
+                timed_out: false,
+                error: None,
+            },
+        );
+        lua(
+            &mut f,
+            r##"
+            assert(_G.job_res and _G.job_res.status == 0 and _G.job_res.stdout == "hi\n")
+            local lua_ic = neo.icons.get("init.lua")
+            assert(type(lua_ic.glyph) == "string" and lua_ic.color:match("^#%x%x%x%x%x%x$"))
+            local dir_ic = neo.icons.get("src", "directory")
+            assert(#dir_ic.glyph > 0)
+            neo.icons.add({ ["mycustom.ext"] = { glyph = "Z", color = "#123456" } })
+            local ov = neo.icons.get("mycustom.ext")
+            assert(ov.glyph == "Z" and ov.color == "#123456")
+            "##,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn space_e_reveals_current_file_and_picker_uses_capital_f_for_filter() {
+        let mut f = fx(80, 24);
+        f.s.set_system_runtime(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+        let cfg = f._tmp.path().join("cfg");
+        let root = f._tmp.path().join("proj");
+        let outside = f._tmp.path().join("outside");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::create_dir_all(root.join(".config")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("src/deep/mod.rs"), "").unwrap();
+        std::fs::write(root.join(".config/secret.toml"), "").unwrap();
+        std::fs::write(outside.join("ext.txt"), "hi").unwrap();
+        f.s.load_config(cfg);
+
+        let cur_line = |f: &Fx| {
+            let b = f.buffer_of(f.focus());
+            let t = &f.s.buffer(b).unwrap().text;
+            let row = t.char_to_line(f.sel().primary().cursor().min(t.len_chars()));
+            t.line(row).to_string()
+        };
+
+        // 1. Nested file is revealed on `space e`.
+        lua(&mut f, "neo.open('src/deep/mod.rs')").unwrap();
+        for k in crate::core::keyparse::parse_keys("space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+        assert!(cur_line(&f).contains("mod.rs /"), "{}", cur_line(&f));
+
+        // Setting a filter and toggling closed/open still clears the filter and reveals the file.
+        f.s.handle_key(f.w, Key::char('F'));
+        assert!(f.win().prompt.is_some());
+        f.s.handle_key(f.w, Key::char('x'));
+        f.s.handle_key(
+            f.w,
+            Key {
+                code: crate::core::key::KeyCode::Enter,
+                mods: Default::default(),
+            },
+        );
+        for k in crate::core::keyparse::parse_keys("space e space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+        assert!(cur_line(&f).contains("mod.rs /"), "{}", cur_line(&f));
+        for k in crate::core::keyparse::parse_keys("space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+
+        // 2. Hidden dotfile is automatically revealed on `space e`.
+        lua(&mut f, "neo.open('.config/secret.toml')").unwrap();
+        for k in crate::core::keyparse::parse_keys("space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+        assert!(cur_line(&f).contains("secret.toml /"), "{}", cur_line(&f));
+        for k in crate::core::keyparse::parse_keys("space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+
+        // 3. File outside `space.root` opens explorer at its parent and reveals it.
+        f.s.open_file(f.w, &outside.join("ext.txt")).unwrap();
+        for k in crate::core::keyparse::parse_keys("space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+        assert!(cur_line(&f).contains("ext.txt /"), "{}", cur_line(&f));
+        for k in crate::core::keyparse::parse_keys("space e").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+
+        // 4. Picker list: `f` triggers flash (`⚡`), `F` focuses the filter prompt.
+        for k in crate::core::keyparse::parse_keys("space b").unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+        f.s.handle_key(
+            f.w,
+            Key {
+                code: crate::core::key::KeyCode::Esc,
+                mods: Default::default(),
+            },
+        );
+        f.s.handle_key(f.w, Key::char('f'));
+        assert!(f.win().prompt.is_none());
+        assert!(f.message().is_some_and(|m| m.text.contains("⚡")));
+        f.s.handle_key(
+            f.w,
+            Key {
+                code: crate::core::key::KeyCode::Esc,
+                mods: Default::default(),
+            },
+        );
+        f.s.handle_key(f.w, Key::char('F'));
+        assert!(f.win().prompt.is_some());
     }
 }

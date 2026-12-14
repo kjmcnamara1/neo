@@ -8,7 +8,7 @@
 --
 -- A picker opens with the filter prompt active: typing filters (fzf
 -- syntax), `ctrl-n`/`ctrl-p` move, `enter` confirms, `esc` leaves the
--- prompt for the list, where Normal-mode keys work and `f` or `i` filter
+-- prompt for the list, where Normal-mode keys work and `F` or `i` filter
 -- again. Keys in the list are in `config.keys` (key → action name or
 -- function(picker)).
 
@@ -25,7 +25,7 @@ M.config = {
     enter = "confirm",
     esc = "close",
     q = "close",
-    f = "focus_input",
+    F = "focus_input",
     i = "focus_input",
     ["alt-p"] = "toggle_preview",
     ["alt-h"] = "toggle_hidden",

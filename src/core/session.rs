@@ -53,6 +53,16 @@ pub enum SpaceRequest {
     New,
 }
 
+fn should_skip_last_pos(path: &Path, lang: Option<&str>) -> bool {
+    if lang == Some("gitcommit") {
+        return true;
+    }
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("COMMIT_EDITMSG" | "MERGE_MSG" | "REBASE_EDITMSG" | "SQUASH_MSG" | "TAG_EDITMSG")
+    )
+}
+
 /// What a git query is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GitTarget {
@@ -116,8 +126,10 @@ pub struct Window {
     /// While a search prompt is open: the pane, selection and scroll it
     /// started from, restored by Esc and before each incremental search.
     pub search_origin: Option<(PaneId, Selection, usize)>,
-    /// Explorer file operations waiting for `y`; the next key decides.
-    pub confirm: Option<crate::core::explorer_buffers::Confirm>,
+    /// Confirmation waiting on `y`/`n`/`c` (`Window.confirm`).
+    pub confirm: Option<Confirm>,
+    /// Pending write + follow-up action after a `PromptKind::SaveAs` submit.
+    pub after_save: Option<(BufferId, crate::core::action::Action)>,
     /// The explorer's preview of the file under its cursor.
     pub explorer_preview: Option<crate::core::explorer_buffers::ExplorerPreview>,
     /// The preview the cursor last asked for, and when it asked.
@@ -126,6 +138,21 @@ pub struct Window {
     pub term_escape_pending: bool,
     pub options: Options,
     pub layers: WindowLayers,
+}
+
+/// Confirmation overlay in a window: explorer fs ops or unsaved buffer save prompt.
+#[derive(Clone, Debug)]
+pub enum Confirm {
+    Explorer(crate::core::explorer_buffers::Confirm),
+    Unsaved(UnsavedConfirm),
+}
+
+/// Modified buffers waiting on `[y]es / [n]o / [c]ancel` when `confirm` is enabled.
+#[derive(Clone, Debug)]
+pub struct UnsavedConfirm {
+    pub bufs: Vec<BufferId>,
+    pub names: Vec<String>,
+    pub action: crate::core::action::Action,
 }
 
 /// Flash's label alphabet (home row first, then uppercase). The Lua
@@ -189,6 +216,52 @@ pub struct Pane {
     pub sticky: Option<(Selection, Vec<usize>)>,
     /// Drawn on a float's top border above the pane.
     pub title: Option<String>,
+    /// True just after `%` selected one half of a split terminal buffer
+    /// (readonly or editable), so a second `%` selects both.
+    pub(crate) select_all_split: bool,
+    /// The selection `i`/`a` started from, which undo restores, until the
+    /// insert session's first edit records it.
+    pub(crate) insert_origin: Option<Selection>,
+}
+
+#[derive(Clone, Debug)]
+pub struct JobRequest {
+    pub id: u64,
+    pub cmd: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub stdin: Option<Vec<u8>>,
+    pub env: Vec<(String, String)>,
+    pub timeout: Option<std::time::Duration>,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobResult {
+    pub status: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+    pub error: Option<String>,
+}
+
+/// Supported `neo.on(event, ...)` autocmd events.
+pub const AUTOCMD_EVENTS: &[&str] = &[
+    "BufOpen",
+    "BufWritePre",
+    "BufWritePost",
+    "FileType",
+    "ModeChanged",
+    "PaneEnter",
+    "LspAttach",
+    "TermExit",
+];
+
+#[derive(Clone, Debug)]
+pub(crate) struct AutocmdEvent {
+    pub event: &'static str,
+    pub w: Option<WindowId>,
+    pub buf: Option<BufferId>,
+    pub detail: Option<String>,
 }
 
 /// A grammar the server should install in the background. It carries every
@@ -242,6 +315,8 @@ pub struct Session {
     pub(crate) syntax: SyntaxLoader,
     config_dir: Option<PathBuf>,
     site_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    pub(crate) last_positions: Vec<(PathBuf, usize, usize)>,
     /// Grammars being installed in the background.
     installing: BTreeSet<String>,
     /// Buffers waiting on each install (beyond those of that language),
@@ -287,6 +362,13 @@ pub struct Session {
     pub(crate) term_outbox: Vec<crate::term::TermOut>,
     /// Client window reassignments queued by space switches (`(from, to)`).
     pub(crate) window_switches: Vec<(WindowId, WindowId)>,
+    clipboard_backend: crate::clipboard::ClipboardBackend,
+    clipboard_outbox: Vec<(WindowId, bool, String)>,
+    last_system_clipboard: HashMap<char, String>,
+    pub(crate) pending_events: std::collections::VecDeque<AutocmdEvent>,
+    pub(crate) autocmd_depth: usize,
+    pub(crate) jobs: BTreeMap<u64, (WindowId, u32, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    pub(crate) job_spawns: Vec<JobRequest>,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -312,6 +394,8 @@ impl Session {
             syntax: SyntaxLoader::new(),
             config_dir: None,
             site_dir: None,
+            state_dir: None,
+            last_positions: Vec::new(),
             installing: BTreeSet::new(),
             install_buffers: BTreeMap::new(),
             install_failed: BTreeSet::new(),
@@ -333,6 +417,13 @@ impl Session {
             term_spawns: Vec::new(),
             term_outbox: Vec::new(),
             window_switches: Vec::new(),
+            clipboard_backend: crate::clipboard::ClipboardBackend::Memory,
+            clipboard_outbox: Vec::new(),
+            last_system_clipboard: HashMap::new(),
+            pending_events: std::collections::VecDeque::new(),
+            autocmd_depth: 0,
+            jobs: BTreeMap::new(),
+            job_spawns: Vec::new(),
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -368,6 +459,8 @@ impl Session {
                 previous: None,
                 sticky: None,
                 title: None,
+                select_all_split: false,
+                insert_origin: None,
             },
         );
         id
@@ -381,7 +474,7 @@ impl Session {
         let back = win.focus;
         win.layout.add_panel(id, spec, Some(back));
         if win.layout.panes().contains(&focus) {
-            win.focus = focus;
+            self.focus_pane(w, focus);
         }
         id
     }
@@ -396,11 +489,70 @@ impl Session {
             return;
         };
         let panes = panel.panes();
-        if panes.contains(&win.focus) {
-            win.focus = Self::fallback_focus(&win.layout, panel.return_focus);
-        }
+        let next = if panes.contains(&win.focus) {
+            Some(Self::fallback_focus(&win.layout, panel.return_focus))
+        } else {
+            None
+        };
         for p in panes {
             self.drop_pane(p);
+        }
+        if let Some(next) = next {
+            self.focus_pane(w, next);
+        }
+    }
+
+    /// Focuses `next` in `w` and emits `PaneEnter` if focus changed.
+    pub(crate) fn focus_pane(&mut self, w: WindowId, next: PaneId) {
+        let Some(win) = self.windows.get_mut(&w) else {
+            return;
+        };
+        let changed = win.focus != next;
+        win.focus = next;
+        win.term_escape_pending = false;
+        if changed {
+            let buf = self.panes.get(&next).map(|p| p.buffer);
+            self.emit_event("PaneEnter", Some(w), buf, None);
+        }
+    }
+
+    /// Any attached window currently displaying `buf`, or any window if none.
+    pub(crate) fn window_for_buffer(&self, buf: BufferId) -> Option<WindowId> {
+        let shows = |win: &Window| {
+            win.layout
+                .panes()
+                .into_iter()
+                .any(|pid| self.pane(pid).is_some_and(|p| p.buffer == buf))
+        };
+        self.windows
+            .values()
+            .filter(|win| win.is_attached())
+            .find(|win| shows(win))
+            .or_else(|| self.windows.values().find(|win| shows(win)))
+            .or_else(|| self.windows.values().find(|win| win.is_attached()))
+            .or_else(|| self.windows.values().next())
+            .map(|win| win.id)
+    }
+
+    /// Queues an autocmd event and flushes immediately unless already inside Lua.
+    pub(crate) fn emit_event(
+        &mut self,
+        event: &'static str,
+        w: Option<WindowId>,
+        buf: Option<BufferId>,
+        detail: Option<String>,
+    ) {
+        if self.lua.is_none() {
+            return;
+        }
+        self.pending_events.push_back(AutocmdEvent {
+            event,
+            w,
+            buf,
+            detail,
+        });
+        if !self.in_lua {
+            crate::lua::flush_events(self);
         }
     }
 
@@ -573,6 +725,7 @@ impl Session {
                 yank_flash: None,
                 search_origin: None,
                 confirm: None,
+                after_save: None,
                 explorer_preview: None,
                 preview_wanted: None,
                 term_escape_pending: false,
@@ -649,6 +802,10 @@ impl Session {
         self.syntax.languages.set_copy_dir(dir.join("parsers"));
     }
 
+    pub fn set_state_dir(&mut self, dir: PathBuf) {
+        self.state_dir = Some(dir);
+    }
+
     /// The system runtime: its `lua/` is on `package.path` and its
     /// `plugin/*.lua` run before `init.lua`.
     pub fn set_system_runtime(&mut self, dir: PathBuf) {
@@ -693,8 +850,59 @@ impl Session {
         Highlights::new(theme, config.highlight.clone(), &lua.highlights)
     }
 
+    /// Effective detected or overridden language for `buf`.
+    pub fn buffer_language(&self, buf: BufferId) -> Option<String> {
+        let b = self.buffers.get(&buf)?;
+        if let Some(ft) = &b.filetype_override {
+            return Some(ft.clone());
+        }
+        if let Some(s) = &b.syntax {
+            return Some(s.lang.clone());
+        }
+        let ft = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
+        b.path.as_deref().and_then(|p| ft.detect(p))
+    }
+
+    /// Effective options for `buf` viewed from `w`:
+    /// `default < config < init.lua < [filetype.options.<lang>] < buffer.options < env/cli/:set`.
+    /// Preserves direct `win.options` mutations when neither filetype nor
+    /// buffer-local layers override anything.
+    pub fn buffer_options(&self, w: WindowId, buf: BufferId) -> Options {
+        let mut opts = self
+            .windows
+            .get(&w)
+            .map_or_else(Options::default, |win| win.options.clone());
+        let lang = self.buffer_language(buf);
+        let cfg_ft = lang
+            .as_deref()
+            .and_then(|l| self.config.filetype_options.get(l));
+        let lua_ft = lang
+            .as_deref()
+            .and_then(|l| self.lua_layer.filetype_options.get(l));
+        let buf_opts = self.buffers.get(&buf).map(|b| &b.options);
+        let has_local =
+            cfg_ft.is_some() || lua_ft.is_some() || buf_opts.is_some_and(|o| !o.is_empty());
+        if has_local {
+            if let Some(l) = cfg_ft {
+                opts.apply(l);
+            }
+            if let Some(l) = lua_ft {
+                opts.apply(l);
+            }
+            if let Some(l) = buf_opts {
+                opts.apply(l);
+            }
+            if let Some(win) = self.windows.get(&w) {
+                opts.apply(&win.layers.env);
+                opts.apply(&win.layers.cli);
+                opts.apply(&win.layers.set);
+            }
+        }
+        opts
+    }
+
     /// Recomputes a window's options from `[config, lua, env, cli, set]`.
-    fn recompute_options(&mut self, w: WindowId) {
+    pub(crate) fn recompute_options(&mut self, w: WindowId) {
         if let Some(win) = self.windows.get_mut(&w) {
             win.options = Options::resolve(&[
                 &self.config.options,
@@ -1029,36 +1237,42 @@ impl Session {
         let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
         // (buffer, language) pairs that may need an install.
         let mut wants = Vec::new();
+        let mut ft_events = Vec::new();
         for b in self.buffers.values_mut() {
-            Self::refresh_syntax(
+            if let Some(lang) = Self::refresh_syntax(
                 b,
                 &mut self.syntax,
                 self.lua.as_ref(),
                 &filetypes,
                 &self.installing,
                 &mut wants,
-            );
+            ) {
+                ft_events.push((b.id, lang));
+            }
         }
         if !wants.is_empty() {
             self.queue_installs(wants);
         }
         let errors = self.syntax.take_errors();
-        if errors.is_empty() {
-            return;
-        }
-        for e in &errors {
-            eprintln!("{e}");
-        }
-        let attached: Vec<WindowId> = self
-            .windows
-            .values()
-            .filter(|w| w.is_attached())
-            .map(|w| w.id)
-            .collect();
-        for w in attached {
+        if !errors.is_empty() {
             for e in &errors {
-                self.push_error(w, e.clone());
+                eprintln!("{e}");
             }
+            let attached: Vec<WindowId> = self
+                .windows
+                .values()
+                .filter(|w| w.is_attached())
+                .map(|w| w.id)
+                .collect();
+            for w in attached {
+                for e in &errors {
+                    self.push_error(w, e.clone());
+                }
+            }
+        }
+        for (bid, lang) in ft_events {
+            let win = self.window_for_buffer(bid);
+            self.emit_event("FileType", win, Some(bid), Some(lang));
         }
     }
 
@@ -1072,8 +1286,17 @@ impl Session {
         filetypes: &Filetypes,
         installing: &BTreeSet<String>,
         wants: &mut Vec<(BufferId, String)>,
-    ) {
-        let lang = b.path.as_deref().and_then(|p| filetypes.detect(p));
+    ) -> Option<String> {
+        let lang = b
+            .filetype_override
+            .clone()
+            .or_else(|| b.path.as_deref().and_then(|p| filetypes.detect(p)));
+        let changed_ft = if b.last_filetype != lang {
+            b.last_filetype = lang.clone();
+            lang.clone()
+        } else {
+            None
+        };
         match (&b.syntax, lang) {
             (Some(s), Some(lang)) if s.lang == lang => {}
             (_, Some(lang)) => {
@@ -1091,6 +1314,7 @@ impl Session {
             loader.report(e);
         }
         wants.extend(loader.take_resolved().into_iter().map(|l| (b.id, l)));
+        changed_ft
     }
 
     /// The `kind` query's matches (e.g. `textobjects`) over lines `rows`
@@ -1331,18 +1555,23 @@ impl Session {
             win.width = width;
             win.height = height;
         }
+        self.ensure_cursor_visible(w);
     }
 
     /// Shows the file at `path` in the focused pane; a directory shows its
     /// explorer.
     pub fn open_file(&mut self, w: WindowId, path: &Path) -> Result<BufferId, OpenError> {
         assert!(self.windows.contains_key(&w), "open_file: unknown window");
+        let is_new = !path.is_dir() && self.buffer_for_file(path).is_none();
         let buf = if path.is_dir() {
             self.open_explorer(path)?
         } else {
             self.load_buffer(path, None)?
         };
         self.show_buffer(w, buf);
+        if is_new {
+            self.emit_event("BufOpen", Some(w), Some(buf), None);
+        }
         Ok(buf)
     }
 
@@ -1357,7 +1586,34 @@ impl Session {
             Some(b) => b,
             None => {
                 let id = BufferId(self.next_id);
-                let buffer = Buffer::open(id, path)?;
+                let mut buffer = Buffer::open(id, path)?;
+                if let Some(dir) = &self.state_dir {
+                    let lang = self.config.filetype.detect(path).or_else(|| {
+                        crate::syntax::filetype::Filetypes::merged(
+                            &self.config.filetype,
+                            &self.lua_layer.filetype,
+                        )
+                        .detect(path)
+                    });
+                    let mut opts =
+                        Options::resolve(&[&self.config.options, &self.lua_layer.options]);
+                    if let Some(l) = lang.as_deref() {
+                        if let Some(fl) = self.config.filetype_options.get(l) {
+                            opts.apply(fl);
+                        }
+                        if let Some(fl) = self.lua_layer.filetype_options.get(l) {
+                            opts.apply(fl);
+                        }
+                    }
+                    if opts.undofile
+                        && let Some((mut hist, saved)) =
+                            crate::core::persist::load_undo_file(dir, path, &buffer.text)
+                    {
+                        let mut saved = saved;
+                        hist.trim_to(opts.undolevels, &mut saved);
+                        buffer.set_history(hist, saved);
+                    }
+                }
                 self.next_id += 1;
                 self.buffers.insert(id, buffer);
                 id
@@ -1372,13 +1628,18 @@ impl Session {
     }
 
     /// Shows `buf` in the window's focused pane with the cursor at the
-    /// start, and adds it to the window's space. A scratch buffer it
-    /// replaces is dropped if no other pane shows it.
+    /// start (or restored last position for file buffers), and adds it to
+    /// the window's space. A scratch buffer it replaces is dropped if no
+    /// other pane shows it.
     pub(crate) fn show_buffer(&mut self, w: WindowId, buf: BufferId) {
         let Some(win) = self.windows.get(&w) else {
             return;
         };
         let (space, focus) = (win.space, win.focus);
+        let old = self.panes.get(&focus).map(|p| p.buffer);
+        if old.is_some_and(|o| o != buf) {
+            self.record_pane_position(focus);
+        }
         let len = self.buffers.get(&buf).map_or(0, |b| b.text.len_chars());
         let pane = self.panes.get_mut(&focus).expect("focused pane exists");
         let old = pane.buffer;
@@ -1397,6 +1658,7 @@ impl Session {
             b.transient = false;
         }
         if old != buf {
+            self.restore_last_position(w, buf);
             self.drop_if_orphan(old);
         }
     }
@@ -1408,6 +1670,7 @@ impl Session {
         let mut shown = Vec::new();
         for p in win.layout.panes() {
             if let Some(pane) = self.panes.remove(&p) {
+                self.record_position(pane.buffer, &pane.selection);
                 shown.push(pane.buffer);
             }
         }
@@ -1452,6 +1715,13 @@ impl Session {
 
     /// The one way a buffer leaves the session.
     pub(crate) fn remove_buffer(&mut self, b: BufferId) {
+        if self
+            .buffers
+            .get(&b)
+            .is_some_and(|buf| !buf.modified() && !buf.has_pending())
+        {
+            self.save_buffer_undo(None, b);
+        }
         let Some(removed) = self.buffers.remove(&b) else {
             return;
         };
@@ -1767,6 +2037,172 @@ impl Session {
         for b in ids {
             self.drop_if_orphan(b);
         }
+        for (_, _, cancel) in std::mem::take(&mut self.jobs).into_values() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Queues an external child process job (called from Lua `neo.job`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_job(
+        &mut self,
+        w: WindowId,
+        cb_id: u32,
+        cmd: Vec<String>,
+        cwd: Option<PathBuf>,
+        stdin: Option<Vec<u8>>,
+        env: Vec<(String, String)>,
+        timeout: Option<std::time::Duration>,
+    ) -> u64 {
+        let id = self.alloc();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.jobs.insert(id, (w, cb_id, cancel.clone()));
+        self.job_spawns.push(JobRequest {
+            id,
+            cmd,
+            cwd,
+            stdin,
+            env,
+            timeout,
+            cancel,
+        });
+        id
+    }
+
+    pub fn take_job_spawns(&mut self) -> Vec<JobRequest> {
+        std::mem::take(&mut self.job_spawns)
+    }
+
+    pub fn cancel_job(&mut self, id: u64) -> bool {
+        let Some((_, cb_id, cancel)) = self.jobs.remove(&id) else {
+            return false;
+        };
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.drop_pending(cb_id);
+        true
+    }
+
+    pub fn job_done(&mut self, id: u64, result: JobResult) {
+        let Some((w, cb_id, _)) = self.jobs.remove(&id) else {
+            return;
+        };
+        let Some(w) = self
+            .windows
+            .contains_key(&w)
+            .then_some(w)
+            .or_else(|| self.windows.keys().next().copied())
+        else {
+            self.drop_pending(cb_id);
+            return;
+        };
+        crate::lua::finish_job(self, w, cb_id, result);
+    }
+
+    pub(crate) fn has_file_buffers(&self) -> bool {
+        self.buffers
+            .values()
+            .any(|b| b.path.is_some() && !b.nofile && b.explorer.is_none() && b.term.is_none())
+    }
+
+    /// Checks file-backed buffers against on-disk mtime/size when `autoreload` is
+    /// enabled: clean buffers reload silently (undoable), modified ones warn once.
+    pub fn check_disk_changes(&mut self) {
+        let ids: Vec<BufferId> = self
+            .buffers
+            .values()
+            .filter(|b| b.path.is_some() && !b.nofile && b.explorer.is_none() && b.term.is_none())
+            .map(|b| b.id)
+            .collect();
+        for buf_id in ids {
+            let win = self.window_for_buffer(buf_id);
+            let autoreload = match win {
+                Some(w) => self.buffer_options(w, buf_id).autoreload,
+                None => {
+                    Options::resolve(&[&self.config.options, &self.lua_layer.options]).autoreload
+                }
+            };
+            if !autoreload {
+                continue;
+            }
+            let Some(b) = self.buffers.get(&buf_id) else {
+                continue;
+            };
+            let Some(path) = b.path.as_deref() else {
+                continue;
+            };
+            let cur_meta = crate::core::buffer::file_meta(path);
+            let Some(cur) = cur_meta else {
+                continue;
+            };
+            if b.disk_meta == Some(cur) {
+                continue;
+            }
+            let name = b.display_name();
+            let clean = !b.modified() && !b.has_pending();
+            if clean {
+                let change = match b.reload_change() {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                match change {
+                    crate::core::buffer::ReloadChange::Missing => continue,
+                    crate::core::buffer::ReloadChange::Unchanged => {
+                        if let Some(b) = self.buffers.get_mut(&buf_id) {
+                            b.disk_meta = Some(cur);
+                            b.disk_warned_meta = None;
+                        }
+                        continue;
+                    }
+                    crate::core::buffer::ReloadChange::Changed(cs) => {
+                        self.edit_buffer(buf_id, cs);
+                        if let Some(b) = self.buffers.get_mut(&buf_id) {
+                            b.mark_saved();
+                            b.disk_meta = Some(cur);
+                        }
+                        self.notify_buffer_windows(
+                            buf_id,
+                            format!("reloaded \"{name}\" (changed on disk)"),
+                            false,
+                        );
+                    }
+                }
+            } else if b.disk_warned_meta != Some(cur) {
+                if let Some(b) = self.buffers.get_mut(&buf_id) {
+                    b.disk_warned_meta = Some(cur);
+                }
+                self.notify_buffer_windows(
+                    buf_id,
+                    format!(
+                        "warning: \"{name}\" changed on disk (:reload! to discard local edits)"
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn notify_buffer_windows(&mut self, buf: BufferId, text: String, error: bool) {
+        let mut wins: Vec<WindowId> = self
+            .windows
+            .values()
+            .filter(|win| {
+                win.is_attached()
+                    && win
+                        .layout
+                        .panes()
+                        .into_iter()
+                        .any(|pid| self.pane(pid).is_some_and(|p| p.buffer == buf))
+            })
+            .map(|win| win.id)
+            .collect();
+        if wins.is_empty()
+            && let Some(w) = self.window_for_buffer(buf)
+        {
+            wins.push(w);
+        }
+        for w in wins {
+            self.set_message(w, text.clone(), error);
+        }
     }
 
     /// The buffer of the file at `path`: the same normalized path, or else
@@ -1940,6 +2376,15 @@ impl Session {
         if !force && let Some(names) = self.unsaved_names(Closing::Session) {
             return Err(format!("unsaved changes: {names}; use --force to override"));
         }
+        let clean: Vec<BufferId> = self
+            .buffers
+            .values()
+            .filter(|b| !b.modified() && !b.has_pending())
+            .map(|b| b.id)
+            .collect();
+        for b in clean {
+            self.save_buffer_undo(None, b);
+        }
         self.quit();
         Ok(())
     }
@@ -2018,10 +2463,14 @@ impl Session {
         let Some(focus) = self.windows.get(&w).map(|x| x.focus) else {
             return false;
         };
-        let Some(pane) = self.panes.get(&focus) else {
+        let Some(pane) = self.panes.get_mut(&focus) else {
             return false;
         };
-        let (buf, before) = (pane.buffer, pane.selection.clone());
+        let before = pane
+            .insert_origin
+            .take()
+            .unwrap_or_else(|| pane.selection.clone());
+        let buf = pane.buffer;
         if self.buffers.get(&buf).is_some_and(|b| b.readonly) {
             self.set_message(w, "buffer is read-only", true);
             return false;
@@ -2037,6 +2486,7 @@ impl Session {
         {
             b.edit(changes.clone(), &before, &after, group);
         }
+        self.trim_buffer_history(Some(w), buf);
         self.sync_panes(Some((focus, after)), buf, &changes);
         true
     }
@@ -2069,7 +2519,53 @@ impl Session {
         if let Some(b) = self.buffers.get_mut(&buf) {
             b.edit(changes.clone(), &before, &after, group);
         }
+        self.trim_buffer_history(None, buf);
         self.sync_panes(None, buf, &changes);
+    }
+
+    pub(crate) fn trim_buffer_history(&mut self, w: Option<WindowId>, buf: BufferId) {
+        let Some(b) = self.buffers.get(&buf) else {
+            return;
+        };
+        if b.has_pending() {
+            return;
+        }
+        let w = w.or_else(|| self.window_for_buffer(buf));
+        let max_levels = match w {
+            Some(w) => self.buffer_options(w, buf).undolevels,
+            None => Options::resolve(&[&self.config.options, &self.lua_layer.options]).undolevels,
+        };
+        if let Some(b) = self.buffers.get_mut(&buf) {
+            b.trim_history(max_levels);
+        }
+    }
+
+    pub(crate) fn save_buffer_undo(&mut self, w: Option<WindowId>, buf: BufferId) {
+        let Some(dir) = self.state_dir.clone() else {
+            return;
+        };
+        let w = w.or_else(|| self.window_for_buffer(buf));
+        let opts = match w {
+            Some(w) => self.buffer_options(w, buf),
+            None => Options::resolve(&[&self.config.options, &self.lua_layer.options]),
+        };
+        if !opts.undofile {
+            return;
+        }
+        if let Some(b) = self.buffers.get_mut(&buf) {
+            if b.nofile || b.explorer.is_some() || b.term.is_some() || b.multi.is_some() {
+                return;
+            }
+            if b.has_pending() {
+                return;
+            }
+            let Some(path) = b.path.clone() else {
+                return;
+            };
+            b.trim_history(opts.undolevels);
+            let (hist, saved) = b.history_for_save();
+            crate::core::persist::save_undo_file(&dir, &path, &b.text, hist, saved);
+        }
     }
 
     /// After `changes` landed in `buf`: the pane in `focus` takes its
@@ -2092,11 +2588,13 @@ impl Session {
             match &focus {
                 Some((id, after)) if *id == pane.id => {
                     pane.selection = crlf_safe(&b.text, after.clone().clamp(len));
+                    pane.select_all_split = false;
                 }
                 _ => {
                     pane.selection =
                         crlf_safe(&b.text, changes.map_selection(&pane.selection).clamp(len));
                     pane.scroll = pane.scroll.min(last);
+                    pane.select_all_split = false;
                 }
             }
         }
@@ -2109,7 +2607,7 @@ impl Session {
         let Some(win) = self.windows.get(&w) else {
             return;
         };
-        let (focus, mode, options) = (win.focus, win.mode, win.options);
+        let (focus, mode) = (win.focus, win.mode);
         let Some(rect) = self.text_rect(w, focus) else {
             return;
         };
@@ -2117,6 +2615,7 @@ impl Session {
         let Some(pane) = self.panes.get(&focus) else {
             return;
         };
+        let options = self.buffer_options(w, pane.buffer);
         let Some(buf) = self.buffers.get(&pane.buffer) else {
             return;
         };
@@ -2168,10 +2667,11 @@ impl Session {
                 cursor - buf.text.line_to_char(line),
                 options.tab_width,
             );
-            if col < hscroll {
-                hscroll = col;
-            } else if col >= hscroll + width {
-                hscroll = col + 1 - width;
+            let sso = options.sidescrolloff.min((width - 1) / 2);
+            if col < hscroll + sso {
+                hscroll = col.saturating_sub(sso);
+            } else if col >= hscroll + width - sso {
+                hscroll = col + 1 + sso - width;
             }
         }
         let pane = self.panes.get_mut(&focus).expect("focused pane exists");
@@ -2197,7 +2697,124 @@ impl Session {
         let Some(pane) = self.panes.remove(&id) else {
             return;
         };
+        self.record_position(pane.buffer, &pane.selection);
         self.drop_if_orphan(pane.buffer);
+    }
+
+    pub(crate) fn pane_file_position(
+        &self,
+        buf: BufferId,
+        sel: &Selection,
+    ) -> Option<(PathBuf, usize, usize)> {
+        let b = self.buffers.get(&buf)?;
+        let path = b.path.as_ref()?;
+        if b.nofile || b.explorer.is_some() || b.term.is_some() || b.multi.is_some() {
+            return None;
+        }
+        if should_skip_last_pos(path, self.buffer_language(buf).as_deref()) {
+            return None;
+        }
+        let pos = sel.primary().cursor().min(b.text.len_chars());
+        let line = b.text.char_to_line(pos);
+        let col = pos - crate::core::text::line_start(&b.text, line);
+        Some((path.clone(), line, col))
+    }
+
+    pub(crate) fn record_position(&mut self, buf: BufferId, sel: &Selection) {
+        if let Some((path, line, col)) = self.pane_file_position(buf, sel) {
+            crate::core::persist::push_last_position(&mut self.last_positions, path, line, col);
+        }
+    }
+
+    fn record_pane_position(&mut self, pid: PaneId) {
+        if let Some(p) = self.panes.get(&pid) {
+            let (buf, sel) = (p.buffer, p.selection.clone());
+            self.record_position(buf, &sel);
+        }
+    }
+
+    fn restore_last_position(&mut self, w: WindowId, buf: BufferId) {
+        let Some(b) = self.buffers.get(&buf) else {
+            return;
+        };
+        let Some(path) = b.path.as_ref() else {
+            return;
+        };
+        if b.nofile || b.explorer.is_some() || b.term.is_some() || b.multi.is_some() {
+            return;
+        }
+        if should_skip_last_pos(path, self.buffer_language(buf).as_deref()) {
+            return;
+        }
+        let Some(&(_, line, col)) = self.last_positions.iter().rfind(|(p, _, _)| p == path) else {
+            return;
+        };
+        let focus = self.focused_pane_id(w);
+        let len = b.text.len_chars();
+        let line = line.min(last_line(&b.text));
+        let start = crate::core::text::line_start(&b.text, line);
+        let end = crate::core::text::line_end(&b.text, line);
+        let pos = (start + col).min(end);
+        let sel = crate::core::text::crlf_safe(&b.text, Selection::single(Range::point(pos, len)));
+        if let Some(pane) = self.panes.get_mut(&focus) {
+            pane.selection = sel;
+        }
+        self.ensure_cursor_visible(w);
+    }
+
+    pub fn enable_system_clipboard(&mut self) {
+        self.clipboard_backend = crate::clipboard::ClipboardBackend::System;
+    }
+
+    pub fn take_clipboard_outbox(&mut self) -> Vec<(WindowId, bool, String)> {
+        std::mem::take(&mut self.clipboard_outbox)
+    }
+
+    pub(crate) fn write_clipboard(
+        &mut self,
+        w: WindowId,
+        reg: char,
+        values: Vec<String>,
+    ) -> Result<(), char> {
+        self.registers.set(reg, values.clone())?;
+        if matches!(reg, '+' | '*') {
+            let joined = values.join("\n");
+            self.last_system_clipboard.insert(reg, joined.clone());
+            if self.clipboard_backend == crate::clipboard::ClipboardBackend::System {
+                crate::clipboard::write_system(reg == '*', &joined);
+                self.clipboard_outbox.push((w, reg == '*', joined));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_register(&self, w: WindowId, reg: char) -> Option<Vec<String>> {
+        let mode = self
+            .window(w)
+            .map_or(crate::core::options::ClipboardMode::None, |win| {
+                win.options.clipboard
+            });
+        let target = if reg == '"' && mode == crate::core::options::ClipboardMode::UnnamedPlus {
+            '+'
+        } else {
+            reg
+        };
+        if matches!(target, '+' | '*') {
+            if self.clipboard_backend == crate::clipboard::ClipboardBackend::System
+                && let Some(sys) = crate::clipboard::read_system(target == '*')
+                && self.last_system_clipboard.get(&target) != Some(&sys)
+            {
+                return Some(vec![sys]);
+            }
+            if let Some(v) = self.registers.get(target) {
+                return Some(v.to_vec());
+            }
+            if reg == '"' {
+                return self.registers.get('"').map(|v| v.to_vec());
+            }
+            return None;
+        }
+        self.registers.get(reg).map(|v| v.to_vec())
     }
 }
 
@@ -2544,6 +3161,7 @@ mod tests {
         let w2 = s.attach(&root, &New, 80, 24);
         let scratch = focused_buffer(&s, w1);
         type_char(&mut s, w1, 'x');
+        s.buffer_mut(scratch).unwrap().ephemeral = true;
         // Show the scratch in a pane of the other window too.
         let p2 = s.window(w2).unwrap().focus;
         s.panes.get_mut(&p2).unwrap().buffer = scratch;

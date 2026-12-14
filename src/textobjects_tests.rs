@@ -675,13 +675,76 @@ fn punctuation_fallback() {
     assert_eq!(prim(&f), Range::new(2, 3));
     cursor(&mut f, 2);
     keys(&mut f, "m a _");
-    assert_eq!(prim(&f), Range::new(1, 4));
+    assert_eq!(prim(&f), Range::new(2, 4));
     let mut f = bx("a b c");
     cursor(&mut f, 2);
     keys(&mut f, "m i space");
     assert_eq!(prim(&f), Range::new(2, 3));
     keys(&mut f, "m a Z");
     assert_eq!(msg(&f).as_deref(), Some("no textobject Z"));
+}
+
+#[test]
+fn subword() {
+    for (text, inner, around) in [
+        ("x fooBarBaz", (5, 8), (5, 8)),
+        ("x foo_bar_baz", (6, 9), (6, 10)),
+        ("x HTTPServer", (6, 12), (6, 12)),
+    ] {
+        let mut f = bx(text);
+        cursor(&mut f, 7);
+        keys(&mut f, "m i w");
+        assert_eq!(prim(&f), Range::new(inner.0, inner.1), "{text}");
+        cursor(&mut f, 7);
+        keys(&mut f, "m a w");
+        assert_eq!(prim(&f), Range::new(around.0, around.1), "{text}");
+        // `w` then `b` still covers the whole word.
+        cursor(&mut f, 7);
+        keys(&mut f, "w b");
+        assert_eq!(prim(&f).from(), 2, "{text}");
+    }
+    // The last part takes the `_` before it.
+    let mut f = bx("foo_bar");
+    cursor(&mut f, 5);
+    keys(&mut f, "m a w");
+    assert_eq!(prim(&f), Range::new(3, 7));
+}
+
+#[test]
+fn paragraph() {
+    let mut f = bx("a\nb\n\nc\n\n\nd");
+    cursor(&mut f, 2);
+    keys(&mut f, "m i p");
+    assert_eq!(prim(&f), Range::new(0, 4));
+    cursor(&mut f, 2);
+    keys(&mut f, "m a p");
+    assert_eq!(prim(&f), Range::new(0, 5));
+    // The last paragraph takes the blank lines before it.
+    cursor(&mut f, 9);
+    keys(&mut f, "m a p");
+    assert_eq!(prim(&f), Range::new(7, 10));
+}
+
+#[test]
+fn brackets_select_next_and_previous() {
+    let mut f = bx("a\n\nb\n\nc\n\nd");
+    cursor(&mut f, 3);
+    keys(&mut f, "] p");
+    assert_eq!(prim(&f), Range::new(6, 9));
+    keys(&mut f, "[ p");
+    assert_eq!(prim(&f), Range::new(6, 3));
+    let mut f = bx("f(a) g(b) h(c)");
+    cursor(&mut f, 0);
+    keys(&mut f, "2 ] b");
+    assert_eq!(prim(&f), Range::new(6, 9));
+    // `[` lands with the cursor at the left (start), `]` with cursor at the right (end).
+    keys(&mut f, "[ b");
+    assert_eq!(prim(&f), Range::new(4, 1));
+    assert_eq!(prim(&f).cursor(), 1);
+    keys(&mut f, "] w");
+    assert_eq!(prim(&f), Range::new(5, 6));
+    keys(&mut f, "[ w");
+    assert_eq!(prim(&f), Range::new(3, 2));
 }
 
 #[test]
@@ -979,4 +1042,50 @@ fn match_brackets_shares_the_m_prefix() {
     cursor(&mut f, 2);
     keys(&mut f, "m a (");
     assert_eq!(prim(&f), Range::new(1, 7));
+}
+
+#[test]
+fn offscreen_textobject_and_set_selections_scroll_cursor_into_view() {
+    let mut text = String::from("// first\n");
+    for i in 1..58 {
+        text.push_str(&format!("line {i}\n"));
+    }
+    text.push_str("// last\n");
+    let mut f = fx(80, 10);
+    f.s.set_system_runtime(runtime());
+    let dir = cfg(&f);
+    f.s.load_config(dir);
+    f.open_text(&text);
+    f.s.apply(
+        f.w,
+        EvalLua(r#"require('neo.textobjects').add{ c = { pattern = "//[^\n]*", inner = "^//%s*().*()" } }"#.into()),
+    )
+    .unwrap();
+    cursor(&mut f, 9);
+    assert_eq!(f.scroll(), 0);
+    keys(&mut f, "m i n c");
+    let target = text.find("last").unwrap();
+    assert_eq!(prim(&f).from(), target);
+    assert!(
+        f.scroll() > 0 && f.scroll() <= 58 && 58 < f.scroll() + 9,
+        "scroll: {}",
+        f.scroll()
+    );
+    keys(&mut f, "m i l c");
+    assert_eq!(prim(&f).from(), text.find("first").unwrap());
+    assert_eq!(f.scroll(), 0);
+
+    // Direct `neo.set_selections` scrolls offscreen row into view too.
+    lua(&mut f, "neo.set_selections({{cursor={0, 0}}})").unwrap();
+    assert_eq!(f.scroll(), 0);
+    lua(&mut f, "neo.set_selections({{cursor={58, 0}}})").unwrap();
+    assert!(
+        f.scroll() > 0 && 58 < f.scroll() + 9,
+        "scroll: {}",
+        f.scroll()
+    );
+
+    // Resizing window smaller also keeps cursor visible.
+    f.s.resize(f.w, 80, 4);
+    assert!(58 < f.scroll() + 3, "scroll after resize: {}", f.scroll());
 }

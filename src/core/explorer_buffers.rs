@@ -319,9 +319,10 @@ impl Session {
         } else {
             0
         };
-        let numbers = self
-            .window(w)
-            .is_some_and(|win| win.options.number || win.options.relativenumber);
+        let numbers = {
+            let opts = self.buffer_options(w, buf);
+            opts.number || opts.relativenumber
+        };
         let left = if explorer {
             GUTTER
         } else if buffer.multi.is_some() {
@@ -735,10 +736,14 @@ impl Session {
             return;
         };
         let root = ex.root.clone();
+        let path = crate::paths::normalize_path(&root, path);
         if !path.starts_with(&root) || path == root {
             return;
         }
         if !b.modified() {
+            if ex.walk.is_some() {
+                self.explorer_drop_walk(buf);
+            }
             let ex = self
                 .buffer_mut(buf)
                 .and_then(|b| b.explorer.as_mut())
@@ -747,10 +752,40 @@ impl Session {
                 ex.open.insert(a.to_path_buf());
             }
             self.explorer_render(buf);
+            if path.exists() {
+                let is_listed = |this: &Self| {
+                    let b = this.buffer(buf).expect("explorer exists");
+                    let ex = b.explorer.as_ref().expect("explorer");
+                    ex.by_path
+                        .get(&path)
+                        .and_then(|id| row_of_id(&b.text, *id))
+                        .is_some()
+                };
+                if !is_listed(self) {
+                    let dot = path.strip_prefix(&root).ok().is_some_and(|rel| {
+                        rel.components()
+                            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+                    });
+                    if dot
+                        && let Some(ex) = self.buffer_mut(buf).and_then(|b| b.explorer.as_mut())
+                        && !ex.opts.hidden
+                    {
+                        ex.opts.hidden = true;
+                        self.explorer_render(buf);
+                    }
+                    if !is_listed(self)
+                        && let Some(ex) = self.buffer_mut(buf).and_then(|b| b.explorer.as_mut())
+                        && !ex.opts.ignored
+                    {
+                        ex.opts.ignored = true;
+                        self.explorer_render(buf);
+                    }
+                }
+            }
         }
         let b = self.buffer(buf).expect("explorer exists");
         let ex = b.explorer.as_ref().expect("explorer");
-        if let Some(row) = ex.by_path.get(path).and_then(|id| row_of_id(&b.text, *id)) {
+        if let Some(row) = ex.by_path.get(&path).and_then(|id| row_of_id(&b.text, *id)) {
             self.explorer_place(pane, row);
         }
     }
@@ -1073,12 +1108,12 @@ impl Session {
         }
         let lines = confirm_lines(&ex.root, &ops);
         let win = self.window_mut(w).expect("window exists");
-        win.confirm = Some(Confirm {
+        win.confirm = Some(crate::core::session::Confirm::Explorer(Confirm {
             buf,
             ops,
             lines,
             close,
-        });
+        }));
         Ok(true)
     }
 
@@ -1802,7 +1837,10 @@ mod tests {
     }
 
     fn confirm_lines(f: &Fx) -> Option<Vec<String>> {
-        f.win().confirm.as_ref().map(|c| c.lines.clone())
+        match f.win().confirm.as_ref()? {
+            crate::core::session::Confirm::Explorer(c) => Some(c.lines.clone()),
+            _ => None,
+        }
     }
 
     fn rename_readme(f: &mut Fx, b: BufferId) {
@@ -2025,7 +2063,7 @@ mod tests {
     #[test]
     fn filter_shows_matches_with_their_dirs() {
         let (mut f, b) = setup();
-        keys(&mut f, "f");
+        keys(&mut f, "F");
         typ(&mut f, "main");
         run_finders(&mut f);
         assert_eq!(shown(&f, b), "  src/\n    main.rs");
@@ -2039,7 +2077,7 @@ mod tests {
         let r = root(&f);
         assert!(!r.join("src/main.rs").exists() && r.join("src/lib.rs").exists());
         // An empty query restores the tree.
-        keys(&mut f, "f");
+        keys(&mut f, "F");
         typ(&mut f, "lib");
         run_finders(&mut f);
         assert_eq!(shown(&f, b), "  src/\n    lib.rs");
@@ -2050,7 +2088,7 @@ mod tests {
     #[test]
     fn toggles_work_inside_the_filter_prompt() {
         let (mut f, b) = setup();
-        keys(&mut f, "f");
+        keys(&mut f, "F");
         typ(&mut f, "d.n");
         run_finders(&mut f);
         assert_eq!(shown(&f, b), "");
@@ -2070,7 +2108,7 @@ mod tests {
     #[test]
     fn esc_clears_the_filter_and_enter_keeps_it() {
         let (mut f, b) = setup();
-        keys(&mut f, "f");
+        keys(&mut f, "F");
         typ(&mut f, "main");
         run_finders(&mut f);
         keys(&mut f, "esc");
@@ -2078,7 +2116,7 @@ mod tests {
         assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
         assert!(!f.s.explorer_box(f.w, f.focus()));
         // `enter` keeps it (on the root line it opens nothing).
-        keys(&mut f, "f");
+        keys(&mut f, "F");
         typ(&mut f, "main");
         run_finders(&mut f);
         f.set_sel(Range::point(0, f.s.buffer(b).unwrap().text.len_chars()));
@@ -2093,7 +2131,7 @@ mod tests {
         let (mut f, b) = setup();
         goto(&mut f, b, "README.md");
         keys(&mut f, "x d");
-        keys(&mut f, "f");
+        keys(&mut f, "F");
         assert!(f.win().prompt.is_none());
         assert_eq!(
             f.message().unwrap().text,
@@ -2104,7 +2142,7 @@ mod tests {
     #[test]
     fn enter_on_a_dir_while_filtered_clears_the_query() {
         let (mut f, b) = setup();
-        keys(&mut f, "f");
+        keys(&mut f, "F");
         typ(&mut f, "docs/a");
         run_finders(&mut f);
         assert_eq!(shown(&f, b), "  docs/\n    a.md");
@@ -2113,6 +2151,30 @@ mod tests {
         keys(&mut f, "enter");
         assert_eq!(shown(&f, b), "  docs/\n    a.md\n  src/\n  README.md");
         assert_eq!(cursor_col(&f).0, row_of(&f, b, "docs"));
+    }
+
+    #[test]
+    fn explorer_f_runs_flash_while_capital_f_filters() {
+        let (mut f, b) = setup();
+        f.s.set_system_runtime(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+        let cfg = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        f.s.load_config(cfg);
+
+        // `f` activates flash jump (shows `⚡`), leaving filter inactive.
+        keys(&mut f, "f");
+        assert!(f.win().prompt.is_none());
+        assert!(f.message().is_some_and(|m| m.text.contains("⚡")));
+        typ(&mut f, "README");
+        keys(&mut f, "enter");
+        assert_eq!(cursor_col(&f).0, row_of(&f, b, "README.md"));
+
+        // `F` opens the explorer filter prompt.
+        keys(&mut f, "F");
+        assert!(f.win().prompt.is_some());
     }
 }
 

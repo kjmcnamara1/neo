@@ -18,6 +18,7 @@ pub const COMMANDS: &[&str] = &[
     "e",
     "earlier",
     "edit",
+    "enew",
     "fmt",
     "format",
     "hsplit",
@@ -45,6 +46,8 @@ pub const COMMANDS: &[&str] = &[
     "sp",
     "space",
     "split",
+    "suda-read",
+    "suda-write",
     "term",
     "terminal",
     "vs",
@@ -56,6 +59,7 @@ pub const COMMANDS: &[&str] = &[
     "write",
     "write-all",
     "write-quit",
+    "write-raw",
     "x",
 ];
 
@@ -64,6 +68,7 @@ pub fn takes_path(name: &str) -> bool {
     matches!(
         name,
         "w" | "write"
+            | "write-raw"
             | "e"
             | "edit"
             | "o"
@@ -75,6 +80,8 @@ pub fn takes_path(name: &str) -> bool {
             | "vsplit"
             | "space"
             | "workspace"
+            | "suda-read"
+            | "suda-write"
     )
 }
 
@@ -105,7 +112,22 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         }
     };
     match name {
-        "w" | "write" => Ok(vec![Action::Write { path: path() }]),
+        "w" | "write" => {
+            if args == "--no-format" {
+                Ok(vec![Action::WriteRaw { path: None }])
+            } else if let Some(rest) = args.strip_prefix("--no-format ") {
+                let p = rest.trim();
+                Ok(vec![Action::WriteRaw {
+                    path: (!p.is_empty()).then(|| PathBuf::from(p)),
+                }])
+            } else {
+                Ok(vec![Action::Write { path: path() }])
+            }
+        }
+        "write-raw" => Ok(vec![Action::WriteRaw { path: path() }]),
+        "enew" => Ok(vec![Action::NewBuffer { force }]),
+        "suda-read" => Ok(vec![Action::SudaRead { path: path() }]),
+        "suda-write" => Ok(vec![Action::SudaWrite { path: path() }]),
         "wa" | "write-all" => Ok(vec![Action::WriteAll]),
         "wq" | "x" | "write-quit" => Ok(vec![Action::WriteQuit { force }]),
         "q" | "quit" => Ok(vec![Action::ClosePane { force }]),
@@ -129,7 +151,11 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
                 None => args.split_once(char::is_whitespace).ok_or_else(usage)?,
             };
             let v = v.trim();
-            if n.is_empty() || v.is_empty() || v.contains(char::is_whitespace) {
+            let allow_spaces = n == "commentstring";
+            if n.is_empty()
+                || (v.is_empty() && !allow_spaces)
+                || (!allow_spaces && v.contains(char::is_whitespace))
+            {
                 return Err(usage());
             }
             Ok(vec![Action::SetOption {
@@ -225,6 +251,14 @@ mod tests {
         assert_eq!(parse("set tab_width=2").unwrap(), set("tab_width", "2"));
         assert_eq!(parse("set  tab_width = 2").unwrap(), set("tab_width", "2"));
         assert_eq!(parse("set cursorline").unwrap(), set("cursorline", "true"));
+        assert_eq!(
+            parse("set commentstring=# %s").unwrap(),
+            set("commentstring", "# %s")
+        );
+        assert_eq!(
+            parse("set commentstring=").unwrap(),
+            set("commentstring", "")
+        );
         for bad in ["set", "set tab_width", "set a b c", "set =2", "set a="] {
             assert_eq!(
                 parse(bad).unwrap_err(),
@@ -336,5 +370,23 @@ mod tests {
             parse("workspace ../other").unwrap(),
             vec![SwitchSpace("../other".into())]
         );
+        assert_eq!(
+            parse("w --no-format").unwrap(),
+            vec![WriteRaw { path: None }]
+        );
+        assert_eq!(
+            parse("w --no-format out.txt").unwrap(),
+            vec![WriteRaw {
+                path: Some("out.txt".into())
+            }]
+        );
+        assert_eq!(
+            parse("write-raw a.txt").unwrap(),
+            vec![WriteRaw {
+                path: Some("a.txt".into())
+            }]
+        );
+        assert_eq!(parse("enew").unwrap(), vec![NewBuffer { force: false }]);
+        assert_eq!(parse("enew!").unwrap(), vec![NewBuffer { force: true }]);
     }
 }

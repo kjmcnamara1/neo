@@ -61,7 +61,7 @@ fn f_highlights_live_as_you_type_and_the_label_key_jumps() {
             .iter()
             .map(|m| (m.start, m.label))
             .collect::<Vec<_>>(),
-        [(5, Some('a')), (8, Some('s')), (0, None)]
+        [(0, None), (5, Some('a')), (8, Some('s'))]
     );
     // (A 2-cell number gutter shifts the text right by 2.)
     let frame = crate::render::render_window(&f.s, f.w);
@@ -103,14 +103,14 @@ fn f_labels_never_block_typing_the_pattern() {
     keys(&mut f, "f");
     typed(&mut f, "a");
     let labels: Vec<Option<char>> = flash(&f).iter().map(|m| m.label).collect();
-    assert_eq!(labels, [Some('s'), Some('d'), Some('f'), None]);
+    assert_eq!(labels, [None, Some('s'), Some('d'), Some('f')]);
     typed(&mut f, "a");
     assert_eq!(
         flash(&f)
             .iter()
             .map(|m| (m.start, m.label))
             .collect::<Vec<_>>(),
-        [(3, Some('a')), (0, None)]
+        [(0, None), (3, Some('a'))]
     );
     typed(&mut f, "a");
     assert_eq!(prim(&f), Range::new(3, 4));
@@ -150,7 +150,7 @@ fn backslash_fuzzy_matches_a_subsequence() {
             .iter()
             .map(|m| (m.start, m.end, m.label))
             .collect::<Vec<_>>(),
-        [(4, 7, Some('s')), (0, 3, None)]
+        [(0, 3, None), (4, 7, Some('s'))]
     );
     typed(&mut f, "s");
     assert_eq!(prim(&f), Range::new(4, 5));
@@ -166,7 +166,7 @@ fn f_searches_smart_case_by_default() {
             .iter()
             .map(|m| (m.start, m.label))
             .collect::<Vec<_>>(),
-        [(3, Some('a')), (6, Some('s')), (0, None)]
+        [(0, None), (3, Some('a')), (6, Some('s'))]
     );
     // An uppercase letter in the pattern makes it sensitive.
     typed(&mut f, "B");
@@ -192,7 +192,7 @@ fn f_with_ignorecase_off_is_sensitive() {
             .iter()
             .map(|m| (m.start, m.label))
             .collect::<Vec<_>>(),
-        [(6, Some('a')), (0, None)]
+        [(0, None), (6, Some('a'))]
     );
 }
 
@@ -228,4 +228,55 @@ fn search_prompt_labels_matches_and_a_label_key_jumps() {
     assert!(f.win().hlsearch);
     assert_eq!(prim(&f), Range::new(0, 2));
     assert_eq!(f.s.registers().get('/').unwrap(), ["ab"]);
+}
+
+#[test]
+fn f_labels_backward_and_visible_matches_equally() {
+    // 1. Single-line distance: backward match closer than forward match gets `'a'`.
+    let mut f = bx("ab   ab          ab\n");
+    f.set_sel(Range::new(5, 6));
+    keys(&mut f, "f");
+    typed(&mut f, "ab");
+    assert_eq!(
+        flash(&f)
+            .iter()
+            .map(|m| (m.start, m.label))
+            .collect::<Vec<_>>(),
+        [(5, None), (0, Some('a')), (17, Some('s'))]
+    );
+    typed(&mut f, "a");
+    assert_eq!(prim(&f), Range::new(0, 1));
+
+    // 2. Viewport restriction + bidirectional multi-line jump.
+    let mut text = String::new();
+    for i in 0..100 {
+        text.push_str(&format!("foo line {i:02}\n"));
+    }
+    let mut f = bx(&text);
+    f.s.resize(f.w, 80, 10);
+    f.s.pane_mut(f.focus()).unwrap().scroll = 45;
+    let line50 = text.find("foo line 50").unwrap();
+    f.set_sel(Range::new(line50, line50 + 1));
+    keys(&mut f, "f");
+    typed(&mut f, "foo");
+    let ms = flash(&f);
+    assert_eq!(ms.len(), 8, "only visible rows 45..53 should match");
+    assert!(ms.iter().all(|m| {
+        let l =
+            f.s.buffer(f.buffer_of(f.focus()))
+                .unwrap()
+                .text
+                .char_to_line(m.start);
+        (45..53).contains(&l)
+    }));
+    // Row 49 (above) and row 51 (below) are both row-distance 1 -> labeled before row 48/52.
+    let line49 = text.find("foo line 49").unwrap();
+    let label49 = ms
+        .iter()
+        .find(|m| m.start == line49)
+        .and_then(|m| m.label)
+        .expect("row 49 above cursor must have a label");
+    assert!(matches!(label49, 'a' | 's'));
+    typed(&mut f, &label49.to_string());
+    assert_eq!(prim(&f), Range::new(line49, line49 + 1));
 }

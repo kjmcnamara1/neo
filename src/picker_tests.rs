@@ -281,7 +281,7 @@ fn options_picker_lists_toggles_edits_and_steps() {
     assert!(panel.is_float());
     assert_eq!(panel.title.as_deref(), Some("Options"));
     assert_eq!(panel.panes().len(), 1);
-    assert_eq!(f.text().lines().count(), 14);
+    assert_eq!(f.text().lines().count(), 25);
 
     // Filter to cursorline and toggle it twice in place (even over an earlier :set).
     f.do_(crate::core::action::Action::SetOption {
@@ -300,7 +300,7 @@ fn options_picker_lists_toggles_edits_and_steps() {
     assert!(f.text().contains("false"));
 
     // Integer option: edit via prompt, invalid value errors without changing.
-    keys(&mut f, "f");
+    keys(&mut f, "F");
     // Clear filter with ctrl-u, then filter to tab_width.
     f.s.handle_key(f.w, crate::core::key::Key::ctrl('u'));
     typed(&mut f, "'tab_width");

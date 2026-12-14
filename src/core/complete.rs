@@ -189,9 +189,11 @@ mod tests {
                 vec![
                     "write".to_string(),
                     "write-all".to_string(),
+                    "write-raw".to_string(),
                     "write-quit".to_string(),
                     // Fuzzy: `w`, `r` in order.
                     "workspace".to_string(),
+                    "suda-write".to_string(),
                 ]
             ))
         );
@@ -255,8 +257,8 @@ mod tests {
         assert_eq!(cul_hits[1].text, "cursorblink");
 
         let (_, cl_hits) = complete_command_line("set cl", root, &opts).unwrap();
-        assert_eq!(cl_hits[0].text, "auto_close_terminal");
-        assert_eq!(cl_hits[0].hits, vec![5, 6]);
+        assert_eq!(cl_hits[0].text, "clipboard");
+        assert_eq!(cl_hits[0].hits, vec![0, 1]);
 
         let (_, no_line) = complete_command_line("set !line", root, &opts).unwrap();
         assert!(no_line.iter().all(|i| !i.text.contains("line")));

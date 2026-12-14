@@ -315,7 +315,7 @@ local function step_option(delta)
     local opt = item.option
     if opt.type == "bool" then
       apply_option(p, opt, not opt.value)
-    else
+    elseif opt.type == "int" then
       apply_option(p, opt, math.max(opt.min, math.min(opt.max, opt.value + delta)))
     end
   end
@@ -334,7 +334,7 @@ M.options = {
     local out = {}
     for _, o in ipairs(opts) do
       local val = tostring(o.value)
-      local val_group = o.type == "int" and "PickerKind" or (o.value and "StatusLineAdded" or "PickerDir")
+      local val_group = o.type ~= "bool" and "PickerKind" or (o.value and "StatusLineAdded" or "PickerDir")
       local desc = o.description
       if o.type == "int" then
         desc = desc .. " (" .. o.min .. "-" .. o.max .. ")"
@@ -359,7 +359,8 @@ M.options = {
     if opt.type == "bool" then
       apply_option(p, opt, not opt.value)
     else
-      neo.prompt(opt.name .. " (" .. opt.min .. "-" .. opt.max .. ") [" .. opt.value .. "]: ", function(val)
+      local range = opt.type == "int" and (" (" .. opt.min .. "-" .. opt.max .. ")") or ""
+      neo.prompt(opt.name .. range .. " [" .. opt.value .. "]: ", function(val)
         val = val:match("^%s*(.-)%s*$")
         if val ~= "" then
           apply_option(p, opt, val)

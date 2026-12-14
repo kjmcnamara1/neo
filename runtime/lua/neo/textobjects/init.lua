@@ -58,6 +58,22 @@ local function check(id, def)
 end
 
 -- Adds, replaces (whole) or, with `false`, removes objects.
+-- `] <id>` / `[ <id>` select the next / previous `a` object (Helix's
+-- `]p`), for letter and digit ids; `] d` / `[ d` stay diagnostic jumps.
+local KEEP = { d = true, D = true }
+local keyed = false
+local function bind_brackets(id)
+  if not keyed or KEEP[id] or not id:match("^%w$") then
+    return
+  end
+  neo.keys.normal["] " .. id] = function(count)
+    M.select("a", id, { count = count, search = "next" })
+  end
+  neo.keys.normal["[ " .. id] = function(count)
+    M.select("a", id, { count = count, search = "prev", backward = true })
+  end
+end
+
 function M.add(list)
   if type(list) ~= "table" then
     error("textobjects: add expects a table of definitions", 2)
@@ -72,6 +88,9 @@ function M.add(list)
   end
   for id, def in pairs(list) do
     defs[id] = def or nil
+    if def then
+      bind_brackets(id)
+    end
   end
 end
 
@@ -111,6 +130,59 @@ end
 -- selection, with that window), then each selection picks its own. The
 -- window grows to cover every `query`/`find` region, so an object larger
 -- than it is still found.
+local function make_slice(line_count, split, is_rw)
+  if not split or (split[1] == 0 and split[2] == 0) then
+    local last_line = neo.lines(line_count - 1, line_count)[1] or ""
+    local id_fn = function(p)
+      return p
+    end
+    return line_count, { 0, 0, line_count - 1, #last_line }, neo.lines, id_fn, id_fn
+  end
+  local srow, scol = split[1], split[2]
+  if not is_rw then
+    if scol > 0 then
+      local v_count = srow + 1
+      local function v_lines(f, l)
+        local res = neo.lines(f, math.min(l, srow + 1))
+        if #res > 0 and f + #res - 1 == srow then
+          res[#res] = res[#res]:sub(1, scol)
+        end
+        return res
+      end
+      local id_fn = function(p)
+        return p
+      end
+      return v_count, { 0, 0, srow, scol }, v_lines, id_fn, id_fn
+    else
+      local v_count = srow
+      local function v_lines(f, l)
+        return neo.lines(f, math.min(l, srow))
+      end
+      local last_line = v_lines(v_count - 1, v_count)[1] or ""
+      local id_fn = function(p)
+        return p
+      end
+      return v_count, { 0, 0, v_count - 1, #last_line }, v_lines, id_fn, id_fn
+    end
+  end
+  local v_count = line_count - srow
+  local function v_lines(f, l)
+    local res = neo.lines(f + srow, math.min(line_count, l + srow))
+    if f == 0 and #res > 0 then
+      res[1] = res[1]:sub(scol + 1)
+    end
+    return res
+  end
+  local function to_virt(p)
+    return { p[1] - srow, p[1] == srow and math.max(0, p[2] - scol) or p[2] }
+  end
+  local function from_virt(p)
+    return { p[1] + srow, p[1] == 0 and (p[2] + scol) or p[2] }
+  end
+  local last_line = v_lines(v_count - 1, v_count)[1] or ""
+  return v_count, { 0, 0, v_count - 1, #last_line }, v_lines, to_virt, from_virt
+end
+
 local function run(ai, id, def, opts, side)
   local count = math.max(1, math.floor(tonumber(opts.count) or 1))
   local method = opts.search or M.config.search_method
@@ -120,99 +192,142 @@ local function run(ai, id, def, opts, side)
   local n_lines = math.max(0, math.floor(tonumber(M.config.n_lines) or 500))
   local sels = neo.selections()
   local line_count = neo.line_count()
-  local last_line = neo.lines(line_count - 1, line_count)[1] or ""
-  local buffer_range = { 0, 0, line_count - 1, #last_line }
-  local refs = {}
-  for k, sel in ipairs(sels) do
-    local lo, hi = sel.anchor, sel.head
-    local forward = before(lo, hi)
-    if not forward then
-      lo, hi = hi, lo
-    end
-    refs[k] = {
-      lo = lo,
-      hi = hi,
-      forward = forward,
-      first = math.max(0, lo[1] - n_lines),
-      last = math.min(line_count, hi[1] + n_lines + 1),
-    }
+  local split = (not def.terminal_zones)
+      and neo.terminal
+      and neo.terminal.editable_start
+      and neo.terminal.editable_start()
+    or nil
+  if split and split[1] == 0 and split[2] == 0 then
+    split = nil
   end
   local out, matched, empty = {}, false, false
-  local function search(g)
-    local window = { first_row = g.first, last_row = g.last }
-    local first, last = g.first, g.last
-    -- Raw `query` regions (shared) or `find` regions (per selection).
-    local shared, own = nil, {}
-    if def.query then
-      shared = matchers.query(def, ai, first, last)
-      first, last = matchers.extent(shared, first, last, line_count)
-    elseif def.find then
-      local seen = {}
-      for _, k in ipairs(g) do
-        local r = refs[k]
-        own[k] = matchers.find(def, {
-          ai_type = ai,
-          id = id,
-          reference = { r.lo[1], r.lo[2], r.hi[1], r.hi[2] },
-          window = window,
-          buffer_range = buffer_range,
-          lines = function(f, l)
-            return neo.lines(f, l)
-          end,
-          matches = function(f, l)
-            return neo.treesitter.matches("textobjects", f, l)
-          end,
-          input = opts.input,
-        }, seen)
-        first, last = matchers.extent(own[k], first, last, line_count)
-      end
+
+  local function run_slice(indices, v_count, v_buf_range, v_lines, to_virt, from_virt)
+    if #indices == 0 or v_count == 0 then
+      return
     end
-    local win = engine.window(first, last)
-    local cands
-    if not def.find then
-      cands = matchers.candidates(def, ai, win, opts.input, shared)
-    end
-    -- A `find` returning the same list for several selections (a cached
-    -- one) is converted once.
-    local converted = {}
-    for _, k in ipairs(g) do
-      local sel, r = sels[k], refs[k]
-      local cs = cands
-      if not cs then
-        cs = converted[own[k]] or matchers.candidates(def, ai, win, opts.input, own[k])
-        converted[own[k]] = cs
+    local refs = {}
+    for idx, k in ipairs(indices) do
+      local sel = sels[k]
+      local lo, hi = sel.anchor, sel.head
+      local forward = before(lo, hi)
+      if not forward then
+        lo, hi = hi, lo
       end
-      local ref = { win:offset(r.lo[1], r.lo[2]), win:offset(r.hi[1], r.hi[2]) }
-      if side then
-        -- Goto searches from the cursor: the char before a forward head.
-        local c = r.forward and win:prev_char(ref[2]) or win:offset(sel.head[1], sel.head[2])
-        ref = { c, c }
-        if c < #win.text + 1 then
-          ref[2] = win:next_char(c)
+      local vlo, vhi = to_virt(lo), to_virt(hi)
+      local vhead = to_virt(sel.head)
+      refs[idx] = {
+        orig = k,
+        lo = vlo,
+        hi = vhi,
+        head = vhead,
+        forward = forward,
+        first = math.max(0, vlo[1] - n_lines),
+        last = math.min(v_count, vhi[1] + n_lines + 1),
+      }
+    end
+    local function search(g)
+      local window = { first_row = g.first, last_row = g.last }
+      local first, last = g.first, g.last
+      local shared, own = nil, {}
+      if def.query then
+        shared = matchers.query(def, ai, first, last)
+        first, last = matchers.extent(shared, first, last, v_count)
+      elseif def.find then
+        local seen = {}
+        for _, idx in ipairs(g) do
+          local r = refs[idx]
+          own[idx] = matchers.find(def, {
+            ai_type = ai,
+            id = id,
+            reference = { r.lo[1], r.lo[2], r.hi[1], r.hi[2] },
+            window = window,
+            buffer_range = v_buf_range,
+            lines = v_lines,
+            matches = function(f, l)
+              return neo.treesitter.matches("textobjects", f, l)
+            end,
+            input = opts.input,
+          }, seen)
+          first, last = matchers.extent(own[idx], first, last, v_count)
         end
       end
-      local point = ref[1] == ref[2] or ref[2] == win:next_char(ref[1])
-      local found = engine.pick(cs, ai, ref, method, count, point)
-      if found and side then
-        -- The last char is the one before the (exclusive) end.
-        local at = (side == "right" and found[2] > found[1]) and win:prev_char(found[2]) or found[1]
-        out[k] = { cursor = win:pos(at) }
-        matched = true
-      elseif found and found[1] == found[2] then
-        empty = true
-      elseif found then
-        local range = win:range(found)
-        out[k] = { anchor = { range[1], range[2] }, head = { range[3], range[4] } }
-        matched = true
+      first = math.max(0, first)
+      last = math.min(v_count, last)
+      local win = engine.window(first, last, v_lines)
+      local cands
+      if not def.find then
+        cands = matchers.candidates(def, ai, win, opts.input, shared)
+      end
+      local converted = {}
+      for _, idx in ipairs(g) do
+        local r = refs[idx]
+        local k = r.orig
+        local cs = cands
+        if not cs then
+          cs = converted[own[idx]] or matchers.candidates(def, ai, win, opts.input, own[idx])
+          converted[own[idx]] = cs
+        end
+        local ref = { win:offset(r.lo[1], r.lo[2]), win:offset(r.hi[1], r.hi[2]) }
+        if side then
+          local c = r.forward and win:prev_char(ref[2]) or win:offset(r.head[1], r.head[2])
+          ref = { c, c }
+          if c < #win.text + 1 then
+            ref[2] = win:next_char(c)
+          end
+        end
+        local point = ref[1] == ref[2] or ref[2] == win:next_char(ref[1])
+        local found = engine.pick(cs, ai, ref, method, count, point)
+        if found and side then
+          local at = (side == "right" and found[2] > found[1]) and win:prev_char(found[2]) or found[1]
+          out[k] = { cursor = from_virt(win:pos(at)) }
+          matched = true
+        elseif found and found[1] == found[2] then
+          empty = true
+        elseif found then
+          local range = win:range(found)
+          local a = from_virt({ range[1], range[2] })
+          local b = from_virt({ range[3], range[4] })
+          if opts.backward then
+            out[k] = { anchor = b, head = a }
+          else
+            out[k] = { anchor = a, head = b }
+          end
+          matched = true
+        end
       end
     end
+    for _, g in ipairs(group(refs)) do
+      search(g)
+    end
   end
+
   local ok, err = pcall(function()
     for k, sel in ipairs(sels) do
       out[k] = { anchor = sel.anchor, head = sel.head }
     end
-    for _, g in ipairs(group(refs)) do
-      search(g)
+    if not split then
+      local all = {}
+      for k = 1, #sels do
+        all[k] = k
+      end
+      run_slice(all, make_slice(line_count, nil, false))
+    else
+      local ro, rw = {}, {}
+      for k, sel in ipairs(sels) do
+        local lo = before(sel.anchor, sel.head) and sel.anchor or sel.head
+        if before(lo, split) then
+          ro[#ro + 1] = k
+        else
+          rw[#rw + 1] = k
+        end
+      end
+      if #ro > 0 then
+        run_slice(ro, make_slice(line_count, split, false))
+      end
+      if #rw > 0 then
+        run_slice(rw, make_slice(line_count, split, true))
+      end
     end
   end)
   if not ok then
@@ -250,11 +365,12 @@ local function ask(labels, done)
 end
 
 -- The definition of `id`. An undefined punctuation or whitespace id is
--- the text between two of that character, as in mini.ai.
+-- the text between two of that character, as in mini.ai; its `a` adds
+-- only the second one.
 local function lookup(id)
   local def = defs[id]
   if not def and type(id) == "string" and id:match("^[%p%s]$") then
-    def = { pair = { id, id } }
+    def = { pair = { id, id }, trailing = true }
   end
   return def
 end
@@ -345,6 +461,10 @@ function M.setup_keys()
   neo.keys.normal["m i"] = M.inside
   neo.keys.normal["g ["] = M.goto_left
   neo.keys.normal["g ]"] = M.goto_right
+  keyed = true
+  for id in pairs(defs) do
+    bind_brackets(id)
+  end
 end
 
 M.add(require("neo.textobjects.builtin"))

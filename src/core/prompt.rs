@@ -19,6 +19,8 @@ pub enum PromptKind {
     Regex(RegexOp),
     /// The query of the focused item buffer, applied as it is typed.
     Filter,
+    /// Save-as prompt triggered after answering `y` to unsaved close confirmation.
+    SaveAs,
 }
 
 /// What a regex prompt does with the selections.
@@ -56,6 +58,8 @@ pub struct Prompt {
     pub cursor: usize,
     /// The candidates being cycled with Tab, cleared by any other key.
     pub completion: Option<Completion>,
+    /// Mask typed characters with `*` when rendered.
+    pub secret: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,20 +104,36 @@ impl Prompt {
             line: String::new(),
             cursor: 0,
             completion: None,
+            secret: false,
         }
     }
 
     pub fn lua(id: u32, label: String) -> Prompt {
+        Self::lua_secret(id, label, false)
+    }
+
+    pub fn lua_secret(id: u32, label: String, secret: bool) -> Prompt {
         Prompt {
             label,
+            secret,
             ..Prompt::new(PromptKind::Lua(id))
+        }
+    }
+
+    pub fn save_as() -> Prompt {
+        Prompt {
+            label: "Save as: ".to_string(),
+            ..Prompt::new(PromptKind::SaveAs)
         }
     }
 
     /// What the prompt line starts with on screen.
     pub fn prefix_text(&self) -> String {
         match self.kind {
-            PromptKind::Lua(_) | PromptKind::Rename | PromptKind::RenameSpace => self.label.clone(),
+            PromptKind::Lua(_)
+            | PromptKind::Rename
+            | PromptKind::RenameSpace
+            | PromptKind::SaveAs => self.label.clone(),
             PromptKind::Regex(op) => op.label().to_string(),
             PromptKind::Filter => "filter: ".to_string(),
             _ => self.prefix().to_string(),
@@ -126,7 +146,8 @@ impl Prompt {
             | PromptKind::Rename
             | PromptKind::RenameSpace
             | PromptKind::Regex(_)
-            | PromptKind::Filter => ':',
+            | PromptKind::Filter
+            | PromptKind::SaveAs => ':',
             PromptKind::Command => ':',
             PromptKind::Search { forward: true } => '/',
             PromptKind::Search { forward: false } => '?',

@@ -6,6 +6,7 @@ use super::changeset::ChangeSet;
 use super::diagnostic::{self, Diagnostic};
 use super::history::History;
 use super::ids::{BufferId, WindowId};
+use super::options::OptionsLayer;
 use super::selection::Selection;
 use crate::syntax::Syntax;
 
@@ -95,12 +96,25 @@ pub struct Buffer {
     /// A pathless buffer that stays when no pane shows it, until
     /// `neo.buf.delete`.
     pub keep: bool,
+    /// A pathless buffer the user marked to drop, even with text, once no
+    /// pane shows it (`neo.bo.ephemeral`).
+    pub ephemeral: bool,
     /// Loaded only to preview it: no language server, dropped once no
     /// pane shows it, until something shows it for real.
     pub transient: bool,
     /// Key bindings tried before the session's while this buffer is
     /// focused.
     pub keymaps: Keymaps,
+    /// Buffer-local option overrides (`neo.bo` / `neo.buf.set_option`).
+    pub options: OptionsLayer,
+    /// Explicit filetype override (`neo.bo.filetype`), overriding path detection.
+    pub filetype_override: Option<String>,
+    /// Last language reported via `FileType` autocmd.
+    pub(crate) last_filetype: Option<String>,
+    /// File mtime & byte length seen on open/save/reload (for `autoreload`).
+    pub disk_meta: Option<(std::time::SystemTime, u64)>,
+    /// File metadata for which we already warned while the buffer had local edits.
+    pub disk_warned_meta: Option<(std::time::SystemTime, u64)>,
     /// Set for an item buffer (a picker list): its text is the shown items.
     pub items: Option<crate::core::items::ItemLayer>,
     /// Set for an explorer buffer (an editable file tree).
@@ -109,6 +123,12 @@ pub struct Buffer {
     pub multi: Option<crate::core::multi::Multi>,
     /// Set for a terminal buffer backed by a PTY process.
     pub term: Option<crate::term::Terminal>,
+}
+
+/// File modification time & byte length, if readable.
+pub(crate) fn file_meta(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 impl Buffer {
@@ -132,8 +152,14 @@ impl Buffer {
             nofile: false,
             readonly: false,
             keep: false,
+            ephemeral: false,
             transient: false,
             keymaps: Keymaps::default(),
+            options: OptionsLayer::default(),
+            filetype_override: None,
+            last_filetype: None,
+            disk_meta: None,
+            disk_warned_meta: None,
             items: None,
             explorer: None,
             multi: None,
@@ -148,6 +174,7 @@ impl Buffer {
             .map(|s| ropey::Rope::from_str(&s))
             .unwrap_or_default();
         let line_ending = detect_line_ending(&text);
+        let disk_meta = file_meta(path);
         Ok(Buffer {
             id,
             path: Some(path.to_path_buf()),
@@ -167,8 +194,14 @@ impl Buffer {
             nofile: false,
             readonly: false,
             keep: false,
+            ephemeral: false,
             transient: false,
             keymaps: Keymaps::default(),
+            options: OptionsLayer::default(),
+            filetype_override: None,
+            last_filetype: None,
+            disk_meta,
+            disk_warned_meta: None,
             items: None,
             explorer: None,
             multi: None,
@@ -184,7 +217,13 @@ impl Buffer {
         match (&self.explorer, &self.term) {
             (Some(ex), _) => !self.modified() && ex.owner.is_none(),
             (_, Some(term)) => term.exited && !self.keep,
-            (None, None) => (self.path.is_none() && !self.keep) || self.transient,
+            // A user's scratch with text stays unless marked ephemeral.
+            (None, None) => {
+                self.transient
+                    || (self.path.is_none()
+                        && !self.keep
+                        && (self.nofile || self.ephemeral || self.text.len_chars() == 0))
+            }
         }
     }
 
@@ -404,12 +443,34 @@ impl Buffer {
 
     /// The text now matches the file: the current revision is the saved
     /// one, and the line ending is detected again.
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn trim_history(&mut self, max_revisions: usize) {
+        self.history.trim_to(max_revisions, &mut self.saved);
+    }
+
+    pub(crate) fn set_history(&mut self, history: History, saved: usize) {
+        self.history = history;
+        self.saved = saved;
+        self.saved_in_pending = false;
+    }
+
+    pub(crate) fn history_for_save(&self) -> (&History, usize) {
+        (&self.history, self.saved)
+    }
+
     pub fn mark_saved(&mut self) {
         self.commit_pending();
         self.saved = self.history.current();
         self.saved_version = self.version;
         self.saved_in_pending = false;
         self.line_ending = detect_line_ending(&self.text);
+        if let Some(m) = self.path.as_deref().and_then(file_meta) {
+            self.disk_meta = Some(m);
+        }
+        self.disk_warned_meta = None;
     }
 
     /// Atomically write the buffer; returns `(lines, bytes)`.
@@ -421,6 +482,9 @@ impl Buffer {
 
         // Write through symlinks, even to a dangling one's target.
         let target = write_target(&candidate);
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
         let name = target
             .file_name()
             .ok_or(WriteError::NoPath)?
@@ -436,6 +500,8 @@ impl Buffer {
             self.saved = self.history.current();
         }
         self.save_count = self.save_count.wrapping_add(1);
+        self.disk_meta = self.path.as_deref().and_then(file_meta);
+        self.disk_warned_meta = None;
 
         let ends_nl =
             self.text.len_chars() > 0 && self.text.char(self.text.len_chars() - 1) == '\n';
@@ -857,11 +923,18 @@ mod tests {
         let mut b = Buffer::scratch(BufferId(1));
         let s = sel0();
         b.edit(ins(0, 0, "a"), &s, &s, None);
-        let bad = dir.path().join("missing_dir").join("x");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        let bad = blocker.join("x");
         assert!(b.write(Some(&bad)).is_err());
         assert!(b.path.is_none());
         assert!(b.modified());
-        assert!(!dir.path().join("missing_dir").exists());
+        assert!(blocker.is_file());
+
+        let nested = dir.path().join("a").join("b").join("c.txt");
+        b.write(Some(&nested)).unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "a");
+        assert!(!b.modified());
     }
 
     #[test]

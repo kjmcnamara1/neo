@@ -242,12 +242,22 @@ impl Session {
             }
         }
 
+        let mut attached = Vec::new();
         for (id, buf) in &wanted {
             let Some(c) = self.lsp.clients.get_mut(id) else {
                 continue;
             };
             let s = by_id[buf];
+            let was_open = c.docs.contains_key(buf);
+            let cname = c.name.clone();
             sync_doc(c, s);
+            if !was_open && c.docs.contains_key(buf) {
+                attached.push((*buf, cname));
+            }
+        }
+        for (buf, cname) in attached {
+            let win = self.window_for_buffer(buf);
+            self.emit_event("LspAttach", win, Some(buf), Some(cname));
         }
     }
 
@@ -708,7 +718,8 @@ impl Session {
         id: ClientId,
         range: Option<std::ops::Range<usize>>,
     ) {
-        let indent = self.window(w).map_or(4, |win| win.options.indent_width);
+        let opts = self.buffer_options(w, buf);
+        let indent = opts.indent_width;
         let Some(b) = self.buffer(buf) else { return };
         let (version, text) = (b.version, b.text.clone());
         let Some(c) = self.lsp.clients.get_mut(&id) else {
@@ -717,7 +728,7 @@ impl Session {
         let Some(doc) = c.docs.get(&buf) else { return };
         let mut params = json!({
             "textDocument": { "uri": doc.uri },
-            "options": { "tabSize": indent, "insertSpaces": true },
+            "options": { "tabSize": indent, "insertSpaces": opts.expandtab },
         });
         let method = match range {
             Some(r) => {

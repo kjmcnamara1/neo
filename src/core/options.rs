@@ -1,10 +1,50 @@
 use serde::Deserialize;
 
-/// Whether an option is boolean or bounded integer.
+/// How default yanks/deletes/pastes interact with the system clipboard (`+`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardMode {
+    #[default]
+    None,
+    UnnamedPlus,
+    YankOnly,
+}
+
+impl ClipboardMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClipboardMode::None => "none",
+            ClipboardMode::UnnamedPlus => "unnamedplus",
+            ClipboardMode::YankOnly => "yank_only",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "none" => Ok(ClipboardMode::None),
+            "unnamedplus" => Ok(ClipboardMode::UnnamedPlus),
+            "yank_only" => Ok(ClipboardMode::YankOnly),
+            other => Err(format!(
+                "invalid value for clipboard: {other} (expected none, unnamedplus, or yank_only)"
+            )),
+        }
+    }
+}
+
+/// A typed resolved option value (used by Lua `neo.o` / `neo.bo`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionValue {
+    Int(usize),
+    Bool(bool),
+    Str(String),
+}
+
+/// Whether an option is boolean, bounded integer or text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionKind {
     Bool,
     Int { min: usize, max: usize },
+    Str,
 }
 
 /// Metadata for one editor option.
@@ -16,11 +56,21 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 14] = [
+pub const OPTION_INFOS: [OptionInfo; 25] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
         description: "close terminal buffers when their process exits",
+    },
+    OptionInfo {
+        name: "autoreload",
+        kind: OptionKind::Bool,
+        description: "reload clean buffers changed on disk",
+    },
+    OptionInfo {
+        name: "autowrite",
+        kind: OptionKind::Bool,
+        description: "write modified buffers when leaving them",
     },
     OptionInfo {
         name: "bufferline",
@@ -33,6 +83,21 @@ pub const OPTION_INFOS: [OptionInfo; 14] = [
         description: "hide the bufferline when there is one tab or none",
     },
     OptionInfo {
+        name: "clipboard",
+        kind: OptionKind::Str,
+        description: "system clipboard use: none, unnamedplus or yank_only",
+    },
+    OptionInfo {
+        name: "commentstring",
+        kind: OptionKind::Str,
+        description: "comment template, with %s for the text",
+    },
+    OptionInfo {
+        name: "confirm",
+        kind: OptionKind::Bool,
+        description: "ask before closing a modified buffer instead of refusing",
+    },
+    OptionInfo {
         name: "cursorblink",
         kind: OptionKind::Bool,
         description: "blink the terminal cursor",
@@ -43,9 +108,19 @@ pub const OPTION_INFOS: [OptionInfo; 14] = [
         description: "highlight the cursor line",
     },
     OptionInfo {
+        name: "expandtab",
+        kind: OptionKind::Bool,
+        description: "insert spaces for a tab",
+    },
+    OptionInfo {
         name: "ignorecase",
         kind: OptionKind::Bool,
         description: "ignore case when searching",
+    },
+    OptionInfo {
+        name: "indent_guides",
+        kind: OptionKind::Bool,
+        description: "draw indent guides",
     },
     OptionInfo {
         name: "indent_width",
@@ -73,6 +148,16 @@ pub const OPTION_INFOS: [OptionInfo; 14] = [
         description: "lines kept visible around the cursor",
     },
     OptionInfo {
+        name: "shiftround",
+        kind: OptionKind::Bool,
+        description: "round indents to a multiple of indent_width",
+    },
+    OptionInfo {
+        name: "sidescrolloff",
+        kind: OptionKind::Int { min: 0, max: 50 },
+        description: "columns kept visible around the cursor",
+    },
+    OptionInfo {
         name: "smartcase",
         kind: OptionKind::Bool,
         description: "case-sensitive search when pattern has uppercase",
@@ -87,25 +172,31 @@ pub const OPTION_INFOS: [OptionInfo; 14] = [
         kind: OptionKind::Int { min: 1, max: 16 },
         description: "display width of a tab character",
     },
+    OptionInfo {
+        name: "undofile",
+        kind: OptionKind::Bool,
+        description: "keep undo history across server restarts",
+    },
+    OptionInfo {
+        name: "undolevels",
+        kind: OptionKind::Int {
+            min: 0,
+            max: 100000,
+        },
+        description: "undo revisions kept per buffer",
+    },
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 14] = [
-    OPTION_INFOS[0].name,
-    OPTION_INFOS[1].name,
-    OPTION_INFOS[2].name,
-    OPTION_INFOS[3].name,
-    OPTION_INFOS[4].name,
-    OPTION_INFOS[5].name,
-    OPTION_INFOS[6].name,
-    OPTION_INFOS[7].name,
-    OPTION_INFOS[8].name,
-    OPTION_INFOS[9].name,
-    OPTION_INFOS[10].name,
-    OPTION_INFOS[11].name,
-    OPTION_INFOS[12].name,
-    OPTION_INFOS[13].name,
-];
+pub const OPTION_NAMES: [&str; 25] = {
+    let mut out = [""; 25];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = OPTION_INFOS[i].name;
+        i += 1;
+    }
+    out
+};
 
 /// Metadata for `name`, if it is a known option.
 pub fn option_info(name: &str) -> Option<OptionInfo> {
@@ -118,7 +209,7 @@ pub fn is_bool_option(name: &str) -> bool {
 }
 
 /// Resolved editor options for one window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     pub tab_width: usize,
     pub indent_width: usize,
@@ -145,6 +236,17 @@ pub struct Options {
     pub statusline: bool,
     pub pane_statusline: bool,
     pub cursorblink: bool,
+    pub expandtab: bool,
+    pub shiftround: bool,
+    pub sidescrolloff: usize,
+    pub clipboard: ClipboardMode,
+    pub commentstring: String,
+    pub indent_guides: bool,
+    pub autoreload: bool,
+    pub autowrite: bool,
+    pub confirm: bool,
+    pub undofile: bool,
+    pub undolevels: usize,
 }
 
 impl Default for Options {
@@ -164,6 +266,17 @@ impl Default for Options {
             statusline: true,
             pane_statusline: false,
             cursorblink: false,
+            expandtab: true,
+            shiftround: true,
+            sidescrolloff: 0,
+            clipboard: ClipboardMode::None,
+            commentstring: String::new(),
+            indent_guides: true,
+            autoreload: true,
+            autowrite: false,
+            confirm: false,
+            undofile: true,
+            undolevels: 10_000,
         }
     }
 }
@@ -175,6 +288,8 @@ pub struct OptionsLayer {
     pub tab_width: Option<usize>,
     pub indent_width: Option<usize>,
     pub scrolloff: Option<usize>,
+    pub sidescrolloff: Option<usize>,
+    pub undolevels: Option<usize>,
     pub cursorline: Option<bool>,
     pub ignorecase: Option<bool>,
     pub smartcase: Option<bool>,
@@ -186,6 +301,15 @@ pub struct OptionsLayer {
     pub statusline: Option<bool>,
     pub pane_statusline: Option<bool>,
     pub cursorblink: Option<bool>,
+    pub expandtab: Option<bool>,
+    pub shiftround: Option<bool>,
+    pub clipboard: Option<ClipboardMode>,
+    pub commentstring: Option<String>,
+    pub indent_guides: Option<bool>,
+    pub autoreload: Option<bool>,
+    pub autowrite: Option<bool>,
+    pub confirm: Option<bool>,
+    pub undofile: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -202,6 +326,8 @@ impl OptionsLayer {
             "tab_width" => Some(&mut self.tab_width),
             "indent_width" => Some(&mut self.indent_width),
             "scrolloff" => Some(&mut self.scrolloff),
+            "sidescrolloff" => Some(&mut self.sidescrolloff),
+            "undolevels" => Some(&mut self.undolevels),
             _ => None,
         }
     }
@@ -219,13 +345,70 @@ impl OptionsLayer {
             "statusline" => Some(&mut self.statusline),
             "pane_statusline" => Some(&mut self.pane_statusline),
             "cursorblink" => Some(&mut self.cursorblink),
+            "expandtab" => Some(&mut self.expandtab),
+            "shiftround" => Some(&mut self.shiftround),
+            "indent_guides" => Some(&mut self.indent_guides),
+            "autoreload" => Some(&mut self.autoreload),
+            "autowrite" => Some(&mut self.autowrite),
+            "confirm" => Some(&mut self.confirm),
+            "undofile" => Some(&mut self.undofile),
             _ => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self == &OptionsLayer::default()
+    }
+
+    /// Overlays set fields from `top` onto `self`.
+    pub fn overlay(&mut self, top: &OptionsLayer) {
+        macro_rules! ov {
+            ($field:ident) => {
+                if top.$field.is_some() {
+                    self.$field = top.$field;
+                }
+            };
+        }
+        ov!(tab_width);
+        ov!(indent_width);
+        ov!(scrolloff);
+        ov!(sidescrolloff);
+        ov!(undolevels);
+        ov!(cursorline);
+        ov!(ignorecase);
+        ov!(smartcase);
+        ov!(number);
+        ov!(relativenumber);
+        ov!(auto_close_terminal);
+        ov!(bufferline);
+        ov!(bufferline_auto_hide);
+        ov!(statusline);
+        ov!(pane_statusline);
+        ov!(cursorblink);
+        ov!(expandtab);
+        ov!(shiftround);
+        ov!(clipboard);
+        ov!(indent_guides);
+        ov!(autoreload);
+        ov!(autowrite);
+        ov!(confirm);
+        ov!(undofile);
+        if let Some(cs) = &top.commentstring {
+            self.commentstring = Some(cs.clone());
         }
     }
 
     /// Sets one option by name from text. A failed call leaves the layer
     /// unchanged.
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+        if name == "clipboard" {
+            self.clipboard = Some(ClipboardMode::parse(value)?);
+            return Ok(());
+        }
+        if name == "commentstring" {
+            self.commentstring = Some(value.to_string());
+            return Ok(());
+        }
         if let Some(slot) = self.bool_slot(name) {
             let on = match value.trim() {
                 "true" | "on" | "1" => true,
@@ -253,6 +436,14 @@ impl OptionsLayer {
 
     /// Removes one option by name, so lower layers show through.
     pub fn clear(&mut self, name: &str) -> Result<(), String> {
+        if name == "clipboard" {
+            self.clipboard = None;
+            return Ok(());
+        }
+        if name == "commentstring" {
+            self.commentstring = None;
+            return Ok(());
+        }
         if let Some(slot) = self.bool_slot(name) {
             *slot = None;
             return Ok(());
@@ -278,23 +469,34 @@ impl OptionsLayer {
 }
 
 impl Options {
-    /// One option's value by name.
-    pub fn get(&self, name: &str) -> Option<usize> {
+    /// One typed option value by name.
+    pub fn get_value(&self, name: &str) -> Option<OptionValue> {
         match name {
-            "tab_width" => Some(self.tab_width),
-            "indent_width" => Some(self.indent_width),
-            "scrolloff" => Some(self.scrolloff),
-            "cursorline" => Some(self.cursorline as usize),
-            "ignorecase" => Some(self.ignorecase as usize),
-            "smartcase" => Some(self.smartcase as usize),
-            "number" => Some(self.number as usize),
-            "relativenumber" => Some(self.relativenumber as usize),
-            "auto_close_terminal" => Some(self.auto_close_terminal as usize),
-            "bufferline" => Some(self.bufferline as usize),
-            "bufferline_auto_hide" => Some(self.bufferline_auto_hide as usize),
-            "statusline" => Some(self.statusline as usize),
-            "pane_statusline" => Some(self.pane_statusline as usize),
-            "cursorblink" => Some(self.cursorblink as usize),
+            "tab_width" => Some(OptionValue::Int(self.tab_width)),
+            "indent_width" => Some(OptionValue::Int(self.indent_width)),
+            "scrolloff" => Some(OptionValue::Int(self.scrolloff)),
+            "sidescrolloff" => Some(OptionValue::Int(self.sidescrolloff)),
+            "undolevels" => Some(OptionValue::Int(self.undolevels)),
+            "cursorline" => Some(OptionValue::Bool(self.cursorline)),
+            "ignorecase" => Some(OptionValue::Bool(self.ignorecase)),
+            "smartcase" => Some(OptionValue::Bool(self.smartcase)),
+            "number" => Some(OptionValue::Bool(self.number)),
+            "relativenumber" => Some(OptionValue::Bool(self.relativenumber)),
+            "auto_close_terminal" => Some(OptionValue::Bool(self.auto_close_terminal)),
+            "bufferline" => Some(OptionValue::Bool(self.bufferline)),
+            "bufferline_auto_hide" => Some(OptionValue::Bool(self.bufferline_auto_hide)),
+            "statusline" => Some(OptionValue::Bool(self.statusline)),
+            "pane_statusline" => Some(OptionValue::Bool(self.pane_statusline)),
+            "cursorblink" => Some(OptionValue::Bool(self.cursorblink)),
+            "expandtab" => Some(OptionValue::Bool(self.expandtab)),
+            "shiftround" => Some(OptionValue::Bool(self.shiftround)),
+            "indent_guides" => Some(OptionValue::Bool(self.indent_guides)),
+            "autoreload" => Some(OptionValue::Bool(self.autoreload)),
+            "autowrite" => Some(OptionValue::Bool(self.autowrite)),
+            "confirm" => Some(OptionValue::Bool(self.confirm)),
+            "undofile" => Some(OptionValue::Bool(self.undofile)),
+            "clipboard" => Some(OptionValue::Str(self.clipboard.as_str().to_string())),
+            "commentstring" => Some(OptionValue::Str(self.commentstring.clone())),
             _ => None,
         }
     }
@@ -302,41 +504,84 @@ impl Options {
     /// One option's value formatted for display (`"true"`/`"false"` or number).
     pub fn display_value(&self, name: &str) -> Option<String> {
         let info = option_info(name)?;
+        if info.kind == OptionKind::Str {
+            return self.get_str(name);
+        }
         let val = self.get(name)?;
         Some(match info.kind {
             OptionKind::Bool => (val != 0).to_string(),
             OptionKind::Int { .. } => val.to_string(),
+            OptionKind::Str => unreachable!("handled above"),
         })
     }
 
     /// One option's current value and allowed range (for completion details).
     pub fn detail(&self, name: &str) -> Option<String> {
         let info = option_info(name)?;
+        if info.kind == OptionKind::Str {
+            return self.get_str(name);
+        }
         let val = self.get(name)?;
         Some(match info.kind {
             OptionKind::Bool => (val != 0).to_string(),
             OptionKind::Int { min, max } => format!("{val} ({min}-{max})"),
+            OptionKind::Str => unreachable!("handled above"),
         })
+    }
+
+    /// A text option's value.
+    fn get_str(&self, name: &str) -> Option<String> {
+        match self.get_value(name)? {
+            OptionValue::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// One option's numeric value by name (bools become `0` or `1`).
+    pub fn get(&self, name: &str) -> Option<usize> {
+        match self.get_value(name)? {
+            OptionValue::Int(n) => Some(n),
+            OptionValue::Bool(b) => Some(b as usize),
+            OptionValue::Str(_) => None,
+        }
+    }
+
+    /// Applies one non-empty layer onto these options.
+    pub fn apply(&mut self, l: &OptionsLayer) {
+        self.tab_width = l.tab_width.unwrap_or(self.tab_width);
+        self.indent_width = l.indent_width.unwrap_or(self.indent_width);
+        self.scrolloff = l.scrolloff.unwrap_or(self.scrolloff);
+        self.sidescrolloff = l.sidescrolloff.unwrap_or(self.sidescrolloff);
+        self.undolevels = l.undolevels.unwrap_or(self.undolevels);
+        self.cursorline = l.cursorline.unwrap_or(self.cursorline);
+        self.ignorecase = l.ignorecase.unwrap_or(self.ignorecase);
+        self.smartcase = l.smartcase.unwrap_or(self.smartcase);
+        self.number = l.number.unwrap_or(self.number);
+        self.relativenumber = l.relativenumber.unwrap_or(self.relativenumber);
+        self.auto_close_terminal = l.auto_close_terminal.unwrap_or(self.auto_close_terminal);
+        self.bufferline = l.bufferline.unwrap_or(self.bufferline);
+        self.bufferline_auto_hide = l.bufferline_auto_hide.unwrap_or(self.bufferline_auto_hide);
+        self.statusline = l.statusline.unwrap_or(self.statusline);
+        self.pane_statusline = l.pane_statusline.unwrap_or(self.pane_statusline);
+        self.cursorblink = l.cursorblink.unwrap_or(self.cursorblink);
+        self.expandtab = l.expandtab.unwrap_or(self.expandtab);
+        self.shiftround = l.shiftround.unwrap_or(self.shiftround);
+        self.clipboard = l.clipboard.unwrap_or(self.clipboard);
+        self.indent_guides = l.indent_guides.unwrap_or(self.indent_guides);
+        self.autoreload = l.autoreload.unwrap_or(self.autoreload);
+        self.autowrite = l.autowrite.unwrap_or(self.autowrite);
+        self.confirm = l.confirm.unwrap_or(self.confirm);
+        self.undofile = l.undofile.unwrap_or(self.undofile);
+        if let Some(cs) = &l.commentstring {
+            self.commentstring = cs.clone();
+        }
     }
 
     /// Folds layers over the defaults; later layers win.
     pub fn resolve(layers: &[&OptionsLayer]) -> Options {
         let mut o = Options::default();
         for l in layers {
-            o.tab_width = l.tab_width.unwrap_or(o.tab_width);
-            o.indent_width = l.indent_width.unwrap_or(o.indent_width);
-            o.scrolloff = l.scrolloff.unwrap_or(o.scrolloff);
-            o.cursorline = l.cursorline.unwrap_or(o.cursorline);
-            o.ignorecase = l.ignorecase.unwrap_or(o.ignorecase);
-            o.smartcase = l.smartcase.unwrap_or(o.smartcase);
-            o.number = l.number.unwrap_or(o.number);
-            o.relativenumber = l.relativenumber.unwrap_or(o.relativenumber);
-            o.auto_close_terminal = l.auto_close_terminal.unwrap_or(o.auto_close_terminal);
-            o.bufferline = l.bufferline.unwrap_or(o.bufferline);
-            o.bufferline_auto_hide = l.bufferline_auto_hide.unwrap_or(o.bufferline_auto_hide);
-            o.statusline = l.statusline.unwrap_or(o.statusline);
-            o.pane_statusline = l.pane_statusline.unwrap_or(o.pane_statusline);
-            o.cursorblink = l.cursorblink.unwrap_or(o.cursorblink);
+            o.apply(l);
         }
         o
     }
@@ -455,7 +700,7 @@ mod tests {
         for info in OPTION_INFOS {
             assert!(!info.description.is_empty());
             assert_eq!(option_info(info.name), Some(info));
-            assert!(defaults.get(info.name).is_some());
+            assert!(defaults.get_value(info.name).is_some());
             assert!(defaults.display_value(info.name).is_some());
             assert!(defaults.detail(info.name).is_some());
             match info.kind {
@@ -469,6 +714,15 @@ mod tests {
                     layer.set(info.name, &min.to_string()).unwrap();
                     layer.set(info.name, &max.to_string()).unwrap();
                 }
+                OptionKind::Str => {
+                    assert!(!is_bool_option(info.name));
+                    let v = if info.name == "clipboard" {
+                        "none"
+                    } else {
+                        "# %s"
+                    };
+                    layer.set(info.name, v).unwrap();
+                }
             }
             layer.clear(info.name).unwrap();
         }
@@ -478,5 +732,27 @@ mod tests {
             Some("false")
         );
         assert_eq!(defaults.detail("tab_width").as_deref(), Some("4 (1-16)"));
+    }
+
+    #[test]
+    fn clipboard_mode_parses_and_resolves() {
+        let mut l = OptionsLayer::default();
+        assert_eq!(Options::resolve(&[&l]).clipboard, ClipboardMode::None);
+        for (raw, want) in [
+            ("none", ClipboardMode::None),
+            ("unnamedplus", ClipboardMode::UnnamedPlus),
+            ("yank_only", ClipboardMode::YankOnly),
+        ] {
+            l.set("clipboard", raw).unwrap();
+            let o = Options::resolve(&[&l]);
+            assert_eq!(o.clipboard, want);
+            assert_eq!(o.get_value("clipboard"), Some(OptionValue::Str(raw.into())));
+        }
+        assert!(l.set("clipboard", "bogus").is_err());
+        l.clear("clipboard").unwrap();
+        assert_eq!(Options::resolve(&[&l]).clipboard, ClipboardMode::None);
+        let parsed: OptionsLayer = toml::from_str("clipboard = \"yank_only\"").unwrap();
+        assert_eq!(parsed.clipboard, Some(ClipboardMode::YankOnly));
+        assert!(toml::from_str::<OptionsLayer>("clipboard = \"bad\"").is_err());
     }
 }

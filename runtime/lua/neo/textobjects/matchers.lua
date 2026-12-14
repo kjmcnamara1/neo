@@ -81,8 +81,9 @@ local function pattern(def, win, input, out)
   end
 end
 
--- Adjacent occurrences of `delim` on the same line.
-local function identical(delim, win, out)
+-- Adjacent occurrences of `delim` on the same line; `trailing` leaves the
+-- first one out of `a`.
+local function identical(delim, win, out, trailing)
   for k, line in ipairs(win.lines) do
     local base, prev, init = win.starts[k], nil, 1
     while true do
@@ -92,7 +93,7 @@ local function identical(delim, win, out)
       end
       if prev then
         out[#out + 1] = {
-          a = { base + prev[1] - 1, base + e },
+          a = { base + (trailing and prev[2] or prev[1] - 1), base + e },
           i = { base + prev[2], base + s - 1 },
         }
       end
@@ -107,7 +108,7 @@ local function pair(def, win, input, out)
     local open, close = subst(p[1], input), subst(p[2], input)
     if open ~= "" and close ~= "" then
       if open == close then
-        identical(open, win, out)
+        identical(open, win, out, def.trailing)
       else
         local pat = (#open == 1 and #close == 1) and ("%b" .. open .. close)
           or (escape(open) .. ".-" .. escape(close))

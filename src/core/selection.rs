@@ -74,7 +74,7 @@ impl Range {
 
 /// One or more ranges, one of which is primary. Always non-empty, sorted
 /// and non-overlapping.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
     ranges: Vec<Range>,
     primary: usize,

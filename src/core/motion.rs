@@ -177,6 +177,36 @@ pub fn apply_vertical(
     Selection::new(ranges, sel.primary_index())
 }
 
+/// `g h` / `g s` / `g l` on a line split at `split` (a terminal's prompt
+/// and its command line): each part acts as a line of its own. From the
+/// command, `g h`/`g s` go to its start, then to the prompt's; from the
+/// prompt, `g l` goes to its end, then to the command's.
+pub fn split_line_motion(
+    text: &Rope,
+    sel: &Selection,
+    m: Motion,
+    extend: bool,
+    split: usize,
+) -> Selection {
+    sel.clone().transform(|r| {
+        let c = r.cursor().min(text.len_chars());
+        let line = text.char_to_line(c);
+        let (ls, le) = (line_start(text, line), line_end(text, line));
+        if !(ls < split && split <= le) {
+            return step(text, r, m, extend);
+        }
+        let target = match m {
+            Motion::LineStart | Motion::FirstNonWhitespace if c > split => split,
+            Motion::LineStart => ls,
+            Motion::FirstNonWhitespace => first_non_ws(text, line).min(split - 1),
+            Motion::LineEnd if c + 1 < split => split - 1,
+            Motion::LineEnd => le.saturating_sub(1).max(split),
+            _ => return step(text, r, m, extend),
+        };
+        goto(text, r, target, extend)
+    })
+}
+
 fn goto(text: &Rope, range: Range, target: usize, extend: bool) -> Range {
     range.put_cursor(target, text.len_chars(), extend)
 }
@@ -215,7 +245,11 @@ fn step(text: &Rope, range: Range, motion: Motion, extend: bool) -> Range {
         Motion::NextLongWordEnd => next_word_end(text, range, long_class, extend),
         Motion::PrevWordStart => prev_word_start(text, range, char_class, extend),
         Motion::PrevLongWordStart => prev_word_start(text, range, long_class, extend),
-        Motion::FileEnd => goto(text, range, line_start(text, last_line(text)), extend),
+        Motion::FileEnd => {
+            // The file's last char: the final line ending, if any.
+            let p = len.saturating_sub(1);
+            goto(text, range, p - usize::from(inside_crlf(text, p)), extend)
+        }
         Motion::LineStart => goto(text, range, line_start(text, line), extend),
         Motion::LineEnd => {
             let (ls, le) = (line_start(text, line), line_end(text, line));
@@ -457,7 +491,15 @@ mod tests {
     fn goto_motions() {
         let t = Rope::from("  ab\ncd\n");
         assert_eq!(m(&t, &s(6, 7), FileStart).primary(), Range::new(0, 1));
-        assert_eq!(m(&t, &s(0, 1), FileEnd).primary(), Range::new(5, 6));
+        assert_eq!(m(&t, &s(0, 1), FileEnd).primary(), Range::new(7, 8));
+        assert_eq!(
+            m(&Rope::from("a\r\nb\r\n"), &s(0, 1), FileEnd).primary(),
+            Range::new(4, 5) // the session widens it over the CRLF
+        );
+        assert_eq!(
+            m(&Rope::from("a\nbc"), &s(0, 1), FileEnd).primary(),
+            Range::new(3, 4)
+        );
         assert_eq!(m(&t, &s(0, 1), LineEnd).primary(), Range::new(3, 4));
         assert_eq!(
             m(&t, &s(3, 4), FirstNonWhitespace).primary(),
@@ -467,6 +509,26 @@ mod tests {
             apply_motion(&t, &s(0, 1), FileStart, 2, false).primary(),
             Range::new(5, 6)
         );
+    }
+
+    #[test]
+    fn split_line_parts_act_as_lines() {
+        // "$ " prompt, "ls -a" command starting at 2.
+        let t = Rope::from("out\n$ ls -a");
+        let go = |c: usize, mo| {
+            split_line_motion(&t, &s(c, c + 1), mo, false, 6)
+                .primary()
+                .cursor()
+        };
+        assert_eq!(go(9, LineStart), 6);
+        assert_eq!(go(6, LineStart), 4);
+        assert_eq!(go(9, FirstNonWhitespace), 6);
+        assert_eq!(go(6, FirstNonWhitespace), 4);
+        assert_eq!(go(4, LineEnd), 5);
+        assert_eq!(go(5, LineEnd), 10);
+        assert_eq!(go(7, LineEnd), 10);
+        // Other lines move as usual.
+        assert_eq!(go(1, LineEnd), 2);
     }
 
     #[test]

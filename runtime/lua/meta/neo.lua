@@ -1,0 +1,502 @@
+---@meta
+-- LuaLS type definitions for neo's embedded Lua API.
+--
+-- Point LuaLS at `$NEO_RUNTIME/lua` (or the repository's `runtime/lua` directory)
+-- via `.luarc.json`:
+--   {
+--     "workspace.library": ["/path/to/neo/runtime/lua"]
+--   }
+
+---@class NeoOptions
+---@field tab_width integer 1..16 (default 4)
+---@field indent_width integer 1..16 (default 4)
+---@field scrolloff integer 0..50 (default 5)
+---@field sidescrolloff integer 0..50 (default 0)
+---@field cursorline boolean
+---@field ignorecase boolean
+---@field smartcase boolean
+---@field number boolean
+---@field relativenumber boolean
+---@field auto_close_terminal boolean
+---@field bufferline boolean
+---@field bufferline_auto_hide boolean
+---@field statusline boolean
+---@field pane_statusline boolean
+---@field cursorblink boolean
+---@field expandtab boolean
+---@field shiftround boolean
+---@field clipboard "none" | "unnamedplus" | "yank_only"
+---@field commentstring string
+---@field indent_guides boolean
+---@field autoreload boolean
+---@field autowrite boolean
+---@field confirm boolean
+---@field undofile boolean
+---@field undolevels integer 0..100000 (default 10000)
+
+---@class NeoBufOptions : NeoOptions
+---@field filetype string
+---@field ephemeral boolean drop this unnamed buffer, text and all, once no pane shows it
+
+---@class NeoSelectionEnd
+---@field row integer 0-based line index
+---@field col integer 0-based byte column
+
+---@class NeoSelection
+---@field anchor? NeoSelectionEnd | integer[]
+---@field head NeoSelectionEnd | integer[]
+
+---@class NeoSelectionsResult
+---@field primary integer 1-based index of primary range
+---@field [integer] NeoSelection
+
+---@class NeoDiagnostic
+---@field range integer[] `{ start_row, start_col, end_row, end_col }`
+---@field severity "error" | "warning" | "info" | "hint"
+---@field message string
+---@field source? string
+
+---@class NeoFileDiagnostic : NeoDiagnostic
+---@field file string
+
+---@class NeoBufferInfo
+---@field id integer
+---@field name string
+---@field path? string
+---@field modified boolean
+---@field current boolean
+
+---@class NeoBufEdit
+---@field start_row integer
+---@field start_col integer
+---@field end_row integer
+---@field end_col integer
+---@field text string
+
+---@class NeoAutocmdEvent
+---@field event "BufOpen"|"BufWritePre"|"BufWritePost"|"FileType"|"ModeChanged"|"PaneEnter"|"LspAttach"|"TermExit"
+---@field buf? integer
+---@field path? string
+---@field filetype? string
+---@field mode? string
+---@field win integer
+---@field detail? string
+
+---@class NeoAutocmdOpts
+---@field pattern? string
+---@field callback fun(ev: NeoAutocmdEvent)
+
+---@class NeoJobOpts
+---@field cwd? string
+---@field stdin? string
+---@field env? table<string, string>
+---@field timeout_ms? integer
+
+---@class NeoJobResult
+---@field status integer
+---@field code integer
+---@field stdout string
+---@field stderr string
+---@field timed_out boolean
+---@field error? string
+
+---@class NeoIcon
+---@field glyph string
+---@field color string `#rrggbb`
+
+---@class NeoIconSpec
+---@field glyph? string
+---@field color? string | integer
+
+---@class NeoItem
+---@field text string
+---@field file? string
+---@field buf? integer
+---@field pos? integer[] `{ row, col }`
+---@field end_pos? integer[] `{ row, col }`
+---@field spans? table[]
+
+---@class NeoFlashMatch
+---@field row integer
+---@field col integer
+---@field end_col integer
+---@field label? string
+---@field current? boolean
+
+---@class NeoTermZone
+---@field prompt integer[]
+---@field command? integer[]
+---@field output? integer[]
+---@field output_outer? integer[]
+---@field exit_code? integer
+
+---@class NeoTreeSitterMatch
+---@field lang string
+---@field captures table<string, integer[]>
+
+---@class NeoHlAttrs
+---@field fg? string | integer
+---@field bg? string | integer
+---@field sp? string | integer
+---@field bold? boolean
+---@field italic? boolean
+---@field underline? boolean
+---@field undercurl? boolean
+---@field strikethrough? boolean
+---@field reverse? boolean
+---@field link? string
+
+---@alias NeoKeyBinding string | false | fun(count?: integer) | nil
+
+---@class NeoKeysTable
+---@field normal table<string, NeoKeyBinding>
+---@field extend table<string, NeoKeyBinding>
+---@field insert table<string, NeoKeyBinding>
+---@field explorer table<string, NeoKeyBinding>
+---@field terminal table<string, NeoKeyBinding>
+
+---@class NeoApi
+local neo_api = {}
+
+---@param name string
+---@return integer namespace_id
+function neo_api.create_namespace(name) end
+
+---@param ns integer 0 for global
+---@param name string
+---@param attrs NeoHlAttrs
+function neo_api.set_hl(ns, name, attrs) end
+
+---@param ns integer
+function neo_api.pane_set_hl_ns(ns) end
+
+---@param name string Predicate name without `#`, ending in `?`
+---@param fn fun(ctx: table, ...): boolean
+function neo_api.add_predicate(name, fn) end
+
+---@param fn? fun(info: table): string | table[]
+function neo_api.set_statusline(fn) end
+
+---@param spec { extension?: table<string, string>, filename?: table<string, string>, options?: table<string, NeoOptions> }
+function neo_api.filetype_add(spec) end
+
+---@param lang string
+---@param opts NeoOptions
+function neo_api.filetype_options(lang, opts) end
+
+---@param name string
+---@param spec { url: string, revision?: string, branch?: string, location?: string, generate?: boolean, generate_from_json?: boolean, requires?: string[], queries?: string }
+function neo_api.add_grammar(name, spec) end
+
+---@param name string
+---@param spec table
+function neo_api.lsp_config(name, spec) end
+
+---@param on boolean
+function neo_api.set_auto_install(on) end
+
+---@param name string
+function neo_api.set_theme(name) end
+
+---@class NeoBufApi
+local neo_buf = {}
+
+---@param opts? { name?: string, readonly?: boolean, lines?: string[], keep?: boolean }
+---@return integer buf_id
+function neo_buf.create(opts) end
+
+---@param id integer 0 for focused buffer
+---@param edits NeoBufEdit[]
+function neo_buf.edit(id, edits) end
+
+---@param id integer
+---@param lines string[]
+function neo_buf.set_lines(id, lines) end
+
+---@param id integer
+---@return string[]
+function neo_buf.lines(id) end
+
+---@param id integer
+---@param opts? { force?: boolean }
+function neo_buf.delete(id, opts) end
+
+---@param id integer
+---@return boolean
+function neo_buf.valid(id) end
+
+---@param id integer 0 for focused buffer
+---@param name string
+---@return any
+function neo_buf.option(id, name) end
+
+---@param id integer 0 for focused buffer
+---@param name string
+---@param value any
+function neo_buf.set_option(id, name, value) end
+
+---@param id integer
+---@param mode "normal" | "extend" | "insert"
+---@param keys string
+---@param binding NeoKeyBinding
+function neo_buf.keys(id, mode, keys, binding) end
+
+---@class NeoWinApi
+local neo_win = {}
+
+---@param spec table `{ float? = {...}, dock? = "left"|"right"|"top"|"bottom", ... }`
+---@return { id: integer, panes: table<string, integer> }
+function neo_win.open(spec) end
+
+---@param panel_id integer
+function neo_win.close(panel_id) end
+
+---@param panel_id integer
+---@return boolean
+function neo_win.valid(panel_id) end
+
+---@param pane_id integer
+function neo_win.focus(pane_id) end
+
+---@return integer pane_id
+function neo_win.current() end
+
+---@param pane_id integer
+---@return integer? buf_id
+function neo_win.buf(pane_id) end
+
+---@param pane_id integer
+---@param hidden boolean
+function neo_win.hide(pane_id, hidden) end
+
+---@param pane_id integer
+---@param title? string
+function neo_win.set_title(pane_id, title) end
+
+---@param pane_id? integer
+---@return integer[] rows `{ first, last }` (0-based, end exclusive) of visible rows in `pane_id`
+function neo_win.visible_rows(pane_id) end
+
+---@class NeoItemsApi
+local neo_items = {}
+
+---@param buf_id integer
+---@param list NeoItem[]
+function neo_items.set(buf_id, list) end
+
+---@param buf_id integer
+---@param opts? table
+function neo_items.files(buf_id, opts) end
+
+---@param buf_id integer
+---@param opts? table
+function neo_items.grep(buf_id, opts) end
+
+---@param buf_id integer
+---@param kind string
+function neo_items.lsp(buf_id, kind) end
+
+---@param buf_id integer
+---@param q? string
+---@return string?
+function neo_items.query(buf_id, q) end
+
+---@param buf_id integer
+---@return integer shown, integer total, boolean running
+function neo_items.count(buf_id) end
+
+---@param pane_id? integer
+---@return NeoItem?
+function neo_items.current(pane_id) end
+
+---@param pane_id? integer
+---@return NeoItem[]
+function neo_items.selected(pane_id) end
+
+---@param buf_id integer
+---@param pane_id? integer
+function neo_items.preview(buf_id, pane_id) end
+
+---@param buf_id integer
+---@return NeoItem[]
+function neo_items.shown(buf_id) end
+
+---@class NeoExplorerApi
+local neo_explorer = {}
+
+---@param dir? string
+---@param opts? { private?: boolean, file?: string }
+---@return integer buf_id
+function neo_explorer.open(dir, opts) end
+
+---@param pane_id integer
+---@param path string
+function neo_explorer.reveal(pane_id, path) end
+
+---@param opts? table
+---@return table
+function neo_explorer.options(opts) end
+
+---@class NeoMultibufferApi
+local neo_multibuffer = {}
+
+---@param spec { title?: string, context?: integer, locations: { file?: string, buf?: integer, pos?: integer[], end_pos?: integer[] }[] }
+---@return integer buf_id
+function neo_multibuffer.open(spec) end
+
+---@class NeoTerminalApi
+local neo_terminal = {}
+
+---@param opts? { cmd?: string, cwd?: string, env?: table<string, string>, keep?: boolean, auto_close?: boolean, focus_insert?: boolean }
+---@return integer buf_id
+function neo_terminal.open(opts) end
+
+---@param first? integer
+---@param last? integer
+---@param buf_id? integer
+---@return NeoTermZone[]
+function neo_terminal.zones(first, last, buf_id) end
+
+---@param buf_id integer
+---@param text string
+function neo_terminal.send(buf_id, text) end
+
+---@param buf_id integer
+---@return boolean
+function neo_terminal.running(buf_id) end
+
+function neo_terminal.enter_insert() end
+
+---@param buf_id? integer
+---@return integer[]? pos `{ row, col }` where editable input starts, or nil
+function neo_terminal.editable_start(buf_id) end
+
+---@class NeoTreeSitterApi
+local neo_treesitter = {}
+
+---@param kind string
+---@param first integer
+---@param last integer
+---@return NeoTreeSitterMatch[]?, string?
+function neo_treesitter.matches(kind, first, last) end
+
+---@class NeoFlashApi
+local neo_flash = {}
+
+---@param matches NeoFlashMatch[]
+---@param backdrop? boolean
+function neo_flash.show(matches, backdrop) end
+
+function neo_flash.clear() end
+
+---@class NeoIconsApi
+local neo_icons = {}
+
+---@param name string
+---@param kind? "file" | "directory" | "dir" | "extension" | "filetype"
+---@return NeoIcon
+function neo_icons.get(name, kind) end
+
+---@param overrides table<string, NeoIconSpec>
+function neo_icons.add(overrides) end
+
+---@class neo
+---@field o NeoOptions
+---@field bo NeoBufOptions
+---@field keys NeoKeysTable
+---@field api NeoApi
+---@field buf NeoBufApi
+---@field win NeoWinApi
+---@field items NeoItemsApi
+---@field explorer NeoExplorerApi
+---@field multibuffer NeoMultibufferApi
+---@field terminal NeoTerminalApi
+---@field treesitter NeoTreeSitterApi
+---@field flash NeoFlashApi
+---@field icons NeoIconsApi
+neo = {}
+
+---@param event "BufOpen"|"BufWritePre"|"BufWritePost"|"FileType"|"ModeChanged"|"PaneEnter"|"LspAttach"|"TermExit"
+---@param fn_or_opts (fun(ev: NeoAutocmdEvent)) | NeoAutocmdOpts
+---@return integer autocmd_id
+function neo.on(event, fn_or_opts) end
+
+---@param id integer
+---@return boolean
+function neo.off(id) end
+
+---@param cmd string[]
+---@param opts_or_cb NeoJobOpts | fun(res: NeoJobResult)
+---@param on_exit? fun(res: NeoJobResult)
+---@return integer job_id
+function neo.job(cmd, opts_or_cb, on_exit) end
+
+---@param id integer
+---@return boolean
+function neo.job_cancel(id) end
+
+---@param values string | string[]
+function neo.replace_selections(values) end
+
+---@param line string
+function neo.cmd(line) end
+
+---@param name string
+function neo.action(name) end
+
+---@param msg string
+---@param is_error? boolean
+function neo.notify(msg, is_error) end
+
+---@param fn fun(key: string)
+function neo.getkey(fn) end
+
+---@param label string | { label: string, secret?: boolean }
+---@param fn fun(text: string)
+function neo.prompt(label, fn) end
+
+---@return string
+function neo.text() end
+
+---@return integer
+function neo.line_count() end
+
+---@param first integer 0-based inclusive
+---@param last integer 0-based exclusive
+---@return string[]
+function neo.lines(first, last) end
+
+---@param first integer 0-based inclusive
+---@param last integer 0-based exclusive
+---@return NeoDiagnostic[]
+function neo.diagnostics(first, last) end
+
+---@return NeoSelectionsResult
+function neo.selections() end
+
+---@param ranges NeoSelection[]
+---@param primary? integer
+---@param extend? boolean
+function neo.set_selections(ranges, primary, extend) end
+
+---@return string?
+function neo.path() end
+
+---@return "normal" | "extend" | "insert"
+function neo.mode() end
+
+---@param target string | integer Path or buffer id
+---@param pos? integer[] `{ row, col }`
+function neo.open(target, pos) end
+
+---@return integer window_id
+function neo.window() end
+
+---@return string
+function neo.cwd() end
+
+---@return NeoBufferInfo[]
+function neo.buffers() end
+
+---@return NeoFileDiagnostic[]
+function neo.diagnostics_all() end

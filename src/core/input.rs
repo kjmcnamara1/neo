@@ -70,10 +70,17 @@ impl Session {
         // A confirmation takes the next key: `y` applies, anything else
         // cancels.
         if let Some(c) = win.confirm.take() {
-            if key == Key::char('y') {
-                self.explorer_apply(w, c);
-            } else {
-                self.set_message(w, "explorer: changes not applied", false);
+            match c {
+                crate::core::session::Confirm::Explorer(c) => {
+                    if key == Key::char('y') {
+                        self.explorer_apply(w, c);
+                    } else {
+                        self.set_message(w, "explorer: changes not applied", false);
+                    }
+                }
+                crate::core::session::Confirm::Unsaved(u) => {
+                    self.confirm_unsaved_key(w, u, key);
+                }
             }
             return;
         }
@@ -122,7 +129,7 @@ impl Session {
             let prompt = win.prompt.as_ref().expect("prompt open");
             (
                 win.space,
-                win.options,
+                win.options.clone(),
                 prompt.kind,
                 prompt.completion.is_some(),
                 (prompt.kind == PromptKind::Command)
@@ -197,7 +204,7 @@ impl Session {
                 {
                     let root = self.space(space).expect("space exists").root.clone();
                     let win = self.window_mut(w).expect("window exists");
-                    let options = win.options;
+                    let options = win.options.clone();
                     let prompt = win.prompt.as_mut().expect("prompt open");
                     prompt.refresh_completion(orig_start, |before| {
                         complete_command_line(before, &root, &options)
@@ -212,6 +219,7 @@ impl Session {
             PromptEvent::Cancel => {
                 win.prompt = None;
                 win.flash = None;
+                win.after_save = None;
                 self.restore_search_origin(w);
                 self.window_mut(w).expect("window exists").search_origin = None;
                 if let Some(id) = id {
@@ -222,6 +230,7 @@ impl Session {
             PromptEvent::Submit(s) => {
                 win.prompt = None;
                 win.flash = None;
+                let after_save = win.after_save.take();
                 // The search runs again from where the prompt started.
                 self.restore_search_origin(w);
                 self.window_mut(w).expect("window exists").search_origin = None;
@@ -239,6 +248,18 @@ impl Session {
                         Ok(())
                     }
                     PromptKind::Lua(id) => self.run_lua(w, LuaCall::Prompt(id, s)),
+                    PromptKind::SaveAs => {
+                        let p = s.trim();
+                        if p.is_empty() {
+                            return Err(ActionError::Failed("no file name".into()));
+                        }
+                        if let Some((buf, next)) = after_save {
+                            let full = self.resolve_path(w, std::path::Path::new(p));
+                            self.write_buffer(Some(w), buf, Some(full))?;
+                            self.apply(w, next)?;
+                        }
+                        Ok(())
+                    }
                     PromptKind::Filter => unreachable!("filter keys go to filter_key"),
                     PromptKind::Rename => self.apply(w, Action::LspRename(s)),
                     PromptKind::RenameSpace => self.apply(w, Action::RenameSpace(Some(s))),
@@ -670,6 +691,81 @@ mod tests {
         assert_eq!(f.scroll(), before + 11);
     }
     #[test]
+    fn half_page_keeps_the_cursor_out_of_the_scrolloff_band() {
+        let mut f = fx(80, 12);
+        f.open_lines(100);
+        let so = 5;
+        press_key(&mut f.s, f.w, Key::ctrl('d'));
+        assert_eq!(cursor_line(&f), f.scroll() + so);
+        press_key(&mut f.s, f.w, Key::ctrl('u'));
+        assert_eq!((f.scroll(), cursor_line(&f)), (0, so));
+        k(&mut f.s, f.w, "ge");
+        press_key(&mut f.s, f.w, Key::ctrl('u'));
+        let h = f.s.focused_height_for_test(f.w);
+        assert_eq!(cursor_line(&f), f.scroll() + h - 1 - so);
+    }
+    #[test]
+    fn a_appends_after_every_selection() {
+        let mut f = with_text("ab cd\nef\n");
+        k(&mut f.s, f.w, "%s\\w+");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        k(&mut f.s, f.w, "aX");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.text(), "abX cdX\nefX\n");
+        for (keys, want) in [
+            ("CaY", "aYb\ncYd\nef\n"),
+            ("CCaY", "aYb\ncYd\neYf\n"),
+            ("vjaY", "ab\ncYd\nef\n"),
+            ("jvkaY", "ab\ncYd\nef\n"),
+            ("xjxaY", "ab\ncd\nYef\n"),
+            ("CvlaY", "abY\ncdY\nef\n"),
+        ] {
+            let mut f = with_text("ab\ncd\nef\n");
+            k(&mut f.s, f.w, keys);
+            press(&mut f.s, f.w, KeyCode::Esc);
+            assert_eq!(f.text(), want, "{keys}");
+        }
+    }
+    #[test]
+    fn a_after_undo_still_appends() {
+        let mut f = with_text("abc\n");
+        k(&mut f.s, f.w, "afoo");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "u");
+        assert_eq!(f.sel().primary(), Range::new(0, 1));
+        k(&mut f.s, f.w, "aX");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.text(), "aXbc\n");
+        // Redo leaves a one-char cursor too, so `a` goes after it.
+        k(&mut f.s, f.w, "uuU");
+        assert_eq!(f.sel().primary().len(), 1);
+        let at = f.sel().primary().to();
+        k(&mut f.s, f.w, "aY");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(&f.text()[at..at + 1], "Y");
+        // Several cursors.
+        let mut f = with_text("ab\ncd\n");
+        k(&mut f.s, f.w, "Cafoo");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "uaX");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.text(), "aXb\ncXd\n");
+    }
+    #[test]
+    fn x_grows_the_line_in_steps() {
+        for (keys, want) in [
+            ("Xd", "a\n  \nb\n"),
+            ("XXd", "a\n\nb\n"),
+            ("XXXd", "a\nb\n"),
+            ("XXXXd", "a\nb\n"),
+        ] {
+            let mut f = with_text("a\n  foo bar \nb\n");
+            k(&mut f.s, f.w, "jl");
+            k(&mut f.s, f.w, keys);
+            assert_eq!(f.text(), want, "{keys}");
+        }
+    }
+    #[test]
     fn increment_line_bounds_and_insert_deletes_by_key() {
         let mut f = with_text("n = 41\nfoo bar\n");
         k(&mut f.s, f.w, "2");
@@ -678,7 +774,7 @@ mod tests {
         press_key(&mut f.s, f.w, Key::ctrl('x'));
         assert_eq!(f.text(), "n = 42\nfoo bar\n");
         k(&mut f.s, f.w, "jX");
-        assert_eq!(texts(&f), ["foo bar\n"]);
+        assert_eq!(texts(&f), ["foo bar"]);
         k(&mut f.s, f.w, "A");
         press_key(&mut f.s, f.w, Key::ctrl('w'));
         assert_eq!(f.text(), "n = 42\nfoo \n");
@@ -1134,7 +1230,7 @@ mod tests {
                 .unwrap()
                 .items
                 .len(),
-            14
+            crate::core::options::OPTION_INFOS.len()
         );
         // Typing live-filters the popup.
         k(&mut f.s, f.w, "cul");
@@ -1206,7 +1302,7 @@ mod tests {
         press(&mut f.s, f.w, KeyCode::Backspace);
         press(&mut f.s, f.w, KeyCode::Backspace);
         press(&mut f.s, f.w, KeyCode::Backspace);
-        k(&mut f.s, f.w, "rel");
+        k(&mut f.s, f.w, "relat");
         assert_eq!(
             f.win()
                 .prompt

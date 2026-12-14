@@ -77,9 +77,7 @@ impl Session {
                 if insert && (pane != focus || term) {
                     let _ = self.apply(w, Action::ExitInsert);
                 }
-                let win = self.window_mut(w).expect("window exists");
-                win.focus = pane;
-                win.term_escape_pending = false;
+                self.focus_pane(w, pane);
                 self.click_cursor(w, pane, m.x, m.y, false);
             }
             MouseKind::Drag => self.click_cursor(w, pane, m.x, m.y, true),
@@ -134,8 +132,8 @@ impl Session {
         let Some(rect) = self.text_rect(w, pane) else {
             return;
         };
-        let tw = self.window(w).map_or(4, |win| win.options.tab_width);
         let Some(p) = self.pane(pane) else { return };
+        let tw = self.buffer_options(w, p.buffer).tab_width;
         let Some(b) = self.buffer(p.buffer) else {
             return;
         };
