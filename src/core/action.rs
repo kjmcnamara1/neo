@@ -936,6 +936,20 @@ impl Session {
                     self.term_enter_insert(w, pos);
                 } else {
                     let v = self.view(w);
+                    let blocks = match pos {
+                        InsertPos::Before => {
+                            Some((false, v.sel.ranges().iter().map(|r| r.from()).collect()))
+                        }
+                        InsertPos::After => Some((
+                            true,
+                            v.sel
+                                .ranges()
+                                .iter()
+                                .map(|r| r.to().saturating_sub(1).max(r.from()))
+                                .collect(),
+                        )),
+                        _ => None,
+                    };
                     let sel = edit::gaps_at(&v.sel, |r| match pos {
                         InsertPos::Before => r.from(),
                         InsertPos::After => r.to(),
@@ -945,6 +959,10 @@ impl Session {
                         InsertPos::LineEnd => line_end(&v.text, v.text.char_to_line(r.cursor())),
                     });
                     self.set_selection(w, sel);
+                    let focus = self.focused_pane_id(w);
+                    self.pane_mut(focus)
+                        .expect("focused pane exists")
+                        .insert_blocks = blocks;
                     self.set_mode(w, Mode::Insert);
                 }
             }
@@ -990,7 +1008,26 @@ impl Session {
                             self.trim_buffer_history(Some(w), buf);
                         }
                         self.multi_exit_insert(w, buf);
-                        self.set_selection(w, edit::gaps_to_points(&v.text, &v.sel));
+                        let focus = self.focused_pane_id(w);
+                        let blocks = self.pane(focus).and_then(|p| p.insert_blocks.clone());
+                        let v = self.view(w);
+                        let mut points = edit::gaps_to_points(&v.text, &v.sel);
+                        // After `a`, land on the last char typed (or the
+                        // original one), not past it.
+                        if let Some((true, blocks)) = blocks
+                            && blocks.len() == v.sel.ranges().len()
+                        {
+                            let ranges = v.sel.ranges().iter().zip(&blocks).map(|(r, &b)| {
+                                let back =
+                                    r.head > b && !matches!(v.text.char(r.head - 1), '\n' | '\r');
+                                Range::point(
+                                    if back { r.head - 1 } else { r.head },
+                                    v.text.len_chars(),
+                                )
+                            });
+                            points = Selection::new(ranges.collect(), v.sel.primary_index());
+                        }
+                        self.set_selection(w, points);
                     }
                     self.set_mode(w, Mode::Normal);
                 }
@@ -1666,6 +1703,7 @@ impl Session {
         let pane = self.pane_mut(focus).expect("focused pane exists");
         pane.selection = sel;
         pane.select_all_split = false;
+        pane.insert_blocks = None;
     }
 
     #[cfg(test)]

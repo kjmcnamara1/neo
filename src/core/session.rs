@@ -219,6 +219,9 @@ pub struct Pane {
     /// True just after `%` selected one half of a split terminal buffer
     /// (readonly or editable), so a second `%` selects both.
     pub(crate) select_all_split: bool,
+    /// While inserting after `a` (`true`) or `i` (`false`): per range, the
+    /// char its block cursor stays on, so text appears after / before it.
+    pub(crate) insert_blocks: Option<(bool, Vec<usize>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -454,6 +457,7 @@ impl Session {
                 sticky: None,
                 title: None,
                 select_all_split: false,
+                insert_blocks: None,
             },
         );
         id
@@ -2348,6 +2352,13 @@ impl Session {
         let (len, last) = (b.text.len_chars(), last_line(&b.text));
         for pane in self.panes.values_mut() {
             pane.jumps.map(buf, changes);
+            if pane.buffer == buf
+                && let Some((_, blocks)) = &mut pane.insert_blocks
+            {
+                for p in blocks.iter_mut() {
+                    *p = changes.map_pos(*p, crate::core::changeset::Assoc::After);
+                }
+            }
         }
         for pane in self.panes.values_mut().filter(|p| p.buffer == buf) {
             match &focus {

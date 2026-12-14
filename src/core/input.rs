@@ -658,6 +658,19 @@ mod tests {
         }
     }
     #[test]
+    fn a_then_esc_keeps_the_cursor() {
+        let mut f = with_text("abc\n");
+        k(&mut f.s, f.w, "la");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.sel().primary(), Range::new(1, 2));
+        k(&mut f.s, f.w, "aXY");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(
+            (f.text().as_str(), f.sel().primary()),
+            ("abXYc\n", Range::new(3, 4))
+        );
+    }
+    #[test]
     fn x_grows_the_line_in_steps() {
         for (keys, want) in [
             ("Xd", "a\n  \nb\n"),
