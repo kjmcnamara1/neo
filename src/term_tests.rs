@@ -146,10 +146,9 @@ fn cmdline_multicursor_textobjects_macros_and_dot() {
     feed_prompt_and_output(&mut f, buf);
 
     // Textobject `m i "` inside the command line: replace "bar" -> "baz".
-    keys(&mut f, "g e f \" l m i \" c b a z");
+    keys(&mut f, "g e m i \" c b a z");
     press(&mut f, KeyCode::Esc);
     assert!(f.text().ends_with("$ foo \"baz\" 1"));
-
     // Dot repeats last insert.
     keys(&mut f, "g l .");
     assert!(f.text().ends_with("baz"));

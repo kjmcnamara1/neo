@@ -112,8 +112,8 @@ local function run(opts)
   opts = opts or {}
   local matcher = opts.fuzzy and fuzzy_matches or plain_matches
   -- `ignorecase` / `smartcase` options (both on by default: smart-case).
-  local ignorecase = neo.o.ignorecase ~= 0
-  local smartcase = neo.o.smartcase ~= 0
+  local ignorecase = neo.o.ignorecase
+  local smartcase = neo.o.smartcase
   local function insensitive(pattern)
     return ignorecase and (not smartcase or pattern == pattern:lower())
   end

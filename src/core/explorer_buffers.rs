@@ -305,7 +305,7 @@ impl Session {
     /// The cells `pane` draws around its text: (left, top). An explorer
     /// has a gutter for its tree; a multibuffer one for its source line
     /// numbers; other panes one for line numbers when `number` or
-    /// `relativenumber` is on (item buffers never).
+    /// `relativenumber` is on (item and terminal buffers never).
     pub fn pane_chrome(&self, w: WindowId, pane: PaneId) -> (u16, u16) {
         let Some(buf) = self.pane(pane).map(|p| p.buffer) else {
             return (0, 0);
@@ -326,7 +326,7 @@ impl Session {
             GUTTER
         } else if buffer.multi.is_some() {
             self.multi_gutter(buf)
-        } else if buffer.items.is_some() || !numbers {
+        } else if buffer.items.is_some() || buffer.term.is_some() || !numbers {
             0
         } else {
             // The widest number shown (a line count, or a distance up

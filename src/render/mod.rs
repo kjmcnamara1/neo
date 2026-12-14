@@ -1095,7 +1095,8 @@ fn render_pane(
         };
         buffer.text.char_to_line(pos.min(buffer.text.len_chars()))
     };
-    let cursor_row = (!suppress_cursorline && (cursorline || buffer.explorer.is_some())).then_some(num_cursor);
+    let cursor_row =
+        (!suppress_cursorline && (cursorline || buffer.explorer.is_some())).then_some(num_cursor);
     let cursorline_style = hl.resolve(pane.hl_ns, "CursorLine");
     let match_style = hl.resolve(pane.hl_ns, "PickerMatch");
     let decors = buffer
