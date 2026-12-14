@@ -88,7 +88,9 @@ fn builtin(info: &StatusInfo, group: &dyn Fn(&str) -> Style) -> (Segments, Segme
         let (label, mode) = mode_name(info.mode);
         left.push((format!(" {label} "), group(&format!("Mode{mode}"))));
     }
-    left.push((format!(" {}:", info.session), group("StatusLineSession")));
+    if info.session != "default" {
+        left.push((format!(" {}:", info.session), group("StatusLineSession")));
+    }
     left.push((format!(" {}", info.space), group("StatusLineSpace")));
     if info.cwd != info.space {
         left.push((format!(" ({})", info.cwd), plain));
