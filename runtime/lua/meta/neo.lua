@@ -121,8 +121,11 @@
 ---@field row integer
 ---@field col integer
 ---@field end_col integer
+---@field end_row? integer
 ---@field label? string
 ---@field current? boolean
+---@field pane? integer defaults to the focused pane
+---@field rainbow? integer label drawn with `FlashRainbow<n % 6 + 1>`
 
 ---@class NeoTermZone
 ---@field prompt integer[]
@@ -215,8 +218,10 @@ function neo_buf.edit(id, edits) end
 function neo_buf.set_lines(id, lines) end
 
 ---@param id integer
----@return string[]
-function neo_buf.lines(id) end
+---@param first? integer
+---@param last? integer
+---@return string[] rows `[first, last)` (default all)
+function neo_buf.lines(id, first, last) end
 
 ---@param id integer
 ---@param opts? { force?: boolean }
@@ -277,6 +282,10 @@ function neo_win.set_title(pane_id, title) end
 ---@param pane_id? integer
 ---@return integer[] rows `{ first, last }` (0-based, end exclusive) of visible rows in `pane_id`
 function neo_win.visible_rows(pane_id) end
+
+--- The window's shown tiled and docked panes (no floats), focused first.
+---@return integer[]
+function neo_win.list() end
 
 ---@class NeoItemsApi
 local neo_items = {}
@@ -380,6 +389,12 @@ local neo_treesitter = {}
 ---@param last integer
 ---@return NeoTreeSitterMatch[]?, string?
 function neo_treesitter.matches(kind, first, last) end
+
+--- Named nodes containing a position, innermost first, each range once.
+---@param row integer
+---@param col integer
+---@return integer[][] `{ start_row, start_col, end_row, end_col }` each
+function neo_treesitter.ancestors(row, col) end
 
 --- The language of the deepest syntax layer at a position, or nil.
 ---@param row integer

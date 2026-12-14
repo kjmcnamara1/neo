@@ -1,6 +1,6 @@
 # neo Plan 9b: Flash Extensions & `:s` Substitution
 
-> **For agentic workers:** Steps use checkbox (`- [ ]`) syntax for tracking. Implement task by task, committing each.
+> **For agentic workers:** Steps use checkbox (`- [x]`) syntax for tracking. Implement task by task, committing each.
 
 **Goal:** the second half of Plan 9 (`2.9`, `2.11` of `2026-12-14-neo-nvim-parity-roadmap.md`): flash across panes, tree-sitter node labels, the `/` label toggle, picker-list flash, and `:s` with a live preview.
 
@@ -23,34 +23,34 @@
 
 ### Task 1: Multi-pane and rainbow flash core
 
-- [ ] `FlashMatch { pane, start, end, label, current, rainbow }`, `Flash { panes, backdrop, matches }`; render per pane; `FlashRainbow1..6` groups.
-- [ ] `neo.flash.show` `pane`/`rainbow` fields; `neo.win.list()`; `neo.buf.lines(id, first?, last?)`.
-- [ ] `flash.jump` across panes; tests in `src/flash_tests.rs`.
-- [ ] Commit `feat: flash across panes`.
+- [x] `FlashMatch { pane, start, end, label, current, rainbow }`, `Flash { panes, backdrop, matches }`; render per pane; `FlashRainbow1..6` groups.
+- [x] `neo.flash.show` `pane`/`rainbow` fields; `neo.win.list()`; `neo.buf.lines(id, first?, last?)`.
+- [x] `flash.jump` across panes; tests in `src/flash_tests.rs`.
+- [x] Commit `feat: flash across panes`.
 
 ### Task 2: Tree-sitter flash
 
-- [ ] `neo.treesitter.ancestors(row, col)`; `flash.treesitter()`, `flash.treesitter_search()`, keys `m n`/`m N`; fixture-grammar tests.
-- [ ] Commit `feat: tree-sitter flash`.
+- [x] `neo.treesitter.ancestors(row, col)`; `flash.treesitter()`, `flash.treesitter_search()`, keys `m n`/`m N`; fixture-grammar tests.
+- [x] Commit `feat: tree-sitter flash`.
 
 ### Task 3: `/` toggle and picker flash
 
-- [ ] `Window.search_labels`, `alt-s` in a search prompt; picker action `flash` on `s`; tests.
-- [ ] Commit `feat: search label toggle, picker flash`.
+- [x] `Window.search_labels`, `alt-s` in a search prompt; picker action `flash` on `s`; tests.
+- [x] Commit `feat: search label toggle, picker flash`.
 
 ### Task 4: `:s` substitution
 
-- [ ] `core/substitute.rs` (parse, replacement expansion, changes per line range) with unit tests; `Action::Substitute`; `typed::parse` hook; session tests.
-- [ ] Commit `feat: :s substitution`.
+- [x] `core/substitute.rs` (parse, replacement expansion, changes per line range) with unit tests; `Action::Substitute`; `typed::parse` hook; session tests.
+- [x] Commit `feat: :s substitution`.
 
 ### Task 5: inccommand preview
 
-- [ ] `Window.subst_preview`, updated on each command-prompt key, cleared when the prompt closes; render overlay; `Substitute` group; tests.
-- [ ] Commit `feat: live :s preview`.
+- [x] `Window.subst_preview`, updated on each command-prompt key, cleared when the prompt closes; render overlay; `Substitute` group; tests.
+- [x] Commit `feat: live :s preview`.
 
 ### Task 6: Docs & personal config
 
-- [ ] README, AGENTS.md, `runtime/lua/meta/neo.lua`; `~/.config/neo/init.lua`: `S` (normal) and `R` (extend).
+- [x] README, AGENTS.md, `runtime/lua/meta/neo.lua`; `~/.config/neo/init.lua`: `S` (normal) and `R` (extend).
 
 ---
 
