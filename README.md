@@ -34,7 +34,7 @@ neo --install-grammar [LANG]...
 | `--force` | With `--kill-server`, stop even if buffers have unsaved changes. |
 | `--install-grammar [LANG]...` | Install or update tree-sitter grammars, then exit (see [Installing grammars](#installing-grammars)). It never contacts a server. Can't be combined with files, `--space`, `--new-space` or `--kill-server`. |
 
-The first `neo` starts the server in the background automatically. The server exits when the last space is closed (for example with `:qa`).
+The first `neo` starts the server in the background automatically. Quitting (`:q`, `:qa`) only detaches, like tmux: the server keeps every space, layout and running terminal, and the next `neo` in the project gets the window back. The session is also saved to `~/.local/state/neo/<session>.json` (about a second after each change), so a new server, after `neo --kill-server` or a reboot, restores the spaces, layouts, open files with unsaved edits and cursors, and restarts terminals in their last directory. Panels, undo history and terminal scrollback are not restored. Delete that file to start fresh.
 
 ### Sessions, spaces, windows, panes
 
@@ -188,10 +188,10 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 |---|---|
 | `ctrl-w v` / `ctrl-w s` | split vertically / horizontally |
 | `ctrl-w h/j/k/l` | move focus between panes |
-| `ctrl-w q` | close the pane |
+| `ctrl-w q` | close the pane (the last one detaches) |
 | `ctrl-w Q` | close the window |
 | `ctrl-w X` | close the space |
-| `ctrl-w Z` | quit the whole session |
+| `ctrl-w Z` | detach |
 
 ### Insert mode
 
@@ -205,8 +205,8 @@ With a language server, completions pop up as you type (see [Language servers](#
 |---|---|
 | `:w [path]` / `:write` | save (or save as `path`) |
 | `:wq` / `:x` | save, then close the pane |
-| `:q` / `:quit` | close the pane |
-| `:qa` / `:quit-all` | quit the session (stops the server) |
+| `:q` / `:quit` | close the pane (the last one detaches) |
+| `:qa` / `:quit-all` | detach (the server keeps running) |
 | `:e <path>` / `:edit` / `:o` / `:open` | open a file in the current pane (a directory opens its [explorer](#explorer)) |
 | `:vs [path]` / `:vsplit` | vertical split, optionally opening `path` |
 | `:sp [path]` / `:split` | horizontal split, optionally opening `path` |
@@ -304,7 +304,7 @@ Action names:
 
 **Search and prompt:** `search_forward` `search_backward` `search_next` `search_prev` `search_selection` `command_prompt`
 
-**Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `delete_buffer` `delete_buffer_force` `close_window` `close_space` `quit_session` `write` `write_quit` `write_all` `detach`
+**Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `delete_buffer` `delete_buffer_force` `close_window` `close_space` `write` `write_quit` `write_all` `detach`
 
 **Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `format_selections` `completion` `rename_symbol` `code_action` `select_references` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
 
@@ -815,8 +815,8 @@ Open a terminal buffer with `:term [cmd]` / `:terminal [cmd]` or toggle a docked
 
 ## Unsaved changes and detaching
 
-- A close or quit that would drop a modified buffer is **refused** with `unsaved changes: <names>; add ! to override`. This covers `:q`, `:qa`, `:close-space`, `ctrl-w q/Q/X/Z`, and `:e` from a modified `[scratch]`. Add `!` to force it: `:q!`, `:qa!`, `:e! file`.
-- **Detaching never loses data.** `:detach`, or simply closing the terminal, leaves the window, its layout and its unsaved edits in the server. Run `neo` again in the same project (and session) to get them back.
+- A close or quit that would drop a modified buffer is **refused** with `unsaved changes: <names>; add ! to override`. This covers `:q` on a split, `:close-space`, `ctrl-w q/Q/X`, and `:e` from a modified `[scratch]`. Add `!` to force it: `:q!`, `:e! file`.
+- **Detaching never loses data.** `:detach`, `:q` / `:wq` on the last pane, or simply closing the terminal, leaves the window, its layout, its terminals (still running) and its unsaved edits in the server. Run `neo` again in the same project (and session) to get them back.
 - Saving is atomic: the file is written to a temp file and renamed into place. Symlinks are written through, file permissions are kept, and CRLF line endings are preserved.
 
 ## Typical workflows
@@ -828,7 +828,7 @@ neo                          # new window in the same space; :e src/main.rs to e
 neo --session scratch notes.md   # a completely separate server
 ```
 
-To end everything: `:qa` (or `:qa!` to discard changes). To stop a server from a shell, run `neo --kill-server` (add `--session <name>` for a non-default session; `--force` discards unsaved changes). If the server ever gets stuck and doesn't answer, kill the `neo --server --session <name>` process. Its log is in `~/.local/state/neo/`.
+To stop the server, run `neo --kill-server` (add `--session <name>` for a non-default session; `--force` discards unsaved changes). If the server ever gets stuck and doesn't answer, kill the `neo --server --session <name>` process. Its log is in `~/.local/state/neo/`.
 
 ## Limitations
 

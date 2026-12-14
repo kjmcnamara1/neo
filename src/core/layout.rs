@@ -87,14 +87,31 @@ pub enum Place {
     },
 }
 
-/// A pane tree to build a panel from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A pane tree to build a panel or a layout from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tree {
     Pane(PaneId),
     Split(Axis, Vec<Tree>),
 }
 
 impl Tree {
+    /// The panes in layout order.
+    pub fn panes(&self) -> Vec<PaneId> {
+        match self {
+            Tree::Pane(p) => vec![*p],
+            Tree::Split(_, children) => children.iter().flat_map(Tree::panes).collect(),
+        }
+    }
+
+    pub fn map(self, f: &mut impl FnMut(PaneId) -> PaneId) -> Tree {
+        match self {
+            Tree::Pane(p) => Tree::Pane(f(p)),
+            Tree::Split(axis, children) => {
+                Tree::Split(axis, children.into_iter().map(|c| c.map(f)).collect())
+            }
+        }
+    }
+
     fn into_node(self) -> Option<Node> {
         match self {
             Tree::Pane(p) => Some(Node::Leaf(p)),
@@ -375,6 +392,27 @@ impl Layout {
             root: Node::Leaf(pane),
             panels: Vec::new(),
         }
+    }
+
+    /// A layout with no panels; `None` for a tree without panes.
+    pub fn from_tree(tree: Tree) -> Option<Layout> {
+        Some(Layout {
+            root: tree.into_node()?,
+            panels: Vec::new(),
+        })
+    }
+
+    /// The tiled pane tree (panels left out).
+    pub fn tiled_tree(&self) -> Tree {
+        fn tree(n: &Node) -> Tree {
+            match n {
+                Node::Leaf(p) => Tree::Pane(*p),
+                Node::Split { axis, children } => {
+                    Tree::Split(*axis, children.iter().map(tree).collect())
+                }
+            }
+        }
+        tree(&self.root)
     }
 
     /// Splits `target`, placing `new` after it. No-op if `target` is absent.

@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use neo::core::key::Key;
 use neo::core::session::SpaceRequest;
 use neo::protocol::{ClientMsg, ServerMsg, handshake, read_msg, write_msg};
 
@@ -96,8 +95,7 @@ fn binary_server_mode_serves_and_quits() {
         ServerMsg::Draw { .. } => {}
         other => panic!("expected Draw, got {other:?}"),
     }
-    write_msg(&mut s, &ClientMsg::Key(Key::ctrl('w'))).unwrap();
-    write_msg(&mut s, &ClientMsg::Key(Key::char('Z'))).unwrap();
+    write_msg(&mut s, &ClientMsg::Shutdown { force: true }).unwrap();
     loop {
         match read_msg::<ServerMsg>(&mut s).unwrap() {
             Some(ServerMsg::Exit { .. }) | None => break,
@@ -132,8 +130,7 @@ fn second_server_exits_quietly() {
         },
     )
     .unwrap();
-    write_msg(&mut s, &ClientMsg::Key(Key::ctrl('w'))).unwrap();
-    write_msg(&mut s, &ClientMsg::Key(Key::char('Z'))).unwrap();
+    write_msg(&mut s, &ClientMsg::Shutdown { force: true }).unwrap();
     assert!(wait_exit(&mut first.0).success());
 }
 
@@ -148,4 +145,63 @@ fn bad_session_name_exits_2() {
         .status()
         .unwrap();
     assert_eq!(st.code(), Some(2));
+}
+
+/// Connects to the server, sends `keys`, then stops it.
+fn session_round(env: &Env, cwd: &Path, keys: &str) {
+    let mut child = env.server();
+    let mut s = connect(&env.sock());
+    handshake(&mut s).unwrap();
+    write_msg(
+        &mut s,
+        &ClientMsg::Hello {
+            cwd: cwd.to_path_buf(),
+            space: SpaceRequest::Auto,
+            files: vec![],
+            width: 80,
+            height: 24,
+            env: vec![],
+            cli: vec![],
+        },
+    )
+    .unwrap();
+    for c in keys.chars() {
+        let key = match c {
+            '\r' => neo::core::key::Key {
+                code: neo::core::key::KeyCode::Enter,
+                mods: Default::default(),
+            },
+            c => neo::core::key::Key::char(c),
+        };
+        write_msg(&mut s, &ClientMsg::Key(key)).unwrap();
+    }
+    write_msg(&mut s, &ClientMsg::Shutdown { force: true }).unwrap();
+    assert!(wait_exit(&mut child.0).success());
+}
+
+#[test]
+fn session_survives_server_restart() {
+    let env = Env::new();
+    let proj = env.runtime.path().join("proj");
+    std::fs::create_dir_all(proj.join(".git")).unwrap();
+    std::fs::write(proj.join("a.txt"), "a\n").unwrap();
+    session_round(&env, &proj, ":vsplit\r:e a.txt\r");
+    let saved = env.state.path().join("neo/t.json");
+    let panes = |v: &serde_json::Value| v["spaces"][0]["windows"][0]["panes"].clone();
+    let first: serde_json::Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(panes(&first).as_array().unwrap().len(), 2, "{first}");
+    // A new server restores it, and saves the same thing on the way out.
+    session_round(&env, &proj, "");
+    let second: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    let shows = |v: &serde_json::Value| -> Vec<serde_json::Value> {
+        panes(v)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["shows"].clone())
+            .collect()
+    };
+    assert_eq!(shows(&first), shows(&second));
+    assert!(first.to_string().contains("a.txt"));
 }

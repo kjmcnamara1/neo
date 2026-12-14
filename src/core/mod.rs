@@ -24,6 +24,7 @@ pub mod motion;
 pub mod multi;
 pub mod multi_buffers;
 pub mod options;
+pub mod persist;
 pub mod popup;
 pub mod prompt;
 pub mod registers;
