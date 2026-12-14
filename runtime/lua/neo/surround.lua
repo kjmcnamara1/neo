@@ -7,7 +7,7 @@
 --
 -- Finding uses the textobjects (`m a <c>` minus `m i <c>`), so every
 -- textobject id works: `b` any bracket, `q` any quote, `t` tag, `f` call.
--- Adding: `)]}>` tight, `([{<` padded with spaces, `b` `()`, `q` `""`, `t`
+-- Adding: `enter` puts the selection on its own lines, `)]}>` tight, `([{<` padded with spaces, `b` `()`, `q` `""`, `t`
 -- asks for a tag, `f` for a function name, `?` for both sides; any other
 -- char is used on both sides.
 
@@ -23,7 +23,7 @@ M.pairs = {
   ["["] = { "[ ", " ]" }, ["]"] = { "[", "]" },
   ["{"] = { "{ ", " }" }, ["}"] = { "{", "}" },
   ["<"] = { "< ", " >" }, [">"] = { "<", ">" },
-  b = { "(", ")" }, q = { '"', '"' },
+  b = { "(", ")" }, q = { '"', '"' }, enter = { "\n", "\n" },
 }
 
 -- Reads one key with `neo.getkey`; `esc` cancels.

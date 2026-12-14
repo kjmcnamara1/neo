@@ -72,6 +72,8 @@ fn block_comments_wrap_and_unwrap() {
     lua(&mut f, "neo.bo.filetype = 'c'");
     select(&mut f, &[[0, 2, 0, 3]]);
     keys(&mut f, "space C");
+    assert_eq!(f.text(), "  /* a */ + b\n");
+    keys(&mut f, "u x space C");
     assert_eq!(f.text(), "  /* a + b */\n");
     keys(&mut f, "space C");
     assert_eq!(f.text(), "  a + b\n");
@@ -90,6 +92,10 @@ fn surround_adds_deletes_and_replaces() {
     assert_eq!(f.text(), "\"foo\" bar\n");
     keys(&mut f, "m d \"");
     assert_eq!(f.text(), "foo bar\n");
+
+    select(&mut f, &[[0, 0, 0, 3]]);
+    keys(&mut f, "m s enter");
+    assert_eq!(f.text(), "\nfoo\n bar\n");
 
     let mut f = bx("say(\"hi\")\n");
     select(&mut f, &[[0, 6, 0, 7]]);

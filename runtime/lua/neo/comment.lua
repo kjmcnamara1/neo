@@ -42,7 +42,12 @@ end
 
 -- The line (`kind` 1) or block (2) template at `row, col`.
 local function template(kind, row, col)
-  local lang = neo.treesitter.lang_at(row, col) or neo.bo.filetype
+  local lang = neo.treesitter.lang_at(row, col)
+  -- A layer with no comments of its own (python's comments inject the
+  -- `comment` grammar) takes the buffer's.
+  if not lang or not M.langs[lang] then
+    lang = neo.bo.filetype
+  end
   local own = lang == neo.bo.filetype and neo.bo.commentstring or ""
   local entry = M.langs[lang] or {}
   if kind == 1 and own ~= "" then
@@ -159,19 +164,13 @@ function M.toggle_lines(opts)
   end
 end
 
--- Toggles a block comment around each selection (around its line's text
--- when the selection is one char).
+-- Toggles a block comment around each selection's text (`x` first for a
+-- whole line; surrounding whitespace stays outside).
 function M.toggle_block()
   local edits = {}
   for _, r in ipairs(text.ranges()) do
     local lo, hi = r[1], r[2]
     local sel = text.between(lo, hi)
-    if #sel <= 1 and not sel:match("\n") then
-      local line = neo.lines(lo[1], lo[1] + 1)[1] or ""
-      lo = { lo[1], #line:match("^%s*") }
-      hi = { lo[1], #line:match("^(.-)%s*$") }
-      sel = line:sub(lo[2] + 1, hi[2])
-    end
     local cs = template(2, lo[1], lo[2])
     local l, rt = split(cs)
     if not l then
