@@ -87,6 +87,7 @@ enum Host<'a> {
     Run {
         session: &'a mut Session,
         w: WindowId,
+        switch_pos: usize,
     },
 }
 
@@ -130,13 +131,28 @@ impl Host<'_> {
     fn option(&self, name: &str) -> Option<usize> {
         match self {
             Host::Init { layer, base, .. } => Options::resolve(&[base, &layer.options]).get(name),
-            Host::Run { session, w } => session.window(*w)?.options.get(name),
+            Host::Run {
+                session,
+                w,
+                switch_pos,
+            } => {
+                let w = session.window_after(*w, *switch_pos);
+                session.window(w)?.options.get(name)
+            }
         }
     }
 
     fn run(&mut self) -> mlua::Result<(&mut Session, WindowId)> {
         match self {
-            Host::Run { session, w } => Ok((session, *w)),
+            Host::Run {
+                session,
+                w,
+                switch_pos,
+            } => {
+                *w = session.window_after(*w, *switch_pos);
+                *switch_pos = session.window_switches.len();
+                Ok((session, *w))
+            }
             Host::Init { .. } => Err(rt("no window while init.lua runs")),
         }
     }
@@ -345,11 +361,13 @@ fn with_host<R>(
             "cmd",
             scope.create_function(move |_, line: String| {
                 let mut h = borrow()?;
-                let (s, w) = h.run()?;
+                let (s, mut w) = h.run()?;
                 let line = line.strip_prefix(':').unwrap_or(&line);
                 for a in typed::parse(line).map_err(rt)? {
+                    let sw = s.window_switches.len();
                     s.apply_with(w, a, Ctx::default())
                         .map_err(|e| rt(e.to_string()))?;
+                    w = s.window_after(w, sw);
                 }
                 Ok(())
             })?,
@@ -1013,19 +1031,29 @@ impl Session {
             LuaCall::Function(..) | LuaCall::Key(..) | LuaCall::Prompt(..) => INIT,
             LuaCall::Chunk(_) => CHUNK,
         };
+        let switch_pos = self.window_switches.len();
         self.in_lua = true;
-        let result = with_host(&lua, Host::Run { session: self, w }, || match call {
-            LuaCall::Function(i, count) => {
-                let fns: Table = lua.named_registry_value(FNS)?;
-                let f: Function = fns.raw_get(i)?;
-                f.call::<()>(count)
-            }
-            LuaCall::Key(id, name) | LuaCall::Prompt(id, name) => match take_pending(&lua, id)? {
-                Some(f) => f.call::<()>(name),
-                None => Ok(()),
+        let result = with_host(
+            &lua,
+            Host::Run {
+                session: self,
+                w,
+                switch_pos,
             },
-            LuaCall::Chunk(code) => lua.load(code).set_name(format!("={CHUNK}")).exec(),
-        });
+            || match call {
+                LuaCall::Function(i, count) => {
+                    let fns: Table = lua.named_registry_value(FNS)?;
+                    let f: Function = fns.raw_get(i)?;
+                    f.call::<()>(count)
+                }
+                LuaCall::Key(id, name) | LuaCall::Prompt(id, name) => match take_pending(&lua, id)?
+                {
+                    Some(f) => f.call::<()>(name),
+                    None => Ok(()),
+                },
+                LuaCall::Chunk(code) => lua.load(code).set_name(format!("={CHUNK}")).exec(),
+            },
+        );
         self.in_lua = false;
         result.map_err(|e| fail(flatten(&e, chunk)))
     }

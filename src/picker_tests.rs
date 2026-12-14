@@ -34,21 +34,38 @@ fn px() -> Fx {
     f
 }
 
+fn sync_window(f: &mut Fx) {
+    for (from, to) in f.s.take_window_switches() {
+        if f.w == from {
+            f.w = to;
+        }
+    }
+}
+
 fn lua(f: &mut Fx, code: &str) -> Result<(), String> {
-    f.s.apply(f.w, EvalLua(code.to_string()))
-        .map_err(|e| e.to_string())
+    let r =
+        f.s.apply(f.w, EvalLua(code.to_string()))
+            .map_err(|e| e.to_string());
+    sync_window(f);
+    r
+}
+
+fn keys_raw(f: &mut Fx, s: &str) {
+    for k in parse_keys(s).unwrap() {
+        f.s.handle_key(f.w, k);
+        sync_window(f);
+    }
 }
 
 fn keys(f: &mut Fx, s: &str) {
-    for k in parse_keys(s).unwrap() {
-        f.s.handle_key(f.w, k);
-    }
+    keys_raw(f, s);
     assert!(f.message().is_none_or(|m| !m.error), "{:?}", f.message());
 }
 
 fn typed(f: &mut Fx, s: &str) {
     for c in s.chars() {
         f.s.handle_key(f.w, crate::core::key::Key::char(c));
+        sync_window(f);
     }
 }
 
@@ -253,5 +270,161 @@ fn alt_enter_sends_the_results_to_a_multibuffer() {
     assert_eq!(
         std::fs::read_to_string(root.join("src/b.rs")).unwrap(),
         "x b() {}\n"
+    );
+}
+
+#[test]
+fn workspaces_picker_lists_filters_and_switches() {
+    let mut f = px();
+    let wa = f.w;
+    let other = f._tmp.path().join("other");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    std::fs::write(other.join("b.txt"), "beta\n").unwrap();
+    let wb =
+        f.s.attach(&other, &crate::core::session::SpaceRequest::Auto, 100, 30);
+    let space_b = f.s.window(wb).unwrap().space;
+    f.s.open_file(wb, &other.join("b.txt")).unwrap();
+    f.s.space_mut(space_b).unwrap().git = Some(crate::git::RepoInfo {
+        branch: "main".into(),
+        ..Default::default()
+    });
+    f.s.handle_key(wb, crate::core::key::Key::char('i'));
+    f.s.handle_key(wb, crate::core::key::Key::char('!'));
+    f.s.handle_key(
+        wb,
+        crate::core::key::Key {
+            code: crate::core::key::KeyCode::Esc,
+            mods: Default::default(),
+        },
+    );
+    f.s.detach(wb);
+
+    keys(&mut f, "space w");
+    assert_eq!(
+        f.win().layout.panels()[0].title.as_deref(),
+        Some("Workspaces")
+    );
+    let text = f.text();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines[0].contains("other") && lines[0].contains("[+]") && lines[0].contains("main"),
+        "{}",
+        f.text()
+    );
+    assert!(
+        lines[1].contains("proj") && lines[1].contains('*'),
+        "{}",
+        f.text()
+    );
+
+    typed(&mut f, "^oth");
+    assert_eq!(f.text().lines().count(), 1);
+    assert!(f.text().contains("other"));
+
+    keys(&mut f, "enter");
+    assert_eq!(f.w, wb);
+    assert!(f.s.window(wa).unwrap().layout.panels().is_empty());
+    assert!(f.win().layout.panels().is_empty());
+    assert_eq!(f.text(), "!beta\n");
+
+    // `space w` + `enter` toggles straight back to the previous workspace (MRU).
+    keys(&mut f, "space w");
+    assert!(
+        f.text().lines().next().unwrap().contains("proj"),
+        "{}",
+        f.text()
+    );
+    keys(&mut f, "enter");
+    assert_eq!(f.w, wa);
+    assert!(f.win().layout.panels().is_empty());
+    assert_eq!(f.text(), "alpha\n");
+}
+
+#[test]
+fn workspaces_picker_deletes_and_adds() {
+    let mut f = px();
+    let other = f._tmp.path().join("other");
+    let third = f._tmp.path().join("third");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    std::fs::create_dir_all(third.join(".git")).unwrap();
+    std::fs::write(other.join("b.txt"), "beta\n").unwrap();
+    std::fs::write(third.join("c.txt"), "gamma\n").unwrap();
+    let wb =
+        f.s.attach(&other, &crate::core::session::SpaceRequest::Auto, 100, 30);
+    f.s.open_file(wb, &other.join("b.txt")).unwrap();
+    f.s.handle_key(wb, crate::core::key::Key::char('i'));
+    f.s.handle_key(wb, crate::core::key::Key::char('!'));
+    f.s.handle_key(
+        wb,
+        crate::core::key::Key {
+            code: crate::core::key::KeyCode::Esc,
+            mods: Default::default(),
+        },
+    );
+    f.s.detach(wb);
+
+    // `d` refuses dirty non-current workspace, `D` force-deletes it and refreshes list.
+    keys(&mut f, "space w esc");
+    keys_raw(&mut f, "d");
+    assert!(
+        f.message()
+            .is_some_and(|m| m.error && m.text.contains("unsaved changes"))
+    );
+    assert_eq!(f.s.spaces().count(), 2);
+    assert_eq!(f.win().layout.panels().len(), 1);
+
+    keys(&mut f, "D");
+    assert_eq!(f.s.spaces().count(), 1);
+    assert_eq!(f.win().layout.panels().len(), 1);
+    assert!(!f.text().contains("other"));
+
+    // `a` prompts for a directory path; nonexistent errors, valid opens & switches.
+    keys(&mut f, "a");
+    assert!(f.win().layout.panels().is_empty());
+    assert_eq!(
+        f.win().prompt.as_ref().map(|p| p.label.as_str()),
+        Some("Workspace path: ")
+    );
+    typed(&mut f, "nope");
+    keys_raw(&mut f, "enter");
+    assert!(
+        f.message()
+            .is_some_and(|m| m.error && m.text.contains("not a directory"))
+    );
+    assert_eq!(f.s.spaces().count(), 1);
+
+    keys(&mut f, "space w esc a");
+    typed(&mut f, &third.display().to_string());
+    keys(&mut f, "enter");
+    assert_eq!(f.s.spaces().count(), 2);
+    assert_eq!(f.s.space(f.win().space).unwrap().name, "third");
+
+    // `d` on current workspace switches to remaining workspace (`proj`) and closes `third`.
+    keys(&mut f, "space w");
+    typed(&mut f, "third");
+    keys(&mut f, "esc d");
+    assert_eq!(f.s.spaces().count(), 1);
+    assert_eq!(f.s.space(f.win().space).unwrap().name, "proj");
+    assert!(f.win().layout.panels().is_empty());
+
+    // `d` on the only remaining workspace reports an error and keeps picker open.
+    keys(&mut f, "space w esc");
+    keys_raw(&mut f, "d");
+    assert!(
+        f.message()
+            .is_some_and(|m| m.error && m.text.contains("cannot close the only space"))
+    );
+    assert_eq!(f.s.spaces().count(), 1);
+    assert_eq!(f.win().layout.panels().len(), 1);
+    keys(&mut f, "q");
+
+    // `space p` lists `workspaces` and opens it.
+    keys(&mut f, "space p");
+    typed(&mut f, "'workspaces");
+    keys(&mut f, "enter");
+    assert_eq!(
+        f.win().layout.panels()[0].title.as_deref(),
+        Some("Workspaces")
     );
 }

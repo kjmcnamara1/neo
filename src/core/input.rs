@@ -29,9 +29,11 @@ impl Session {
         let Some(win) = self.window(w) else { return };
         let recording = win.recording.is_some();
         let was_insert = win.mode == Mode::Insert;
+        let sw = self.window_switches.len();
         self.handle_key_inner(w, key);
-        self.clamp_explorer_cursors(w);
-        if self.replaying > 0 {
+        let active = self.window_after(w, sw);
+        self.clamp_explorer_cursors(active);
+        if active != w || self.replaying > 0 {
             return;
         }
         let Some(win) = self.window_mut(w) else {
@@ -60,6 +62,7 @@ impl Session {
     }
 
     fn handle_key_inner(&mut self, w: WindowId, key: Key) {
+        let sw = self.window_switches.len();
         let Some(win) = self.window_mut(w) else {
             return;
         };
@@ -99,7 +102,8 @@ impl Session {
             }
         };
         if let Err(e) = result {
-            self.set_message(w, e.to_string(), true);
+            let target = self.window_after(w, sw);
+            self.set_message(target, e.to_string(), true);
         }
     }
 
@@ -165,8 +169,11 @@ impl Session {
                         if s.trim().is_empty() {
                             return Ok(());
                         }
+                        let mut cur = w;
                         for a in typed::parse(&s).map_err(ActionError::Failed)? {
-                            self.apply(w, a)?;
+                            let sw = self.window_switches.len();
+                            self.apply(cur, a)?;
+                            cur = self.window_after(cur, sw);
                         }
                         Ok(())
                     }

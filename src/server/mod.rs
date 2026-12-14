@@ -245,6 +245,7 @@ impl Server {
                     finished.push(lang.clone());
                 }
                 handle_event(&mut session, &mut clients, event);
+                apply_window_switches(&mut session, &mut clients);
                 handled += 1;
                 if handled < MAX_BATCH && !session.is_finished() {
                     next = events.try_recv().ok();
@@ -454,11 +455,25 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
     }
 }
 
+/// Moves any client attached to `from` over to `to` after a space switch,
+/// clearing its frame cache so the next render sends a full draw.
+fn apply_window_switches(session: &mut Session, clients: &mut HashMap<ClientId, Client>) {
+    for (from, to) in session.take_window_switches() {
+        for client in clients.values_mut() {
+            if client.window == Some(from) {
+                client.window = Some(to);
+                client.last = None;
+            }
+        }
+    }
+}
+
 /// Returns true when the session is finished and the server must shut down.
 fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> bool {
     if session.is_finished() {
         return true;
     }
+    apply_window_switches(session, clients);
     clients.retain(|_, c| match c.window {
         // A window that exists but is no longer attached was detached by
         // `:detach`; the window stays in the session.
