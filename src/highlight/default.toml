@@ -16,6 +16,9 @@ fg = "yellow"
 bold = true
 underline = true
 
+[Substitute]
+link = "IncSearch"
+
 [FlashMatch]
 link = "Search"
 

@@ -2257,6 +2257,33 @@ impl Session {
         ))
     }
 
+    /// Recomputes the `:s` preview from the open command prompt (none
+    /// when it is not a valid `:s` or matches nothing).
+    pub(crate) fn update_subst_preview(&mut self, w: WindowId) {
+        let line = self
+            .window(w)
+            .and_then(|win| win.prompt.as_ref())
+            .filter(|p| p.kind == PromptKind::Command)
+            .map(|p| p.line.clone());
+        let preview = line
+            .and_then(|l| crate::core::substitute::parse(l.trim()))
+            .and_then(Result::ok)
+            .and_then(|sub| self.substitute_changes(w, &sub).ok())
+            .filter(|(_, cs)| !cs.is_empty())
+            .map(|(_, cs)| {
+                let v = self.view(w);
+                crate::core::substitute::Preview {
+                    pane: self.window(w).expect("window exists").focus,
+                    buffer: self.focused_buffer(w),
+                    matches: cs.iter().map(|c| c.from..c.to).collect(),
+                    lines: crate::core::substitute::preview_lines(&v.text, &cs),
+                }
+            });
+        if let Some(win) = self.window_mut(w) {
+            win.subst_preview = preview;
+        }
+    }
+
     fn substitute(
         &mut self,
         w: WindowId,

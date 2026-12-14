@@ -7,6 +7,7 @@ use regex::Regex;
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
+use crate::core::ids::{BufferId, PaneId};
 use crate::core::selection::Selection;
 use crate::core::text;
 
@@ -165,6 +166,79 @@ pub fn changes(t: &Rope, rows: &[Span<usize>], s: &Subst, re: &Regex, eol: &str)
     out
 }
 
+/// The live `:s` preview (`inccommand=split`) for one pane: the matched
+/// char ranges, painted in the pane, and the changed lines after
+/// replacement, shown in a box below.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub pane: PaneId,
+    pub buffer: BufferId,
+    pub matches: Vec<Span<usize>>,
+    pub lines: Vec<PreviewLine>,
+}
+
+/// One display row of the preview box: `row` (0-based) on the first row
+/// of a changed line, `None` on rows a replacement's line break started;
+/// `replaced` holds char ranges of `text` that came from the replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewLine {
+    pub row: Option<usize>,
+    pub text: String,
+    pub replaced: Vec<Span<usize>>,
+}
+
+/// The changed lines of `t` after `changes` (in order, as `changes` gives).
+pub fn preview_lines(t: &Rope, changes: &[Change]) -> Vec<PreviewLine> {
+    let mut out: Vec<PreviewLine> = Vec::new();
+    let mut i = 0;
+    while i < changes.len() {
+        let row = changes[i].row;
+        let (start, end) = (text::line_start(t, row), text::line_end(t, row));
+        let mut cur = PreviewLine {
+            row: Some(row),
+            text: String::new(),
+            replaced: Vec::new(),
+        };
+        let mut len = 0; // chars in `cur.text`
+        let mut push = |cur: &mut PreviewLine, len: &mut usize, s: &str, repl: bool| {
+            for c in s.chars() {
+                if c == '\n' {
+                    let done = std::mem::replace(
+                        cur,
+                        PreviewLine {
+                            row: None,
+                            text: String::new(),
+                            replaced: Vec::new(),
+                        },
+                    );
+                    out.push(done);
+                    *len = 0;
+                    continue;
+                }
+                cur.text.push(c);
+                if repl {
+                    match cur.replaced.last_mut() {
+                        Some(r) if r.end == *len => r.end += 1,
+                        _ => cur.replaced.push(*len..*len + 1),
+                    }
+                }
+                *len += 1;
+            }
+        };
+        let mut at = start;
+        while i < changes.len() && changes[i].row == row {
+            let c = &changes[i];
+            push(&mut cur, &mut len, &t.slice(at..c.from).to_string(), false);
+            push(&mut cur, &mut len, &c.text, true);
+            at = c.to;
+            i += 1;
+        }
+        push(&mut cur, &mut len, &t.slice(at..end).to_string(), false);
+        out.push(cur);
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
@@ -189,6 +263,27 @@ mod tests {
         assert_eq!(p("s/x").repl, "");
         assert_eq!(p("s/a\\.b/c").pattern, "a\\.b");
         assert!(parse("s/a/b/z").unwrap().is_err());
+    }
+
+    #[test]
+    fn preview_shows_changed_lines() {
+        let t = Rope::from_str("a1a\nb\nxa\n");
+        let re = Regex::new("a").unwrap();
+        let cs = changes(&t, &[0..3], &p("s/a/<&>/g"), &re, "\n");
+        let ls = preview_lines(&t, &cs);
+        assert_eq!(ls.len(), 2);
+        assert_eq!((ls[0].row, ls[0].text.as_str()), (Some(0), "<a>1<a>"));
+        assert_eq!(ls[0].replaced, vec![0..3, 4..7]);
+        assert_eq!((ls[1].row, ls[1].text.as_str()), (Some(2), "x<a>"));
+        let re = Regex::new("1").unwrap();
+        let cs = changes(&t, &[0..1], &p("s/1/\\n/"), &re, "\n");
+        let ls = preview_lines(&t, &cs);
+        assert_eq!(
+            ls.iter()
+                .map(|l| (l.row, l.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(Some(0), "a"), (None, "a")]
+        );
     }
 
     #[test]

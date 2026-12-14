@@ -224,11 +224,15 @@ impl Session {
                     self.incsearch(w);
                     self.update_search_flash(w);
                 }
+                if kind == PromptKind::Command {
+                    self.update_subst_preview(w);
+                }
                 Ok(())
             }
             PromptEvent::Cancel => {
                 win.prompt = None;
                 win.flash = None;
+                win.subst_preview = None;
                 win.after_save = None;
                 self.restore_search_origin(w);
                 self.window_mut(w).expect("window exists").search_origin = None;
@@ -240,6 +244,7 @@ impl Session {
             PromptEvent::Submit(s) => {
                 win.prompt = None;
                 win.flash = None;
+                win.subst_preview = None;
                 let after_save = win.after_save.take();
                 // The search runs again from where the prompt started.
                 self.restore_search_origin(w);

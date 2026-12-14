@@ -75,6 +75,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         user_lua: session.lua.as_ref(),
         search: search.as_ref(),
         flash: win.flash.as_ref(),
+        subst: win.subst_preview.as_ref(),
         yank_flash: win.yank_flash.as_ref(),
         cursorline: win.options.cursorline,
         number: win.options.number,
@@ -153,6 +154,16 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         }
         let border = session.highlights.ui("FloatBorder");
         draw_separators(&mut grid, &win.layout.panel_separators(f), border);
+    }
+
+    if let Some(p) = &win.subst_preview {
+        // Above the prompt row, which overlaps the area without a statusline.
+        let bottom = (area.y + area.height).min(win.height.saturating_sub(1));
+        let area = Rect {
+            height: bottom.saturating_sub(area.y),
+            ..area
+        };
+        draw_subst_preview(&mut grid, session, area, p, tab_width);
     }
 
     // Hover wins over signature help while both are open.
@@ -411,25 +422,108 @@ fn render_confirm(
     let h = rows.len() as u16 + 2;
     let (x, y) = ((width - w) / 2, (avail - h) / 2);
     let (border, normal) = (hl.ui("FloatBorder"), hl.ui("Normal"));
-    for yy in y..y + h {
-        grid.put_line(x, yy, w, "", normal, 1);
-    }
-    let (right, bottom) = (x + w - 1, y + h - 1);
-    for xx in x + 1..right {
-        grid.put(xx, y, "─", border);
-        grid.put(xx, bottom, "─", border);
-    }
-    for yy in y + 1..bottom {
-        grid.put(x, yy, "│", border);
-        grid.put(right, yy, "│", border);
-    }
-    grid.put(x, y, "╭", border);
-    grid.put(right, y, "╮", border);
-    grid.put(x, bottom, "╰", border);
-    grid.put(right, bottom, "╯", border);
+    let r = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    draw_box(grid, r, border, normal);
     put_centred(grid, x + 1, y, w - 2, &title, hl.ui("FloatTitle"));
     for (i, row) in rows.iter().enumerate() {
         grid.put_line(x + 2, y + 1 + i as u16, w.saturating_sub(4), row, normal, 1);
+    }
+}
+
+/// Draws a rounded border around `r` (at least 2×2), its inside cleared to `fill`.
+fn draw_box(grid: &mut Grid, r: Rect, border: Style, fill: Style) {
+    let (right, bottom) = (r.x + r.width - 1, r.y + r.height - 1);
+    for y in r.y..=bottom {
+        grid.put_line(r.x, y, r.width, "", fill, 1);
+        grid.put(r.x, y, "│", border);
+        grid.put(right, y, "│", border);
+    }
+    for x in r.x + 1..right {
+        grid.put(x, r.y, "─", border);
+        grid.put(x, bottom, "─", border);
+    }
+    grid.put(r.x, r.y, "╭", border);
+    grid.put(right, r.y, "╮", border);
+    grid.put(r.x, bottom, "╰", border);
+    grid.put(right, bottom, "╯", border);
+}
+
+/// The `:s` preview (`inccommand=split`): the changed lines after
+/// replacement in a box over the bottom of the window area, numbered,
+/// replacements painted `Substitute`; at most half the area tall.
+fn draw_subst_preview(
+    grid: &mut Grid,
+    session: &Session,
+    area: Rect,
+    p: &crate::core::substitute::Preview,
+    tab_width: usize,
+) {
+    let inner = (p.lines.len() as u16)
+        .min(area.height / 2)
+        .min(area.height.saturating_sub(2));
+    if inner == 0 || area.width < 8 {
+        return;
+    }
+    let hl = &session.highlights;
+    let (normal, border) = (hl.ui("Normal"), hl.ui("FloatBorder"));
+    let (nr, repl) = (
+        normal.overlaid(hl.ui("LineNr")),
+        normal.overlaid(hl.ui("Substitute")),
+    );
+    let r = Rect {
+        x: area.x,
+        y: area.y + area.height - inner - 2,
+        width: area.width,
+        height: inner + 2,
+    };
+    draw_box(grid, r, normal.overlaid(border), normal);
+    let shown = p.lines.len().min(inner as usize);
+    let title = if shown < p.lines.len() {
+        format!(" :s  {} of {} lines ", shown, p.lines.len())
+    } else {
+        " :s ".to_string()
+    };
+    put_centred(grid, r.x + 1, r.y, r.width - 2, &title, hl.ui("FloatTitle"));
+    let digits = p
+        .lines
+        .iter()
+        .filter_map(|l| l.row)
+        .max()
+        .unwrap_or(0)
+        .to_string()
+        .len()
+        + 1;
+    let (tx, tw) = (
+        r.x + 2 + digits as u16,
+        r.width.saturating_sub(4 + digits as u16),
+    );
+    for (i, l) in p.lines.iter().take(shown).enumerate() {
+        let y = r.y + 1 + i as u16;
+        let n = l.row.map_or(String::new(), |row| (row + 1).to_string());
+        grid.put_line(
+            r.x + 2,
+            y,
+            digits as u16 - 1,
+            &format!("{n:>w$}", w = digits - 1),
+            nr,
+            1,
+        );
+        grid.put_line(tx, y, tw, &l.text, normal, tab_width);
+        for g in layout_line(&l.text, tab_width) {
+            if g.col + g.width > tw as usize {
+                break;
+            }
+            if l.replaced.iter().any(|s| s.contains(&g.char_start)) {
+                for c in 0..g.width {
+                    grid.set_style(tx + (g.col + c) as u16, y, repl);
+                }
+            }
+        }
     }
 }
 
@@ -1051,6 +1145,7 @@ struct PaneCtx<'a> {
     search: Option<&'a regex::Regex>,
     /// Flash matches awaiting a label key, for the pane they were set in.
     flash: Option<&'a Flash>,
+    subst: Option<&'a crate::core::substitute::Preview>,
     /// The ranges just yanked, for the pane they were yanked in.
     yank_flash: Option<&'a crate::core::session::YankFlash>,
     /// Highlight the primary cursor's row (explorer panes always do).
@@ -1101,6 +1196,7 @@ fn render_pane(
         user_lua,
         search,
         flash,
+        subst,
         yank_flash,
         cursorline,
         number,
@@ -1155,11 +1251,19 @@ fn render_pane(
     });
     let line_nr = normal.overlaid(hl.resolve(pane.hl_ns, "LineNr"));
     let separator = normal.overlaid(hl.resolve(pane.hl_ns, "MultiSeparator"));
-    let mut searched = vec![false; if search.is_some() { visible.len() } else { 0 }];
+    // Search matches, or the `:s` preview's (painted `Search` alike).
+    let subst = subst.filter(|p| p.pane == pane.id && p.buffer == buffer.id);
+    let mut found: Vec<std::ops::Range<usize>> =
+        subst.map(|p| p.matches.clone()).unwrap_or_default();
     if let Some(re) = search {
-        for r in crate::core::search::matches_in(&buffer.text, re, visible.clone()) {
-            let (a, b) = (r.from().max(visible.start), r.to().min(visible.end));
-            for slot in &mut searched[a - visible.start..b.max(a) - visible.start] {
+        let ms = crate::core::search::matches_in(&buffer.text, re, visible.clone());
+        found.extend(ms.iter().map(|r| r.from()..r.to()));
+    }
+    let mut searched = vec![false; if found.is_empty() { 0 } else { visible.len() }];
+    for r in found {
+        let (a, b) = (r.start.max(visible.start), r.end.min(visible.end));
+        if a < b {
+            for slot in &mut searched[a - visible.start..b - visible.start] {
                 *slot = true;
             }
         }
@@ -3243,5 +3347,47 @@ mod tests {
         assert_eq!(fr.cursor_shape, CursorShape::Bar);
         assert_eq!(fr.grid.get(4, 0).symbol, "d");
         assert_eq!(fr.grid.get(4, 0).style.bg, sec(&f));
+    }
+
+    #[test]
+    fn substitute_preview_paints_matches_and_shows_the_box() {
+        let mut f = fx(30, 10, "a1\nb\nxa\n");
+        for c in ":%s/a/AA/g".chars() {
+            f.s.handle_key(f.w, crate::core::key::Key::char(c));
+        }
+        let fr = frame(&f);
+        let search = f.s.highlights.ui("Search").bg;
+        assert_eq!(fr.grid.get(1, 2).style.bg, search);
+        assert_ne!(fr.grid.get(0, 2).style.bg, search);
+        let rows: Vec<String> = (0..fr.grid.height).map(|y| row_of(&fr, y)).collect();
+        let at = rows
+            .iter()
+            .position(|r| r.contains("AA1"))
+            .expect("preview row");
+        assert!(rows[at].contains("1 AA1"), "{:?}", rows);
+        assert!(rows[at + 1].contains("3 xAA"), "{:?}", rows);
+        let x = rows[at][..rows[at].find("AA1").unwrap()].chars().count() as u16;
+        assert_eq!(
+            fr.grid.get(x, at as u16).style,
+            f.s.highlights
+                .ui("Normal")
+                .overlaid(f.s.highlights.ui("Substitute"))
+        );
+        // The buffer is untouched until Enter; Esc drops the preview.
+        assert_eq!(
+            f.s.buffer(f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer)
+                .unwrap()
+                .text
+                .to_string(),
+            "a1\nb\nxa\n"
+        );
+        f.s.handle_key(
+            f.w,
+            crate::core::key::Key {
+                code: crate::core::key::KeyCode::Esc,
+                mods: Default::default(),
+            },
+        );
+        assert!(f.s.window(f.w).unwrap().subst_preview.is_none());
     }
 }

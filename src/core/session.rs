@@ -123,6 +123,8 @@ pub struct Window {
     /// Search prompts label their matches (flash's search mode); `alt-s`
     /// in a search prompt flips it.
     pub search_labels: bool,
+    /// The live `:s` preview while the command prompt holds one.
+    pub subst_preview: Option<crate::core::substitute::Preview>,
     /// The ranges just yanked, drawn with `IncSearch` until `until`
     /// (nvim's `vim.hl.on_yank`).
     pub yank_flash: Option<YankFlash>,
@@ -730,6 +732,7 @@ impl Session {
                 last_find: None,
                 hlsearch: false,
                 search_labels: true,
+                subst_preview: None,
                 flash: None,
                 yank_flash: None,
                 search_origin: None,
