@@ -3,7 +3,7 @@ use ropey::Rope;
 use crate::core::buffer::LineEnding;
 use crate::core::changeset::{Assoc, ChangeSet};
 use crate::core::selection::{Range, Selection};
-use crate::core::text::{char_class, last_line, line_end, line_start};
+use crate::core::text::{char_class, first_non_ws, last_line, line_end, line_start};
 use crate::core::visual::char_col;
 
 /// One replacement of `from..to` by `ins`.
@@ -218,14 +218,33 @@ pub fn delete_to_line_end(text: &Rope, sel: &Selection) -> (ChangeSet, Selection
     })
 }
 
-/// `X`: each selection grown to whole lines.
+/// `X`: each selection grows by one step over the lines it touches: their
+/// text from the first non-blank, then from the line starts, then with the
+/// line ending. Whole lines stay as they are. A backward selection stays
+/// backward.
 pub fn extend_to_line_bounds(text: &Rope, sel: &Selection) -> Selection {
     let len = text.len_chars();
     sel.clone().transform(|r| {
         let first = text.char_to_line(r.from().min(len));
         let last = text.char_to_line(r.to().saturating_sub(1).max(r.from()).min(len));
-        let (a, b) = (line_start(text, first), line_start(text, last + 1));
-        if b > a { Range::new(a, b) } else { r }
+        let start = line_start(text, first);
+        let stages = [
+            (first_non_ws(text, first), line_end(text, last)),
+            (start, line_end(text, last)),
+            (start, line_start(text, last + 1)),
+        ];
+        let covered = |&(a, b): &(usize, usize)| a >= b || (r.from() <= a && b <= r.to());
+        let (a, b) = stages
+            .into_iter()
+            .find(|s| !covered(s))
+            .unwrap_or(stages[2]);
+        if a >= b {
+            r
+        } else if r.head < r.anchor {
+            Range::new(b, a)
+        } else {
+            Range::new(a, b)
+        }
     })
 }
 
@@ -634,16 +653,25 @@ pub fn open_line(
     (cs, selection_from(ranges, sel))
 }
 
+/// `x` (Helix's `extend_line`): each selection grows to whole lines, then
+/// by `count` more lines below it, or above it when it is backward.
 pub fn select_line(text: &Rope, sel: &Selection, count: usize) -> Selection {
     let count = count.max(1);
+    let len = text.len_chars();
     sel.clone().transform(|r| {
-        let line = text.char_to_line(r.cursor());
-        let start = line_start(text, text.char_to_line(r.from()));
-        let mut end = line_start(text, line + count);
-        if r.from() == start && r.to() == end {
-            end = line_start(text, line + 2 * count);
+        let first = text.char_to_line(r.from().min(len));
+        let last = text.char_to_line(r.to().saturating_sub(1).max(r.from()).min(len));
+        let (start, end) = (line_start(text, first), line_start(text, last + 1));
+        let n = if r.from() == start && r.to() == end {
+            count
+        } else {
+            count - 1
+        };
+        if r.head < r.anchor {
+            Range::new(end, line_start(text, first.saturating_sub(n)))
+        } else {
+            Range::new(start, line_start(text, last + 1 + n))
         }
-        Range::new(start, end)
     })
 }
 
@@ -854,6 +882,10 @@ mod tests {
             select_line(&t, &sel(&[(7, 8)]), 1).primary(),
             Range::new(6, 8)
         );
+        // Backward: grows upward.
+        let up = select_line(&t, &sel(&[(5, 4)]), 1);
+        assert_eq!(up.primary(), Range::new(6, 3));
+        assert_eq!(select_line(&t, &up, 1).primary(), Range::new(6, 0));
     }
     #[test]
     fn copy_below_clamps() {
@@ -971,7 +1003,7 @@ mod tests {
     fn line_bounds_grow_and_shrink() {
         let t = Rope::from("ab\ncd\nef\n");
         let grown = extend_to_line_bounds(&t, &sel(&[(1, 4)]));
-        assert_eq!(grown.primary(), Range::new(0, 6));
+        assert_eq!(grown.primary(), Range::new(0, 5));
         let shrunk = shrink_to_line_bounds(&t, &sel(&[(1, 8)]));
         assert_eq!(shrunk.primary(), Range::new(3, 6));
         // No whole line inside: unchanged.
@@ -979,6 +1011,22 @@ mod tests {
             shrink_to_line_bounds(&t, &sel(&[(1, 2)])).primary(),
             Range::new(1, 2)
         );
+        let t = Rope::from("  ab \ncd\n");
+        let x = |r: (usize, usize)| extend_to_line_bounds(&t, &sel(&[r])).primary();
+        // Forward (or a cursor): first non-blank, line start, line ending.
+        assert_eq!(x((3, 4)), Range::new(2, 5));
+        assert_eq!(x((2, 5)), Range::new(0, 5));
+        assert_eq!(x((0, 5)), Range::new(0, 6));
+        assert_eq!(x((0, 6)), Range::new(0, 6));
+        // Backward stays backward.
+        assert_eq!(x((4, 3)), Range::new(5, 2));
+        assert_eq!(x((5, 2)), Range::new(5, 0));
+        assert_eq!(x((5, 0)), Range::new(6, 0));
+        // A blank line skips the empty first step.
+        let t = Rope::from("  \nx");
+        let x = |r: (usize, usize)| extend_to_line_bounds(&t, &sel(&[r])).primary();
+        assert_eq!(x((0, 1)), Range::new(0, 2));
+        assert_eq!(x((0, 2)), Range::new(0, 3));
     }
 
     #[test]

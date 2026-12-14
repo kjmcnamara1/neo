@@ -622,6 +622,34 @@ mod tests {
         assert_eq!(f.scroll(), before + 11);
     }
     #[test]
+    fn half_page_keeps_the_cursor_out_of_the_scrolloff_band() {
+        let mut f = fx(80, 12);
+        f.open_lines(100);
+        let so = 5;
+        press_key(&mut f.s, f.w, Key::ctrl('d'));
+        assert_eq!(cursor_line(&f), f.scroll() + so);
+        press_key(&mut f.s, f.w, Key::ctrl('u'));
+        assert_eq!((f.scroll(), cursor_line(&f)), (0, so));
+        k(&mut f.s, f.w, "ge");
+        press_key(&mut f.s, f.w, Key::ctrl('u'));
+        let h = f.s.focused_height_for_test(f.w);
+        assert_eq!(cursor_line(&f), f.scroll() + h - 1 - so);
+    }
+    #[test]
+    fn x_grows_the_line_in_steps() {
+        for (keys, want) in [
+            ("Xd", "a\n  \nb\n"),
+            ("XXd", "a\n\nb\n"),
+            ("XXXd", "a\nb\n"),
+            ("XXXXd", "a\nb\n"),
+        ] {
+            let mut f = with_text("a\n  foo bar \nb\n");
+            k(&mut f.s, f.w, "jl");
+            k(&mut f.s, f.w, keys);
+            assert_eq!(f.text(), want, "{keys}");
+        }
+    }
+    #[test]
     fn increment_line_bounds_and_insert_deletes_by_key() {
         let mut f = with_text("n = 41\nfoo bar\n");
         k(&mut f.s, f.w, "2");
@@ -630,7 +658,7 @@ mod tests {
         press_key(&mut f.s, f.w, Key::ctrl('x'));
         assert_eq!(f.text(), "n = 42\nfoo bar\n");
         k(&mut f.s, f.w, "jX");
-        assert_eq!(texts(&f), ["foo bar\n"]);
+        assert_eq!(texts(&f), ["foo bar"]);
         k(&mut f.s, f.w, "A");
         press_key(&mut f.s, f.w, Key::ctrl('w'));
         assert_eq!(f.text(), "n = 42\nfoo \n");

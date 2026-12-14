@@ -250,11 +250,12 @@ local function ask(labels, done)
 end
 
 -- The definition of `id`. An undefined punctuation or whitespace id is
--- the text between two of that character, as in mini.ai.
+-- the text between two of that character, as in mini.ai; its `a` adds
+-- only the second one.
 local function lookup(id)
   local def = defs[id]
   if not def and type(id) == "string" and id:match("^[%p%s]$") then
-    def = { pair = { id, id } }
+    def = { pair = { id, id }, trailing = true }
   end
   return def
 end

@@ -20,7 +20,7 @@ use crate::core::multi::{Multi, Row};
 use crate::core::popup::{Popup, wrap};
 use crate::core::prompt::{Completion, PromptKind};
 use crate::core::session::{Flash, Pane, Session, Window};
-use crate::core::text::inside_crlf;
+use crate::core::text::{inside_crlf, last_line};
 use crate::core::visual::{char_col, layout_line};
 use crate::highlight::Highlights;
 use crate::syntax::SyntaxLoader;
@@ -1193,10 +1193,17 @@ fn render_pane(
         .as_ref()
         .map(|ex| crate::core::explorer::decor_rows(&buffer.text, ex, first..last));
 
+    // The empty line after a final line ending is drawn only while the
+    // cursor is on it (Insert at the end of the file).
+    let shown = if buffer.term.is_none() && num_cursor <= last_line(&buffer.text) {
+        last_line(&buffer.text) + 1
+    } else {
+        buffer.line_count()
+    };
     for row in 0..rect.height {
         let idx = pane.scroll.saturating_add(row as usize);
         let y = rect.y + row;
-        if idx >= buffer.line_count() {
+        if idx >= shown {
             grid.put_line(full.x, y, full.width, "", normal, tab_width);
             continue;
         }
@@ -1799,6 +1806,8 @@ mod tests {
         assert!(rows[2].starts_with("3 c"), "{rows:?}");
         assert!(rows[3].starts_with("1 d"), "{rows:?}");
         assert!(rows[4].starts_with("2 e"), "{rows:?}");
+        // The empty line after the final line ending is not drawn.
+        assert_eq!(row_of(&frame(&f), 5).trim(), "");
 
         f.s.window_mut(f.w).unwrap().options.relativenumber = false;
         let fr = frame(&f);

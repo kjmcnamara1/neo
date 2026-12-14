@@ -675,13 +675,54 @@ fn punctuation_fallback() {
     assert_eq!(prim(&f), Range::new(2, 3));
     cursor(&mut f, 2);
     keys(&mut f, "m a _");
-    assert_eq!(prim(&f), Range::new(1, 4));
+    assert_eq!(prim(&f), Range::new(2, 4));
     let mut f = bx("a b c");
     cursor(&mut f, 2);
     keys(&mut f, "m i space");
     assert_eq!(prim(&f), Range::new(2, 3));
     keys(&mut f, "m a Z");
     assert_eq!(msg(&f).as_deref(), Some("no textobject Z"));
+}
+
+#[test]
+fn subword() {
+    for (text, inner, around) in [
+        ("x fooBarBaz", (5, 8), (5, 8)),
+        ("x foo_bar_baz", (6, 9), (6, 10)),
+        ("x HTTPServer", (6, 12), (6, 12)),
+    ] {
+        let mut f = bx(text);
+        cursor(&mut f, 7);
+        keys(&mut f, "m i w");
+        assert_eq!(prim(&f), Range::new(inner.0, inner.1), "{text}");
+        cursor(&mut f, 7);
+        keys(&mut f, "m a w");
+        assert_eq!(prim(&f), Range::new(around.0, around.1), "{text}");
+        // `w` then `b` still covers the whole word.
+        cursor(&mut f, 7);
+        keys(&mut f, "w b");
+        assert_eq!(prim(&f).from(), 2, "{text}");
+    }
+    // The last part takes the `_` before it.
+    let mut f = bx("foo_bar");
+    cursor(&mut f, 5);
+    keys(&mut f, "m a w");
+    assert_eq!(prim(&f), Range::new(3, 7));
+}
+
+#[test]
+fn paragraph() {
+    let mut f = bx("a\nb\n\nc\n\n\nd");
+    cursor(&mut f, 2);
+    keys(&mut f, "m i p");
+    assert_eq!(prim(&f), Range::new(0, 4));
+    cursor(&mut f, 2);
+    keys(&mut f, "m a p");
+    assert_eq!(prim(&f), Range::new(0, 5));
+    // The last paragraph takes the blank lines before it.
+    cursor(&mut f, 9);
+    keys(&mut f, "m a p");
+    assert_eq!(prim(&f), Range::new(7, 10));
 }
 
 #[test]

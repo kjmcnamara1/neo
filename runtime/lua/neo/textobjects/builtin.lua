@@ -103,6 +103,83 @@ local function argument(ctx)
   return out
 end
 
+-- The camelCase / snake_case parts of each word in the window (`a` adds
+-- the `_`s after the part, or before it when none follow).
+local function subwords(ctx)
+  local out, first = {}, ctx.window.first_row
+  for k, line in ipairs(ctx.lines(first, ctx.window.last_row)) do
+    local row = first + k - 1
+    for ws, word in line:gmatch("()([%w_]+)") do
+      local p = 1
+      while p <= #word do
+        local s, e = word:find("^_+", p)
+        if not s then
+          s = p
+          local up = word:match("^%u+", p)
+          if up and #up > 1 and word:sub(p + #up, p + #up):match("%l") then
+            e = p + #up - 2 -- "HTTPServer": the acronym stops before "Server"
+          else
+            e = p + #(up or "") - 1 + #word:match("^[%l%d]*", p + #(up or ""))
+          end
+          local as, ae = s, e
+          local trail = word:match("^_+", e + 1)
+          if trail then
+            ae = e + #trail
+          else
+            local lead = word:sub(1, s - 1):match("_+$")
+            as = s - #(lead or "")
+          end
+          local col = ws - 2 -- word index 1 is line col ws - 1 (0-based)
+          out[#out + 1] = {
+            a = { row, col + as, row, col + ae + 1 },
+            i = { row, col + s, row, col + e + 1 },
+          }
+        end
+        p = e + 1
+      end
+    end
+  end
+  return out
+end
+
+local function blank(line)
+  return not line:find("%S")
+end
+
+-- Runs of non-blank (or blank) lines as whole lines; a paragraph's `a`
+-- adds the blank lines after it, or before it at the end.
+local function paragraphs(ctx)
+  local first, last_row = ctx.window.first_row, ctx.buffer_range[3]
+  local lines = ctx.lines(first, ctx.window.last_row)
+  local runs, k = {}, 1
+  while k <= #lines do
+    local j = k
+    while j < #lines and blank(lines[j + 1]) == blank(lines[k]) do
+      j = j + 1
+    end
+    runs[#runs + 1] = { k, j, blank(lines[k]) }
+    k = j + 1
+  end
+  local function range(t, b)
+    local row = first + b - 1
+    if row < last_row then
+      return { first + t - 1, 0, row + 1, 0 }
+    end
+    return { first + t - 1, 0, row, #lines[b] }
+  end
+  local out = {}
+  for n, r in ipairs(runs) do
+    local t, b = r[1], r[2]
+    if not r[3] and runs[n + 1] then
+      b = runs[n + 1][2]
+    elseif not r[3] and runs[n - 1] then
+      t = runs[n - 1][1]
+    end
+    out[#out + 1] = { a = range(t, b), i = range(r[1], r[2]) }
+  end
+  return out
+end
+
 local defs = {
   b = { pair = { { "(", ")" }, { "[", "]" }, { "{", "}" } } },
   q = { pair = { { '"', '"' }, { "'", "'" }, { "`", "`" } } },
@@ -120,12 +197,17 @@ local defs = {
       return out
     end,
   },
-  -- A terminal prompt / command (`a`: prompt + command, `i`: command).
+  w = { find = subwords },
+  -- A terminal prompt / command (`a`: prompt + command, `i`: command);
+  -- outside a terminal with prompt zones, a paragraph.
   p = {
     find = function(ctx)
       local out = {}
       for _, z in ipairs(neo.terminal.zones(ctx.window.first_row, ctx.window.last_row)) do
         out[#out + 1] = { a = z.prompt, i = z.command or z.prompt }
+      end
+      if #out == 0 then
+        return paragraphs(ctx)
       end
       return out
     end,

@@ -86,8 +86,8 @@ neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.ne
 | Key | Action |
 |---|---|
 | `v` | toggle Extend mode, where motions extend the selection (`Esc` leaves it) |
-| `x` | select the whole line (count: that many lines) |
-| `X` / `alt-x` | extend the selections to whole lines / shrink them to the whole lines inside |
+| `x` | select the whole line, then grow by a line below (above for a backward selection; count: that many lines) |
+| `X` / `alt-x` | grow each selection over its lines in steps: from the first non-blank to the line end, from the line start, then with the line ending / shrink to the whole lines inside |
 | `%` | select the whole file |
 | `;` | collapse the selection to the cursor |
 | `alt-;` | flip the selection's direction |
@@ -729,9 +729,10 @@ Textobjects follow [mini.ai](https://github.com/echasnovski/mini.nvim/blob/main/
 | `a` | an argument inside brackets. `a` includes one adjacent comma |
 | `?` | prompts for the left and right edges, then selects between them |
 | `d` | a language server diagnostic |
-| `p` | a terminal prompt (`a`: prompt + command; `i`: command) |
+| `w` | a subword: a camelCase or snake_case part. `a` adds the `_`s after it (before it for the last part) |
+| `p` | a paragraph (`a` adds the blank lines after it); in a terminal, a prompt (`a`: prompt + command; `i`: command) |
 | `o` | a terminal command's output (`a`: full output lines; `i`: trimmed output) |
-| other punctuation or space | the text between two of that character, e.g. `m i ,` |
+| other punctuation or space | the text between two of that character, e.g. `m i ,`; `a` adds only the second one |
 
 Quote pairs match only within one line, and `pair` does not skip escaped delimiters (mini.ai does the same).
 

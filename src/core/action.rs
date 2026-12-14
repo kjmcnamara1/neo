@@ -472,6 +472,7 @@ impl Session {
                     Motion::LineUp
                 };
                 self.do_move(w, motion, n);
+                self.cursor_into_band(w);
             }
             Action::ScrollPage { down } => {
                 let n = self.focused_height(w).max(1) * count;
@@ -482,6 +483,7 @@ impl Session {
                     Motion::LineUp
                 };
                 self.do_move(w, motion, n);
+                self.cursor_into_band(w);
                 self.ensure_cursor_visible(w);
             }
             Action::AlignView(align) => {
@@ -1702,6 +1704,13 @@ impl Session {
     /// cursor into the scrolloff band if it fell outside.
     fn scroll_lines(&mut self, w: WindowId, delta: isize) {
         self.scroll_by(w, delta);
+        self.cursor_into_band(w);
+    }
+
+    /// Moves the primary cursor into the scrolloff band of the focused
+    /// pane's view; the band reaches the view's edge only at the file's
+    /// first or last line.
+    fn cursor_into_band(&mut self, w: WindowId) {
         let h = self.focused_height(w);
         if h == 0 {
             return;
@@ -1711,9 +1720,18 @@ impl Session {
         let so = self.window_options(w).scrolloff.min((h - 1) / 2);
         let cursor = v.sel.primary().cursor().min(v.text.len_chars());
         let cursor_line = v.text.char_to_line(cursor);
-        let target = cursor_line
-            .clamp(scroll + so, scroll + h - 1 - so)
-            .min(last_line(&v.text));
+        let last = last_line(&v.text);
+        let lo = if scroll == 0 {
+            0
+        } else {
+            (scroll + so).min(last)
+        };
+        let hi = if scroll + h > last {
+            last
+        } else {
+            scroll + h - 1 - so
+        };
+        let target = cursor_line.clamp(lo, hi.max(lo));
         match target.cmp(&cursor_line) {
             std::cmp::Ordering::Greater => self.do_move(w, Motion::LineDown, target - cursor_line),
             std::cmp::Ordering::Less => self.do_move(w, Motion::LineUp, cursor_line - target),
