@@ -108,6 +108,10 @@ pub struct Buffer {
     pub filetype_override: Option<String>,
     /// Last language reported via `FileType` autocmd.
     pub(crate) last_filetype: Option<String>,
+    /// File mtime & byte length seen on open/save/reload (for `autoreload`).
+    pub disk_meta: Option<(std::time::SystemTime, u64)>,
+    /// File metadata for which we already warned while the buffer had local edits.
+    pub disk_warned_meta: Option<(std::time::SystemTime, u64)>,
     /// Set for an item buffer (a picker list): its text is the shown items.
     pub items: Option<crate::core::items::ItemLayer>,
     /// Set for an explorer buffer (an editable file tree).
@@ -116,6 +120,12 @@ pub struct Buffer {
     pub multi: Option<crate::core::multi::Multi>,
     /// Set for a terminal buffer backed by a PTY process.
     pub term: Option<crate::term::Terminal>,
+}
+
+/// File modification time & byte length, if readable.
+pub(crate) fn file_meta(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 impl Buffer {
@@ -144,6 +154,8 @@ impl Buffer {
             options: OptionsLayer::default(),
             filetype_override: None,
             last_filetype: None,
+            disk_meta: None,
+            disk_warned_meta: None,
             items: None,
             explorer: None,
             multi: None,
@@ -158,6 +170,7 @@ impl Buffer {
             .map(|s| ropey::Rope::from_str(&s))
             .unwrap_or_default();
         let line_ending = detect_line_ending(&text);
+        let disk_meta = file_meta(path);
         Ok(Buffer {
             id,
             path: Some(path.to_path_buf()),
@@ -182,6 +195,8 @@ impl Buffer {
             options: OptionsLayer::default(),
             filetype_override: None,
             last_filetype: None,
+            disk_meta,
+            disk_warned_meta: None,
             items: None,
             explorer: None,
             multi: None,
@@ -417,12 +432,20 @@ impl Buffer {
 
     /// The text now matches the file: the current revision is the saved
     /// one, and the line ending is detected again.
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn mark_saved(&mut self) {
         self.commit_pending();
         self.saved = self.history.current();
         self.saved_version = self.version;
         self.saved_in_pending = false;
         self.line_ending = detect_line_ending(&self.text);
+        if let Some(m) = self.path.as_deref().and_then(file_meta) {
+            self.disk_meta = Some(m);
+        }
+        self.disk_warned_meta = None;
     }
 
     /// Atomically write the buffer; returns `(lines, bytes)`.
@@ -449,6 +472,8 @@ impl Buffer {
             self.saved = self.history.current();
         }
         self.save_count = self.save_count.wrapping_add(1);
+        self.disk_meta = self.path.as_deref().and_then(file_meta);
+        self.disk_warned_meta = None;
 
         let ends_nl =
             self.text.len_chars() > 0 && self.text.char(self.text.len_chars() - 1) == '\n';

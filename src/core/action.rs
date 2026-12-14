@@ -3411,4 +3411,47 @@ pub(crate) mod tests {
         f.with(Move(Motion::CharRight), 17, '"').unwrap();
         assert_eq!(f.focused_pane().hscroll, 3);
     }
+
+    #[test]
+    fn autoreload_clean_modified_and_unchanged() {
+        let mut f = fx(80, 24);
+        f.open_text("hello\n");
+        let buf = f.s.focused_buffer(f.w);
+        let p = f.s.buffer(buf).unwrap().path.clone().unwrap();
+        let v0 = f.s.buffer(buf).unwrap().version;
+
+        // Unchanged disk file leaves version and message untouched.
+        f.s.check_disk_changes();
+        assert_eq!(f.s.buffer(buf).unwrap().version, v0);
+        assert_eq!(msg(&f), None);
+
+        // External edit on clean buffer reloads cleanly and supports Undo.
+        std::fs::write(&p, "hello world!\n").unwrap();
+        f.s.check_disk_changes();
+        assert_eq!(f.text(), "hello world!\n");
+        assert!(!f.s.buffer(buf).unwrap().modified());
+        assert!(msg(&f).unwrap().0.contains("reloaded"));
+
+        f.do_(Undo);
+        assert_eq!(f.text(), "hello\n");
+
+        // Reload clean, then edit locally; external change warns once without overwriting edits.
+        f.do_(Redo);
+        assert!(!f.s.buffer(buf).unwrap().modified());
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('X'));
+        f.do_(ExitInsert);
+        assert!(f.s.buffer(buf).unwrap().modified());
+
+        std::fs::write(&p, "external longer content\n").unwrap();
+        f.s.check_disk_changes();
+        assert_eq!(f.text(), "Xhello world!\n");
+        let warn = msg(&f).unwrap();
+        assert!(warn.1 && warn.0.contains("changed on disk"), "{warn:?}");
+
+        // Second check on same mtime/size does not repeat the warning.
+        f.s.window_mut(f.w).unwrap().message = None;
+        f.s.check_disk_changes();
+        assert_eq!(msg(&f), None);
+    }
 }

@@ -48,7 +48,7 @@ const OPTION_TABLE: [(&str, usize, usize); 4] = [
 ];
 
 /// The on/off options.
-const BOOL_OPTIONS: [&str; 14] = [
+const BOOL_OPTIONS: [&str; 15] = [
     "cursorline",
     "ignorecase",
     "smartcase",
@@ -63,6 +63,7 @@ const BOOL_OPTIONS: [&str; 14] = [
     "expandtab",
     "shiftround",
     "indent_guides",
+    "autoreload",
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
@@ -85,6 +86,7 @@ pub const OPTION_NAMES: &[&str] = &[
     BOOL_OPTIONS[11],
     BOOL_OPTIONS[12],
     BOOL_OPTIONS[13],
+    BOOL_OPTIONS[14],
     "clipboard",
     "commentstring",
 ];
@@ -128,6 +130,7 @@ pub struct Options {
     pub clipboard: ClipboardMode,
     pub commentstring: String,
     pub indent_guides: bool,
+    pub autoreload: bool,
 }
 
 impl Default for Options {
@@ -153,6 +156,7 @@ impl Default for Options {
             clipboard: ClipboardMode::None,
             commentstring: String::new(),
             indent_guides: true,
+            autoreload: true,
         }
     }
 }
@@ -181,6 +185,7 @@ pub struct OptionsLayer {
     pub clipboard: Option<ClipboardMode>,
     pub commentstring: Option<String>,
     pub indent_guides: Option<bool>,
+    pub autoreload: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -218,6 +223,7 @@ impl OptionsLayer {
             "expandtab" => Some(&mut self.expandtab),
             "shiftround" => Some(&mut self.shiftround),
             "indent_guides" => Some(&mut self.indent_guides),
+            "autoreload" => Some(&mut self.autoreload),
             _ => None,
         }
     }
@@ -254,6 +260,7 @@ impl OptionsLayer {
         ov!(shiftround);
         ov!(clipboard);
         ov!(indent_guides);
+        ov!(autoreload);
         if let Some(cs) = &top.commentstring {
             self.commentstring = Some(cs.clone());
         }
@@ -346,6 +353,7 @@ impl Options {
             "expandtab" => Some(OptionValue::Bool(self.expandtab)),
             "shiftround" => Some(OptionValue::Bool(self.shiftround)),
             "indent_guides" => Some(OptionValue::Bool(self.indent_guides)),
+            "autoreload" => Some(OptionValue::Bool(self.autoreload)),
             "clipboard" => Some(OptionValue::Str(self.clipboard.as_str().to_string())),
             "commentstring" => Some(OptionValue::Str(self.commentstring.clone())),
             _ => None,
@@ -382,6 +390,7 @@ impl Options {
         self.shiftround = l.shiftround.unwrap_or(self.shiftround);
         self.clipboard = l.clipboard.unwrap_or(self.clipboard);
         self.indent_guides = l.indent_guides.unwrap_or(self.indent_guides);
+        self.autoreload = l.autoreload.unwrap_or(self.autoreload);
         if let Some(cs) = &l.commentstring {
             self.commentstring = cs.clone();
         }

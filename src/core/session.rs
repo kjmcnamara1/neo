@@ -1785,6 +1785,113 @@ impl Session {
         crate::lua::finish_job(self, w, cb_id, result);
     }
 
+    pub(crate) fn has_file_buffers(&self) -> bool {
+        self.buffers
+            .values()
+            .any(|b| b.path.is_some() && !b.nofile && b.explorer.is_none() && b.term.is_none())
+    }
+
+    /// Checks file-backed buffers against on-disk mtime/size when `autoreload` is
+    /// enabled: clean buffers reload silently (undoable), modified ones warn once.
+    pub fn check_disk_changes(&mut self) {
+        let ids: Vec<BufferId> = self
+            .buffers
+            .values()
+            .filter(|b| b.path.is_some() && !b.nofile && b.explorer.is_none() && b.term.is_none())
+            .map(|b| b.id)
+            .collect();
+        for buf_id in ids {
+            let win = self.window_for_buffer(buf_id);
+            let autoreload = match win {
+                Some(w) => self.buffer_options(w, buf_id).autoreload,
+                None => {
+                    Options::resolve(&[&self.config.options, &self.lua_layer.options]).autoreload
+                }
+            };
+            if !autoreload {
+                continue;
+            }
+            let Some(b) = self.buffers.get(&buf_id) else {
+                continue;
+            };
+            let Some(path) = b.path.as_deref() else {
+                continue;
+            };
+            let cur_meta = crate::core::buffer::file_meta(path);
+            let Some(cur) = cur_meta else {
+                continue;
+            };
+            if b.disk_meta == Some(cur) {
+                continue;
+            }
+            let name = b.display_name();
+            let clean = !b.modified() && !b.has_pending();
+            if clean {
+                let change = match b.reload_change() {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                match change {
+                    crate::core::buffer::ReloadChange::Missing => continue,
+                    crate::core::buffer::ReloadChange::Unchanged => {
+                        if let Some(b) = self.buffers.get_mut(&buf_id) {
+                            b.disk_meta = Some(cur);
+                            b.disk_warned_meta = None;
+                        }
+                        continue;
+                    }
+                    crate::core::buffer::ReloadChange::Changed(cs) => {
+                        self.edit_buffer(buf_id, cs);
+                        if let Some(b) = self.buffers.get_mut(&buf_id) {
+                            b.mark_saved();
+                            b.disk_meta = Some(cur);
+                        }
+                        self.notify_buffer_windows(
+                            buf_id,
+                            format!("reloaded \"{name}\" (changed on disk)"),
+                            false,
+                        );
+                    }
+                }
+            } else if b.disk_warned_meta != Some(cur) {
+                if let Some(b) = self.buffers.get_mut(&buf_id) {
+                    b.disk_warned_meta = Some(cur);
+                }
+                self.notify_buffer_windows(
+                    buf_id,
+                    format!(
+                        "warning: \"{name}\" changed on disk (:reload! to discard local edits)"
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
+    fn notify_buffer_windows(&mut self, buf: BufferId, text: String, error: bool) {
+        let mut wins: Vec<WindowId> = self
+            .windows
+            .values()
+            .filter(|win| {
+                win.is_attached()
+                    && win
+                        .layout
+                        .panes()
+                        .into_iter()
+                        .any(|pid| self.pane(pid).is_some_and(|p| p.buffer == buf))
+            })
+            .map(|win| win.id)
+            .collect();
+        if wins.is_empty()
+            && let Some(w) = self.window_for_buffer(buf)
+        {
+            wins.push(w);
+        }
+        for w in wins {
+            self.set_message(w, text.clone(), error);
+        }
+    }
+
     /// The buffer of the file at `path`: the same normalized path, or else
     /// the same file reached through symlinks.
     pub(crate) fn buffer_for_file(&self, path: &Path) -> Option<BufferId> {

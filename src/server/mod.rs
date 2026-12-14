@@ -77,6 +77,8 @@ pub struct Server {
 /// How long after a change the session is saved: one write per burst of
 /// keys, and at most this much lost to a hard kill.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
+/// How often background disk changes are polled while file buffers are open.
+const DISK_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Writes the session snapshot `SAVE_DELAY` after events, when it changed.
 struct Saver {
@@ -218,10 +220,17 @@ impl Server {
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
         let mut installs =
             InstallQueue::new(move |req: &InstallRequest| spawn_install(req, installs_tx.clone()));
+        let mut disk_check_due = session
+            .has_file_buffers()
+            .then(|| Instant::now() + DISK_CHECK_INTERVAL);
         loop {
             // A held-back preview or an ending yank highlight wakes the loop when it is due, with no
             // event to handle.
-            let wake = [session.next_wake(), saver.as_ref().and_then(|s| s.due)];
+            let wake = [
+                session.next_wake(),
+                saver.as_ref().and_then(|s| s.due),
+                disk_check_due,
+            ];
             let first = match wake.into_iter().flatten().min() {
                 Some(at) => {
                     let wait = at.saturating_duration_since(std::time::Instant::now());
@@ -252,8 +261,17 @@ impl Server {
                     next = events.try_recv().ok();
                 }
             }
+            if disk_check_due.is_some_and(|d| d <= Instant::now()) {
+                session.check_disk_changes();
+                disk_check_due = None;
+            }
             if reconcile(&mut session, &mut clients) {
                 break;
+            }
+            if session.has_file_buffers() {
+                disk_check_due.get_or_insert_with(|| Instant::now() + DISK_CHECK_INTERVAL);
+            } else {
+                disk_check_due = None;
             }
             for lang in finished {
                 installs.finished(&lang);
