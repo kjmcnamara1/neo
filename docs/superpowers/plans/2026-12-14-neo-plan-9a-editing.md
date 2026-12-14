@@ -53,7 +53,7 @@
 ### Task 6: Docs & personal config
 
 - [x] README keymap, AGENTS.md architecture line, `runtime/lua/meta/neo.lua` stubs.
-- [ ] `~/.config/neo/init.lua`: `g c`, `g b`, `g #` (double comment).
+- [x] `~/.config/neo/init.lua`: `g c`, `g b`, `g #` (double comment).
 
 ---
 
