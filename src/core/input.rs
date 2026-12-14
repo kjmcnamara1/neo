@@ -658,17 +658,29 @@ mod tests {
         }
     }
     #[test]
-    fn a_then_esc_keeps_the_cursor() {
+    fn a_after_undo_still_appends() {
         let mut f = with_text("abc\n");
-        k(&mut f.s, f.w, "la");
+        k(&mut f.s, f.w, "afoo");
         press(&mut f.s, f.w, KeyCode::Esc);
-        assert_eq!(f.sel().primary(), Range::new(1, 2));
-        k(&mut f.s, f.w, "aXY");
+        k(&mut f.s, f.w, "u");
+        assert_eq!(f.sel().primary(), Range::new(0, 1));
+        k(&mut f.s, f.w, "aX");
         press(&mut f.s, f.w, KeyCode::Esc);
-        assert_eq!(
-            (f.text().as_str(), f.sel().primary()),
-            ("abXYc\n", Range::new(3, 4))
-        );
+        assert_eq!(f.text(), "aXbc\n");
+        // Redo leaves a one-char cursor too, so `a` goes after it.
+        k(&mut f.s, f.w, "uuU");
+        assert_eq!(f.sel().primary().len(), 1);
+        let at = f.sel().primary().to();
+        k(&mut f.s, f.w, "aY");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(&f.text()[at..at + 1], "Y");
+        // Several cursors.
+        let mut f = with_text("ab\ncd\n");
+        k(&mut f.s, f.w, "Cafoo");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "uaX");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.text(), "aXb\ncXd\n");
     }
     #[test]
     fn x_grows_the_line_in_steps() {

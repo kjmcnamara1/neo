@@ -1167,10 +1167,6 @@ fn render_pane(
         },
     };
     let ranges = pane.selection.ranges();
-    let insert_blocks = match (&pane.insert_blocks, mode) {
-        (Some((_, b)), Mode::Insert) => Some(b.as_slice()),
-        _ => None,
-    };
     let primary = pane.selection.primary_index();
     let mut terminal_cursor = None;
     let hscroll = pane.hscroll;
@@ -1425,10 +1421,7 @@ fn render_pane(
 
         let mut row_cursors = Vec::new();
         for (i, r) in ranges.iter().enumerate() {
-            let block = insert_blocks.filter(|b| b.len() == ranges.len() && i != primary);
-            let mut pos = if let Some(b) = block {
-                b[i]
-            } else if mode == Mode::Insert {
+            let mut pos = if mode == Mode::Insert {
                 r.head
             } else {
                 r.cursor()
@@ -3127,38 +3120,6 @@ mod tests {
         let fr = frame(&f);
         assert!(fr.cursor.is_some());
         assert_eq!(fr.cursor_shape, CursorShape::Underline);
-    }
-
-    #[test]
-    fn secondary_blocks_stay_put_while_inserting() {
-        let sec = |f: &Fx| f.s.highlights.ui("CursorSecondary").bg;
-        // Secondary on 'b' (1), primary on 'e' (5).
-        let mut f = fx(20, 4, "abc def");
-        set_sel(&mut f, vec![Range::point(1, 7), Range::point(5, 7)], 1);
-        f.s.apply(f.w, Action::EnterInsert(InsertPos::After))
-            .unwrap();
-        f.s.apply(f.w, Action::InsertChar('X')).unwrap();
-        // "abXc deXf": the block stays on 'b', text after it.
-        let fr = frame(&f);
-        assert_eq!(fr.grid.get(1, 0).symbol, "b");
-        assert_eq!(fr.grid.get(1, 0).style.bg, sec(&f));
-        assert_ne!(fr.grid.get(2, 0).style.bg, sec(&f));
-        f.s.apply(f.w, Action::ExitInsert).unwrap();
-        // Esc lands on the char typed.
-        let focus = f.s.window(f.w).unwrap().focus;
-        let sel = &f.s.pane(focus).unwrap().selection;
-        assert_eq!(sel.ranges()[0], Range::point(2, 9));
-
-        let mut f = fx(20, 4, "abc def");
-        set_sel(&mut f, vec![Range::point(1, 7), Range::point(5, 7)], 1);
-        f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
-            .unwrap();
-        f.s.apply(f.w, Action::InsertChar('X')).unwrap();
-        // "aXbc dXef": the block moves along with 'b', text before it.
-        let fr = frame(&f);
-        assert_eq!(fr.grid.get(2, 0).symbol, "b");
-        assert_eq!(fr.grid.get(2, 0).style.bg, sec(&f));
-        assert_ne!(fr.grid.get(1, 0).style.bg, sec(&f));
     }
 
     #[test]

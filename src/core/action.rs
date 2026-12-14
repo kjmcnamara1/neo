@@ -936,20 +936,6 @@ impl Session {
                     self.term_enter_insert(w, pos);
                 } else {
                     let v = self.view(w);
-                    let blocks = match pos {
-                        InsertPos::Before => {
-                            Some((false, v.sel.ranges().iter().map(|r| r.from()).collect()))
-                        }
-                        InsertPos::After => Some((
-                            true,
-                            v.sel
-                                .ranges()
-                                .iter()
-                                .map(|r| r.to().saturating_sub(1).max(r.from()))
-                                .collect(),
-                        )),
-                        _ => None,
-                    };
                     let sel = edit::gaps_at(&v.sel, |r| match pos {
                         InsertPos::Before => r.from(),
                         InsertPos::After => r.to(),
@@ -958,11 +944,12 @@ impl Session {
                         }
                         InsertPos::LineEnd => line_end(&v.text, v.text.char_to_line(r.cursor())),
                     });
+                    let origin = v.sel.clone();
                     self.set_selection(w, sel);
                     let focus = self.focused_pane_id(w);
                     self.pane_mut(focus)
                         .expect("focused pane exists")
-                        .insert_blocks = blocks;
+                        .insert_origin = Some(origin);
                     self.set_mode(w, Mode::Insert);
                 }
             }
@@ -1008,26 +995,7 @@ impl Session {
                             self.trim_buffer_history(Some(w), buf);
                         }
                         self.multi_exit_insert(w, buf);
-                        let focus = self.focused_pane_id(w);
-                        let blocks = self.pane(focus).and_then(|p| p.insert_blocks.clone());
-                        let v = self.view(w);
-                        let mut points = edit::gaps_to_points(&v.text, &v.sel);
-                        // After `a`, land on the last char typed (or the
-                        // original one), not past it.
-                        if let Some((true, blocks)) = blocks
-                            && blocks.len() == v.sel.ranges().len()
-                        {
-                            let ranges = v.sel.ranges().iter().zip(&blocks).map(|(r, &b)| {
-                                let back =
-                                    r.head > b && !matches!(v.text.char(r.head - 1), '\n' | '\r');
-                                Range::point(
-                                    if back { r.head - 1 } else { r.head },
-                                    v.text.len_chars(),
-                                )
-                            });
-                            points = Selection::new(ranges.collect(), v.sel.primary_index());
-                        }
-                        self.set_selection(w, points);
+                        self.set_selection(w, edit::gaps_to_points(&v.text, &v.sel));
                     }
                     self.set_mode(w, Mode::Normal);
                 }
@@ -1703,7 +1671,7 @@ impl Session {
         let pane = self.pane_mut(focus).expect("focused pane exists");
         pane.selection = sel;
         pane.select_all_split = false;
-        pane.insert_blocks = None;
+        pane.insert_origin = None;
     }
 
     #[cfg(test)]
@@ -1967,11 +1935,18 @@ impl Session {
                 Hist::Later => b.later(n),
             };
             let Some((cs, sel)) = step else { break };
-            // Insert mode works on gaps, not one-char selections.
+            // Insert mode works on gaps, Normal on one-char selections.
             let sel = if insert {
                 edit::gaps_at(&sel, |r| r.cursor())
             } else {
-                sel
+                let text = &self.buffer(buf).expect("buffer exists").text;
+                sel.transform(|r| {
+                    if r.is_empty() {
+                        Range::point(r.head, text.len_chars())
+                    } else {
+                        r
+                    }
+                })
             };
             self.sync_panes(Some((focus, sel)), buf, &cs);
             if let Some(b) = self.buffer_mut(buf)

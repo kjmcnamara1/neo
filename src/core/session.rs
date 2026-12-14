@@ -219,9 +219,9 @@ pub struct Pane {
     /// True just after `%` selected one half of a split terminal buffer
     /// (readonly or editable), so a second `%` selects both.
     pub(crate) select_all_split: bool,
-    /// While inserting after `a` (`true`) or `i` (`false`): per range, the
-    /// char its block cursor stays on, so text appears after / before it.
-    pub(crate) insert_blocks: Option<(bool, Vec<usize>)>,
+    /// The selection `i`/`a` started from, which undo restores, until the
+    /// insert session's first edit records it.
+    pub(crate) insert_origin: Option<Selection>,
 }
 
 #[derive(Clone, Debug)]
@@ -457,7 +457,7 @@ impl Session {
                 sticky: None,
                 title: None,
                 select_all_split: false,
-                insert_blocks: None,
+                insert_origin: None,
             },
         );
         id
@@ -2236,10 +2236,14 @@ impl Session {
         let Some(focus) = self.windows.get(&w).map(|x| x.focus) else {
             return false;
         };
-        let Some(pane) = self.panes.get(&focus) else {
+        let Some(pane) = self.panes.get_mut(&focus) else {
             return false;
         };
-        let (buf, before) = (pane.buffer, pane.selection.clone());
+        let before = pane
+            .insert_origin
+            .take()
+            .unwrap_or_else(|| pane.selection.clone());
+        let buf = pane.buffer;
         if self.buffers.get(&buf).is_some_and(|b| b.readonly) {
             self.set_message(w, "buffer is read-only", true);
             return false;
@@ -2352,13 +2356,6 @@ impl Session {
         let (len, last) = (b.text.len_chars(), last_line(&b.text));
         for pane in self.panes.values_mut() {
             pane.jumps.map(buf, changes);
-            if pane.buffer == buf
-                && let Some((_, blocks)) = &mut pane.insert_blocks
-            {
-                for p in blocks.iter_mut() {
-                    *p = changes.map_pos(*p, crate::core::changeset::Assoc::After);
-                }
-            }
         }
         for pane in self.panes.values_mut().filter(|p| p.buffer == buf) {
             match &focus {
