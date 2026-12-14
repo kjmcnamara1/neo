@@ -13,6 +13,11 @@
 --   flash.jump()        -- `f`: exact text, backdrop on
 --   flash.fuzzy()       -- `\`: subsequence match, backdrop off
 --   flash.jump("word")  -- start from a given pattern
+--   flash.treesitter()  -- `S`: label the syntax nodes around the cursor
+--   flash.treesitter_search() -- `R`: search, then label each match's nodes
+--
+-- Node labels (rainbow, `FlashRainbow1..6` by depth) sit at both ends of
+-- their node; the label key selects the node.
 
 local M = {}
 
@@ -160,7 +165,11 @@ local function run(opts)
     if m.pane ~= focus then
       neo.win.focus(m.pane)
     end
-    neo.set_selections({ { cursor = { m.row, m.col } } })
+    if m.node then
+      neo.set_selections({ { anchor = { m.node[1], m.node[2] }, head = { m.node[3], m.node[4] } } })
+    else
+      neo.set_selections({ { cursor = { m.row, m.col } } })
+    end
   end
 
   local function refresh()
@@ -206,29 +215,39 @@ local function run(opts)
           break
         end
       end
-      if not has_current and matches[1] then
+      if not has_current and matches[1] and not opts.nodes then
         matches[1].current = true
       end
+      if opts.nodes then
+        matches = M.node_matches(matches, focus)
+      end
       local li = 1
-      for _, m in ipairs(matches) do
-        m.label = nil
-        if not m.current then
-          while li <= #LABELS do
-            local c = LABELS:sub(li, li)
-            li = li + 1
-            local continues = false
-            for _, p in ipairs(panes) do
-              if #matcher(p.lines, p.first_row, pattern .. c, true, ins) > 0 then
-                continues = true
-                break
-              end
-            end
-            if not continues then
-              m.label = c
+      local function next_label()
+        while li <= #LABELS do
+          local c = LABELS:sub(li, li)
+          li = li + 1
+          local continues = false
+          for _, p in ipairs(panes) do
+            if #matcher(p.lines, p.first_row, pattern .. c, true, ins) > 0 then
+              continues = true
               break
             end
           end
+          if not continues then
+            return c
+          end
         end
+      end
+      local prev
+      for _, m in ipairs(matches) do
+        if m.current then
+          m.label = nil
+        elseif m.node and prev and prev.node == m.node then
+          m.label = prev.label -- a node's end shares its start's label
+        else
+          m.label = next_label()
+        end
+        prev = m
       end
       if #matches > 0 then
         neo.flash.show(matches, opts.backdrop)
@@ -302,6 +321,62 @@ end
 
 function M.fuzzy()
   run({ fuzzy = true, backdrop = false })
+end
+
+-- Zero-width matches at both ends of each syntax node around each
+-- position in `at` (`{ row, col }` entries) of the focused pane, inner
+-- nodes first, each node once; `m.node` is its range.
+function M.node_matches(at, pane)
+  local out, seen = {}, {}
+  for _, p in ipairs(at) do
+    for depth, n in ipairs(neo.treesitter.ancestors(p.row, p.col)) do
+      local key = table.concat(n, ",")
+      if not seen[key] then
+        seen[key] = true
+        local rainbow = depth - 1
+        out[#out + 1] = { pane = pane, row = n[1], col = n[2], end_col = n[2], node = n, rainbow = rainbow }
+        out[#out + 1] = { pane = pane, row = n[3], col = n[4], end_col = n[4], node = n, rainbow = rainbow }
+      end
+    end
+  end
+  return out
+end
+
+-- flash.nvim's treesitter mode: label every node around the cursor.
+function M.treesitter()
+  local sels = neo.selections()
+  local sel = sels[sels.primary]
+  -- The selection's start: a point cursor's head is past its char.
+  local a, h = sel.anchor, sel.head
+  local at = (a[1] < h[1] or (a[1] == h[1] and a[2] < h[2])) and a or h
+  local matches = M.node_matches({ { row = at[1], col = at[2] } }, neo.win.list()[1])
+  if #matches == 0 then
+    neo.notify("flash: no syntax tree here")
+    return
+  end
+  local li = 0
+  for i, m in ipairs(matches) do
+    if i % 2 == 1 then
+      li = li + 1
+    end
+    m.label = LABELS:sub(li, li)
+  end
+  neo.flash.show(matches, false)
+  neo.getkey(function(key)
+    neo.flash.clear()
+    for _, m in ipairs(matches) do
+      if m.label == key then
+        neo.set_selections({ { anchor = { m.node[1], m.node[2] }, head = { m.node[3], m.node[4] } } })
+        return
+      end
+    end
+  end)
+end
+
+-- flash.nvim's treesitter search: type text as for `jump`; every node
+-- around each visible match is labelled.
+function M.treesitter_search()
+  run({ backdrop = true, nodes = true, multi_window = false })
 end
 
 return M

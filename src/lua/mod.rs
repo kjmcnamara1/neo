@@ -549,6 +549,41 @@ fn with_host<R>(
             )?,
         )?;
         ts.set(
+            "ancestors",
+            scope.create_function(move |lua, (row, col): (usize, usize)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let b = focused_buffer(s, w)?;
+                let out = lua.create_table()?;
+                let Some(syn) = &b.syntax else {
+                    return Ok(out);
+                };
+                let t = &b.text;
+                let byte = t.char_to_byte(text::pos_to_char(t, row, col).map_err(rt)?);
+                // Every named node containing `byte`, in each layer that
+                // covers it, smallest first; equal ranges once.
+                let mut ranges: Vec<(usize, usize)> = Vec::new();
+                for l in &syn.layers {
+                    let mut node = l.tree.root_node().descendant_for_byte_range(byte, byte);
+                    while let Some(n) = node {
+                        if n.is_named() && n.start_byte() <= byte && byte <= n.end_byte() {
+                            ranges.push((n.start_byte(), n.end_byte()));
+                        }
+                        node = n.parent();
+                    }
+                }
+                ranges.sort_by_key(|&(a, b)| (b - a, a));
+                ranges.dedup();
+                let pos =
+                    |byte: usize| text::char_to_pos(t, t.byte_to_char(byte.min(t.len_bytes())));
+                for (a, b) in ranges {
+                    let ((sr, sc), (er, ec)) = (pos(a), pos(b));
+                    out.push(lua.create_sequence_from([sr, sc, er, ec])?)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+        ts.set(
             "lang_at",
             scope.create_function(move |_, (row, col): (usize, usize)| {
                 let mut h = borrow()?;
@@ -1700,6 +1735,28 @@ mod tests {
               if m.captures["list.outer"] then found = m.captures["list.outer"] end
             end
             assert(found and found[1] == 0 and found[2] == 0 and found[3] == 1 and found[4] == 3, "no outer")"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ancestors_smallest_first() {
+        let Some(mut f) = nt_fx("(a (b c))") else {
+            return;
+        };
+        f.s.update_syntax();
+        lua(
+            &mut f,
+            r#"local r = neo.treesitter.ancestors(0, 4)
+            local function eq(i, a, b, c, d)
+              local x = r[i]
+              assert(x[1] == a and x[2] == b and x[3] == c and x[4] == d, i .. ": " .. table.concat(x, ","))
+            end
+            -- b, (b c), then (a (b c)) and the document once (same span)
+            assert(#r == 3, #r)
+            eq(1, 0, 4, 0, 5)
+            eq(2, 0, 3, 0, 8)
+            eq(3, 0, 0, 0, 9)"#,
         )
         .unwrap();
     }

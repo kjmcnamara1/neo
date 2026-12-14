@@ -311,3 +311,69 @@ fn f_labels_matches_in_other_panes_and_jumps_there() {
     assert!(f.win().flash.is_none());
     assert_eq!(prim(&f).cursor(), 0);
 }
+
+/// `bx` with the fixture grammar for `*.nt` and `body` open in `f.nt`.
+fn nt(body: &str) -> Option<Fx> {
+    let rt = crate::test_support::fixture_runtime()?;
+    let fixture = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/neotest"
+    ));
+    let mut f = fx(80, 24);
+    f.s.set_system_runtime(PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/runtime"
+    )));
+    let dir = f._tmp.path().join("cfg");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "runtimepath = [{:?}, {:?}]\n[filetype.extension]\nnt = \"neotest\"\n",
+            rt.display().to_string(),
+            fixture.display().to_string()
+        ),
+    )
+    .unwrap();
+    f.s.load_config(dir);
+    let p = f._tmp.path().join("f.nt");
+    std::fs::write(&p, body).unwrap();
+    f.do_(crate::core::action::Action::OpenFile {
+        path: p,
+        force: false,
+    });
+    f.s.update_syntax();
+    Some(f)
+}
+
+#[test]
+fn m_n_labels_nodes_around_the_cursor_and_selects_one() {
+    let Some(mut f) = nt("(a (b c))") else { return };
+    lua(&mut f, "neo.set_selections({ { cursor = { 0, 4 } } })");
+    keys(&mut f, "m n");
+    let ms = flash(&f);
+    // b, (b c), (a (b c)): two zero-width ends each, rainbow by depth.
+    assert_eq!(ms.len(), 6);
+    assert_eq!((ms[0].start, ms[0].end, ms[0].label), (4, 4, Some('a')));
+    assert_eq!((ms[1].start, ms[1].label), (5, Some('a')));
+    assert_eq!(ms[2].rainbow, Some(1));
+    typed(&mut f, "s");
+    assert!(f.win().flash.is_none());
+    assert_eq!((prim(&f).from(), prim(&f).to()), (3, 8));
+}
+
+#[test]
+fn m_shift_n_labels_nodes_around_matches() {
+    let Some(mut f) = nt("(a (bb c))\n(bb)") else {
+        return;
+    };
+    keys(&mut f, "m N");
+    typed(&mut f, "bb");
+    let ms = flash(&f);
+    assert!(ms.iter().all(|m| m.start == m.end && m.label != Some('b')));
+    // bb, (bb c), (a (bb c)), document, bb, (bb): six nodes.
+    assert_eq!(ms.len(), 12);
+    let l = ms.iter().find(|m| m.start == 11).unwrap().label.unwrap();
+    typed(&mut f, &l.to_string());
+    assert_eq!((prim(&f).from(), prim(&f).to()), (11, 15));
+}

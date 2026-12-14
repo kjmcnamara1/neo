@@ -7,3 +7,11 @@ end
 neo.keys.normal["\\"] = function()
   require("neo.flash").fuzzy()
 end
+-- Tree-sitter nodes: `m n` labels the nodes around the cursor, `m N`
+-- searches and labels the nodes around each match (flash.nvim's `S`/`R`).
+neo.keys.normal["m n"] = function()
+  require("neo.flash").treesitter()
+end
+neo.keys.normal["m N"] = function()
+  require("neo.flash").treesitter_search()
+end
