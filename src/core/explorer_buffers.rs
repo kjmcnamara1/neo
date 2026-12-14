@@ -361,7 +361,7 @@ impl Session {
         let win = self.window(w)?;
         let (_, r) = win
             .layout
-            .rects(win.area())
+            .rects(self.window_area(w))
             .into_iter()
             .find(|(p, _)| *p == pane)?;
         let r = self.pane_body(w, pane, r);
@@ -1366,7 +1366,7 @@ mod tests {
             panic!("no float preview");
         };
         assert_eq!(f.focus(), p);
-        let fr = f.win().layout.frames(f.win().area());
+        let fr = f.win().layout.frames(f.s.window_area(f.w));
         let outer = fr.iter().find(|x| x.panel == panel).unwrap().outer;
         assert_eq!(outer.x, 31, "right of the 30-cell dock and its separator");
         let pb = f.buffer_of(pane);
@@ -2306,7 +2306,7 @@ impl Session {
         if let Some(t) = main {
             return Some(PreviewWant::Main(t, path));
         }
-        let area = win.area();
+        let area = self.window_area(win.id);
         let (_, r) = win
             .layout
             .rects(area)

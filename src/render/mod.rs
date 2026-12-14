@@ -19,7 +19,7 @@ use crate::core::mode::Mode;
 use crate::core::multi::{Multi, Row};
 use crate::core::popup::{Popup, wrap};
 use crate::core::prompt::{Completion, PromptKind};
-use crate::core::session::{Flash, Pane, Session};
+use crate::core::session::{Flash, Pane, Session, Window};
 use crate::core::text::inside_crlf;
 use crate::core::visual::{char_col, layout_line};
 use crate::highlight::Highlights;
@@ -62,7 +62,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
     };
     let mut grid = Grid::new(win.width, win.height);
     let mut cursor = None;
-    let area = win.area();
+    let area = session.window_area(w);
     let mode = win.mode;
     let tab_width = win.options.tab_width;
     let search = search_regex(session, win);
@@ -306,6 +306,10 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         }
     }
 
+    if session.bufferline_shown(w) {
+        render_bufferline(&mut grid, session, w, tab_width);
+    }
+
     if let Some(c) = &win.confirm {
         render_confirm(&mut grid, win.width, win.height, c, &session.highlights);
     }
@@ -323,6 +327,17 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         cursor_shape,
         cursor_color,
         cursor_blink: win.options.cursorblink,
+    }
+}
+
+/// The top row: the tabs `Session::bufferline` lays out.
+fn render_bufferline(grid: &mut Grid, session: &Session, w: WindowId, tab_width: usize) {
+    let hl = &session.highlights;
+    let width = session.window(w).map_or(0, |win| win.width);
+    grid.put_line(0, 0, width, "", hl.ui("TabLineFill"), tab_width);
+    for t in session.bufferline(w) {
+        let style = hl.ui(if t.current { "TabLineSel" } else { "TabLine" });
+        grid.put_line(t.x, 0, t.width, &t.text, style, tab_width);
     }
 }
 
@@ -686,13 +701,7 @@ fn put_centred(grid: &mut Grid, x: u16, y: u16, width: u16, text: &str, style: S
 /// An explorer pane's filter box over its top rows: a rounded border
 /// titled `Explorer` with the active toggles (`h`idden, `i`gnored,
 /// `r`egex), then `> query` and the match count.
-fn draw_explorer_box(
-    grid: &mut Grid,
-    session: &Session,
-    win: &crate::core::session::Window,
-    pane: PaneId,
-    r: Rect,
-) {
+fn draw_explorer_box(grid: &mut Grid, session: &Session, win: &Window, pane: PaneId, r: Rect) {
     let Some(ex) = session
         .pane(pane)
         .and_then(|p| session.buffer(p.buffer))
@@ -766,12 +775,7 @@ fn draw_explorer_box(
 }
 
 /// A float's background, border, title, pane titles and input row frame.
-fn draw_float_frame(
-    grid: &mut Grid,
-    session: &Session,
-    win: &crate::core::session::Window,
-    f: &PanelFrame,
-) {
+fn draw_float_frame(grid: &mut Grid, session: &Session, win: &Window, f: &PanelFrame) {
     let Some(panel) = win.layout.panel(f.panel) else {
         return;
     };
@@ -1589,11 +1593,12 @@ mod tests {
         // Screen-exact tests use every row; statusline tests turn it on.
         s.config.options.statusline = Some(false);
         let w = s.attach(&root, &SpaceRequest::Auto, width, height);
-        // These tests pin exact screen columns without a number gutter;
-        // number drawing has its own test below.
+        // These tests pin exact screen rows and columns without a number
+        // gutter or bufferline; each has its own test.
         let win = s.window_mut(w).unwrap();
         win.options.number = false;
         win.options.relativenumber = false;
+        win.options.bufferline = false;
         let p = tmp.path().join("f.txt");
         std::fs::write(&p, content).unwrap();
         s.apply(
@@ -2364,7 +2369,7 @@ mod tests {
             f.s.window(f.w)
                 .unwrap()
                 .layout
-                .rects(f.s.window(f.w).unwrap().area())
+                .rects(f.s.window_area(f.w))
                 .into_iter()
                 .map(|(id, _)| id)
                 .collect();
@@ -2383,11 +2388,7 @@ mod tests {
         f.s.lua_layer.highlights.insert(7, g);
         f.s.rebuild_config_raw().unwrap();
         let fr = frame(&f);
-        let rects =
-            f.s.window(f.w)
-                .unwrap()
-                .layout
-                .rects(f.s.window(f.w).unwrap().area());
+        let rects = f.s.window(f.w).unwrap().layout.rects(f.s.window_area(f.w));
         for (id, rect) in rects {
             let want = if id == focus { 2 } else { 8 };
             // +2 skips the number gutter (`rebuild_config_raw` restored
@@ -2891,7 +2892,7 @@ mod tests {
         f.s.rebuild_config_raw().unwrap();
         let fr = frame(&f);
         let win = f.s.window(f.w).unwrap();
-        let rects = win.layout.rects(win.area());
+        let rects = win.layout.rects(f.s.window_area(f.w));
         assert_eq!(rects.len(), 2);
         for (id, rect) in rects {
             let want = if id == focus {
@@ -2945,6 +2946,58 @@ mod tests {
         let frame = render_window(&other, w2);
         assert_eq!(frame.grid.width, 0);
         assert_eq!(frame.cursor, None);
+    }
+
+    #[test]
+    fn bufferline_tabs_files_and_named_terminals() {
+        let mut f = fx(60, 4, "hi");
+        f.s.window_mut(f.w).unwrap().options.bufferline = true;
+        let file = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        // One tab: hidden by `bufferline_auto_hide`.
+        assert_eq!(frame(&f).grid.lines()[0].trim_end(), "hi");
+        let term =
+            f.s.create_terminal(f._tmp.path().to_path_buf(), Some("sh".into()), None, 20, 4);
+        let proj = f._tmp.path().join("proj");
+        f.s.term_input(
+            term,
+            crate::term::TermIn::Process {
+                name: "htop".into(),
+                cwd: proj,
+            },
+        );
+        let lines = frame(&f).grid.lines();
+        assert!(lines[0].contains(" f.txt  proj: htop "), "{lines:?}");
+        assert_eq!(lines[1].trim_end(), "hi");
+        assert!(frame(&f).grid.get(1, 0).style.bold);
+
+        f.s.show_buffer(f.w, term);
+        f.s.apply(f.w, Action::RenameTerminal(Some("logs".into())))
+            .unwrap();
+        assert!(frame(&f).grid.lines()[0].contains(" f.txt  logs "));
+        f.s.apply(f.w, Action::RenameTerminal(None)).unwrap();
+        assert!(frame(&f).grid.lines()[0].contains("proj: htop"));
+        // A title the program sets wins over `<cwd>: <process>`.
+        f.s.term_input(
+            term,
+            crate::term::TermIn::Output(b"\x1b]2;vim x\x07".to_vec()),
+        );
+        assert!(frame(&f).grid.lines()[0].contains(" vim x "));
+        f.s.apply(f.w, Action::RenameTerminal(Some("logs".into())))
+            .unwrap();
+        assert!(frame(&f).grid.lines()[0].contains(" logs "));
+
+        // Clicking the file's tab shows it.
+        let click = |x| crate::core::mouse::Mouse {
+            kind: crate::core::mouse::MouseKind::Down,
+            x,
+            y: 0,
+        };
+        f.s.handle_mouse(f.w, click(2));
+        assert_eq!(
+            f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer,
+            file
+        );
+        assert!(f.s.apply(f.w, Action::RenameTerminal(None)).is_err());
     }
 
     #[test]

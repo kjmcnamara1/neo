@@ -107,26 +107,17 @@ impl Session {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let (integration, has_cmd_query) = crate::term::shell::detect_shell(cmd.as_deref());
-        let label = name.unwrap_or_else(|| match &cmd {
-            Some(c) => format!("term: {c}"),
-            None => format!(
-                "term://{}",
-                crate::term::shell::shell_basename(&crate::term::shell::shell_program())
-            ),
-        });
-        let id = self.create_scratch(Some(label.clone()), false);
+        let program = match &cmd {
+            Some(c) => c.split_whitespace().next().unwrap_or(c).to_string(),
+            None => crate::term::shell::shell_program(),
+        };
+        let program = crate::term::shell::shell_basename(&program).to_string();
+        let id = self.create_scratch(None, false);
         let b = self.buffer_mut(id).expect("just made");
-        b.term = Some(Terminal::new(
-            cols,
-            rows,
-            cwd.clone(),
-            label,
-            integration,
-            has_cmd_query,
-        ));
-        if let Some(t) = &mut b.term {
-            t.cmd = cmd.clone();
-        }
+        let mut term = Terminal::new(cols, rows, cwd.clone(), program, integration, has_cmd_query);
+        term.rename = name;
+        term.cmd = cmd.clone();
+        b.term = Some(term);
         self.term_spawns.push(TermSpawn {
             buf: id,
             cwd,
@@ -165,6 +156,12 @@ impl Session {
     pub fn term_input(&mut self, buf: BufferId, input: TermIn) {
         match input {
             TermIn::Output(bytes) => self.term_output(buf, &bytes),
+            TermIn::Process { name, cwd } => {
+                if let Some(term) = self.buffer_mut(buf).and_then(|b| b.term.as_mut()) {
+                    term.process = Some(name);
+                    term.cwd = cwd;
+                }
+            }
             TermIn::Exited(code) => {
                 let code_str = code.map_or_else(|| "?".to_string(), |c| c.to_string());
                 {
@@ -178,7 +175,6 @@ impl Session {
                     term.exit_code = code;
                     term.draft_dirty = false;
                     term.local_insert = false;
-                    b.name = Some(format!("{} [exited {code_str}]", term.label));
                 }
                 let showing: Vec<(WindowId, bool)> = self
                     .windows_iter()
@@ -220,9 +216,9 @@ impl Session {
                 };
                 if let Some(term) = b.term.as_mut() {
                     term.exited = true;
+                    term.failed = true;
                     term.draft_dirty = false;
                     term.local_insert = false;
-                    b.name = Some(format!("{} [failed]", term.label));
                 }
                 b.set_text_untracked(&format!("terminal spawn failed: {err}"));
                 let wins: Vec<WindowId> = self
@@ -363,7 +359,7 @@ impl Session {
             let Some(b) = self.buffer_mut(buf) else {
                 return;
             };
-            let (title, now_alt, now_phase, dropped_delta, new_zones_len) = {
+            let (now_alt, now_phase, dropped_delta, new_zones_len) = {
                 let Some(term) = b.term.as_mut() else {
                     return;
                 };
@@ -379,17 +375,8 @@ impl Session {
                     term.draft_dirty = false;
                     term.local_insert = false;
                 }
-                (
-                    term.screen.title().map(str::to_string),
-                    now_alt,
-                    now_phase,
-                    dropped_delta,
-                    new_zones_len,
-                )
+                (now_alt, now_phase, dropped_delta, new_zones_len)
             };
-            if let Some(title) = title {
-                b.name = Some(format!("term: {title}"));
-            }
             if was_alt != now_alt
                 || now_phase != Phase::Input
                 || was_phase != now_phase

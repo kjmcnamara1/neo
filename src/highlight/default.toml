@@ -42,6 +42,15 @@ reverse = true
 [PmenuSel]
 bold = true
 
+[TabLine]
+link = "Pmenu"
+
+[TabLineFill]
+link = "Pmenu"
+
+[TabLineSel]
+bold = true
+
 [FloatBorder]
 fg = "bright_black"
 

@@ -227,6 +227,7 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:lua <code>` | run Lua in this window (see [Lua](#lua-initlua)) |
 | `:noh` / `:nohlsearch` | stop highlighting search matches |
 | `:term [cmd]` / `:terminal [cmd]` | open a [terminal buffer](#terminal-buffers) running `$SHELL` (or `cmd`) |
+| `:rename-terminal [name]` | name the focused terminal buffer; no name restores `<cwd>: <process>` |
 
 Inside the prompt, these keys edit the line: `←`, `→`, `Home`, `End`, `Backspace`, `Delete` and `ctrl-u` (clear). `Enter` runs the command. `Esc` cancels, as does `Backspace` on an empty line.
 
@@ -269,6 +270,8 @@ Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the f
 | `smartcase` | on/off | on | with `ignorecase`, a pattern containing an uppercase letter is case-sensitive (both on: smart-case search, the default) |
 | `number` | on/off | on | show line numbers in a gutter (with `relativenumber`, the cursor line shows its absolute number) |
 | `relativenumber` | on/off | on | other lines show their distance from the cursor line; with `number` off the cursor line shows `0` (both on by default: relative numbers with the current line absolute) |
+| `bufferline` | on/off | on | show a tab per file and terminal buffer on the top row; click a tab to show its buffer |
+| `bufferline_auto_hide` | on/off | on | hide the bufferline while there is only one tab |
 | `auto_close_terminal` | on/off | on | close terminal buffers and panes/panels automatically when their process exits |
 | `statusline` | on/off | on | show a statusline: mode, `session:` space (cwd when it differs), branch, git status, file | filetype, selections, progress, position |
 | `pane_statusline` | on/off | off | one statusline per tiled pane (Helix style) instead of one above the message row |
@@ -811,6 +814,7 @@ The query objects need `textobjects.scm` for the language (see [Installing gramm
 ## Terminal buffers
 
 Open a terminal buffer with `:term [cmd]` / `:terminal [cmd]` or toggle a docked bottom terminal panel with `space t` (`require("neo.terminal")`).
+A terminal buffer is named after the title its program sets, else `<cwd>: <process>` after its foreground process and that process's directory (read from `/proc` on Linux), plus `[exited N]` once it ends. `:rename-terminal <name>` gives it a fixed name; `:rename-terminal` alone restores the default.
 
 - **Insert mode**: keys go to the running PTY process (supporting full-screen TUI apps on the alternate screen, ANSI 16/256/RGB colors, cursor visibility and shape). Press `Esc` on the primary screen, or `ctrl-\ ctrl-n` anywhere (including full-screen TUI apps where `Esc` goes to the app), to return to Normal mode.
 - **Normal / Extend mode**: scrollback and program output are read-only, so all neo motions, search (`/`, `?`, `n`, `N`), yank (`y`), selections, multicursors and macros work freely across history. On an interactive shell (`fish`, `bash`, `zsh`), OSC 133 shell integration marks the active command-line area after the prompt so all Normal/Extend edit and change actions (`d`, `c`, `r`, `p`, `~`, `ctrl-a`/`ctrl-x`, `u`/`U`, multicursors, `.`, textobjects) work natively there and flush back to the shell on `Enter` or `Tab` (`ctrl-c` discards a draft and sends `SIGINT`).

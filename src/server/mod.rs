@@ -434,6 +434,10 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     let Some(w) = client.window else { return };
                     session.handle_key(w, key);
                 }
+                ClientMsg::Mouse(m) => {
+                    let Some(w) = client.window else { return };
+                    session.handle_mouse(w, m);
+                }
                 ClientMsg::Shutdown { force } => {
                     // The success reply is flushed by `shutdown`, which joins
                     // every writer before the server exits.

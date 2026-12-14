@@ -25,8 +25,15 @@ pub struct Terminal {
     pub local_insert: bool,
     pub exited: bool,
     pub exit_code: Option<i32>,
+    /// The foreground process's working directory (OSC 7 or the server).
     pub cwd: PathBuf,
-    pub label: String,
+    /// The command neo started, named until the server reports `process`.
+    pub program: String,
+    /// The foreground process's name, as the server last reported it.
+    pub process: Option<String>,
+    /// A name the user gave, shown instead of the title or `<cwd>: <process>`.
+    pub rename: Option<String>,
+    pub failed: bool,
     /// The command it runs (`None`: the user's shell); restored sessions rerun it.
     pub cmd: Option<String>,
 }
@@ -36,7 +43,7 @@ impl Terminal {
         cols: u16,
         rows: u16,
         cwd: PathBuf,
-        label: String,
+        program: String,
         shell_integration: bool,
         has_cmd_query: bool,
     ) -> Self {
@@ -49,8 +56,41 @@ impl Terminal {
             exited: false,
             exit_code: None,
             cwd,
-            label,
+            program,
+            process: None,
+            rename: None,
+            failed: false,
             cmd: None,
+        }
+    }
+
+    /// The tab name: the user's name, else the title the program set, else
+    /// the cwd's last component and the foreground process, plus the exit
+    /// status.
+    pub fn display_name(&self) -> String {
+        let title = self.screen.title().filter(|t| !t.trim().is_empty());
+        let base = self
+            .rename
+            .clone()
+            .or(title.map(str::to_string))
+            .unwrap_or_else(|| {
+                let dir = match self.cwd.file_name() {
+                    _ if std::env::home_dir().is_some_and(|h| h == self.cwd) => "~".into(),
+                    Some(n) => n.to_string_lossy(),
+                    None => self.cwd.to_string_lossy(),
+                };
+                format!(
+                    "{dir}: {}",
+                    self.process.as_deref().unwrap_or(&self.program)
+                )
+            });
+        match (self.failed, self.exited) {
+            (true, _) => format!("{base} [failed]"),
+            (_, true) => {
+                let code = self.exit_code.map_or_else(|| "?".into(), |c| c.to_string());
+                format!("{base} [exited {code}]")
+            }
+            _ => base,
         }
     }
 
@@ -140,6 +180,11 @@ pub enum TermOut {
 #[derive(Debug)]
 pub enum TermIn {
     Output(Vec<u8>),
+    /// The foreground process changed name or directory.
+    Process {
+        name: String,
+        cwd: PathBuf,
+    },
     Exited(Option<i32>),
     SpawnFailed(String),
 }

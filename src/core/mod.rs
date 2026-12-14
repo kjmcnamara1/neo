@@ -1,6 +1,7 @@
 pub mod action;
 pub mod bindings;
 pub mod buffer;
+pub mod bufferline;
 pub mod changeset;
 pub mod complete;
 pub mod devicons;
@@ -21,6 +22,7 @@ pub mod layout;
 pub mod menu;
 pub mod mode;
 pub mod motion;
+pub mod mouse;
 pub mod multi;
 pub mod multi_buffers;
 pub mod options;
