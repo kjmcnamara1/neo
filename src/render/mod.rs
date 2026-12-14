@@ -273,7 +273,12 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         let y = win.height - 1;
         if let Some(prompt) = win.prompt.as_ref().filter(|_| in_row.is_none()) {
             let prefix = prompt.prefix_text();
-            let text = format!("{prefix}{}", prompt.line);
+            let shown_line = if prompt.secret {
+                "*".repeat(prompt.line.chars().count())
+            } else {
+                prompt.line.clone()
+            };
+            let text = format!("{prefix}{shown_line}");
             // Measured on the drawn text: wide label chars and tab stops
             // after the label count as `put_line` lays them out.
             let col = char_col(&text, prefix.chars().count() + prompt.cursor, tab_width);
@@ -2597,6 +2602,7 @@ mod tests {
             cursor: line.chars().count(),
             line,
             completion: None,
+            secret: false,
         });
         let fr = frame(&f);
         // ":" + 25 chars + the cursor cell = 27 columns; 7 scroll away.
@@ -2638,6 +2644,7 @@ mod tests {
             line: "wq".into(),
             cursor: 2,
             completion: None,
+            secret: false,
         });
         let fr = frame(&f);
         assert!(fr.grid.lines()[3].starts_with(":wq"));
@@ -2658,6 +2665,7 @@ mod tests {
                 selected: 0,
                 start: 0,
             }),
+            secret: false,
         });
         let fr = frame(&f);
         assert_eq!(fr.grid.lines()[2], " write  write-quit  ");
@@ -2678,8 +2686,23 @@ mod tests {
                 selected: 1,
                 start: 0,
             }),
+            secret: false,
         });
         assert_eq!(frame(&f).grid.lines()[2], " bbbb   ");
+    }
+
+    #[test]
+    fn secret_prompt_masks_input() {
+        let mut f = fx(24, 4, "abc");
+        let mut p = Prompt::lua_secret(1, "Password: ".into(), true);
+        p.line = "hunter2".into();
+        p.cursor = 7;
+        f.s.window_mut(f.w).unwrap().prompt = Some(p);
+        let fr = frame(&f);
+        let line = &fr.grid.lines()[3];
+        assert!(line.starts_with("Password: *******"), "{line:?}");
+        assert!(!line.contains("hunter2"), "{line:?}");
+        assert_eq!(fr.cursor, Some((17, 3)));
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub const COMMANDS: &[&str] = &[
     "set",
     "sp",
     "split",
+    "suda-read",
+    "suda-write",
     "term",
     "terminal",
     "vs",
@@ -73,6 +75,8 @@ pub fn takes_path(name: &str) -> bool {
             | "hsplit"
             | "vs"
             | "vsplit"
+            | "suda-read"
+            | "suda-write"
     )
 }
 
@@ -117,6 +121,8 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         }
         "write-raw" => Ok(vec![Action::WriteRaw { path: path() }]),
         "enew" => Ok(vec![Action::NewBuffer { force }]),
+        "suda-read" => Ok(vec![Action::SudaRead { path: path() }]),
+        "suda-write" => Ok(vec![Action::SudaWrite { path: path() }]),
         "wa" | "write-all" => Ok(vec![Action::WriteAll]),
         "wq" | "x" | "write-quit" => Ok(vec![Action::WriteQuit { force }]),
         "q" | "quit" => Ok(vec![Action::ClosePane { force }]),

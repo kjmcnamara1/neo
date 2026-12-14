@@ -136,6 +136,14 @@ pub enum Action {
     },
     /// `:write-all`: every modified buffer with a path.
     WriteAll,
+    /// `:suda-read [path]`: read a root-owned file via `sudo`.
+    SudaRead {
+        path: Option<PathBuf>,
+    },
+    /// `:suda-write [path]`: write current buffer via `sudo tee`.
+    SudaWrite {
+        path: Option<PathBuf>,
+    },
     /// `:enew`: replace focused pane's buffer with a fresh scratch buffer.
     NewBuffer {
         force: bool,
@@ -799,6 +807,8 @@ impl Session {
             Action::WriteRaw { path } => {
                 self.save_with(w, path, None, true)?;
             }
+            Action::SudaRead { path } => self.run_suda(w, false, path)?,
+            Action::SudaWrite { path } => self.run_suda(w, true, path)?,
             Action::WriteQuit { force } => {
                 if !self.save(w, None, Some(force))? {
                     return self.dispatch(w, Action::ClosePane { force }, ctx);
@@ -1415,6 +1425,25 @@ impl Session {
         let space = self.window(w).expect("window exists").space;
         let root = &self.space(space).expect("space exists").root;
         crate::paths::normalize_path(root, p)
+    }
+
+    fn run_suda(
+        &mut self,
+        w: WindowId,
+        write: bool,
+        path: Option<PathBuf>,
+    ) -> Result<(), ActionError> {
+        let method = if write { "write" } else { "read" };
+        let arg = match path {
+            Some(p) => {
+                let full = self.resolve_path(w, &p);
+                serde_json::to_string(&full.display().to_string())
+                    .map_err(|e| failed(e.to_string()))?
+            }
+            None => "nil".to_string(),
+        };
+        let code = format!("require('neo.suda').{method}({arg})");
+        self.run_lua(w, LuaCall::Chunk(code))
     }
 
     /// Replaces `buf`'s text with its file's, as one undoable change, and

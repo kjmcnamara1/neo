@@ -411,12 +411,24 @@ fn with_host<R>(
         )?;
         neo.set(
             "prompt",
-            scope.create_function(move |lua, (label, f): (String, Function)| {
+            scope.create_function(move |lua, (spec, f): (Value, Function)| {
+                let (label, secret) = match spec {
+                    Value::String(s) => (s.to_str()?.to_string(), false),
+                    Value::Table(t) => (
+                        t.get::<String>("label")?,
+                        t.get::<Option<bool>>("secret")?.unwrap_or(false),
+                    ),
+                    _ => {
+                        return Err(rt(
+                            "neo.prompt: expected label string or { label, secret? }",
+                        ));
+                    }
+                };
                 let mut h = borrow()?;
                 let (s, w) = h.run()?;
                 let id = add_pending(lua, f)?;
                 let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
-                win.prompt = Some(Prompt::lua(id, label));
+                win.prompt = Some(Prompt::lua_secret(id, label, secret));
                 Ok(())
             })?,
         )?;
@@ -2678,5 +2690,47 @@ mod tests {
             &[crate::core::keyparse::parse_keys("enter").unwrap()[0]],
         );
         assert!(f._tmp.path().join("proj/from_lua.txt").exists());
+    }
+
+    #[test]
+    fn suda_lua_reads_and_writes_with_password_fallback() {
+        let mut f = fx(80, 24);
+        f.s.set_system_runtime(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+        f.s.load_config(f._tmp.path().join("cfg"));
+        f.open_text("local\n");
+        lua(
+            &mut f,
+            r#"
+            local jobs = {}
+            neo.job = function(cmd, opts_or_cb, cb)
+                local opts, fn = opts_or_cb, cb
+                if type(opts_or_cb) == "function" then opts, fn = {}, opts_or_cb end
+                table.insert(jobs, { cmd = cmd, opts = opts, fn = fn })
+                return #jobs
+            end
+            neo.prompt = function(spec, cb)
+                assert(type(spec) == "table" and spec.secret == true)
+                cb("mysecret")
+            end
+
+            local suda = require("neo.suda")
+            suda.write("/etc/protected.conf")
+            -- First attempt (`sudo -n`): fails -> triggers secret prompt + `sudo -S`.
+            assert(#jobs == 1 and jobs[1].cmd[2] == "-n")
+            jobs[1].fn({ status = 1, stdout = "", stderr = "sudo: a password is required" })
+            assert(#jobs == 2 and jobs[2].cmd[2] == "-S" and jobs[2].cmd[5] == "tee")
+            assert(jobs[2].opts.stdin == "mysecret\nlocal\n")
+            jobs[2].fn({ status = 0, stdout = "", stderr = "" })
+
+            suda.read("/etc/protected.conf")
+            assert(#jobs == 3 and jobs[3].cmd[2] == "-n" and jobs[3].cmd[3] == "cat")
+            jobs[3].fn({ status = 0, stdout = "root1\nroot2\n", stderr = "" })
+            assert(neo.text() == "root1\nroot2\n")
+            "#,
+        )
+        .unwrap();
     }
 }

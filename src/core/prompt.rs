@@ -56,6 +56,8 @@ pub struct Prompt {
     pub cursor: usize,
     /// The candidates being cycled with Tab, cleared by any other key.
     pub completion: Option<Completion>,
+    /// Mask typed characters with `*` when rendered.
+    pub secret: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,12 +82,18 @@ impl Prompt {
             line: String::new(),
             cursor: 0,
             completion: None,
+            secret: false,
         }
     }
 
     pub fn lua(id: u32, label: String) -> Prompt {
+        Self::lua_secret(id, label, false)
+    }
+
+    pub fn lua_secret(id: u32, label: String, secret: bool) -> Prompt {
         Prompt {
             label,
+            secret,
             ..Prompt::new(PromptKind::Lua(id))
         }
     }
