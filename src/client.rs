@@ -155,7 +155,8 @@ fn restore_terminal() {
             PopKeyboardEnhancementFlags,
             LeaveAlternateScreen,
             SetCursorStyle::DefaultUserShape,
-            Show
+            Show,
+            Print(RESET_CURSOR_COLOR)
         );
         let _ = out.flush();
         let _ = disable_raw_mode();
@@ -248,13 +249,115 @@ fn queue_style(out: &mut impl Write, style: Style) -> io::Result<()> {
     Ok(())
 }
 
-/// Paints a draw message. Does not flush; the caller flushes once per frame.
+/// OSC 112: back to the terminal's own cursor colour.
+const RESET_CURSOR_COLOR: &str = "\x1b]112\x1b\\";
+
+/// The terminal's 16 ANSI colours, for theme colours given by index.
+type Palette = [Option<(u8, u8, u8)>; 16];
+
+/// Asks the terminal for its palette (OSC 4). The DA1 request after the
+/// queries ends the wait: every terminal answers it, in order.
+fn query_palette() -> Palette {
+    use std::io::IsTerminal;
+    use std::os::fd::AsFd;
+    let mut out = io::stdout();
+    let mut q: String = (0..16).map(|i| format!("\x1b]4;{i};?\x1b\\")).collect();
+    q.push_str("\x1b[c");
+    if !io::stdin().is_terminal()
+        || out
+            .write_all(q.as_bytes())
+            .and_then(|()| out.flush())
+            .is_err()
+    {
+        return [None; 16];
+    }
+    let stdin = io::stdin();
+    let fd = stdin.as_fd();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut buf = Vec::new();
+    while !has_da1(&buf) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let Ok(timeout) = rustix::event::Timespec::try_from(left) else {
+            break;
+        };
+        let mut fds = [rustix::event::PollFd::new(
+            &fd,
+            rustix::event::PollFlags::IN,
+        )];
+        if left.is_zero() || !matches!(rustix::event::poll(&mut fds, Some(&timeout)), Ok(1..)) {
+            break;
+        }
+        let mut chunk = [0u8; 1024];
+        match rustix::io::read(fd, &mut chunk) {
+            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+            _ => break,
+        }
+    }
+    parse_palette(&buf)
+}
+
+/// Whether `buf` holds a DA1 reply (`ESC [ ? … c`).
+fn has_da1(buf: &[u8]) -> bool {
+    buf.windows(3)
+        .position(|w| w == b"\x1b[?")
+        .is_some_and(|i| buf[i + 3..].contains(&b'c'))
+}
+
+/// The colours in OSC 4 replies: `ESC ] 4 ; N ; rgb:R/G/B` (1-4 hex digits
+/// per channel), ended by BEL or ST.
+fn parse_palette(buf: &[u8]) -> Palette {
+    let mut pal = [None; 16];
+    let text = String::from_utf8_lossy(buf);
+    for reply in text.split("\x1b]4;").skip(1) {
+        let reply = reply.split(['\x07', '\x1b']).next().unwrap_or_default();
+        let Some((n, spec)) = reply.split_once(';') else {
+            continue;
+        };
+        let (Ok(n), Some(spec)) = (n.parse::<usize>(), spec.strip_prefix("rgb:")) else {
+            continue;
+        };
+        let chan = |h: &str| {
+            let v = u32::from_str_radix(h, 16).ok()?;
+            let max = (1u32 << (4 * h.len().clamp(1, 4))) - 1;
+            u8::try_from(v * 255 / max).ok()
+        };
+        let mut parts = spec.split('/').map(chan);
+        if let (Some(slot), Some(Some(r)), Some(Some(g)), Some(Some(b))) =
+            (pal.get_mut(n), parts.next(), parts.next(), parts.next())
+        {
+            *slot = Some((r, g, b));
+        }
+    }
+    pal
+}
+
+/// `c` as RGB: palette colours from the terminal, the 256-colour cube and
+/// gray ramp computed; `None` for `Reset` or an unknown palette entry.
+fn color_rgb(c: Color, pal: &Palette) -> Option<(u8, u8, u8)> {
+    let level = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
+    match c {
+        Color::Reset => None,
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        Color::Indexed(n @ 0..16) => pal[n as usize],
+        Color::Indexed(n @ 16..232) => {
+            let n = n - 16;
+            Some((level(n / 36), level(n / 6 % 6), level(n % 6)))
+        }
+        Color::Indexed(n) => {
+            let v = 8 + 10 * (n - 232);
+            Some((v, v, v))
+        }
+    }
+}
+
+/// Paints a draw message with the cursor's shape, colour (OSC 12; `None`
+/// resets it) and blink. Does not flush; the caller flushes once per frame.
 pub(crate) fn paint(
     out: &mut impl Write,
     cells: &[CellUpdate],
     clear: bool,
     cursor: Option<(u16, u16)>,
-    shape: CursorShape,
+    (shape, color, blink): (CursorShape, Option<(u8, u8, u8)>, bool),
 ) -> io::Result<()> {
     if clear {
         queue!(out, Clear(ClearType::All))?;
@@ -282,12 +385,19 @@ pub(crate) fn paint(
     queue!(out, SetAttribute(Attribute::Reset))?;
     queue!(
         out,
-        match shape {
-            CursorShape::Block => SetCursorStyle::SteadyBlock,
-            CursorShape::Bar => SetCursorStyle::SteadyBar,
-            CursorShape::Underline => SetCursorStyle::SteadyUnderScore,
+        match (shape, blink) {
+            (CursorShape::Block, false) => SetCursorStyle::SteadyBlock,
+            (CursorShape::Bar, false) => SetCursorStyle::SteadyBar,
+            (CursorShape::Underline, false) => SetCursorStyle::SteadyUnderScore,
+            (CursorShape::Block, true) => SetCursorStyle::BlinkingBlock,
+            (CursorShape::Bar, true) => SetCursorStyle::BlinkingBar,
+            (CursorShape::Underline, true) => SetCursorStyle::BlinkingUnderScore,
         }
     )?;
+    match color {
+        Some((r, g, b)) => queue!(out, Print(format!("\x1b]12;#{r:02x}{g:02x}{b:02x}\x1b\\")))?,
+        None => queue!(out, Print(RESET_CURSOR_COLOR))?,
+    }
     match cursor {
         Some((x, y)) => queue!(out, MoveTo(x, y), Show),
         None => queue!(out, Hide),
@@ -358,6 +468,7 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
     )?;
 
     let _guard = TerminalGuard::enter()?;
+    let palette = query_palette();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
@@ -400,10 +511,17 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 cells,
                 cursor,
                 cursor_shape,
+                cursor_color,
+                cursor_blink,
             })) => {
                 // Lock only for this frame; never hold it across a blocking read.
                 let mut out = BufWriter::new(io::stdout().lock());
-                paint(&mut out, &cells, clear, cursor, cursor_shape)?;
+                let look = (
+                    cursor_shape,
+                    color_rgb(cursor_color, &palette),
+                    cursor_blink,
+                );
+                paint(&mut out, &cells, clear, cursor, look)?;
                 out.flush()?;
             }
             Ok(Some(ServerMsg::Exit { error })) => {
@@ -423,6 +541,30 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn palette_replies_and_colours() {
+        let buf = b"\x1b]4;5;rgb:b4b4/8e8e/adad\x1b\\\x1b]4;1;rgb:f/0/80\x07\x1b[?62;22c";
+        assert!(has_da1(buf));
+        assert!(!has_da1(b"\x1b]4;5;rgb:b4b4/8e8e/adad\x07"));
+        let pal = parse_palette(buf);
+        assert_eq!(pal[5], Some((0xb4, 0x8e, 0xad)));
+        assert_eq!(pal[1], Some((255, 0, 0x80)));
+        assert_eq!(pal[2], None);
+        assert_eq!(color_rgb(Color::Indexed(5), &pal), Some((0xb4, 0x8e, 0xad)));
+        assert_eq!(color_rgb(Color::Indexed(2), &pal), None);
+        assert_eq!(color_rgb(Color::Indexed(196), &pal), Some((255, 0, 0)));
+        assert_eq!(color_rgb(Color::Indexed(244), &pal), Some((128, 128, 128)));
+        assert_eq!(color_rgb(Color::Reset, &pal), None);
+        let mut out = Vec::new();
+        let look = (CursorShape::Underline, Some((1, 2, 255)), true);
+        paint(&mut out, &[], false, Some((0, 0)), look).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(
+            s.contains("\x1b]12;#0102ff\x1b\\") && s.contains("\x1b[3 q"),
+            "{s:?}"
+        );
+    }
+
     use super::*;
     use crate::render::Cell;
     use crossterm::event::KeyCode as C;
@@ -440,7 +582,7 @@ mod tests {
 
     fn painted(shape: CursorShape) -> String {
         let mut out = Vec::new();
-        paint(&mut out, &[], false, None, shape).unwrap();
+        paint(&mut out, &[], false, None, (shape, None, false)).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -456,7 +598,7 @@ mod tests {
             &[cell(0, 0, "a", st)],
             false,
             Some((1, 0)),
-            CursorShape::Bar,
+            (CursorShape::Bar, None, false),
         )
         .unwrap();
         let s = String::from_utf8(out).unwrap();
@@ -477,7 +619,7 @@ mod tests {
             &[cell(0, 0, "a", st)],
             false,
             None,
-            CursorShape::Bar,
+            (CursorShape::Bar, None, false),
         )
         .unwrap();
         let s = String::from_utf8(out).unwrap();
@@ -492,7 +634,14 @@ mod tests {
             cell(0, 0, "a", Style::default()),
             cell(1, 0, "b", Style::default()),
         ];
-        paint(&mut out, &cells, false, None, CursorShape::Block).unwrap();
+        paint(
+            &mut out,
+            &cells,
+            false,
+            None,
+            (CursorShape::Block, None, false),
+        )
+        .unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap().matches("\x1b[1;").count(),
             1
@@ -504,7 +653,14 @@ mod tests {
         let mut out = Vec::new();
         let d = Style::default();
         let cells = [cell(0, 0, "世", d), cell(1, 0, "", d), cell(2, 0, "b", d)];
-        paint(&mut out, &cells, false, None, CursorShape::Block).unwrap();
+        paint(
+            &mut out,
+            &cells,
+            false,
+            None,
+            (CursorShape::Block, None, false),
+        )
+        .unwrap();
         let s = String::from_utf8(out).unwrap();
         assert_eq!(s.matches("\x1b[1;").count(), 1);
         assert!(s.contains("世b"));
@@ -522,7 +678,14 @@ mod tests {
             cell(1, 0, "b", bold),
             cell(2, 0, "c", Style::default()),
         ];
-        paint(&mut out, &cells, false, None, CursorShape::Block).unwrap();
+        paint(
+            &mut out,
+            &cells,
+            false,
+            None,
+            (CursorShape::Block, None, false),
+        )
+        .unwrap();
         let s = String::from_utf8(out).unwrap();
         // One style for "ab", then a reset before "c".
         let (a, c) = (s.find('a').unwrap(), s.find('c').unwrap());

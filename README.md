@@ -270,6 +270,9 @@ Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the f
 | `number` | on/off | on | show line numbers in a gutter (with `relativenumber`, the cursor line shows its absolute number) |
 | `relativenumber` | on/off | on | other lines show their distance from the cursor line; with `number` off the cursor line shows `0` (both on by default: relative numbers with the current line absolute) |
 | `auto_close_terminal` | on/off | on | close terminal buffers and panes/panels automatically when their process exits |
+| `statusline` | on/off | on | show a statusline: mode, `session:` space (cwd when it differs), branch, git status, file | filetype, selections, progress, position |
+| `pane_statusline` | on/off | off | one statusline per tiled pane (Helix style) instead of one above the message row |
+| `cursorblink` | on/off | off | blink the cursor |
 
 All values are integers except the on/off ones, which take `true`/`false`/`on`/`off`/`1`/`0` (`:set <name>` alone turns them on). Each source can set any subset. From lowest to highest precedence:
 
@@ -489,6 +492,7 @@ These go in `init.lua` (rebuilt on every `:reload-config`) or run at runtime (th
 | `neo.api.add_grammar(lang, spec)` | a user grammar; `spec` takes `[grammar.<lang>]`'s keys |
 | `neo.api.set_auto_install(bool)` | turn auto-install on or off |
 | `neo.api.add_predicate(name, fn)` | a custom query predicate (see [Queries](#queries)) |
+| `neo.api.set_statusline(fn)` | replace the built-in statusline (`nil` restores it). `fn(s)` returns the left and right parts, each a string or a list of strings and `{ text, hl = "Group" }`. `s` has `mode` (`normal`/`insert`/`extend`), `mode_label`, `focused`, `width`, `session`, `space`, `cwd` (basename), `name` (basename), `modified`, `readonly`, `filetype`, `selections`, `primary`, `line`, `col`, `lines`, `progress`, `git` (`branch`, `ahead`, `behind`, `staged`, `modified`, `untracked`, `conflicts`) and `diff` (`added`, `removed`). It runs while drawing: keep it fast, and it can't call other `neo.*` functions |
 | `neo.api.lsp_config(name, spec)` | configure a language server; `spec` takes `[lsp.<name>]`'s keys and merges into earlier calls (see [Language servers](#language-servers)) |
 
 In a pane with a namespace, each step of a group's name fallback checks the namespace first, then the global groups. UI groups outside panes (the message line, `WinSeparator`) use the global groups only.

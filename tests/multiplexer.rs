@@ -569,26 +569,24 @@ fn stalled_client_does_not_block_shutdown() {
     h.join().unwrap().unwrap();
 }
 
-/// A mode change that changes no cell still redraws, for the cursor shape.
+/// A mode change redraws with its cursor shape.
 #[test]
-fn mode_change_alone_redraws_the_cursor_shape() {
+fn mode_change_redraws_the_cursor_shape() {
     use neo::render::CursorShape;
     let tmp = tempfile::tempdir().unwrap();
     let (sock, _h) = start(tmp.path());
     let a = proj(tmp.path(), "a");
     let mut c = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
     c.expect_draw();
-    c.send_keys("v");
+    c.send_keys("i");
     match c.recv() {
         ServerMsg::Draw {
-            cells,
             cursor_shape,
             clear,
             ..
         } => {
             assert!(!clear);
-            assert!(cells.is_empty(), "{cells:?}");
-            assert_eq!(cursor_shape, CursorShape::Underline);
+            assert_eq!(cursor_shape, CursorShape::Bar);
         }
         other => panic!("{other:?}"),
     }

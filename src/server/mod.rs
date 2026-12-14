@@ -21,7 +21,7 @@ use crate::core::session::{InstallOutcome, InstallRequest, Session};
 use crate::lsp::{self as lsp_model, LspIn};
 use crate::paths::normalize_path;
 use crate::protocol::{ClientMsg, ServerMsg, handshake, read_msg, write_msg};
-use crate::render::{CursorShape, Grid, render_window};
+use crate::render::{Color, CursorShape, Grid, render_window};
 
 /// Client-supplied sizes are untrusted; `Grid::new` allocates w*h cells.
 const MAX_DIM: u16 = 1024;
@@ -46,8 +46,8 @@ enum Event {
     Lsp(lsp_model::ClientId, LspIn),
     /// A finder sent items or ended.
     Finder(crate::finder::FinderId, crate::finder::FinderMsg),
-    /// A `git status` run ended.
-    Git(u64, crate::git::GitResult),
+    /// A git query ended.
+    Git(u64, crate::git::GitReply),
     /// A PTY terminal sent output, exited, or failed to spawn.
     Term(crate::core::ids::BufferId, crate::term::TermIn),
 }
@@ -60,7 +60,7 @@ struct Client {
     ctl: UnixStream,
     last: Option<Grid>,
     last_cursor: Option<(u16, u16)>,
-    last_cursor_shape: CursorShape,
+    last_cursor_look: (CursorShape, Color, bool),
 }
 
 pub struct Server {
@@ -265,7 +265,7 @@ impl Server {
             for job in session.take_git_spawns() {
                 let tx = finders_tx.clone();
                 thread::spawn(move || {
-                    let _ = tx.send(Event::Git(job.id, crate::git::status(&job.dir)));
+                    let _ = tx.send(Event::Git(job.id, job.run()));
                 });
             }
             drain_lsp(&mut session, &mut procs);
@@ -384,7 +384,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     ctl,
                     last: None,
                     last_cursor: None,
-                    last_cursor_shape: CursorShape::default(),
+                    last_cursor_look: (CursorShape::default(), Color::Reset, false),
                 },
             );
         }
@@ -479,21 +479,24 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
             Some(prev) => frame.grid.diff(prev),
             None => frame.grid.diff(&Grid::new(0, 0)),
         };
+        let look = (frame.cursor_shape, frame.cursor_color, frame.cursor_blink);
         if clear
             || !cells.is_empty()
             || frame.cursor != client.last_cursor
-            || frame.cursor_shape != client.last_cursor_shape
+            || look != client.last_cursor_look
         {
             let _ = client.tx.send(ServerMsg::Draw {
                 clear,
                 cells,
                 cursor: frame.cursor,
                 cursor_shape: frame.cursor_shape,
+                cursor_color: frame.cursor_color,
+                cursor_blink: frame.cursor_blink,
             });
         }
         client.last = Some(frame.grid);
         client.last_cursor = frame.cursor;
-        client.last_cursor_shape = frame.cursor_shape;
+        client.last_cursor_look = look;
     }
     false
 }

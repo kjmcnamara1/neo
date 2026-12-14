@@ -18,7 +18,7 @@ nucleo-matcher = "0.3"
 postcard = { version = "1.1.3", features = ["use-std"] }
 regex = "1.13.2"
 ropey = { version = "1.6.1", default-features = false, features = ["simd", "cr_lines"] }
-rustix = { version = "1.1.6", features = ["process", "fs", "pty", "termios"] }
+rustix = { version = "1.1.6", features = ["event", "process", "fs", "pty", "termios"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 streaming-iterator = "0.1.9"
@@ -31,3 +31,8 @@ unicode-width = "0.2.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# tree-sitter's C runtime at -O0 makes markdown (hundreds of inline
+# layers) miss the parse budget in debug builds.
+[profile.dev.package.tree-sitter]
+opt-level = 3

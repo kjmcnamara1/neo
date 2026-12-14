@@ -212,6 +212,13 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     // Needs no host: it works in init.lua, at runtime, and is kept with the
     // state (a failed init.lua keeps the previous state's predicates).
     api.set("add_predicate", lua.create_function(add_predicate)?)?;
+    // Called while rendering, outside any host: it gets a table of facts.
+    api.set(
+        "set_statusline",
+        lua.create_function(|lua, f: Option<mlua::Function>| {
+            lua.set_named_registry_value(crate::render::statusline::STATUSLINE, f)
+        })?,
+    )?;
     neo.set("api", api)?;
     neo.set("treesitter", lua.create_table()?)?;
     neo.set("flash", lua.create_table()?)?;

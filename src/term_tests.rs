@@ -20,6 +20,11 @@ fn tx() -> Fx {
     std::fs::create_dir_all(&cfg).unwrap();
     f.s.load_config(cfg);
     assert!(f.s.runtime_errors.is_empty(), "{:?}", f.s.runtime_errors);
+    // Rows are pinned below; the statusline would take two.
+    f.do_(Action::SetOption {
+        name: "statusline".into(),
+        value: "false".into(),
+    });
     f
 }
 

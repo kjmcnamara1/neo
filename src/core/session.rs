@@ -53,12 +53,22 @@ pub enum SpaceRequest {
     New,
 }
 
+/// What a git query is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GitTarget {
+    Explorer(BufferId),
+    Space(SpaceId),
+}
+
 pub struct Space {
     pub id: SpaceId,
     pub name: String,
     pub root: PathBuf,
     pub windows: Vec<WindowId>,
     pub buffers: Vec<BufferId>,
+    /// The root's work tree, for the statusline; `None` outside one or
+    /// until the first query ends.
+    pub git: Option<crate::git::RepoInfo>,
 }
 
 /// Per-window option layers above the session-wide `config.toml` layer.
@@ -210,7 +220,7 @@ const _: () = {
 
 pub struct Session {
     pub name: String,
-    spaces: BTreeMap<SpaceId, Space>,
+    pub(crate) spaces: BTreeMap<SpaceId, Space>,
     windows: BTreeMap<WindowId, Window>,
     panes: BTreeMap<PaneId, Pane>,
     buffers: BTreeMap<BufferId, Buffer>,
@@ -268,10 +278,9 @@ pub struct Session {
     pub(crate) replaying: usize,
     /// The options new explorers start with.
     pub(crate) explorer_opts: crate::core::explorer::ExplorerOpts,
-    /// Git status runs not yet taken by the server, and the explorer
-    /// each one is for.
+    /// Git queries not yet taken by the server, and what each one is for.
     pub(crate) git_spawns: Vec<crate::git::GitJob>,
-    pub(crate) git_jobs: HashMap<u64, BufferId>,
+    pub(crate) git_jobs: HashMap<u64, GitTarget>,
     /// Terminal processes queued to spawn, and writes/resizes/stops queued
     /// for the server PTY manager.
     pub(crate) term_spawns: Vec<crate::term::TermSpawn>,
@@ -428,8 +437,10 @@ impl Session {
                 root,
                 windows: Vec::new(),
                 buffers: Vec::new(),
+                git: None,
             },
         );
+        self.space_refresh_git(id);
         id
     }
 
