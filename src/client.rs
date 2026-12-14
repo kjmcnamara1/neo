@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow};
 use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
 use crossterm::event::{
-    Event, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableMouseCapture, EnableMouseCapture, Event, KeyEvent, KeyEventKind, KeyModifiers,
+    KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::queue;
 use crossterm::style::{
@@ -23,6 +24,7 @@ use crossterm::terminal::{
 };
 
 use crate::core::key::{Key, KeyCode, Modifiers};
+use crate::core::mouse::{Mouse, MouseKind};
 use crate::core::options::OPTION_NAMES;
 use crate::core::session::SpaceRequest;
 use crate::paths::{log_path, normalize_path, socket_path};
@@ -144,6 +146,22 @@ pub(crate) fn key_from_crossterm(ev: KeyEvent) -> Option<Key> {
     })
 }
 
+/// The left button and the wheel; other buttons and releases are dropped.
+fn mouse_from_crossterm(ev: MouseEvent) -> Option<Mouse> {
+    let kind = match ev.kind {
+        MouseEventKind::Down(MouseButton::Left) => MouseKind::Down,
+        MouseEventKind::Drag(MouseButton::Left) => MouseKind::Drag,
+        MouseEventKind::ScrollUp => MouseKind::ScrollUp,
+        MouseEventKind::ScrollDown => MouseKind::ScrollDown,
+        _ => return None,
+    };
+    Some(Mouse {
+        kind,
+        x: ev.column,
+        y: ev.row,
+    })
+}
+
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Restores the terminal. Idempotent: only the first call after entering acts.
@@ -152,6 +170,7 @@ fn restore_terminal() {
         let mut out = io::stdout();
         let _ = queue!(
             out,
+            DisableMouseCapture,
             PopKeyboardEnhancementFlags,
             LeaveAlternateScreen,
             SetCursorStyle::DefaultUserShape,
@@ -178,7 +197,8 @@ fn enter_terminal() -> io::Result<()> {
     if let Err(e) = queue!(
         out,
         EnterAlternateScreen,
-        PushKeyboardEnhancementFlags(flags)
+        PushKeyboardEnhancementFlags(flags),
+        EnableMouseCapture
     )
     .and_then(|()| out.flush())
     {
@@ -383,6 +403,10 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                     None => continue,
                 },
                 Event::Resize(width, height) => ClientMsg::Resize { width, height },
+                Event::Mouse(m) => match mouse_from_crossterm(m) {
+                    Some(m) => ClientMsg::Mouse(m),
+                    None => continue,
+                },
                 _ => continue,
             };
             if write_msg(&mut writer, &msg).is_err() {

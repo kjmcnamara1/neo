@@ -57,7 +57,7 @@ fn space_e_toggles_a_sidebar_on_the_current_file() {
     assert!(matches!(panel.place, Place::Dock { .. }));
     let rect = win
         .layout
-        .rects(win.area())
+        .rects(f.s.window_area(f.w))
         .into_iter()
         .find(|(p, _)| *p == f.focus())
         .unwrap()

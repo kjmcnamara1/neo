@@ -8,7 +8,7 @@ use crate::core::changeset::ChangeSet;
 use crate::core::edit;
 use crate::core::ids::{BufferId, PaneId, WindowId};
 use crate::core::keyparse::{key_name, parse_keys};
-use crate::core::layout::{Axis, Direction, Rect};
+use crate::core::layout::{Axis, Direction};
 use crate::core::mode::Mode;
 use crate::core::motion::{Motion, apply_motion, apply_vertical, cursor_cols, matching_bracket};
 use crate::core::multi_buffers::MultiHist;
@@ -17,7 +17,7 @@ use crate::core::prompt::{Prompt, PromptKind, RegexOp};
 use crate::core::search::{find, matches_in};
 use crate::core::select;
 use crate::core::selection::{Range, Selection};
-use crate::core::session::{Closing, FLASH_LABELS, Flash, FlashMatch, Session, Window};
+use crate::core::session::{Closing, FLASH_LABELS, Flash, FlashMatch, Session};
 use crate::core::text::{crlf_safe, first_non_ws, last_line, line_end};
 use crate::lua::LuaCall;
 
@@ -238,6 +238,9 @@ pub enum Action {
     RenamePrompt,
     /// Renames the symbol under the cursor everywhere (`:rename <name>`).
     LspRename(String),
+    /// Names the focused terminal buffer; `None` restores the default
+    /// `<cwd>: <process>` name (`:rename-terminal [name]`).
+    RenameTerminal(Option<String>),
     /// `space a`: the language servers' code actions for the selection.
     CodeAction,
     /// `space h`: selects every reference to the symbol in the buffer.
@@ -314,17 +317,6 @@ impl Default for Ctx {
     }
 }
 
-impl Window {
-    pub fn area(&self) -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            width: self.width,
-            height: self.height,
-        }
-    }
-}
-
 /// Snapshot of what editing actions read from the focused pane.
 struct View {
     text: Rope,
@@ -364,7 +356,7 @@ impl Session {
 
     fn dispatch(&mut self, w: WindowId, action: Action, ctx: Ctx) -> Result<(), ActionError> {
         let win = self.window(w).ok_or(ActionError::NoSuchWindow)?;
-        let (focus, area, space) = (win.focus, win.area(), win.space);
+        let (focus, area, space) = (win.focus, self.window_area(w), win.space);
         let count = ctx.count.max(1);
         match action {
             Action::SplitPane(axis) => {
@@ -818,6 +810,11 @@ impl Session {
             }
             Action::RenamePrompt => self.rename_prompt(w).map_err(failed)?,
             Action::LspRename(name) => self.lsp_rename(w, &name).map_err(failed)?,
+            Action::RenameTerminal(name) => {
+                let buf = self.focused_buffer(w);
+                let term = self.buffer_mut(buf).and_then(|b| b.term.as_mut());
+                term.ok_or_else(|| failed("not a terminal buffer"))?.rename = name;
+            }
             Action::CodeAction => self.lsp_code_action(w).map_err(failed)?,
             Action::SelectReferences => self.lsp_select_references(w).map_err(failed)?,
             Action::WriteAll => self.write_modified(w, |_| true)?,
@@ -1797,7 +1794,7 @@ pub(crate) mod tests {
     }
 
     impl Fx {
-        pub(crate) fn win(&self) -> &Window {
+        pub(crate) fn win(&self) -> &crate::core::session::Window {
             self.s.window(self.w).unwrap()
         }
         pub(crate) fn focus(&self) -> PaneId {

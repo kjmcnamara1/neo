@@ -8,17 +8,19 @@ const OPTION_TABLE: [(&str, usize, usize); 3] = [
 ];
 
 /// The on/off options.
-const BOOL_OPTIONS: [&str; 6] = [
+const BOOL_OPTIONS: [&str; 8] = [
     "cursorline",
     "ignorecase",
     "smartcase",
     "number",
     "relativenumber",
     "auto_close_terminal",
+    "bufferline",
+    "bufferline_auto_hide",
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 9] = [
+pub const OPTION_NAMES: [&str; 11] = [
     OPTION_TABLE[0].0,
     OPTION_TABLE[1].0,
     OPTION_TABLE[2].0,
@@ -28,6 +30,8 @@ pub const OPTION_NAMES: [&str; 9] = [
     BOOL_OPTIONS[3],
     BOOL_OPTIONS[4],
     BOOL_OPTIONS[5],
+    BOOL_OPTIONS[6],
+    BOOL_OPTIONS[7],
 ];
 
 /// Whether `name` is an on/off option (`:set name` turns it on).
@@ -54,6 +58,10 @@ pub struct Options {
     pub relativenumber: bool,
     /// Close terminal buffers/panes automatically when their process exits.
     pub auto_close_terminal: bool,
+    /// Show a tab per file and terminal buffer on the top row.
+    pub bufferline: bool,
+    /// Hide the bufferline while it would hold one tab or none.
+    pub bufferline_auto_hide: bool,
 }
 
 impl Default for Options {
@@ -68,6 +76,8 @@ impl Default for Options {
             number: true,
             relativenumber: true,
             auto_close_terminal: true,
+            bufferline: true,
+            bufferline_auto_hide: true,
         }
     }
 }
@@ -85,6 +95,8 @@ pub struct OptionsLayer {
     pub number: Option<bool>,
     pub relativenumber: Option<bool>,
     pub auto_close_terminal: Option<bool>,
+    pub bufferline: Option<bool>,
+    pub bufferline_auto_hide: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -113,6 +125,8 @@ impl OptionsLayer {
             "number" => Some(&mut self.number),
             "relativenumber" => Some(&mut self.relativenumber),
             "auto_close_terminal" => Some(&mut self.auto_close_terminal),
+            "bufferline" => Some(&mut self.bufferline),
+            "bufferline_auto_hide" => Some(&mut self.bufferline_auto_hide),
             _ => None,
         }
     }
@@ -196,6 +210,8 @@ impl Options {
             o.number = l.number.unwrap_or(o.number);
             o.relativenumber = l.relativenumber.unwrap_or(o.relativenumber);
             o.auto_close_terminal = l.auto_close_terminal.unwrap_or(o.auto_close_terminal);
+            o.bufferline = l.bufferline.unwrap_or(o.bufferline);
+            o.bufferline_auto_hide = l.bufferline_auto_hide.unwrap_or(o.bufferline_auto_hide);
         }
         o
     }

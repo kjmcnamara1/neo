@@ -9,7 +9,7 @@ use crate::core::session::SpaceRequest;
 use crate::render::{CellUpdate, CursorShape};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -34,6 +34,7 @@ pub enum ClientMsg {
     Shutdown {
         force: bool,
     },
+    Mouse(crate::core::mouse::Mouse),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -199,7 +200,7 @@ mod tests {
     /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
     #[test]
     fn wire_format_snapshot() {
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
         let enc = |m: &dyn erased::Ser| m.bytes();
         let hello = ClientMsg::Hello {
             cwd: "/p".into(),
@@ -241,6 +242,15 @@ mod tests {
             enc(&ClientMsg::Shutdown { force: true }),
             &[3, 1][..],
             "Shutdown"
+        );
+        assert_eq!(
+            enc(&ClientMsg::Mouse(crate::core::mouse::Mouse {
+                kind: crate::core::mouse::MouseKind::Drag,
+                x: 5,
+                y: 200,
+            })),
+            &[4, 1, 5, 200, 1][..],
+            "Mouse"
         );
         assert_eq!(
             enc(&draw),

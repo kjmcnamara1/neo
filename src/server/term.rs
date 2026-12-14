@@ -7,6 +7,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,6 +26,9 @@ const STOP_GRACE: Duration = Duration::from_millis(500);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// How long a process may linger after closing the PTY.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// How often the PTY's foreground process is checked for a new name or cwd.
+const FOREGROUND_POLL: Duration = Duration::from_millis(500);
 
 pub(super) type Post = Arc<dyn Fn(BufferId, TermIn) + Send + Sync>;
 
@@ -122,6 +126,34 @@ fn open_pty(cols: u16, rows: u16) -> io::Result<(File, File)> {
     Ok((File::from(master), File::from(slave)))
 }
 
+/// Reports the PTY's foreground process group leader's name and cwd from
+/// `/proc` whenever either changes, until `done`.
+/// shortcut: Linux `/proc` only, elsewhere the tab keeps the spawned program.
+fn watch_foreground(id: BufferId, master: &File, done: &AtomicBool, post: &Post) {
+    let mut last = None;
+    while !done.load(Ordering::Relaxed) {
+        if let Ok(pgrp) = rustix::termios::tcgetpgrp(master) {
+            let proc_dir = PathBuf::from(format!("/proc/{}", pgrp.as_raw_nonzero()));
+            let name = fs::read_to_string(proc_dir.join("comm"));
+            let cwd = fs::read_link(proc_dir.join("cwd"));
+            if let (Ok(name), Ok(cwd)) = (name, cwd) {
+                let now = (name.trim_end().to_string(), cwd);
+                if last.as_ref() != Some(&now) {
+                    last = Some(now.clone());
+                    post(
+                        id,
+                        TermIn::Process {
+                            name: now.0,
+                            cwd: now.1,
+                        },
+                    );
+                }
+            }
+        }
+        thread::sleep(FOREGROUND_POLL);
+    }
+}
+
 impl TermProcs {
     pub(super) fn new(post: Post) -> TermProcs {
         TermProcs {
@@ -215,6 +247,12 @@ impl TermProcs {
             }
         });
 
+        let done = Arc::new(AtomicBool::new(false));
+        if let Ok(fd) = master.try_clone() {
+            let (post, done) = (self.post.clone(), done.clone());
+            thread::spawn(move || watch_foreground(id, &fd, &done, &post));
+        }
+
         let post = self.post.clone();
         let reader_child = child.clone();
         let reader_cleanup = launch.cleanup_dir.clone();
@@ -229,6 +267,7 @@ impl TermProcs {
                     Err(_) => break,
                 }
             }
+            done.store(true, Ordering::Relaxed);
             let code = wait_or_kill(&reader_child, EXIT_GRACE);
             cleanup_temp(reader_cleanup);
             post(id, TermIn::Exited(code));
@@ -341,6 +380,27 @@ mod tests {
         }
         assert!(String::from_utf8_lossy(&out).contains("NEO_PTY_OK"));
         assert_eq!(exit_code, Some(Some(0)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reports_the_foreground_process_and_cwd() {
+        let (mut p, rx) = procs();
+        p.spawn(spawn_req(3, Some("sleep 1"), 80, 24));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = None;
+        while Instant::now() < deadline && seen.is_none() {
+            if let Ok((BufferId(3), TermIn::Process { name, cwd })) =
+                rx.recv_timeout(Duration::from_millis(200))
+            {
+                seen = Some((name, cwd));
+            }
+        }
+        let (name, cwd) = seen.expect("a Process report");
+        // `sleep` itself, or the shell that runs it if polled first.
+        assert!(!name.is_empty());
+        assert_eq!(cwd, fs::canonicalize("/tmp").unwrap());
+        p.stop(BufferId(3));
     }
 
     #[test]

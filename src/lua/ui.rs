@@ -1049,13 +1049,13 @@ mod tests {
         )
         .unwrap();
         let win = f.win();
-        let rects = win.layout.rects(win.area());
+        let rects = win.layout.rects(f.s.window_area(f.w));
         let a = rects.iter().find(|(p, _)| *p == f.focus()).unwrap().1;
         assert_eq!((a.x, a.width, a.height), (0, 30, 24));
         assert_eq!(rects.len(), 2, "the hidden pane takes no space");
         lua(&mut f, "neo.win.hide(W.panes.p, false)").unwrap();
         let win = f.win();
-        assert_eq!(win.layout.rects(win.area()).len(), 3);
+        assert_eq!(win.layout.rects(f.s.window_area(f.w)).len(), 3);
     }
 
     #[test]

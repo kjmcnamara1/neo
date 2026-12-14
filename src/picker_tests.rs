@@ -66,7 +66,7 @@ fn run_finders(f: &mut Fx) {
 
 fn shown_rects(f: &Fx) -> usize {
     let win = f.win();
-    win.layout.rects(win.area()).len()
+    win.layout.rects(f.s.window_area(f.w)).len()
 }
 
 #[test]

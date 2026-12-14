@@ -251,7 +251,7 @@ impl Session {
         let mut jobs = Vec::new();
         for win in self.windows_iter() {
             let panes = win.layout.panes();
-            let area = win.area();
+            let area = self.window_area(win.id);
             for &list in &panes {
                 let Some(b) = self.pane(list).and_then(|p| self.buffer(p.buffer)) else {
                     continue;

@@ -39,6 +39,7 @@ pub const COMMANDS: &[&str] = &[
     "reload-all",
     "reload-config",
     "rename",
+    "rename-terminal",
     "set",
     "sp",
     "split",
@@ -136,6 +137,7 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "lsp-info" => Ok(vec![Action::LspInfo]),
         "rename" if args.is_empty() => Err("usage: :rename <name>".to_string()),
         "rename" => Ok(vec![Action::LspRename(args.to_string())]),
+        "rename-terminal" => Ok(vec![Action::RenameTerminal(name_arg())]),
         "lsp-stop" => Ok(vec![Action::LspStop(name_arg())]),
         "lsp-restart" => Ok(vec![Action::LspRestart(name_arg())]),
         "later" => Ok(vec![Action::Later(count()?)]),
@@ -168,6 +170,14 @@ mod tests {
             ]
         );
         assert_eq!(parse("earlier 3").unwrap(), vec![Earlier(3)]);
+        assert_eq!(
+            parse("rename-terminal").unwrap(),
+            vec![RenameTerminal(None)]
+        );
+        assert_eq!(
+            parse("rename-terminal build logs").unwrap(),
+            vec![RenameTerminal(Some("build logs".into()))]
+        );
         assert_eq!(parse("e").unwrap_err(), "missing path");
         assert_eq!(parse("frob").unwrap_err(), "unknown command: frob");
     }

@@ -219,6 +219,9 @@ impl Buffer {
     }
 
     pub fn display_name(&self) -> String {
+        if let Some(term) = &self.term {
+            return term.display_name();
+        }
         self.path
             .as_ref()
             .and_then(|p| p.file_name())
