@@ -36,6 +36,7 @@ pub mod selection;
 pub mod session;
 pub mod snippet;
 pub mod statusline;
+pub mod substitute;
 pub mod term_buffers;
 pub mod text;
 pub mod typed;

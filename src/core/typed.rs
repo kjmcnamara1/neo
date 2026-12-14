@@ -88,6 +88,9 @@ pub fn takes_path(name: &str) -> bool {
 /// Parses a `:` command line into the actions it runs, in order.
 pub fn parse(line: &str) -> Result<Vec<Action>, String> {
     let line = line.trim();
+    if let Some(sub) = crate::core::substitute::parse(line) {
+        return Ok(vec![Action::Substitute(sub?)]);
+    }
     let (name, args) = match line.split_once(char::is_whitespace) {
         Some((n, a)) => (n, a.trim()),
         None => (line, ""),

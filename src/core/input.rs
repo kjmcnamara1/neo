@@ -1373,4 +1373,24 @@ mod tests {
         press(&mut f.s, f.w, KeyCode::Esc);
         assert!(f.win().prompt.is_none());
     }
+
+    #[test]
+    fn substitute_whole_buffer_and_selection_lines() {
+        let mut f = with_text("foo foo\nfoo\nbar foo\n");
+        k(&mut f.s, f.w, ":%s/foo/x/g");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(f.text(), "x x\nx\nbar x\n");
+        assert_eq!(f.message().unwrap().text, "4 substitutions on 3 lines");
+        assert_eq!(f.s.registers().get('/').unwrap()[0], "foo");
+        // One undo step.
+        k(&mut f.s, f.w, "u");
+        assert_eq!(f.text(), "foo foo\nfoo\nbar foo\n");
+        // No `%`: the cursor's line only; first match; `&` and groups.
+        k(&mut f.s, f.w, ":s/(f)(o+)/[&\\2\\1]");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(f.text(), "[foooof] foo\nfoo\nbar foo\n");
+        k(&mut f.s, f.w, ":s/zzz/y/");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert!(f.message().unwrap().error);
+    }
 }

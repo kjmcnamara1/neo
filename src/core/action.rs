@@ -237,6 +237,8 @@ pub enum Action {
         op: RegexOp,
         pattern: String,
     },
+    /// `:[%]s/pat/repl/[flags]`.
+    Substitute(crate::core::substitute::Subst),
     /// `alt-s`: each selection split into its lines.
     SplitLines,
     /// `J`: join the lines of each selection.
@@ -851,6 +853,7 @@ impl Session {
                 .map_err(failed)?;
                 self.set_selection(w, sel);
             }
+            Action::Substitute(sub) => self.substitute(w, &sub)?,
             Action::SplitLines => {
                 let v = self.view(w);
                 self.set_selection(w, select::split_lines(&v.text, &v.sel));
@@ -2222,6 +2225,68 @@ impl Session {
         self.set_selection(w, sel);
         self.ensure_cursor_visible(w);
         true
+    }
+
+    /// The `:s` regex and its changes in the focused pane, before any edit
+    /// (also the live preview's source).
+    pub(crate) fn substitute_changes(
+        &self,
+        w: WindowId,
+        sub: &crate::core::substitute::Subst,
+    ) -> Result<(String, Vec<crate::core::substitute::Change>), ActionError> {
+        use crate::core::substitute;
+        let pattern = if sub.pattern.is_empty() {
+            self.search_pattern()?
+        } else {
+            sub.pattern.clone()
+        };
+        let opts = self.window_options(w);
+        let ins = sub.insensitive.unwrap_or_else(|| {
+            crate::core::search::insensitive(&pattern, opts.ignorecase, opts.smartcase)
+        });
+        let re = crate::core::search::build(&pattern, ins).map_err(|e| failed(e.to_string()))?;
+        let v = self.view(w);
+        let rows = if sub.whole {
+            std::iter::once(0..v.text.len_lines()).collect()
+        } else {
+            substitute::selection_rows(&v.text, &v.sel)
+        };
+        Ok((
+            pattern,
+            substitute::changes(&v.text, &rows, sub, &re, v.le.as_str()),
+        ))
+    }
+
+    fn substitute(
+        &mut self,
+        w: WindowId,
+        sub: &crate::core::substitute::Subst,
+    ) -> Result<(), ActionError> {
+        let (pattern, changes) = self.substitute_changes(w, sub)?;
+        if changes.is_empty() {
+            return Err(failed("pattern not found"));
+        }
+        let v = self.view(w);
+        let n = changes.len();
+        let mut lines: Vec<usize> = changes.iter().map(|c| c.row).collect();
+        lines.dedup();
+        let cs = ChangeSet::from_changes(
+            v.text.len_chars(),
+            changes.into_iter().map(|c| (c.from, c.to, Some(c.text))),
+        );
+        let after = cs.map_selection(&v.sel);
+        let _ = self.registers_mut().set('/', vec![pattern]);
+        if self.edit(w, cs, after, None) {
+            let s = |k: usize| if k == 1 { "" } else { "s" };
+            let msg = format!(
+                "{n} substitution{} on {} line{}",
+                s(n),
+                lines.len(),
+                s(lines.len())
+            );
+            self.set_message(w, msg, false);
+        }
+        Ok(())
     }
 
     fn search_pattern(&self) -> Result<String, ActionError> {
