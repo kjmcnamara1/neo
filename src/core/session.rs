@@ -120,6 +120,9 @@ pub struct Window {
     pub hlsearch: bool,
     /// Flash matches awaiting a label key (see `neo.flash.show`).
     pub flash: Option<Flash>,
+    /// Search prompts label their matches (flash's search mode); `alt-s`
+    /// in a search prompt flips it.
+    pub search_labels: bool,
     /// The ranges just yanked, drawn with `IncSearch` until `until`
     /// (nvim's `vim.hl.on_yank`).
     pub yank_flash: Option<YankFlash>,
@@ -726,6 +729,7 @@ impl Session {
                 last_insert: Vec::new(),
                 last_find: None,
                 hlsearch: false,
+                search_labels: true,
                 flash: None,
                 yank_flash: None,
                 search_origin: None,

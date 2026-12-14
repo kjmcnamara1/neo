@@ -377,3 +377,18 @@ fn m_shift_n_labels_nodes_around_matches() {
     typed(&mut f, &l.to_string());
     assert_eq!((prim(&f).from(), prim(&f).to()), (11, 15));
 }
+
+#[test]
+fn alt_s_toggles_search_labels() {
+    let mut f = bx("ab x ab\n");
+    keys(&mut f, "/");
+    typed(&mut f, "ab");
+    assert!(f.win().flash.is_some());
+    keys(&mut f, "alt-s");
+    assert!(f.win().flash.is_none());
+    // Without labels `a` is typed, not a jump.
+    typed(&mut f, "a");
+    assert_eq!(f.win().prompt.as_ref().unwrap().line, "aba");
+    keys(&mut f, "backspace alt-s");
+    assert!(f.win().flash.is_some());
+}

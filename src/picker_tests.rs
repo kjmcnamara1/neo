@@ -506,3 +506,30 @@ fn workspaces_picker_deletes_and_adds() {
         Some("Workspaces")
     );
 }
+
+#[test]
+fn s_in_the_list_flashes_items() {
+    let mut f = px();
+    lua(
+        &mut f,
+        "require('neo.picker').pick{ title = 'Colours',
+           items = { { text = 'red' }, { text = 'green' }, { text = 'blue' } },
+           confirm = function(p, item) p:close(); neo.notify(item.text) end }",
+    )
+    .unwrap();
+    keys(&mut f, "esc s");
+    let labels: Vec<_> = f
+        .win()
+        .flash
+        .as_ref()
+        .unwrap()
+        .matches
+        .iter()
+        .map(|m| m.label)
+        .collect();
+    assert_eq!(labels, [Some('a'), Some('s'), Some('d')]);
+    typed(&mut f, "d");
+    assert!(f.win().flash.is_none());
+    keys(&mut f, "enter");
+    assert_eq!(f.message().unwrap().text, "blue");
+}

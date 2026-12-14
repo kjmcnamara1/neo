@@ -2126,8 +2126,9 @@ impl Session {
         }
         let pattern = prompt.line.clone();
         let pane_id = win.focus;
+        let labels = win.search_labels;
         let opts = self.window_options(w);
-        if pattern.is_empty() {
+        if pattern.is_empty() || !labels {
             self.window_mut(w).expect("window exists").flash = None;
             return;
         }

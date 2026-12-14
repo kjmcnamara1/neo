@@ -33,6 +33,7 @@ M.config = {
     ["ctrl-v"] = "confirm_vsplit",
     ["ctrl-s"] = "confirm_split",
     ["alt-enter"] = "multibuffer",
+    s = "flash",
   },
 }
 
@@ -81,6 +82,11 @@ end
 
 function M.actions.close(p)
   p:close()
+end
+
+-- Label each visible item; a label moves the list cursor to it.
+function M.actions.flash(_)
+  require("neo.flash").lines()
 end
 
 function M.actions.focus_input(_)

@@ -124,6 +124,16 @@ impl Session {
         {
             return Ok(());
         }
+        if matches!(kind0, Some(PromptKind::Search { .. }))
+            && key.mods.alt
+            && !key.mods.ctrl
+            && key.code == KeyCode::Char('s')
+        {
+            let win = self.window_mut(w).expect("window exists");
+            win.search_labels = !win.search_labels;
+            self.update_search_flash(w);
+            return Ok(());
+        }
         let (space, options, kind, has_completion, active_start) = {
             let win = self.window(w).expect("window exists");
             let prompt = win.prompt.as_ref().expect("prompt open");

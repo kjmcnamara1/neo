@@ -373,6 +373,34 @@ function M.treesitter()
   end)
 end
 
+-- Label the first char of each visible line of the focused pane; a label
+-- puts the cursor there (snacks.picker's list `flash`).
+function M.lines()
+  local pane = neo.win.list()[1]
+  local vis = neo.win.visible_rows(pane)
+  local matches = {}
+  for row = vis[1], vis[2] - 1 do
+    local label = LABELS:sub(#matches + 1, #matches + 1)
+    if label == "" then
+      break
+    end
+    matches[#matches + 1] = { pane = pane, row = row, col = 0, end_col = 0, label = label }
+  end
+  if #matches == 0 then
+    return
+  end
+  neo.flash.show(matches, false)
+  neo.getkey(function(key)
+    neo.flash.clear()
+    for _, m in ipairs(matches) do
+      if m.label == key then
+        neo.set_selections({ { cursor = { m.row, 0 } } })
+        return
+      end
+    end
+  end)
+end
+
 -- flash.nvim's treesitter search: type text as for `jump`; every node
 -- around each visible match is labelled.
 function M.treesitter_search()
