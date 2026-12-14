@@ -10,7 +10,7 @@ mod ui;
 pub(crate) use ui::drop_items;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,7 +20,7 @@ use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value, Variadic};
 use crate::config::one_line;
 use crate::core::action::{Action, ActionError, Ctx};
 use crate::core::bindings::{KeyEntry, SCOPES, Scope, binding_by_name, check_entry};
-use crate::core::ids::WindowId;
+use crate::core::ids::{BufferId, WindowId};
 use crate::core::keymap::{Binding, CharAction};
 use crate::core::keyparse::parse_keys;
 use crate::core::mode::Mode;
@@ -44,6 +44,8 @@ pub struct LuaLayer {
     pub highlights: std::collections::BTreeMap<u32, crate::highlight::Groups>,
     /// Filetypes added from Lua; win over `config.toml`'s.
     pub filetype: crate::syntax::filetype::Filetypes,
+    /// Per-filetype option overrides set from Lua; win over `config.toml`'s.
+    pub filetype_options: BTreeMap<String, OptionsLayer>,
     /// Grammars added from Lua; win over `config.toml`'s by name.
     pub grammar: std::collections::BTreeMap<String, crate::config::GrammarSpec>,
     pub auto_install: Option<bool>,
@@ -205,6 +207,7 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     let lua = Lua::new();
     let neo = lua.create_table()?;
     neo.set("o", proxy(&lua)?)?;
+    neo.set("bo", proxy(&lua)?)?;
     let keys = lua.create_table()?;
     for (name, _) in SCOPES {
         keys.set(name, proxy(&lua)?)?;
@@ -300,26 +303,13 @@ fn with_host<R>(
                 let v = borrow()?
                     .option(&name)
                     .ok_or_else(|| rt(format!("unknown option: {name}")))?;
-                Ok(match v {
-                    OptionValue::Int(n) => Value::Integer(n as i64),
-                    OptionValue::Bool(b) => Value::Boolean(b),
-                    OptionValue::Str(s) => Value::String(lua.create_string(&s)?),
-                })
+                option_to_lua(lua, v)
             })?,
         )?;
         o.set(
             "__newindex",
             scope.create_function(move |lua, (_, name, v): (Table, String, Value)| {
-                let value = match v {
-                    Value::Nil => None,
-                    Value::Boolean(b) => Some(b.to_string()),
-                    v => Some(
-                        lua.coerce_string(v)?
-                            .ok_or_else(|| rt(format!("invalid value for {name}")))?
-                            .to_str()?
-                            .to_string(),
-                    ),
-                };
+                let value = lua_opt_string(lua, &name, v)?;
                 let mut h = borrow()?;
                 let prev = h.layer().options.clone();
                 let layer = &mut h.layer().options;
@@ -330,6 +320,26 @@ fn with_host<R>(
                 .map_err(rt)?;
                 // A rejected change must not stay in the layer.
                 h.changed().inspect_err(|_| h.layer().options = prev)
+            })?,
+        )?;
+
+        let bo = metatable(&neo.get("bo")?)?;
+        bo.set(
+            "__index",
+            scope.create_function(move |lua, (_, name): (Table, String)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let buf = focused_buf_id(s, w)?;
+                get_buf_option(lua, s, w, buf, &name)
+            })?,
+        )?;
+        bo.set(
+            "__newindex",
+            scope.create_function(move |lua, (_, name, v): (Table, String, Value)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let buf = focused_buf_id(s, w)?;
+                set_buf_option(lua, s, buf, &name, v)
             })?,
         )?;
 
@@ -689,12 +699,29 @@ fn with_host<R>(
         )?;
         api.set(
             "filetype_add",
-            scope.create_function(move |_, spec: Table| {
+            scope.create_function(move |lua, spec: Table| {
                 let mut h = borrow()?;
-                let add = filetypes_from_lua(&spec)?;
+                let (add, opts) = filetypes_from_lua(lua, &spec)?;
                 add.validate()
                     .map_err(|e| rt(format!("filetype_add: {e}")))?;
                 h.layer().filetype.extend(&add);
+                for (lang, layer) in opts {
+                    apply_ft_options(&mut h.layer().filetype_options, lang, &layer);
+                }
+                Ok(())
+            })?,
+        )?;
+        api.set(
+            "filetype_options",
+            scope.create_function(move |lua, (lang, spec): (String, Table)| {
+                if !crate::syntax::language::valid_lang_name(&lang) {
+                    return Err(rt(format!(
+                        "filetype_options: invalid language name \"{lang}\""
+                    )));
+                }
+                let layer = options_layer_from_lua(lua, &spec)?;
+                let mut h = borrow()?;
+                apply_ft_options(&mut h.layer().filetype_options, lang, &layer);
                 Ok(())
             })?,
         )?;
@@ -752,11 +779,36 @@ fn with_host<R>(
     })
 }
 
-/// `filetype_add` spec: `{ extension = {k = lang}, filename = {k = lang} }`.
-fn filetypes_from_lua(spec: &Table) -> mlua::Result<crate::syntax::filetype::Filetypes> {
+/// `filetype_add` spec: `{ extension = {k = lang}, filename = {k = lang}, options = {lang = {...}} }`.
+fn filetypes_from_lua(
+    lua: &Lua,
+    spec: &Table,
+) -> mlua::Result<(
+    crate::syntax::filetype::Filetypes,
+    BTreeMap<String, OptionsLayer>,
+)> {
     let mut out = crate::syntax::filetype::Filetypes::default();
+    let mut opts = BTreeMap::new();
     for pair in spec.pairs::<String, Value>() {
         let (table, v) = pair?;
+        if table == "options" {
+            let Value::Table(t) = v else {
+                return Err(rt("filetype_add: options must be a table"));
+            };
+            for kv in t.pairs::<String, Value>() {
+                let (lang, val) = kv?;
+                if !crate::syntax::language::valid_lang_name(&lang) {
+                    return Err(rt(format!(
+                        "filetype_add: invalid language name \"{lang}\""
+                    )));
+                }
+                let Value::Table(opt_tbl) = val else {
+                    return Err(rt(format!("filetype_add: options.{lang} must be a table")));
+                };
+                opts.insert(lang, options_layer_from_lua(lua, &opt_tbl)?);
+            }
+            continue;
+        }
         let target = match table.as_str() {
             "extension" => &mut out.extension,
             "filename" => &mut out.filename,
@@ -770,7 +822,107 @@ fn filetypes_from_lua(spec: &Table) -> mlua::Result<crate::syntax::filetype::Fil
             target.insert(k, lang);
         }
     }
-    Ok(out)
+    Ok((out, opts))
+}
+
+fn option_to_lua(lua: &Lua, v: OptionValue) -> mlua::Result<Value> {
+    Ok(match v {
+        OptionValue::Int(n) => Value::Integer(n as i64),
+        OptionValue::Bool(b) => Value::Boolean(b),
+        OptionValue::Str(s) => Value::String(lua.create_string(&s)?),
+    })
+}
+
+fn lua_opt_string(lua: &Lua, name: &str, v: Value) -> mlua::Result<Option<String>> {
+    match v {
+        Value::Nil => Ok(None),
+        Value::Boolean(b) => Ok(Some(b.to_string())),
+        v => Ok(Some(
+            lua.coerce_string(v)?
+                .ok_or_else(|| rt(format!("invalid value for {name}")))?
+                .to_str()?
+                .to_string(),
+        )),
+    }
+}
+
+fn options_layer_from_lua(lua: &Lua, t: &Table) -> mlua::Result<OptionsLayer> {
+    let mut layer = OptionsLayer::default();
+    for pair in t.pairs::<String, Value>() {
+        let (k, v) = pair?;
+        let Some(val) = lua_opt_string(lua, &k, v)? else {
+            continue;
+        };
+        layer.set(&k, &val).map_err(rt)?;
+    }
+    Ok(layer)
+}
+
+fn apply_ft_options(map: &mut BTreeMap<String, OptionsLayer>, lang: String, src: &OptionsLayer) {
+    map.entry(lang).or_default().overlay(src);
+}
+
+pub(super) fn focused_buf_id(s: &Session, w: WindowId) -> mlua::Result<BufferId> {
+    let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+    let pane = s.pane(win.focus).ok_or_else(|| rt("no focused pane"))?;
+    Ok(pane.buffer)
+}
+
+pub(super) fn get_buf_option(
+    lua: &Lua,
+    s: &Session,
+    w: WindowId,
+    buf: BufferId,
+    name: &str,
+) -> mlua::Result<Value> {
+    if s.buffer(buf).is_none() {
+        return Err(rt(format!("no buffer {}", buf.0)));
+    }
+    if name == "filetype" {
+        let ft = s.buffer_language(buf).unwrap_or_default();
+        return Ok(Value::String(lua.create_string(&ft)?));
+    }
+    let v = s
+        .buffer_options(w, buf)
+        .get_value(name)
+        .ok_or_else(|| rt(format!("unknown option: {name}")))?;
+    option_to_lua(lua, v)
+}
+
+pub(super) fn set_buf_option(
+    lua: &Lua,
+    s: &mut Session,
+    buf: BufferId,
+    name: &str,
+    v: Value,
+) -> mlua::Result<()> {
+    if name == "filetype" {
+        let override_ft = match lua_opt_string(lua, name, v)? {
+            None => None,
+            Some(ft) if ft.is_empty() => None,
+            Some(ft) => {
+                if !crate::syntax::language::valid_lang_name(&ft) {
+                    return Err(rt(format!("invalid language name \"{ft}\"")));
+                }
+                Some(ft)
+            }
+        };
+        let b = s
+            .buffer_mut(buf)
+            .ok_or_else(|| rt(format!("no buffer {}", buf.0)))?;
+        b.filetype_override = override_ft;
+        b.syntax = None;
+        return Ok(());
+    }
+    let val = lua_opt_string(lua, name, v)?;
+    let b = s
+        .buffer_mut(buf)
+        .ok_or_else(|| rt(format!("no buffer {}", buf.0)))?;
+    match val {
+        None => b.options.clear(name),
+        Some(v) => b.options.set(name, &v),
+    }
+    .map_err(rt)
 }
 
 /// An `add_grammar` table as TOML, so serde checks keys and types.
@@ -2002,5 +2154,92 @@ mod tests {
             &[crate::core::keyparse::parse_keys("esc").unwrap()[0]],
         );
         assert_eq!(text_of(&f), None);
+    }
+
+    #[test]
+    fn buffer_options_precedence_and_filetype_override() {
+        let mut f = fx(80, 24);
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[options]\ntab_width = 8\n\
+             [filetype.extension]\nkdl = \"kdl\"\n\
+             [filetype.options.kdl]\ntab_width = 2\ncommentstring = \"// %s\"\nindent_guides = false\n",
+        )
+        .unwrap();
+        f.s.load_config(dir);
+
+        let kdl_path = f._tmp.path().join("test.kdl");
+        std::fs::write(&kdl_path, "node {\n}\n").unwrap();
+        f.s.apply(
+            f.w,
+            OpenFile {
+                path: kdl_path,
+                force: false,
+            },
+        )
+        .unwrap();
+        let buf_id = f.s.focused_buffer(f.w);
+
+        // Precedence: [options] (8) < [filetype.options.kdl] (2)
+        assert_eq!(f.win().options.tab_width, 8);
+        assert_eq!(f.s.buffer_options(f.w, buf_id).tab_width, 2);
+        assert_eq!(f.s.buffer_options(f.w, buf_id).commentstring, "// %s");
+        assert!(!f.s.buffer_options(f.w, buf_id).indent_guides);
+
+        // neo.bo overrides [filetype.options.kdl], and nil clears back.
+        lua(
+            &mut f,
+            "assert(neo.bo.tab_width == 2)\n\
+             assert(neo.bo.commentstring == '// %s')\n\
+             assert(neo.bo.filetype == 'kdl')\n\
+             neo.bo.tab_width = 6\n\
+             assert(neo.buf.option(0, 'tab_width') == 6)",
+        )
+        .unwrap();
+        assert_eq!(f.s.buffer_options(f.w, buf_id).tab_width, 6);
+
+        // Window `:set` overrides buffer-local `neo.bo`.
+        f.do_(crate::core::action::Action::SetOption {
+            name: "tab_width".into(),
+            value: "3".into(),
+        });
+        assert_eq!(f.s.buffer_options(f.w, buf_id).tab_width, 3);
+
+        // Clearing `:set` layer returns to `neo.bo` (6); clearing `neo.bo` returns to filetype (2).
+        f.s.window_mut(f.w)
+            .unwrap()
+            .layers
+            .set
+            .clear("tab_width")
+            .unwrap();
+        f.s.recompute_options(f.w);
+        assert_eq!(f.s.buffer_options(f.w, buf_id).tab_width, 6);
+        lua(&mut f, "neo.bo.tab_width = nil").unwrap();
+        assert_eq!(f.s.buffer_options(f.w, buf_id).tab_width, 2);
+
+        // `neo.bo.filetype` overrides detection and triggers re-detection on `update_syntax`.
+        lua(
+            &mut f,
+            "neo.api.filetype_options('python', { commentstring = '# %s' })\n\
+             neo.bo.filetype = 'python'\n\
+             assert(neo.bo.commentstring == '# %s')",
+        )
+        .unwrap();
+        f.s.update_syntax();
+        assert_eq!(f.s.buffer_language(buf_id).as_deref(), Some("python"));
+        assert_eq!(
+            f.s.buffer(buf_id)
+                .unwrap()
+                .syntax
+                .as_ref()
+                .map(|s| s.lang.as_str()),
+            Some("python")
+        );
+        // Clearing filetype override falls back to extension detection (`kdl`).
+        lua(&mut f, "neo.bo.filetype = nil").unwrap();
+        f.s.update_syntax();
+        assert_eq!(f.s.buffer_language(buf_id).as_deref(), Some("kdl"));
     }
 }

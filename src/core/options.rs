@@ -48,7 +48,7 @@ const OPTION_TABLE: [(&str, usize, usize); 4] = [
 ];
 
 /// The on/off options.
-const BOOL_OPTIONS: [&str; 13] = [
+const BOOL_OPTIONS: [&str; 14] = [
     "cursorline",
     "ignorecase",
     "smartcase",
@@ -62,6 +62,7 @@ const BOOL_OPTIONS: [&str; 13] = [
     "cursorblink",
     "expandtab",
     "shiftround",
+    "indent_guides",
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
@@ -83,7 +84,9 @@ pub const OPTION_NAMES: &[&str] = &[
     BOOL_OPTIONS[10],
     BOOL_OPTIONS[11],
     BOOL_OPTIONS[12],
+    BOOL_OPTIONS[13],
     "clipboard",
+    "commentstring",
 ];
 
 /// Whether `name` is an on/off option (`:set name` turns it on).
@@ -123,6 +126,8 @@ pub struct Options {
     pub shiftround: bool,
     pub sidescrolloff: usize,
     pub clipboard: ClipboardMode,
+    pub commentstring: String,
+    pub indent_guides: bool,
 }
 
 impl Default for Options {
@@ -146,6 +151,8 @@ impl Default for Options {
             shiftround: true,
             sidescrolloff: 0,
             clipboard: ClipboardMode::None,
+            commentstring: String::new(),
+            indent_guides: true,
         }
     }
 }
@@ -172,6 +179,8 @@ pub struct OptionsLayer {
     pub expandtab: Option<bool>,
     pub shiftround: Option<bool>,
     pub clipboard: Option<ClipboardMode>,
+    pub commentstring: Option<String>,
+    pub indent_guides: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -208,7 +217,45 @@ impl OptionsLayer {
             "cursorblink" => Some(&mut self.cursorblink),
             "expandtab" => Some(&mut self.expandtab),
             "shiftround" => Some(&mut self.shiftround),
+            "indent_guides" => Some(&mut self.indent_guides),
             _ => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self == &OptionsLayer::default()
+    }
+
+    /// Overlays set fields from `top` onto `self`.
+    pub fn overlay(&mut self, top: &OptionsLayer) {
+        macro_rules! ov {
+            ($field:ident) => {
+                if top.$field.is_some() {
+                    self.$field = top.$field;
+                }
+            };
+        }
+        ov!(tab_width);
+        ov!(indent_width);
+        ov!(scrolloff);
+        ov!(sidescrolloff);
+        ov!(cursorline);
+        ov!(ignorecase);
+        ov!(smartcase);
+        ov!(number);
+        ov!(relativenumber);
+        ov!(auto_close_terminal);
+        ov!(bufferline);
+        ov!(bufferline_auto_hide);
+        ov!(statusline);
+        ov!(pane_statusline);
+        ov!(cursorblink);
+        ov!(expandtab);
+        ov!(shiftround);
+        ov!(clipboard);
+        ov!(indent_guides);
+        if let Some(cs) = &top.commentstring {
+            self.commentstring = Some(cs.clone());
         }
     }
 
@@ -217,6 +264,10 @@ impl OptionsLayer {
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
         if name == "clipboard" {
             self.clipboard = Some(ClipboardMode::parse(value)?);
+            return Ok(());
+        }
+        if name == "commentstring" {
+            self.commentstring = Some(value.to_string());
             return Ok(());
         }
         if let Some(slot) = self.bool_slot(name) {
@@ -245,6 +296,10 @@ impl OptionsLayer {
     pub fn clear(&mut self, name: &str) -> Result<(), String> {
         if name == "clipboard" {
             self.clipboard = None;
+            return Ok(());
+        }
+        if name == "commentstring" {
+            self.commentstring = None;
             return Ok(());
         }
         if let Some(slot) = self.bool_slot(name) {
@@ -290,7 +345,9 @@ impl Options {
             "cursorblink" => Some(OptionValue::Bool(self.cursorblink)),
             "expandtab" => Some(OptionValue::Bool(self.expandtab)),
             "shiftround" => Some(OptionValue::Bool(self.shiftround)),
+            "indent_guides" => Some(OptionValue::Bool(self.indent_guides)),
             "clipboard" => Some(OptionValue::Str(self.clipboard.as_str().to_string())),
+            "commentstring" => Some(OptionValue::Str(self.commentstring.clone())),
             _ => None,
         }
     }
@@ -304,28 +361,37 @@ impl Options {
         }
     }
 
+    /// Applies one non-empty layer onto these options.
+    pub fn apply(&mut self, l: &OptionsLayer) {
+        self.tab_width = l.tab_width.unwrap_or(self.tab_width);
+        self.indent_width = l.indent_width.unwrap_or(self.indent_width);
+        self.scrolloff = l.scrolloff.unwrap_or(self.scrolloff);
+        self.sidescrolloff = l.sidescrolloff.unwrap_or(self.sidescrolloff);
+        self.cursorline = l.cursorline.unwrap_or(self.cursorline);
+        self.ignorecase = l.ignorecase.unwrap_or(self.ignorecase);
+        self.smartcase = l.smartcase.unwrap_or(self.smartcase);
+        self.number = l.number.unwrap_or(self.number);
+        self.relativenumber = l.relativenumber.unwrap_or(self.relativenumber);
+        self.auto_close_terminal = l.auto_close_terminal.unwrap_or(self.auto_close_terminal);
+        self.bufferline = l.bufferline.unwrap_or(self.bufferline);
+        self.bufferline_auto_hide = l.bufferline_auto_hide.unwrap_or(self.bufferline_auto_hide);
+        self.statusline = l.statusline.unwrap_or(self.statusline);
+        self.pane_statusline = l.pane_statusline.unwrap_or(self.pane_statusline);
+        self.cursorblink = l.cursorblink.unwrap_or(self.cursorblink);
+        self.expandtab = l.expandtab.unwrap_or(self.expandtab);
+        self.shiftround = l.shiftround.unwrap_or(self.shiftround);
+        self.clipboard = l.clipboard.unwrap_or(self.clipboard);
+        self.indent_guides = l.indent_guides.unwrap_or(self.indent_guides);
+        if let Some(cs) = &l.commentstring {
+            self.commentstring = cs.clone();
+        }
+    }
+
     /// Folds layers over the defaults; later layers win.
     pub fn resolve(layers: &[&OptionsLayer]) -> Options {
         let mut o = Options::default();
         for l in layers {
-            o.tab_width = l.tab_width.unwrap_or(o.tab_width);
-            o.indent_width = l.indent_width.unwrap_or(o.indent_width);
-            o.scrolloff = l.scrolloff.unwrap_or(o.scrolloff);
-            o.sidescrolloff = l.sidescrolloff.unwrap_or(o.sidescrolloff);
-            o.cursorline = l.cursorline.unwrap_or(o.cursorline);
-            o.ignorecase = l.ignorecase.unwrap_or(o.ignorecase);
-            o.smartcase = l.smartcase.unwrap_or(o.smartcase);
-            o.number = l.number.unwrap_or(o.number);
-            o.relativenumber = l.relativenumber.unwrap_or(o.relativenumber);
-            o.auto_close_terminal = l.auto_close_terminal.unwrap_or(o.auto_close_terminal);
-            o.bufferline = l.bufferline.unwrap_or(o.bufferline);
-            o.bufferline_auto_hide = l.bufferline_auto_hide.unwrap_or(o.bufferline_auto_hide);
-            o.statusline = l.statusline.unwrap_or(o.statusline);
-            o.pane_statusline = l.pane_statusline.unwrap_or(o.pane_statusline);
-            o.cursorblink = l.cursorblink.unwrap_or(o.cursorblink);
-            o.expandtab = l.expandtab.unwrap_or(o.expandtab);
-            o.shiftround = l.shiftround.unwrap_or(o.shiftround);
-            o.clipboard = l.clipboard.unwrap_or(o.clipboard);
+            o.apply(l);
         }
         o
     }

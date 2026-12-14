@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use mlua::{Lua, Table, Value};
 
-use super::{FNS, Host, rt};
+use super::{FNS, Host, focused_buf_id, get_buf_option, rt, set_buf_option};
 use crate::core::bindings::{Scope, binding_by_name};
 use crate::core::explorer::Preview;
 use crate::core::ids::{BufferId, PaneId, PanelId, WindowId};
@@ -132,6 +132,28 @@ pub(super) fn install<'s>(
     buf.set(
         "valid",
         run_fn!(|_lua, s, _w, id: u64| Ok(s.buffer(BufferId(id)).is_some())),
+    )?;
+    buf.set(
+        "option",
+        run_fn!(|lua, s, w, (id, name): (u64, String)| {
+            let b = if id == 0 {
+                focused_buf_id(s, w)?
+            } else {
+                BufferId(id)
+            };
+            get_buf_option(lua, s, w, b, &name)
+        }),
+    )?;
+    buf.set(
+        "set_option",
+        run_fn!(|lua, s, w, (id, name, v): (u64, String, Value)| {
+            let b = if id == 0 {
+                focused_buf_id(s, w)?
+            } else {
+                BufferId(id)
+            };
+            set_buf_option(lua, s, b, &name, v)
+        }),
     )?;
     buf.set(
         "keys",

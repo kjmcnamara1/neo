@@ -114,10 +114,25 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
                 session.lua.as_ref(),
             );
         }
+        let opts = session.buffer_options(w, buffer.id);
+        let pane_ctx = PaneCtx {
+            tab_width: opts.tab_width,
+            cursorline: opts.cursorline,
+            number: opts.number,
+            relativenumber: opts.relativenumber,
+            ..ctx
+        };
         let rect = session.pane_body(w, pane_id, rect);
         let chrome = session.pane_chrome(w, pane_id);
-        if let Some(pos) = render_pane(grid, rect, chrome, pane, buffer, pane_id == win.focus, &ctx)
-        {
+        if let Some(pos) = render_pane(
+            grid,
+            rect,
+            chrome,
+            pane,
+            buffer,
+            pane_id == win.focus,
+            &pane_ctx,
+        ) {
             cursor = Some(pos);
         }
         if chrome.1 > 0 {
@@ -960,6 +975,7 @@ fn term_styles(
 }
 
 /// What every pane of a window is drawn with.
+#[derive(Clone, Copy)]
 struct PaneCtx<'a> {
     session: &'a Session,
     mode: Mode,
@@ -992,7 +1008,11 @@ fn search_regex(session: &Session, win: &crate::core::session::Window) -> Option
     if pattern.is_empty() {
         return None;
     }
-    crate::core::search::regex(&pattern, win.options.ignorecase, win.options.smartcase).ok()
+    let opts = session
+        .pane(win.focus)
+        .map(|p| session.buffer_options(win.id, p.buffer))
+        .unwrap_or_else(|| win.options.clone());
+    crate::core::search::regex(&pattern, opts.ignorecase, opts.smartcase).ok()
 }
 
 /// Draws one pane; returns the terminal cursor position when `focused` and

@@ -21,6 +21,7 @@ pub struct Config {
     pub highlight: Groups,
     pub runtimepath: Vec<PathBuf>,
     pub filetype: Filetypes,
+    pub filetype_options: BTreeMap<String, OptionsLayer>,
     pub grammar: BTreeMap<String, GrammarSpec>,
     pub auto_install: Option<bool>,
     /// `[lsp.<name>]` server layers.
@@ -89,6 +90,8 @@ struct RawFiletype {
     extension: BTreeMap<String, String>,
     #[serde(default)]
     filename: BTreeMap<String, String>,
+    #[serde(default)]
+    options: BTreeMap<String, OptionsLayer>,
 }
 
 pub(crate) fn one_line(s: &str) -> String {
@@ -175,6 +178,13 @@ impl Config {
             filename: raw.filetype.filename,
         };
         filetype.validate()?;
+        for (lang, opts) in &raw.filetype.options {
+            if !crate::syntax::language::valid_lang_name(lang) {
+                return Err(format!("filetype.options: invalid language \"{lang}\""));
+            }
+            opts.validate()
+                .map_err(|e| format!("filetype.options.{lang}: {e}"))?;
+        }
         for (lang, spec) in &raw.grammar {
             spec.validate(lang).map_err(|e| format!("grammar.{e}"))?;
         }
@@ -191,6 +201,7 @@ impl Config {
             highlight,
             runtimepath,
             filetype,
+            filetype_options: raw.filetype.options,
             grammar: raw.grammar,
             auto_install: raw.auto_install,
             lsp: raw.lsp,
@@ -395,6 +406,20 @@ tab_width = 2
         let e = err("[options\ntab_width = ");
         assert!(e.starts_with("line "), "{e}");
         assert!(!e.contains('\n'));
+    }
+
+    #[test]
+    fn filetype_options_parse_and_validate() {
+        let c = Config::parse(
+            "[filetype.options.kdl]\ntab_width = 4\ncommentstring = \"// %s\"\nindent_guides = false\n",
+        )
+        .unwrap();
+        let kdl = &c.filetype_options["kdl"];
+        assert_eq!(kdl.tab_width, Some(4));
+        assert_eq!(kdl.commentstring.as_deref(), Some("// %s"));
+        assert_eq!(kdl.indent_guides, Some(false));
+        assert!(err("[filetype.options.\"a/b\"]\ntab_width = 2").contains("invalid language"));
+        assert!(err("[filetype.options.kdl]\ntab_width = 0").contains("tab_width must be 1-16"));
     }
 
     #[test]

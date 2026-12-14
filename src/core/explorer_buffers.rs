@@ -319,9 +319,10 @@ impl Session {
         } else {
             0
         };
-        let numbers = self
-            .window(w)
-            .is_some_and(|win| win.options.number || win.options.relativenumber);
+        let numbers = {
+            let opts = self.buffer_options(w, buf);
+            opts.number || opts.relativenumber
+        };
         let left = if explorer {
             GUTTER
         } else if buffer.multi.is_some() {

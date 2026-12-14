@@ -7,7 +7,6 @@ use crate::core::ids::{PaneId, SpaceId, WindowId};
 use crate::core::mode::Mode;
 use crate::core::session::{GitTarget, Session};
 use crate::git::{GitQuery, RepoInfo};
-use crate::syntax::filetype::Filetypes;
 
 /// One pane's statusline facts.
 #[derive(Debug, PartialEq)]
@@ -75,24 +74,16 @@ impl Session {
         }
         .min(b.text.len_chars());
         let line = b.text.char_to_line(pos);
-        let filetype = b
-            .syntax
-            .as_ref()
-            .map(|s| s.lang.clone())
-            .or_else(|| {
-                let ft = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
-                ft.detect(b.path.as_deref()?)
-            })
-            .unwrap_or_else(|| {
-                match () {
-                    _ if b.term.is_some() => "terminal",
-                    _ if b.explorer.is_some() => "explorer",
-                    _ if b.multi.is_some() => "multibuffer",
-                    _ if b.items.is_some() => "items",
-                    _ => "text",
-                }
-                .into()
-            });
+        let filetype = self.buffer_language(b.id).unwrap_or_else(|| {
+            match () {
+                _ if b.term.is_some() => "terminal",
+                _ if b.explorer.is_some() => "explorer",
+                _ if b.multi.is_some() => "multibuffer",
+                _ if b.items.is_some() => "items",
+                _ => "text",
+            }
+            .into()
+        });
         Some(StatusInfo {
             mode: win.mode,
             focused,

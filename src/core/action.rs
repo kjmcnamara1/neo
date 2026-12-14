@@ -1455,8 +1455,13 @@ impl Session {
     }
 
     fn window_options(&self, w: WindowId) -> Options {
-        self.window(w)
-            .map_or_else(Options::default, |win| win.options.clone())
+        let Some(win) = self.window(w) else {
+            return Options::default();
+        };
+        match self.pane(win.focus) {
+            Some(p) => self.buffer_options(w, p.buffer),
+            None => win.options.clone(),
+        }
     }
 
     fn scroll_by(&mut self, w: WindowId, delta: isize) {
@@ -1674,7 +1679,7 @@ impl Session {
         } else {
             primary.from()
         };
-        let opts = win.options.clone();
+        let opts = self.window_options(w);
         let Ok(Some((range, _))) = find(
             &v.text,
             &prompt.line,
@@ -1708,7 +1713,7 @@ impl Session {
         }
         let pattern = prompt.line.clone();
         let pane_id = win.focus;
-        let opts = win.options.clone();
+        let opts = self.window_options(w);
         if pattern.is_empty() {
             self.window_mut(w).expect("window exists").flash = None;
             return;
@@ -1814,7 +1819,7 @@ impl Session {
 
     fn search(&mut self, w: WindowId, pattern: &str, forward: bool) -> Result<(), ActionError> {
         let v = self.view(w);
-        let opts = self.window(w).expect("window exists").options.clone();
+        let opts = self.window_options(w);
         let primary = v.sel.primary();
         let from = if forward {
             primary.cursor()

@@ -113,7 +113,11 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
                 None => args.split_once(char::is_whitespace).ok_or_else(usage)?,
             };
             let v = v.trim();
-            if n.is_empty() || v.is_empty() || v.contains(char::is_whitespace) {
+            let allow_spaces = n == "commentstring";
+            if n.is_empty()
+                || (v.is_empty() && !allow_spaces)
+                || (!allow_spaces && v.contains(char::is_whitespace))
+            {
                 return Err(usage());
             }
             Ok(vec![Action::SetOption {
@@ -203,6 +207,14 @@ mod tests {
         assert_eq!(parse("set tab_width=2").unwrap(), set("tab_width", "2"));
         assert_eq!(parse("set  tab_width = 2").unwrap(), set("tab_width", "2"));
         assert_eq!(parse("set cursorline").unwrap(), set("cursorline", "true"));
+        assert_eq!(
+            parse("set commentstring=# %s").unwrap(),
+            set("commentstring", "# %s")
+        );
+        assert_eq!(
+            parse("set commentstring=").unwrap(),
+            set("commentstring", "")
+        );
         for bad in ["set", "set tab_width", "set a b c", "set =2", "set a="] {
             assert_eq!(
                 parse(bad).unwrap_err(),

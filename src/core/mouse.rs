@@ -134,8 +134,8 @@ impl Session {
         let Some(rect) = self.text_rect(w, pane) else {
             return;
         };
-        let tw = self.window(w).map_or(4, |win| win.options.tab_width);
         let Some(p) = self.pane(pane) else { return };
+        let tw = self.buffer_options(w, p.buffer).tab_width;
         let Some(b) = self.buffer(p.buffer) else {
             return;
         };

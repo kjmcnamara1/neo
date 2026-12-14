@@ -6,6 +6,7 @@ use super::changeset::ChangeSet;
 use super::diagnostic::{self, Diagnostic};
 use super::history::History;
 use super::ids::{BufferId, WindowId};
+use super::options::OptionsLayer;
 use super::selection::Selection;
 use crate::syntax::Syntax;
 
@@ -101,6 +102,10 @@ pub struct Buffer {
     /// Key bindings tried before the session's while this buffer is
     /// focused.
     pub keymaps: Keymaps,
+    /// Buffer-local option overrides (`neo.bo` / `neo.buf.set_option`).
+    pub options: OptionsLayer,
+    /// Explicit filetype override (`neo.bo.filetype`), overriding path detection.
+    pub filetype_override: Option<String>,
     /// Set for an item buffer (a picker list): its text is the shown items.
     pub items: Option<crate::core::items::ItemLayer>,
     /// Set for an explorer buffer (an editable file tree).
@@ -134,6 +139,8 @@ impl Buffer {
             keep: false,
             transient: false,
             keymaps: Keymaps::default(),
+            options: OptionsLayer::default(),
+            filetype_override: None,
             items: None,
             explorer: None,
             multi: None,
@@ -169,6 +176,8 @@ impl Buffer {
             keep: false,
             transient: false,
             keymaps: Keymaps::default(),
+            options: OptionsLayer::default(),
+            filetype_override: None,
             items: None,
             explorer: None,
             multi: None,

@@ -649,8 +649,59 @@ impl Session {
         Highlights::new(theme, config.highlight.clone(), &lua.highlights)
     }
 
+    /// Effective detected or overridden language for `buf`.
+    pub fn buffer_language(&self, buf: BufferId) -> Option<String> {
+        let b = self.buffers.get(&buf)?;
+        if let Some(ft) = &b.filetype_override {
+            return Some(ft.clone());
+        }
+        if let Some(s) = &b.syntax {
+            return Some(s.lang.clone());
+        }
+        let ft = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
+        b.path.as_deref().and_then(|p| ft.detect(p))
+    }
+
+    /// Effective options for `buf` viewed from `w`:
+    /// `default < config < init.lua < [filetype.options.<lang>] < buffer.options < env/cli/:set`.
+    /// Preserves direct `win.options` mutations when neither filetype nor
+    /// buffer-local layers override anything.
+    pub fn buffer_options(&self, w: WindowId, buf: BufferId) -> Options {
+        let mut opts = self
+            .windows
+            .get(&w)
+            .map_or_else(Options::default, |win| win.options.clone());
+        let lang = self.buffer_language(buf);
+        let cfg_ft = lang
+            .as_deref()
+            .and_then(|l| self.config.filetype_options.get(l));
+        let lua_ft = lang
+            .as_deref()
+            .and_then(|l| self.lua_layer.filetype_options.get(l));
+        let buf_opts = self.buffers.get(&buf).map(|b| &b.options);
+        let has_local =
+            cfg_ft.is_some() || lua_ft.is_some() || buf_opts.is_some_and(|o| !o.is_empty());
+        if has_local {
+            if let Some(l) = cfg_ft {
+                opts.apply(l);
+            }
+            if let Some(l) = lua_ft {
+                opts.apply(l);
+            }
+            if let Some(l) = buf_opts {
+                opts.apply(l);
+            }
+            if let Some(win) = self.windows.get(&w) {
+                opts.apply(&win.layers.env);
+                opts.apply(&win.layers.cli);
+                opts.apply(&win.layers.set);
+            }
+        }
+        opts
+    }
+
     /// Recomputes a window's options from `[config, lua, env, cli, set]`.
-    fn recompute_options(&mut self, w: WindowId) {
+    pub(crate) fn recompute_options(&mut self, w: WindowId) {
         if let Some(win) = self.windows.get_mut(&w) {
             win.options = Options::resolve(&[
                 &self.config.options,
@@ -1029,7 +1080,10 @@ impl Session {
         installing: &BTreeSet<String>,
         wants: &mut Vec<(BufferId, String)>,
     ) {
-        let lang = b.path.as_deref().and_then(|p| filetypes.detect(p));
+        let lang = b
+            .filetype_override
+            .clone()
+            .or_else(|| b.path.as_deref().and_then(|p| filetypes.detect(p)));
         match (&b.syntax, lang) {
             (Some(s), Some(lang)) if s.lang == lang => {}
             (_, Some(lang)) => {
@@ -1888,7 +1942,7 @@ impl Session {
         let Some(win) = self.windows.get(&w) else {
             return;
         };
-        let (focus, mode, options) = (win.focus, win.mode, win.options.clone());
+        let (focus, mode) = (win.focus, win.mode);
         let Some(rect) = self.text_rect(w, focus) else {
             return;
         };
@@ -1896,6 +1950,7 @@ impl Session {
         let Some(pane) = self.panes.get(&focus) else {
             return;
         };
+        let options = self.buffer_options(w, pane.buffer);
         let Some(buf) = self.buffers.get(&pane.buffer) else {
             return;
         };
