@@ -1,4 +1,5 @@
 pub mod grid;
+pub mod statusline;
 pub mod style;
 
 pub use grid::{Cell, CellUpdate, Grid};
@@ -40,6 +41,9 @@ pub struct Frame {
     pub grid: Grid,
     pub cursor: Option<(u16, u16)>,
     pub cursor_shape: CursorShape,
+    /// The terminal cursor's colour (`Reset`: the terminal's own).
+    pub cursor_color: Color,
+    pub cursor_blink: bool,
 }
 
 fn empty_frame() -> Frame {
@@ -47,6 +51,8 @@ fn empty_frame() -> Frame {
         grid: Grid::new(0, 0),
         cursor: None,
         cursor_shape: CursorShape::default(),
+        cursor_color: Color::Reset,
+        cursor_blink: false,
     }
 }
 
@@ -94,6 +100,21 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         let Some(buffer) = session.buffer(pane.buffer) else {
             return;
         };
+        if session.pane_has_statusline(w, pane_id)
+            && rect.height > 1
+            && let Some(info) = session.status_info(w, pane_id)
+        {
+            let row = (rect.x, rect.y + rect.height - 1, rect.width);
+            statusline::draw(
+                grid,
+                row,
+                &info,
+                pane.hl_ns,
+                &session.highlights,
+                session.lua.as_ref(),
+            );
+        }
+        let rect = session.pane_body(w, pane_id, rect);
         let chrome = session.pane_chrome(w, pane_id);
         if let Some(pos) = render_pane(grid, rect, chrome, pane, buffer, pane_id == win.focus, &ctx)
         {
@@ -164,11 +185,30 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         }
     }
 
+    if win.global_statusline()
+        && win.height >= 2
+        && let Some(info) = session.status_info(w, win.focus)
+    {
+        let ns = session.pane(win.focus).map_or(0, |p| p.hl_ns);
+        let row = (0, win.height - 2, win.width);
+        statusline::draw(
+            &mut grid,
+            row,
+            &info,
+            ns,
+            &session.highlights,
+            session.lua.as_ref(),
+        );
+    }
+
+    // The terminal's cursor takes each mode's shape and colour.
     let mut cursor_shape = match mode {
         Mode::Normal => CursorShape::Block,
         Mode::Insert => CursorShape::Bar,
         Mode::Extend => CursorShape::Underline,
     };
+    let (_, mode_group) = statusline::mode_name(mode);
+    let mut cursor_color = session.highlights.ui(&format!("Mode{mode_group}")).bg;
     if mode == Mode::Insert
         && let Some(term) = session
             .pane(win.focus)
@@ -178,6 +218,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         && !term.local_insert
     {
         cursor_shape = term.screen.cursor_shape();
+        cursor_color = Color::Reset;
         if !term.screen.cursor_visible() {
             cursor = None;
         }
@@ -280,6 +321,8 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         grid,
         cursor,
         cursor_shape,
+        cursor_color,
+        cursor_blink: win.options.cursorblink,
     }
 }
 
@@ -1069,7 +1112,17 @@ fn render_pane(
         normal.overlaid(hl.resolve(pane.hl_ns, &format!("DiagnosticVirtualText{}", s.group())))
     });
     let selection = hl.resolve(pane.hl_ns, "Selection");
-    let cursor_style = hl.resolve(pane.hl_ns, "Cursor");
+    let (_, mode_group) = statusline::mode_name(mode);
+    let primary_style = hl.resolve(pane.hl_ns, &format!("Cursor{mode_group}"));
+    let (secondary_style, inactive_style) = (
+        hl.resolve(pane.hl_ns, "CursorSecondary"),
+        hl.resolve(pane.hl_ns, "CursorInactive"),
+    );
+    // A live terminal app draws its own cursor.
+    let live_term = buffer
+        .term
+        .as_ref()
+        .is_some_and(|t| mode == Mode::Insert && !t.draft_dirty && !t.local_insert);
     let paint_style = |p: Paint| match p {
         Paint::Group(g) => hl.resolve(pane.hl_ns, g),
         Paint::Rgb(c) => Style {
@@ -1349,10 +1402,17 @@ fn render_pane(
                 continue;
             }
             let x = rect.x + (col - hscroll) as u16;
-            if focused && i == primary {
-                terminal_cursor = Some((x, y));
-                continue;
-            }
+            let cursor_style = match (focused, i == primary) {
+                (true, true) => {
+                    terminal_cursor = Some((x, y));
+                    if live_term {
+                        continue;
+                    }
+                    primary_style
+                }
+                (true, false) => secondary_style,
+                (false, _) => inactive_style,
+            };
             for c in 0..cw {
                 let cx = x + c as u16;
                 if cx >= rect.x + rect.width {
@@ -1526,6 +1586,8 @@ mod tests {
         let root = tmp.path().join("proj");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let mut s = Session::new("t");
+        // Screen-exact tests use every row; statusline tests turn it on.
+        s.config.options.statusline = Some(false);
         let w = s.attach(&root, &SpaceRequest::Auto, width, height);
         // These tests pin exact screen columns without a number gutter;
         // number drawing has its own test below.
@@ -1574,6 +1636,117 @@ mod tests {
         (0..fr.grid.width)
             .map(|x| fr.grid.get(x, y).symbol.clone())
             .collect()
+    }
+
+    fn set_opt(f: &mut Fx, name: &str, value: &str) {
+        f.s.apply(
+            f.w,
+            Action::SetOption {
+                name: name.into(),
+                value: value.into(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn global_statusline_sits_above_the_message_row() {
+        let mut f = fx(60, 5, "one\ntwo\nthree\nfour\n");
+        set_opt(&mut f, "statusline", "true");
+        f.s.apply(f.w, Action::Move(crate::core::motion::Motion::LineDown))
+            .unwrap();
+        let fr = frame(&f);
+        // Rows 0-2 are text, 3 the statusline, 4 the message row.
+        assert_eq!(row_of(&fr, 2).trim_end(), "1 three");
+        let bar = row_of(&fr, 3);
+        assert!(bar.starts_with(" NOR  t: proj  f.txt"), "{bar:?}");
+        assert!(bar.trim_end().ends_with("text  1 sel  40%  2:1"), "{bar:?}");
+        let ui = |g| f.s.highlights.ui(g);
+        assert_eq!(
+            fr.grid.get(1, 3).style,
+            ui("StatusLine").overlaid(ui("ModeNormal"))
+        );
+        let plain = ui("StatusLine");
+        assert_eq!(
+            fr.grid.get(6, 3).style,
+            plain.overlaid(ui("StatusLineSession"))
+        );
+        assert_eq!(
+            fr.grid.get(9, 3).style,
+            plain.overlaid(ui("StatusLineSpace"))
+        );
+        assert_eq!(fr.grid.get(9, 3).style.fg, Color::Indexed(1), "red space");
+        // A space named apart from its folder shows the folder too.
+        f.s.spaces.values_mut().next().unwrap().name = "web".into();
+        let bar = row_of(&frame(&f), 3);
+        assert!(bar.starts_with(" NOR  t: web (proj)  f.txt"), "{bar:?}");
+        f.s.spaces.values_mut().next().unwrap().name = "proj".into();
+        f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
+            .unwrap();
+        assert!(row_of(&frame(&f), 3).starts_with(" INS "));
+        // The message row stays its own.
+        f.s.push_error(f.w, "boom");
+        assert_eq!(row_of(&frame(&f), 4).trim_end(), "boom");
+        set_opt(&mut f, "statusline", "false");
+        assert_eq!(row_of(&frame(&f), 3).trim_end(), "2 four");
+    }
+
+    #[test]
+    fn pane_statuslines_dim_unfocused_panes() {
+        let mut f = fx(60, 5, "a\nb\nc\nd\n");
+        set_opt(&mut f, "statusline", "true");
+        set_opt(&mut f, "pane_statusline", "true");
+        f.s.apply(f.w, Action::SplitPane(Axis::Row)).unwrap();
+        let fr = frame(&f);
+        // Rows 0-2 text, 3 each pane's bar, 4 the message row.
+        assert_eq!(
+            row_of(&fr, 2).trim_end(),
+            format!("2 c{}│2 c", " ".repeat(27))
+        );
+        let (left, right) = (fr.grid.get(0, 3), fr.grid.get(59, 3));
+        let ui = |g| f.s.highlights.ui(g);
+        assert_eq!(left.style.bg, ui("StatusLineNC").bg);
+        assert_eq!(right.style.bg, ui("StatusLine").bg);
+        let bar = row_of(&fr, 3);
+        let (l, r) = bar.split_at(30);
+        assert!(
+            l.starts_with(" t: proj  f.txt") && !l.contains("NOR"),
+            "{bar:?}"
+        );
+        assert!(r.contains(" NOR  t: proj  f.txt"), "{bar:?}");
+    }
+
+    #[test]
+    fn lua_replaces_the_statusline() {
+        let mut f = fx(30, 3, "abc");
+        set_opt(&mut f, "statusline", "true");
+        f.s.apply(
+            f.w,
+            Action::EvalLua(
+                r#"neo.api.set_statusline(function(s)
+                    return { { s.mode_label, hl = "ModeInsert" }, " " .. s.name }, s.line .. ":" .. s.col
+                end)"#
+                    .into(),
+            ),
+        )
+        .unwrap();
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 1).trim_end(), "NOR f.txt                  1:1");
+        let ui = |g| f.s.highlights.ui(g);
+        assert_eq!(
+            fr.grid.get(0, 1).style,
+            ui("StatusLine").overlaid(ui("ModeInsert"))
+        );
+        // An error shows in the bar; nil restores the default.
+        f.s.apply(
+            f.w,
+            Action::EvalLua("neo.api.set_statusline(function() error('x') end)".into()),
+        )
+        .unwrap();
+        assert!(row_of(&frame(&f), 1).starts_with(" statusline:"));
+        f.s.apply(f.w, Action::EvalLua("neo.api.set_statusline(nil)".into()))
+            .unwrap();
+        assert!(row_of(&frame(&f), 1).starts_with(" NOR "));
     }
 
     #[test]
@@ -1718,7 +1891,10 @@ mod tests {
             1,
         );
         let fr = frame(&f);
-        let (sel, cursor) = (f.s.highlights.ui("Selection"), f.s.highlights.ui("Cursor"));
+        let (sel, cursor) = (
+            f.s.highlights.ui("Selection"),
+            f.s.highlights.ui("CursorSecondary"),
+        );
         assert_eq!(
             fr.grid.get(6, 2).style,
             Style::default().overlaid(sel).overlaid(cursor)
@@ -2166,13 +2342,15 @@ mod tests {
     #[test]
     fn selection_aligns_with_wide_and_tab() {
         let mut f = fx(20, 3, "\tä界x");
-        set_sel(&mut f, vec![Range::new(2, 3)], 0);
+        // `界x`, the cursor on `x`.
+        set_sel(&mut f, vec![Range::new(2, 4)], 0);
         let fr = frame(&f);
         for x in 5..7 {
             assert_eq!(fr.grid.get(x, 0).style.bg, Color::Indexed(8));
         }
         assert_eq!(fr.grid.get(4, 0).style.bg, Color::Reset);
-        assert_eq!(fr.grid.get(7, 0).style.bg, Color::Reset);
+        assert_eq!(fr.grid.get(7, 0).style.bg, Color::Indexed(8));
+        assert_eq!(fr.grid.get(8, 0).style.bg, Color::Reset);
     }
 
     #[test]
@@ -2238,35 +2416,79 @@ mod tests {
     }
 
     #[test]
-    fn cursor_shape_per_mode() {
+    fn cursor_shape_and_colour_per_mode() {
         let mut f = fx(20, 3, "abc");
-        assert_eq!(frame(&f).cursor_shape, CursorShape::Block);
+        let ui = |f: &Fx, g| f.s.highlights.ui(g).bg;
+        let look = |f: &Fx| {
+            let fr = frame(f);
+            let (x, y) = fr.cursor.unwrap();
+            (fr.cursor_shape, fr.cursor_color, fr.grid.get(x, y).style.bg)
+        };
+        // Normal's one-char selection stays Selection under the block.
+        let normal = (
+            CursorShape::Block,
+            ui(&f, "ModeNormal"),
+            ui(&f, "Selection"),
+        );
+        assert_eq!(look(&f), normal);
         f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
             .unwrap();
-        assert_eq!(frame(&f).cursor_shape, CursorShape::Bar);
+        // Insert leaves the cell alone; only the bar is coloured.
+        let insert = (CursorShape::Bar, ui(&f, "ModeInsert"), Color::Reset);
+        assert_eq!(look(&f), insert);
         f.s.apply(f.w, Action::ExitInsert).unwrap();
         f.s.apply(f.w, Action::ToggleExtend).unwrap();
-        assert_eq!(frame(&f).cursor_shape, CursorShape::Underline);
+        // Extend's cell is the selection's, under a mode-coloured underline.
+        let extend = (
+            CursorShape::Underline,
+            ui(&f, "ModeExtend"),
+            ui(&f, "Selection"),
+        );
+        assert_eq!(look(&f), extend);
+        assert!(!frame(&f).cursor_blink);
+        set_opt(&mut f, "cursorblink", "true");
+        assert!(frame(&f).cursor_blink);
+        // A theme can still paint the primary cell.
+        f.s.apply(
+            f.w,
+            Action::EvalLua("neo.api.set_hl(0, 'CursorExtend', { bg = '#000003' })".into()),
+        )
+        .unwrap();
+        assert_eq!(look(&f).2, Color::Rgb(0, 0, 3));
     }
 
     #[test]
-    fn secondary_cursor_is_reverse_primary_is_terminal_cursor() {
+    fn secondary_cursor_is_dimmer_than_the_primary() {
         let mut f = fx(20, 3, "ab\ncd");
         f.s.apply(f.w, Action::CopySelectionBelow).unwrap();
         let fr = frame(&f);
         assert_eq!(fr.cursor, Some((0, 1)));
-        assert!(fr.grid.get(0, 0).style.reverse);
-        assert!(!fr.grid.get(0, 1).style.reverse);
+        let ui = |g| f.s.highlights.ui(g).bg;
+        assert_eq!(fr.grid.get(0, 0).style.bg, ui("CursorSecondary"));
+        assert_eq!(fr.grid.get(0, 1).style.bg, ui("Selection"));
     }
 
     #[test]
-    fn unfocused_pane_cursor_is_reverse() {
+    fn unfocused_pane_cursor_is_inactive() {
         let mut f = fx(11, 3, "ab");
         f.s.apply(f.w, Action::SplitPane(Axis::Row)).unwrap();
         let fr = frame(&f);
-        assert!(fr.grid.get(0, 0).style.reverse);
-        assert_eq!(fr.grid.get(0, 0).style.bg, Color::Indexed(8));
+        let ui = |g| f.s.highlights.ui(g).bg;
+        assert_eq!(fr.grid.get(0, 0).style.bg, ui("CursorInactive"));
+        assert_eq!(fr.grid.get(6, 0).style.bg, ui("Selection"));
         assert_eq!(fr.cursor, Some((6, 0)));
+        assert_eq!(fr.cursor_color, ui("ModeNormal"));
+        // Three distinct cursor looks, none the selection's.
+        let looks = [
+            "ModeNormal",
+            "CursorSecondary",
+            "CursorInactive",
+            "Selection",
+        ]
+        .map(ui);
+        for (i, a) in looks.iter().enumerate() {
+            assert!(!looks[i + 1..].contains(a), "{looks:?}");
+        }
     }
 
     #[test]
@@ -2364,9 +2586,16 @@ mod tests {
         for row in 0..29u16 {
             for col in 0..10u16 {
                 let ch = row as usize * 11 + col as usize;
-                let selected = ch < 2000 && ch.is_multiple_of(2);
+                // Each one-char range is all cursor.
+                let want = match ch {
+                    0 => f.s.highlights.ui("Selection").bg,
+                    _ if ch < 2000 && ch.is_multiple_of(2) => {
+                        f.s.highlights.ui("CursorSecondary").bg
+                    }
+                    _ => Color::Reset,
+                };
                 let bg = fr.grid.get(col, row).style.bg;
-                assert_eq!(bg == Color::Indexed(8), selected, "row {row} col {col}");
+                assert_eq!(bg, want, "row {row} col {col}");
             }
         }
     }
@@ -2569,9 +2798,10 @@ mod tests {
 
     #[test]
     fn syntax_colors_drawn() {
-        let Some(f) = syn_fx(20, 3, "if 12 ; c", None) else {
+        let Some(mut f) = syn_fx(20, 3, "if 12 ; c", None) else {
             return;
         };
+        set_sel(&mut f, vec![Range::point(9, 9)], 0);
         let fr = frame(&f);
         let at = |x| fr.grid.get(x, 0).style;
         assert_eq!(at(0).fg, Color::Indexed(5));
@@ -2587,9 +2817,10 @@ mod tests {
     #[test]
     fn priority_wins() {
         let q = "; extends\n((word) @string (#set! priority 110))\n";
-        let Some(f) = syn_fx(20, 3, "if 12", Some(q)) else {
+        let Some(mut f) = syn_fx(20, 3, "if 12", Some(q)) else {
             return;
         };
+        set_sel(&mut f, vec![Range::point(5, 5)], 0);
         let fr = frame(&f);
         // `@string` is green in the default theme.
         assert_eq!(fr.grid.get(0, 0).style.fg, Color::Indexed(2));
@@ -2744,7 +2975,10 @@ mod tests {
             f.s.highlights.ui("Selection").bg
         );
         assert_eq!(fr.grid.get(1, 0).symbol, "I");
-        assert_eq!(fr.grid.get(1, 0).style.fg, Color::Rgb(10, 20, 30));
+        assert_eq!(
+            fr.grid.get(1, 0).style.bg,
+            f.s.highlights.ui("Selection").bg
+        );
         assert!(fr.cursor.is_some());
         assert_eq!(fr.cursor_shape, CursorShape::Underline);
         f.s.apply(f.w, Action::ToggleExtend).unwrap();

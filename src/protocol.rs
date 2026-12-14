@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::key::Key;
 use crate::core::session::SpaceRequest;
-use crate::render::{CellUpdate, CursorShape};
+use crate::render::{CellUpdate, Color, CursorShape};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 7;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -43,6 +43,8 @@ pub enum ServerMsg {
         cells: Vec<CellUpdate>,
         cursor: Option<(u16, u16)>,
         cursor_shape: CursorShape,
+        cursor_color: Color,
+        cursor_blink: bool,
     },
     Exit {
         error: Option<String>,
@@ -153,6 +155,8 @@ mod tests {
             }],
             cursor: Some((3, 4)),
             cursor_shape: CursorShape::Bar,
+            cursor_color: Color::Indexed(2),
+            cursor_blink: true,
         };
         let mut buf = Vec::new();
         write_msg(&mut buf, &ClientMsg::Key(Key::ctrl('w'))).unwrap();
@@ -199,7 +203,7 @@ mod tests {
     /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
     #[test]
     fn wire_format_snapshot() {
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 7);
         let enc = |m: &dyn erased::Ser| m.bytes();
         let hello = ClientMsg::Hello {
             cwd: "/p".into(),
@@ -226,6 +230,8 @@ mod tests {
             }],
             cursor: Some((3, 4)),
             cursor_shape: CursorShape::Bar,
+            cursor_color: Color::Indexed(2),
+            cursor_blink: true,
         };
         assert_eq!(
             enc(&hello),
@@ -245,7 +251,7 @@ mod tests {
         assert_eq!(
             enc(&draw),
             &[
-                0, 1, 1, 1, 2, 1, 97, 2, 1, 2, 3, 0, 0, 0, 1, 0, 0, 1, 3, 4, 1
+                0, 1, 1, 1, 2, 1, 97, 2, 1, 2, 3, 0, 0, 0, 1, 0, 0, 1, 3, 4, 1, 1, 2, 1
             ][..],
             "Draw"
         );

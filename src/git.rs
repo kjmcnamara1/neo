@@ -1,5 +1,6 @@
-//! Git status for the explorer, from the `git` CLI. The server runs
-//! `status` on a thread; the session only queues jobs and takes results.
+//! Git status for the explorer and the statusline, from the `git` CLI. The
+//! server runs jobs on a thread; the session only queues them and takes
+//! results.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -100,16 +101,22 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
-/// The status of the work tree holding `dir`, with paths spelled from
-/// `dir` (not git's resolved top level); empty outside a work tree.
-pub fn status(dir: &Path) -> GitResult {
-    let Ok(prefix) = git(dir, &["rev-parse", "--show-prefix"]) else {
-        return Ok(HashMap::new());
-    };
+/// The top level of the work tree holding `dir`, spelled from `dir` (not
+/// git's resolved path); `None` outside a work tree.
+fn top(dir: &Path) -> Option<PathBuf> {
+    let prefix = git(dir, &["rev-parse", "--show-prefix"]).ok()?;
     let depth = Path::new(String::from_utf8_lossy(&prefix).trim_end())
         .components()
         .count();
-    let top = dir.ancestors().nth(depth).unwrap_or(dir).to_path_buf();
+    Some(dir.ancestors().nth(depth).unwrap_or(dir).to_path_buf())
+}
+
+/// The status of the work tree holding `dir`, with paths spelled from
+/// `dir` (not git's resolved top level); empty outside a work tree.
+pub fn status(dir: &Path) -> GitResult {
+    let Some(top) = top(dir) else {
+        return Ok(HashMap::new());
+    };
     let out = git(
         &top,
         &["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
@@ -117,14 +124,134 @@ pub fn status(dir: &Path) -> GitResult {
     Ok(parse_porcelain(&top, &out))
 }
 
+/// A work tree's branch and changes, for the statusline.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoInfo {
+    /// The branch, or the short commit when detached.
+    pub branch: String,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Files with staged, unstaged, untracked and conflicted changes.
+    pub staged: u32,
+    pub modified: u32,
+    pub untracked: u32,
+    pub conflicts: u32,
+    /// Lines added and deleted against `HEAD`, by absolute path.
+    pub diff: HashMap<PathBuf, (u32, u32)>,
+}
+
+/// The work tree holding `dir`; `None` outside one.
+pub fn repo(dir: &Path) -> Result<Option<RepoInfo>, String> {
+    let Some(top) = top(dir) else {
+        return Ok(None);
+    };
+    let out = git(&top, &["status", "--porcelain=v2", "--branch", "-z"])?;
+    let mut info = parse_status_v2(&out);
+    // Fails before the first commit: no diff to show.
+    if let Ok(out) = git(&top, &["diff", "--numstat", "-z", "HEAD"]) {
+        info.diff = parse_numstat(&top, &out);
+    }
+    Ok(Some(info))
+}
+
+/// Parses `git status --porcelain=v2 --branch -z`.
+fn parse_status_v2(out: &[u8]) -> RepoInfo {
+    let mut info = RepoInfo::default();
+    let mut oid = "";
+    let mut fields = out
+        .split(|b| *b == 0)
+        .map(|f| std::str::from_utf8(f).unwrap_or(""));
+    while let Some(f) = fields.next() {
+        let mut words = f.split(' ');
+        match words.next() {
+            Some("#") => match (words.next(), words.next()) {
+                (Some("branch.oid"), Some(o)) => oid = o,
+                (Some("branch.head"), Some(h)) => info.branch = h.to_string(),
+                (Some("branch.ab"), Some(a)) => {
+                    info.ahead = a.trim_start_matches('+').parse().unwrap_or(0);
+                    let b = words.next().unwrap_or("");
+                    info.behind = b.trim_start_matches('-').parse().unwrap_or(0);
+                }
+                _ => {}
+            },
+            Some(kind @ ("1" | "2")) => {
+                let xy = words.next().unwrap_or("..").as_bytes();
+                info.staged += u32::from(xy.first() != Some(&b'.'));
+                info.modified += u32::from(xy.get(1) != Some(&b'.'));
+                if kind == "2" {
+                    // The original path follows as its own field.
+                    fields.next();
+                }
+            }
+            Some("u") => info.conflicts += 1,
+            Some("?") => info.untracked += 1,
+            _ => {}
+        }
+    }
+    if info.branch == "(detached)" {
+        info.branch = oid.chars().take(7).collect();
+    }
+    info
+}
+
+/// Parses `git diff --numstat -z` run in `top`; binary files are left out.
+fn parse_numstat(top: &Path, out: &[u8]) -> HashMap<PathBuf, (u32, u32)> {
+    let mut map = HashMap::new();
+    let mut fields = out.split(|b| *b == 0);
+    while let Some(f) = fields.next() {
+        let f = String::from_utf8_lossy(f);
+        let mut parts = f.splitn(3, '\t');
+        let (Some(a), Some(d), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        // A rename has an empty path, then its source and destination.
+        let path = if path.is_empty() {
+            fields.next();
+            String::from_utf8_lossy(fields.next().unwrap_or_default()).into_owned()
+        } else {
+            path.to_string()
+        };
+        if let (Ok(a), Ok(d)) = (a.parse(), d.parse()) {
+            map.insert(top.join(path), (a, d));
+        }
+    }
+    map
+}
+
 /// What `status` returns.
 pub type GitResult = Result<HashMap<PathBuf, GitStatus>, String>;
 
-/// A `status` to run for the session.
+/// What a [`GitJob`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitQuery {
+    /// Per-path status, for an explorer.
+    Status,
+    /// [`RepoInfo`], for a space's statusline.
+    Repo,
+}
+
+/// What a [`GitJob`] found.
+#[derive(Debug, PartialEq)]
+pub enum GitReply {
+    Status(GitResult),
+    Repo(Result<Option<RepoInfo>, String>),
+}
+
+/// A git query to run for the session.
 #[derive(Debug)]
 pub struct GitJob {
     pub id: u64,
     pub dir: PathBuf,
+    pub query: GitQuery,
+}
+
+impl GitJob {
+    pub fn run(&self) -> GitReply {
+        match self.query {
+            GitQuery::Status => GitReply::Status(status(&self.dir)),
+            GitQuery::Repo => GitReply::Repo(repo(&self.dir)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -148,6 +275,31 @@ mod tests {
         assert_eq!(get("/t/g.rs"), Some(Staged));
         assert_eq!(get("/t/ig"), None);
         assert!(Unmerged < Modified && Modified < Untracked);
+    }
+
+    #[test]
+    fn parses_status_v2_and_numstat() {
+        let out = b"# branch.oid 0123456789abcdef\0# branch.head main\0# branch.ab +2 -1\0\
+1 .M N... 100644 100644 100644 a a a.rs\0\
+1 M. N... 100644 100644 100644 a a b.rs\0\
+1 MM N... 100644 100644 100644 a a c.rs\0\
+2 R. N... 100644 100644 100644 a a R100 new.rs\0old.rs\0\
+u UU N... 100644 100644 100644 100644 a a a d.rs\0? e.rs\0";
+        let i = parse_status_v2(out);
+        assert_eq!(i.branch, "main");
+        assert_eq!((i.ahead, i.behind), (2, 1));
+        assert_eq!(
+            (i.staged, i.modified, i.untracked, i.conflicts),
+            (3, 2, 1, 1)
+        );
+        let d = parse_status_v2(b"# branch.oid 0123456789abcdef\0# branch.head (detached)\0");
+        assert_eq!(d.branch, "0123456");
+
+        let m = parse_numstat(Path::new("/t"), b"3\t1\ta.rs\0-\t-\tbin\0" as &[u8]);
+        assert_eq!(m.get(Path::new("/t/a.rs")), Some(&(3, 1)));
+        assert_eq!(m.get(Path::new("/t/bin")), None);
+        let m = parse_numstat(Path::new("/t"), b"1\t0\t\0old.rs\0new.rs\0" as &[u8]);
+        assert_eq!(m.get(Path::new("/t/new.rs")), Some(&(1, 0)));
     }
 
     fn has_git() -> bool {
@@ -199,5 +351,9 @@ mod tests {
         let get = |p: &str| m.get(&r.join(p)).copied();
         assert_eq!(get("a"), Some(Modified));
         assert_eq!(get("sub"), Some(Untracked));
+        let info = repo(&r.join("sub")).unwrap().unwrap();
+        assert_eq!((info.modified, info.untracked), (1, 1));
+        assert_eq!(info.diff.get(&r.join("a")), Some(&(1, 1)));
+        assert_eq!(repo(&plain), Ok(None));
     }
 }

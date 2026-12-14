@@ -315,13 +315,26 @@ impl Default for Ctx {
 }
 
 impl Window {
+    /// The panes' area. With a statusline the message row is its own
+    /// (the global statusline above it); without, it draws over the panes.
     pub fn area(&self) -> Rect {
+        let rows = match (self.options.statusline, self.global_statusline()) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        };
         Rect {
             x: 0,
             y: 0,
             width: self.width,
-            height: self.height,
+            height: self.height.saturating_sub(rows),
         }
+    }
+
+    /// Whether one statusline spans the bottom row (the message row and
+    /// prompt draw over it).
+    pub fn global_statusline(&self) -> bool {
+        self.options.statusline && !self.options.pane_statusline
     }
 }
 
@@ -1287,7 +1300,7 @@ impl Session {
             .map_err(|e| failed(e.to_string()))?;
         let name = b.display_name();
         if let Some(p) = &target {
-            self.explorer_path_changed(p);
+            self.path_changed(p);
         }
         if fresh && let Some(p) = target {
             self.explorer_file_created(&p);
@@ -1792,6 +1805,8 @@ pub(crate) mod tests {
         let root = tmp.path().join("proj");
         std::fs::create_dir_all(root.join(".git")).unwrap();
         let mut s = Session::new("t");
+        // Screen-exact tests use every row; statusline tests turn it on.
+        s.config.options.statusline = Some(false);
         let w = s.attach(&root, &SpaceRequest::Auto, width, height);
         Fx { _tmp: tmp, s, w }
     }
