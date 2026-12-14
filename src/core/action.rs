@@ -2490,7 +2490,7 @@ pub(crate) mod tests {
     }
 
     impl Fx {
-        fn root(&self) -> PathBuf {
+        pub(crate) fn root(&self) -> PathBuf {
             self._tmp.path().join("proj")
         }
         fn focused_buffer(&self, w: WindowId) -> crate::core::ids::BufferId {
@@ -2498,7 +2498,7 @@ pub(crate) mod tests {
             self.s.pane(focus).unwrap().buffer
         }
         /// Opens a file in window `w` and types `x` into it, leaving it modified.
-        fn dirty_file(&mut self, w: WindowId, name: &str) {
+        pub(crate) fn dirty_file(&mut self, w: WindowId, name: &str) {
             let p = self.root().join(name);
             std::fs::write(&p, "a\n").unwrap();
             self.s

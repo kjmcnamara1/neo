@@ -124,6 +124,9 @@ impl Session {
             integration,
             has_cmd_query,
         ));
+        if let Some(t) = &mut b.term {
+            t.cmd = cmd.clone();
+        }
         self.term_spawns.push(TermSpawn {
             buf: id,
             cwd,

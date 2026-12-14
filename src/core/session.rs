@@ -333,6 +333,13 @@ impl Session {
         id
     }
 
+    /// A new `[scratch]` buffer in no space.
+    pub(crate) fn add_scratch(&mut self) -> BufferId {
+        let id = BufferId(self.alloc());
+        self.buffers.insert(id, Buffer::scratch(id));
+        id
+    }
+
     pub(crate) fn new_pane(&mut self, buffer: BufferId) -> PaneId {
         let id = PaneId(self.alloc());
         let len = self.buffers.get(&buffer).map_or(0, |b| b.text.len_chars());
@@ -403,7 +410,7 @@ impl Session {
             .expect("unbounded range")
     }
 
-    fn create_space(&mut self, name: Option<&str>, root: PathBuf) -> SpaceId {
+    pub(crate) fn create_space(&mut self, name: Option<&str>, root: PathBuf) -> SpaceId {
         let base = match name {
             Some(n) => n.to_string(),
             None => root
@@ -457,17 +464,35 @@ impl Session {
             return id;
         }
 
-        let buffer = BufferId(self.alloc());
-        self.buffers.insert(buffer, Buffer::scratch(buffer));
+        let buffer = self.add_scratch();
         let pane = self.new_pane(buffer);
+        let id = self.new_window(space, Layout::new(pane), pane, width, height);
+        self.show_config_error(id);
+        self.spaces
+            .get_mut(&space)
+            .expect("space exists")
+            .buffers
+            .push(buffer);
+        id
+    }
+
+    /// An attached window of `space` showing `layout`.
+    pub(crate) fn new_window(
+        &mut self,
+        space: SpaceId,
+        layout: Layout,
+        focus: PaneId,
+        width: u16,
+        height: u16,
+    ) -> WindowId {
         let id = WindowId(self.alloc());
         self.windows.insert(
             id,
             Window {
                 id,
                 space,
-                layout: Layout::new(pane),
-                focus: pane,
+                layout,
+                focus,
                 width,
                 height,
                 detached_at: None,
@@ -495,10 +520,8 @@ impl Session {
             },
         );
         self.recompute_options(id);
-        self.show_config_error(id);
         let sp = self.spaces.get_mut(&space).expect("space exists");
         sp.windows.push(id);
-        sp.buffers.push(buffer);
         id
     }
 

@@ -27,6 +27,8 @@ pub struct Terminal {
     pub exit_code: Option<i32>,
     pub cwd: PathBuf,
     pub label: String,
+    /// The command it runs (`None`: the user's shell); restored sessions rerun it.
+    pub cmd: Option<String>,
 }
 
 impl Terminal {
@@ -48,6 +50,7 @@ impl Terminal {
             exit_code: None,
             cwd,
             label,
+            cmd: None,
         }
     }
 
