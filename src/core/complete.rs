@@ -1,38 +1,141 @@
-//! `:` command-line completion: command names, then file paths for commands
-//! that take one.
+//! `:` command-line completion: command names, `:set` options (and boolean
+//! values), and file paths, ranked with fzf-style fuzzy matching.
 
+use std::cmp::Reverse;
 use std::path::Path;
 
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+
+use crate::core::options::{self, Options};
+use crate::core::prompt::CompletionItem;
 use crate::core::typed;
 
 /// Completes the command line `before` (the text left of the cursor).
-/// Returns the char index where the completed word starts and the candidates,
-/// each a full replacement for `before[start..]`.
-pub fn complete_command_line(before: &str, root: &Path) -> (usize, Vec<String>) {
+/// Returns `None` when the cursor is not in a completable position, or
+/// `Some((start, items))` with the char index where the completed word starts
+/// and ranked candidates replacing `before[start..]`.
+pub fn complete_command_line(
+    before: &str,
+    root: &Path,
+    options: &Options,
+) -> Option<(usize, Vec<CompletionItem>)> {
     let lead = before.len() - before.trim_start().len();
     let rest = &before[lead..];
-    let Some((name, _)) = rest.split_once(char::is_whitespace) else {
-        let items = typed::COMMANDS
-            .iter()
-            .filter(|c| c.starts_with(rest))
-            .map(|c| c.to_string())
-            .collect();
-        return (before[..lead].chars().count(), items);
+    let Some((raw_name, after_ws)) = rest.split_once(char::is_whitespace) else {
+        let start = before[..lead].chars().count();
+        let items = fuzzy_match(
+            rest,
+            typed::COMMANDS
+                .iter()
+                .map(|c| (c.to_string(), String::new())),
+            false,
+        );
+        return Some((start, items));
     };
-    let name = name.strip_suffix('!').unwrap_or(name);
-    if !typed::takes_path(name) {
-        return (0, Vec::new());
+    let name = raw_name.strip_suffix('!').unwrap_or(raw_name);
+    if name == "set" {
+        return complete_set(before, after_ws, options);
     }
-    let after_name = &rest[name.len()..];
-    let arg = after_name.trim_start_matches(|c: char| c == '!' || c.is_whitespace());
-    let start = before.len() - arg.len();
-    (before[..start].chars().count(), complete_path(arg, root))
+    if !typed::takes_path(name) {
+        return None;
+    }
+    let arg = after_ws.trim_start();
+    let start = before[..before.len() - arg.len()].chars().count();
+    Some((start, complete_path(arg, root)))
 }
 
-/// Entries of `arg`'s directory (relative to `root`) whose names start with
+/// Completes `:set <option>` and boolean values for `:set <opt> <val>` or
+/// `:set <opt>=<val>`.
+fn complete_set(
+    before: &str,
+    after_ws: &str,
+    options: &Options,
+) -> Option<(usize, Vec<CompletionItem>)> {
+    // Do not strip `!` here: leading `!` is fzf negation syntax.
+    let arg = after_ws.trim_start();
+    let bool_values = |val: &str| {
+        let start = before[..before.len() - val.len()].chars().count();
+        let items = fuzzy_match(
+            val,
+            ["true", "false"].map(|v| (v.to_string(), String::new())),
+            false,
+        );
+        Some((start, items))
+    };
+    if let Some((opt_raw, val_raw)) = arg.split_once('=') {
+        let opt = opt_raw.trim();
+        let val = val_raw.trim_start();
+        if !options::is_bool_option(opt) || val.contains(char::is_whitespace) {
+            return None;
+        }
+        return bool_values(val);
+    }
+    if let Some((opt, val_raw)) = arg.split_once(char::is_whitespace) {
+        let val = val_raw.trim_start();
+        if !options::is_bool_option(opt) || val.contains(char::is_whitespace) {
+            return None;
+        }
+        return bool_values(val);
+    }
+    let start = before[..before.len() - arg.len()].chars().count();
+    let candidates = options::OPTION_INFOS.iter().map(|info| {
+        (
+            info.name.to_string(),
+            options.detail(info.name).unwrap_or_default(),
+        )
+    });
+    Some((start, fuzzy_match(arg, candidates, false)))
+}
+
+/// Filters and ranks `(text, detail)` candidates with fzf-style `nucleo-matcher`
+/// syntax (`'exact`, `^prefix`, `suffix$`, `!not`). An empty query keeps input
+/// order with no highlight hits.
+fn fuzzy_match(
+    query: &str,
+    candidates: impl IntoIterator<Item = (String, String)>,
+    paths: bool,
+) -> Vec<CompletionItem> {
+    if query.trim().is_empty() {
+        return candidates
+            .into_iter()
+            .map(|(text, detail)| CompletionItem {
+                text,
+                detail,
+                hits: Vec::new(),
+            })
+            .collect();
+    }
+    let mut cfg = if paths {
+        Config::DEFAULT.match_paths()
+    } else {
+        Config::DEFAULT
+    };
+    cfg.prefer_prefix = true;
+    let mut matcher = Matcher::new(cfg);
+    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+    let mut buf = Vec::new();
+    let mut scored: Vec<(u32, usize, usize, CompletionItem)> = candidates
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, (text, detail))| {
+            let score = pattern.score(Utf32Str::new(&text, &mut buf), &mut matcher)?;
+            let mut hits = Vec::new();
+            pattern.indices(Utf32Str::new(&text, &mut buf), &mut matcher, &mut hits);
+            hits.sort_unstable();
+            hits.dedup();
+            let len = text.chars().count();
+            Some((score, len, idx, CompletionItem { text, detail, hits }))
+        })
+        .collect();
+    scored.sort_by_key(|(score, len, idx, _)| (Reverse(*score), *len, *idx));
+    scored.into_iter().map(|(_, _, _, item)| item).collect()
+}
+
+/// Entries of `arg`'s directory (relative to `root`) matched fuzzily against
 /// its last component. Directories end in `/`; dotfiles show only when the
 /// typed name starts with `.`.
-fn complete_path(arg: &str, root: &Path) -> Vec<String> {
+fn complete_path(arg: &str, root: &Path) -> Vec<CompletionItem> {
     let (dir, file) = match arg.rfind('/') {
         Some(i) => (&arg[..=i], &arg[i + 1..]),
         None => ("", arg),
@@ -40,19 +143,30 @@ fn complete_path(arg: &str, root: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(root.join(if dir.is_empty() { "." } else { dir })) else {
         return Vec::new();
     };
-    let mut items: Vec<String> = entries
+    let mut names: Vec<(String, String)> = entries
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            if !name.starts_with(file) || (name.starts_with('.') && !file.starts_with('.')) {
+            if name.starts_with('.') && !file.starts_with('.') {
                 return None;
             }
             // Follows symlinks, so a link to a directory completes as one.
             let slash = if e.path().is_dir() { "/" } else { "" };
-            Some(format!("{dir}{name}{slash}"))
+            Some((name, slash.to_string()))
         })
         .collect();
-    items.sort();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    let dir_chars = dir.chars().count() as u32;
+    let mut items = fuzzy_match(file, names, true);
+    for item in &mut items {
+        let slash = std::mem::take(&mut item.detail);
+        item.text = format!("{dir}{}{slash}", item.text);
+        if dir_chars > 0 {
+            for hit in &mut item.hits {
+                *hit += dir_chars;
+            }
+        }
+    }
     items
 }
 
@@ -60,17 +174,126 @@ fn complete_path(arg: &str, root: &Path) -> Vec<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn completes_command_names() {
-        let root = Path::new("/");
-        let (start, items) = complete_command_line("  wr", root);
-        assert_eq!(start, 2);
-        assert_eq!(items, ["write", "write-all", "write-quit"]);
-        assert_eq!(complete_command_line("zzz", root).1, Vec::<String>::new());
+    fn texts(res: Option<(usize, Vec<CompletionItem>)>) -> Option<(usize, Vec<String>)> {
+        res.map(|(start, items)| (start, items.into_iter().map(|i| i.text).collect()))
     }
 
     #[test]
-    fn completes_paths_for_path_commands() {
+    fn completes_command_names_fuzzily() {
+        let root = Path::new("/");
+        let opts = Options::default();
+        assert_eq!(
+            texts(complete_command_line("  wr", root, &opts)),
+            Some((
+                2,
+                vec![
+                    "write".to_string(),
+                    "write-all".to_string(),
+                    "write-quit".to_string(),
+                    // Fuzzy: `w`, `r` in order.
+                    "workspace".to_string(),
+                ]
+            ))
+        );
+        let (start, items) = complete_command_line("rc", root, &opts).unwrap();
+        assert_eq!(start, 0);
+        assert_eq!(items[0].text, "reload-config");
+        assert_eq!(items[0].hits, vec![0, 7]);
+
+        let (_, lsr) = complete_command_line("lsr", root, &opts).unwrap();
+        assert_eq!(lsr[0].text, "lsp-restart");
+
+        // fzf syntax: prefix, suffix, negation.
+        let (_, prefix) = complete_command_line("^b", root, &opts).unwrap();
+        assert!(prefix.iter().all(|i| i.text.starts_with('b')));
+        assert!(prefix.iter().any(|i| i.text == "bnext"));
+
+        let (_, suffix) = complete_command_line("quit$", root, &opts).unwrap();
+        assert_eq!(
+            suffix.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            vec!["quit", "write-quit"]
+        );
+
+        let (_, negated) = complete_command_line("!w", root, &opts).unwrap();
+        assert!(!negated.is_empty());
+        assert!(negated.iter().all(|i| !i.text.contains('w')));
+
+        assert_eq!(
+            complete_command_line("zzz", root, &opts),
+            Some((0, Vec::new()))
+        );
+    }
+
+    #[test]
+    fn completes_set_options_and_bool_values() {
+        let root = Path::new("/");
+        let opts = Options {
+            tab_width: 2,
+            cursorline: true,
+            ..Default::default()
+        };
+
+        let (start, all) = complete_command_line("set ", root, &opts).unwrap();
+        assert_eq!(start, 4);
+        assert_eq!(all.len(), options::OPTION_INFOS.len());
+        let tw = all.iter().find(|i| i.text == "tab_width").unwrap();
+        assert_eq!(tw.detail, "2 (1-16)");
+        let cl = all.iter().find(|i| i.text == "cursorline").unwrap();
+        assert_eq!(cl.detail, "true");
+
+        let (_, rn) = complete_command_line("set rn", root, &opts).unwrap();
+        assert_eq!(rn[0].text, "relativenumber");
+
+        assert_eq!(
+            texts(complete_command_line("set rnb", root, &opts)),
+            Some((4, vec!["relativenumber".into()]))
+        );
+
+        let (_, cul_hits) = complete_command_line("set cul", root, &opts).unwrap();
+        assert_eq!(cul_hits[0].text, "cursorline");
+        assert_eq!(cul_hits[0].hits, vec![0, 1, 6]);
+        assert_eq!(cul_hits[1].text, "cursorblink");
+
+        let (_, cl_hits) = complete_command_line("set cl", root, &opts).unwrap();
+        assert_eq!(cl_hits[0].text, "auto_close_terminal");
+        assert_eq!(cl_hits[0].hits, vec![5, 6]);
+
+        let (_, no_line) = complete_command_line("set !line", root, &opts).unwrap();
+        assert!(no_line.iter().all(|i| !i.text.contains("line")));
+        assert!(no_line.iter().any(|i| i.text == "tab_width"));
+
+        assert_eq!(
+            texts(complete_command_line("set ^b", root, &opts)),
+            Some((4, vec!["bufferline".into(), "bufferline_auto_hide".into()]))
+        );
+
+        assert_eq!(
+            texts(complete_command_line("set cursorline ", root, &opts)),
+            Some((15, vec!["true".into(), "false".into()]))
+        );
+        assert_eq!(
+            texts(complete_command_line("set cursorline f", root, &opts)),
+            Some((15, vec!["false".into()]))
+        );
+        assert_eq!(
+            texts(complete_command_line("set cursorline=", root, &opts)),
+            Some((15, vec!["true".into(), "false".into()]))
+        );
+        assert_eq!(
+            texts(complete_command_line("set cursorline=t", root, &opts)),
+            Some((15, vec!["true".into()]))
+        );
+        assert_eq!(
+            texts(complete_command_line("set cursorline = f", root, &opts)),
+            Some((17, vec!["false".into()]))
+        );
+        assert!(complete_command_line("set cursorline true ", root, &opts).is_none());
+        assert!(complete_command_line("set tab_width ", root, &opts).is_none());
+        assert!(complete_command_line("set nope ", root, &opts).is_none());
+    }
+
+    #[test]
+    fn completes_paths_fuzzily_for_path_commands() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir(tmp.path().join("src")).unwrap();
         std::fs::write(tmp.path().join("src/main.rs"), "").unwrap();
@@ -78,16 +301,30 @@ mod tests {
         std::fs::write(tmp.path().join(".hidden"), "").unwrap();
         std::fs::write(tmp.path().join("setup"), "").unwrap();
         let root = tmp.path();
+        let opts = Options::default();
+
         assert_eq!(
-            complete_command_line("e ", root),
-            (2, vec!["setup".into(), "src/".into()])
+            texts(complete_command_line("e ", root, &opts)),
+            Some((2, vec!["setup".into(), "src/".into()]))
+        );
+        // Shorter filename ranks ahead on equal prefix score.
+        assert_eq!(
+            texts(complete_command_line("e! src/m", root, &opts)),
+            Some((3, vec!["src/mod.rs".into(), "src/main.rs".into()]))
+        );
+        let (start, items) = complete_command_line("e src/mrs", root, &opts).unwrap();
+        assert_eq!(start, 2);
+        assert_eq!(items[0].text, "src/mod.rs");
+        // "src/" is 4 chars, so hits in "mod.rs" shift by 4.
+        assert_eq!(items[0].hits, vec![4, 8, 9]);
+
+        assert_eq!(
+            texts(complete_command_line("vs .h", root, &opts)),
+            Some((3, vec![".hidden".into()]))
         );
         assert_eq!(
-            complete_command_line("e! src/m", root),
-            (3, vec!["src/main.rs".into(), "src/mod.rs".into()])
+            texts(complete_command_line("e nope/", root, &opts)),
+            Some((2, Vec::new()))
         );
-        assert_eq!(complete_command_line("vs .h", root).1, [".hidden"]);
-        assert!(complete_command_line("set s", root).1.is_empty());
-        assert!(complete_command_line("e nope/", root).1.is_empty());
     }
 }

@@ -43,6 +43,7 @@ pub const COMMANDS: &[&str] = &[
     "rename-terminal",
     "set",
     "sp",
+    "space",
     "split",
     "term",
     "terminal",
@@ -50,6 +51,7 @@ pub const COMMANDS: &[&str] = &[
     "vsplit",
     "w",
     "wa",
+    "workspace",
     "wq",
     "write",
     "write-all",
@@ -61,7 +63,18 @@ pub const COMMANDS: &[&str] = &[
 pub fn takes_path(name: &str) -> bool {
     matches!(
         name,
-        "w" | "write" | "e" | "edit" | "o" | "open" | "sp" | "split" | "hsplit" | "vs" | "vsplit"
+        "w" | "write"
+            | "e"
+            | "edit"
+            | "o"
+            | "open"
+            | "sp"
+            | "split"
+            | "hsplit"
+            | "vs"
+            | "vsplit"
+            | "space"
+            | "workspace"
     )
 }
 
@@ -104,6 +117,8 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "sp" | "split" | "hsplit" => split(Axis::Column),
         "vs" | "vsplit" => split(Axis::Row),
         "close-space" => Ok(vec![Action::CloseSpace { force }]),
+        "space" | "workspace" if args.is_empty() => Err("usage: :space <name-or-path>".to_string()),
+        "space" | "workspace" => Ok(vec![Action::SwitchSpace(args.to_string())]),
         "detach" => Ok(vec![Action::Detach]),
         "set" => {
             let usage = || "usage: :set <option> <value>".to_string();
@@ -311,6 +326,15 @@ mod tests {
                 target: Some("3".into()),
                 force: true
             }]
+        );
+        assert_eq!(parse("space").unwrap_err(), "usage: :space <name-or-path>");
+        assert_eq!(
+            parse("space proj").unwrap(),
+            vec![SwitchSpace("proj".into())]
+        );
+        assert_eq!(
+            parse("workspace ../other").unwrap(),
+            vec![SwitchSpace("../other".into())]
         );
     }
 }

@@ -1,48 +1,120 @@
 use serde::Deserialize;
 
-/// The one table of options: (name, min, max).
-const OPTION_TABLE: [(&str, usize, usize); 3] = [
-    ("tab_width", 1, 16),
-    ("indent_width", 1, 16),
-    ("scrolloff", 0, 50),
-];
+/// Whether an option is boolean or bounded integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionKind {
+    Bool,
+    Int { min: usize, max: usize },
+}
 
-/// The on/off options.
-const BOOL_OPTIONS: [&str; 11] = [
-    "cursorline",
-    "ignorecase",
-    "smartcase",
-    "number",
-    "relativenumber",
-    "auto_close_terminal",
-    "bufferline",
-    "bufferline_auto_hide",
-    "statusline",
-    "pane_statusline",
-    "cursorblink",
+/// Metadata for one editor option.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OptionInfo {
+    pub name: &'static str,
+    pub kind: OptionKind,
+    pub description: &'static str,
+}
+
+/// Every editor option in alphabetical order, as the single source of truth.
+pub const OPTION_INFOS: [OptionInfo; 14] = [
+    OptionInfo {
+        name: "auto_close_terminal",
+        kind: OptionKind::Bool,
+        description: "close terminal buffers when their process exits",
+    },
+    OptionInfo {
+        name: "bufferline",
+        kind: OptionKind::Bool,
+        description: "show open buffers as tabs on the top row",
+    },
+    OptionInfo {
+        name: "bufferline_auto_hide",
+        kind: OptionKind::Bool,
+        description: "hide the bufferline when there is one tab or none",
+    },
+    OptionInfo {
+        name: "cursorblink",
+        kind: OptionKind::Bool,
+        description: "blink the terminal cursor",
+    },
+    OptionInfo {
+        name: "cursorline",
+        kind: OptionKind::Bool,
+        description: "highlight the cursor line",
+    },
+    OptionInfo {
+        name: "ignorecase",
+        kind: OptionKind::Bool,
+        description: "ignore case when searching",
+    },
+    OptionInfo {
+        name: "indent_width",
+        kind: OptionKind::Int { min: 1, max: 16 },
+        description: "spaces per indent step",
+    },
+    OptionInfo {
+        name: "number",
+        kind: OptionKind::Bool,
+        description: "show line numbers in the gutter",
+    },
+    OptionInfo {
+        name: "pane_statusline",
+        kind: OptionKind::Bool,
+        description: "show one statusline per tiled pane",
+    },
+    OptionInfo {
+        name: "relativenumber",
+        kind: OptionKind::Bool,
+        description: "show line distances from the cursor line",
+    },
+    OptionInfo {
+        name: "scrolloff",
+        kind: OptionKind::Int { min: 0, max: 50 },
+        description: "lines kept visible around the cursor",
+    },
+    OptionInfo {
+        name: "smartcase",
+        kind: OptionKind::Bool,
+        description: "case-sensitive search when pattern has uppercase",
+    },
+    OptionInfo {
+        name: "statusline",
+        kind: OptionKind::Bool,
+        description: "show the statusline",
+    },
+    OptionInfo {
+        name: "tab_width",
+        kind: OptionKind::Int { min: 1, max: 16 },
+        description: "display width of a tab character",
+    },
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
 pub const OPTION_NAMES: [&str; 14] = [
-    OPTION_TABLE[0].0,
-    OPTION_TABLE[1].0,
-    OPTION_TABLE[2].0,
-    BOOL_OPTIONS[0],
-    BOOL_OPTIONS[1],
-    BOOL_OPTIONS[2],
-    BOOL_OPTIONS[3],
-    BOOL_OPTIONS[4],
-    BOOL_OPTIONS[5],
-    BOOL_OPTIONS[6],
-    BOOL_OPTIONS[7],
-    BOOL_OPTIONS[8],
-    BOOL_OPTIONS[9],
-    BOOL_OPTIONS[10],
+    OPTION_INFOS[0].name,
+    OPTION_INFOS[1].name,
+    OPTION_INFOS[2].name,
+    OPTION_INFOS[3].name,
+    OPTION_INFOS[4].name,
+    OPTION_INFOS[5].name,
+    OPTION_INFOS[6].name,
+    OPTION_INFOS[7].name,
+    OPTION_INFOS[8].name,
+    OPTION_INFOS[9].name,
+    OPTION_INFOS[10].name,
+    OPTION_INFOS[11].name,
+    OPTION_INFOS[12].name,
+    OPTION_INFOS[13].name,
 ];
+
+/// Metadata for `name`, if it is a known option.
+pub fn option_info(name: &str) -> Option<OptionInfo> {
+    OPTION_INFOS.iter().copied().find(|info| info.name == name)
+}
 
 /// Whether `name` is an on/off option (`:set name` turns it on).
 pub fn is_bool_option(name: &str) -> bool {
-    BOOL_OPTIONS.contains(&name)
+    matches!(option_info(name).map(|i| i.kind), Some(OptionKind::Bool))
 }
 
 /// Resolved editor options for one window.
@@ -163,10 +235,13 @@ impl OptionsLayer {
             *slot = Some(on);
             return Ok(());
         }
-        let &(_, min, max) = OPTION_TABLE
-            .iter()
-            .find(|(n, ..)| *n == name)
-            .ok_or_else(|| format!("unknown option: {name}"))?;
+        let Some(OptionInfo {
+            kind: OptionKind::Int { min, max },
+            ..
+        }) = option_info(name)
+        else {
+            return Err(format!("unknown option: {name}"));
+        };
         let n: usize = value
             .trim()
             .parse()
@@ -191,9 +266,11 @@ impl OptionsLayer {
     /// Checks every set field against its range.
     pub fn validate(&self) -> Result<(), String> {
         let mut layer = self.clone();
-        for (name, min, max) in OPTION_TABLE {
-            if let Some(n) = *layer.slot(name).expect("table names have slots") {
-                check(name, n, min, max)?;
+        for info in OPTION_INFOS {
+            if let OptionKind::Int { min, max } = info.kind
+                && let Some(n) = *layer.slot(info.name).expect("int options have slots")
+            {
+                check(info.name, n, min, max)?;
             }
         }
         Ok(())
@@ -220,6 +297,26 @@ impl Options {
             "cursorblink" => Some(self.cursorblink as usize),
             _ => None,
         }
+    }
+
+    /// One option's value formatted for display (`"true"`/`"false"` or number).
+    pub fn display_value(&self, name: &str) -> Option<String> {
+        let info = option_info(name)?;
+        let val = self.get(name)?;
+        Some(match info.kind {
+            OptionKind::Bool => (val != 0).to_string(),
+            OptionKind::Int { .. } => val.to_string(),
+        })
+    }
+
+    /// One option's current value and allowed range (for completion details).
+    pub fn detail(&self, name: &str) -> Option<String> {
+        let info = option_info(name)?;
+        let val = self.get(name)?;
+        Some(match info.kind {
+            OptionKind::Bool => (val != 0).to_string(),
+            OptionKind::Int { min, max } => format!("{val} ({min}-{max})"),
+        })
     }
 
     /// Folds layers over the defaults; later layers win.
@@ -342,5 +439,44 @@ mod tests {
         };
         assert_eq!(l.validate(), Err("tab_width must be 1-16".to_string()));
         assert_eq!(OptionsLayer::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn option_infos_sorted_and_consistent() {
+        let names: Vec<&str> = OPTION_INFOS.iter().map(|i| i.name).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(names, sorted);
+        assert_eq!(names.as_slice(), OPTION_NAMES.as_slice());
+
+        let defaults = Options::default();
+        let mut layer = OptionsLayer::default();
+        for info in OPTION_INFOS {
+            assert!(!info.description.is_empty());
+            assert_eq!(option_info(info.name), Some(info));
+            assert!(defaults.get(info.name).is_some());
+            assert!(defaults.display_value(info.name).is_some());
+            assert!(defaults.detail(info.name).is_some());
+            match info.kind {
+                OptionKind::Bool => {
+                    assert!(is_bool_option(info.name));
+                    layer.set(info.name, "true").unwrap();
+                    layer.set(info.name, "false").unwrap();
+                }
+                OptionKind::Int { min, max } => {
+                    assert!(!is_bool_option(info.name));
+                    layer.set(info.name, &min.to_string()).unwrap();
+                    layer.set(info.name, &max.to_string()).unwrap();
+                }
+            }
+            layer.clear(info.name).unwrap();
+        }
+        assert_eq!(layer, OptionsLayer::default());
+        assert_eq!(
+            defaults.display_value("cursorline").as_deref(),
+            Some("false")
+        );
+        assert_eq!(defaults.detail("tab_width").as_deref(), Some("4 (1-16)"));
     }
 }

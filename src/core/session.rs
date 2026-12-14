@@ -285,6 +285,8 @@ pub struct Session {
     /// for the server PTY manager.
     pub(crate) term_spawns: Vec<crate::term::TermSpawn>,
     pub(crate) term_outbox: Vec<crate::term::TermOut>,
+    /// Client window reassignments queued by space switches (`(from, to)`).
+    pub(crate) window_switches: Vec<(WindowId, WindowId)>,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -330,6 +332,7 @@ impl Session {
             git_jobs: HashMap::new(),
             term_spawns: Vec::new(),
             term_outbox: Vec::new(),
+            window_switches: Vec::new(),
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -502,7 +505,10 @@ impl Session {
             };
             self.create_space(name, root)
         });
+        self.attach_space(space, width, height)
+    }
 
+    fn attach_space(&mut self, space: SpaceId, width: u16, height: u16) -> WindowId {
         let reuse = self.spaces[&space]
             .windows
             .iter()
@@ -1141,6 +1147,183 @@ impl Session {
             self.detach_seq += 1;
             win.detached_at = Some(self.detach_seq);
         }
+    }
+
+    pub fn take_window_switches(&mut self) -> Vec<(WindowId, WindowId)> {
+        std::mem::take(&mut self.window_switches)
+    }
+
+    pub(crate) fn window_after(&self, mut w: WindowId, since: usize) -> WindowId {
+        for &(from, to) in &self.window_switches[since..] {
+            if from == w {
+                w = to;
+            }
+        }
+        w
+    }
+
+    pub(crate) fn space_last_used(&self, sp: &Space) -> Option<u64> {
+        sp.windows
+            .iter()
+            .filter_map(|w| self.windows.get(w)?.detached_at)
+            .max()
+    }
+
+    fn most_recent_other_space(&self, exclude: SpaceId) -> Option<SpaceId> {
+        self.spaces
+            .values()
+            .filter(|s| s.id != exclude)
+            .max_by_key(|s| (self.space_last_used(s), std::cmp::Reverse(s.id)))
+            .map(|s| s.id)
+    }
+
+    /// Switches an attached client from window `from` to `target`, detaching
+    /// `from` and attaching to `target`'s most recently detached window (or a
+    /// fresh one). Returns the new window id.
+    pub fn switch_space(&mut self, from: WindowId, target: SpaceId) -> Result<WindowId, String> {
+        if !self.spaces.contains_key(&target) {
+            return Err("no such space".to_string());
+        }
+        let Some(win) = self.windows.get(&from) else {
+            return Err("window closed".to_string());
+        };
+        if win.space == target {
+            return Ok(from);
+        }
+        let (width, height, env, cli) = (
+            win.width,
+            win.height,
+            win.layers.env.clone(),
+            win.layers.cli.clone(),
+        );
+        self.end_explorer_preview(from);
+        let win = self.windows.get_mut(&from).expect("window exists");
+        win.keys = KeyState::default();
+        win.popup = None;
+        win.menu = None;
+        win.flash = None;
+        win.confirm = None;
+        self.detach(from);
+        let to = self.attach_space(target, width, height);
+        if let Some(w_to) = self.windows.get_mut(&to) {
+            w_to.layers.env = env;
+            w_to.layers.cli = cli;
+        }
+        self.recompute_options(to);
+        self.ensure_cursor_visible(to);
+        self.space_refresh_git(target);
+        self.window_switches.push((from, to));
+        Ok(to)
+    }
+
+    /// Opens (or finds) the space for directory `path` and switches `from` to
+    /// it.
+    pub fn open_space(
+        &mut self,
+        from: WindowId,
+        path: &Path,
+        name: Option<&str>,
+    ) -> Result<WindowId, String> {
+        let cur_root = self
+            .windows
+            .get(&from)
+            .and_then(|w| self.spaces.get(&w.space))
+            .map(|s| s.root.clone())
+            .ok_or_else(|| "window closed".to_string())?;
+        let expanded = crate::paths::expand_tilde(path);
+        let dir = crate::paths::normalize_path(&cur_root, &expanded);
+        if !dir.is_dir() {
+            return Err(format!("{}: not a directory", dir.display()));
+        }
+        let root = project_root(&dir);
+        let space = match name {
+            Some(n) => {
+                let n = n.trim();
+                if n.is_empty() {
+                    return Err("space name cannot be empty".to_string());
+                }
+                self.spaces
+                    .values()
+                    .find(|s| s.name == n && s.root == root)
+                    .map(|s| s.id)
+                    .unwrap_or_else(|| self.create_space(Some(n), root))
+            }
+            None => self
+                .spaces
+                .values()
+                .find(|s| s.root == root)
+                .map(|s| s.id)
+                .unwrap_or_else(|| self.create_space(None, root)),
+        };
+        self.switch_space(from, space)
+    }
+
+    /// Deletes `target` space. If `from` is inside `target`, switches `from`
+    /// to the most recently used other space first (refusing if `target` is
+    /// the only space).
+    pub fn delete_space(
+        &mut self,
+        from: WindowId,
+        target: SpaceId,
+        force: bool,
+    ) -> Result<WindowId, String> {
+        if !self.spaces.contains_key(&target) {
+            return Err("no such space".to_string());
+        }
+        if !force && let Some(names) = self.unsaved_names(Closing::Space(target)) {
+            return Err(format!("unsaved changes: {names}; add ! to override"));
+        }
+        let cur_space = self
+            .windows
+            .get(&from)
+            .map(|w| w.space)
+            .ok_or_else(|| "window closed".to_string())?;
+        if cur_space == target {
+            let Some(other) = self.most_recent_other_space(target) else {
+                return Err("cannot close the only space".to_string());
+            };
+            let to = self.switch_space(from, other)?;
+            self.close_space(target);
+            Ok(to)
+        } else {
+            self.close_space(target);
+            Ok(from)
+        }
+    }
+
+    /// Resolves `:space <name-or-path>` and switches `w` there.
+    pub(crate) fn switch_space_target(
+        &mut self,
+        w: WindowId,
+        arg: &str,
+    ) -> Result<WindowId, String> {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            return Err("usage: :space <name-or-path>".to_string());
+        }
+        if let Some(id) = self.spaces.values().find(|s| s.name == arg).map(|s| s.id) {
+            return self.switch_space(w, id);
+        }
+        if let Ok(n) = arg.parse::<u64>()
+            && self.spaces.contains_key(&SpaceId(n))
+        {
+            return self.switch_space(w, SpaceId(n));
+        }
+        let cur_root = self
+            .windows
+            .get(&w)
+            .and_then(|win| self.spaces.get(&win.space))
+            .map(|s| s.root.clone())
+            .ok_or_else(|| "window closed".to_string())?;
+        let expanded = crate::paths::expand_tilde(Path::new(arg));
+        let dir = crate::paths::normalize_path(&cur_root, &expanded);
+        if dir.is_dir() {
+            return self.open_space(w, Path::new(arg), None);
+        }
+        if let Some(id) = self.spaces.values().find(|s| s.root == dir).map(|s| s.id) {
+            return self.switch_space(w, id);
+        }
+        Err(format!("no space or directory: {arg}"))
     }
 
     pub fn resize(&mut self, w: WindowId, width: u16, height: u16) {
@@ -3019,5 +3202,167 @@ mod tests {
         });
         f.s.update_syntax();
         assert!(requested(&mut f.s).is_empty());
+    }
+
+    #[test]
+    fn switch_space_reuses_detached_and_transfers_layers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (project(&tmp, "a"), project(&tmp, "b"));
+        let mut s = Session::new("t");
+        let wa = s.attach(&a, &Auto, 90, 30);
+        let wb = s.attach(&b, &Auto, 80, 24);
+        let sa = space_of(&s, wa);
+        let sb = space_of(&s, wb);
+        s.set_option(wb, "tab_width", "2").unwrap();
+        s.detach(wb);
+
+        s.set_overrides(
+            wa,
+            &[("scrolloff".into(), "9".into())],
+            &[("cursorline".into(), "true".into())],
+        );
+
+        // No-op when switching to current space.
+        assert_eq!(s.switch_space(wa, sa).unwrap(), wa);
+        assert!(s.take_window_switches().is_empty());
+        assert!(s.window(wa).unwrap().is_attached());
+
+        let to = s.switch_space(wa, sb).unwrap();
+        assert_eq!(to, wb);
+        assert_eq!(s.take_window_switches(), [(wa, wb)]);
+        assert!(!s.window(wa).unwrap().is_attached());
+        let win_b = s.window(wb).unwrap();
+        assert!(win_b.is_attached());
+        assert_eq!((win_b.width, win_b.height), (90, 30));
+        assert_eq!(win_b.options.scrolloff, 9);
+        assert!(win_b.options.cursorline);
+        // Preserves target window's own `:set` layer.
+        assert_eq!(win_b.options.tab_width, 2);
+
+        // Switching back reuses `wa`.
+        let back = s.switch_space(wb, sa).unwrap();
+        assert_eq!(back, wa);
+        assert_eq!(s.take_window_switches(), [(wb, wa)]);
+        assert!(s.window(wa).unwrap().is_attached());
+        assert!(!s.window(wb).unwrap().is_attached());
+    }
+
+    #[test]
+    fn switch_space_opens_fresh_window_when_target_is_occupied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (project(&tmp, "a"), project(&tmp, "b"));
+        let mut s = Session::new("t");
+        let wa = s.attach(&a, &Auto, 80, 24);
+        let wb = s.attach(&b, &Auto, 80, 24);
+        let sb = space_of(&s, wb);
+
+        let w_new = s.switch_space(wa, sb).unwrap();
+        assert_ne!(w_new, wb);
+        assert_ne!(w_new, wa);
+        assert_eq!(space_of(&s, w_new), sb);
+        assert!(s.window(wb).unwrap().is_attached());
+        assert!(s.window(w_new).unwrap().is_attached());
+        assert!(!s.window(wa).unwrap().is_attached());
+        assert_eq!(
+            s.switch_space(wa, SpaceId(999)).unwrap_err(),
+            "no such space"
+        );
+    }
+
+    #[test]
+    fn open_space_and_switch_space_target_resolve_paths_and_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (project(&tmp, "a"), project(&tmp, "b"));
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let sub = b.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+
+        let mut s = Session::new("t");
+        let w = s.attach(&a, &Auto, 80, 24);
+        let sa = space_of(&s, w);
+
+        // Open `b` via subdirectory `../b/sub` -> resolves project root `b`.
+        let w2 = s.open_space(w, Path::new("../b/sub"), None).unwrap();
+        let sb = space_of(&s, w2);
+        assert_eq!(s.space(sb).unwrap().root, b.canonicalize().unwrap());
+
+        // Opening again without name reuses existing space for `b`.
+        let w2_again = s.open_space(w2, &b, None).unwrap();
+        assert_eq!(w2_again, w2);
+
+        // Open `plain` with explicit name.
+        let w3 = s.open_space(w2, &plain, Some("notes")).unwrap();
+        let sc = space_of(&s, w3);
+        assert_eq!(s.space(sc).unwrap().name, "notes");
+
+        // Error cases for open_space.
+        assert!(s.open_space(w3, Path::new("missing"), None).is_err());
+        assert_eq!(
+            s.open_space(w3, &plain, Some("   ")).unwrap_err(),
+            "space name cannot be empty"
+        );
+
+        // `:space` by name, numeric id, and path.
+        let w4 = s.switch_space_target(w3, "a").unwrap();
+        assert_eq!(space_of(&s, w4), sa);
+        let w5 = s.switch_space_target(w4, &sb.0.to_string()).unwrap();
+        assert_eq!(space_of(&s, w5), sb);
+        let w6 = s.switch_space_target(w5, "../plain").unwrap();
+        assert_eq!(space_of(&s, w6), sc);
+        assert_eq!(
+            s.switch_space_target(w6, "   ").unwrap_err(),
+            "usage: :space <name-or-path>"
+        );
+        assert!(
+            s.switch_space_target(w6, "no-such-space")
+                .unwrap_err()
+                .contains("no space or directory")
+        );
+    }
+
+    #[test]
+    fn delete_space_switches_current_to_mru_and_protects_unsaved_or_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b, c) = (project(&tmp, "a"), project(&tmp, "b"), project(&tmp, "c"));
+        let fb = file(&b, "b.txt");
+        let mut s = Session::new("t");
+        let wa = s.attach(&a, &Auto, 80, 24);
+        let wb = s.attach(&b, &Auto, 80, 24);
+        let wc = s.attach(&c, &Auto, 80, 24);
+        let (sa, sb, sc) = (space_of(&s, wa), space_of(&s, wb), space_of(&s, wc));
+
+        // Open and dirty a file in `b`, then detach `b` and `c` (`c` detached after `b`).
+        s.open_file(wb, &fb).unwrap();
+        type_char(&mut s, wb, 'x');
+        s.detach(wb);
+        s.detach(wc);
+
+        // Refuses deleting dirty space `b` without force.
+        assert!(
+            s.delete_space(wa, sb, false)
+                .unwrap_err()
+                .contains("unsaved changes: b.txt")
+        );
+        assert!(s.space(sb).is_some());
+
+        // Force deletes non-current dirty space `b`, keeping `wa`.
+        assert_eq!(s.delete_space(wa, sb, true).unwrap(), wa);
+        assert!(s.space(sb).is_none());
+
+        // Deleting current space `a` switches `wa` to MRU space `c` (`wc`) and closes `a`.
+        let to = s.delete_space(wa, sa, false).unwrap();
+        assert_eq!(to, wc);
+        assert!(s.space(sa).is_none());
+        assert!(s.window(wc).unwrap().is_attached());
+        assert!(!s.is_finished());
+
+        // Cannot delete the last remaining space.
+        assert_eq!(
+            s.delete_space(to, sc, false).unwrap_err(),
+            "cannot close the only space"
+        );
+        assert!(s.space(sc).is_some());
+        assert!(!s.is_finished());
     }
 }

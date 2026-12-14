@@ -114,6 +114,8 @@ pub enum Action {
     CloseSpace {
         force: bool,
     },
+    /// `:space <name-or-path>` / `:workspace <name-or-path>`.
+    SwitchSpace(String),
     Detach,
     ReloadConfig,
     /// Calls the Lua function registered at this index, passing the count.
@@ -372,7 +374,9 @@ impl Session {
                 | Action::ScrollPage { .. }
                 | Action::AlignView(_)
         );
+        let sw = self.window_switches.len();
         let result = self.dispatch(w, action, ctx);
+        let w = self.window_after(w, sw);
         if follow && self.window(w).is_some() {
             self.ensure_cursor_visible(w);
         }
@@ -711,6 +715,9 @@ impl Session {
                     self.check_unsaved(Closing::Space(space))?;
                 }
                 self.close_space(space);
+            }
+            Action::SwitchSpace(target) => {
+                self.switch_space_target(w, &target).map_err(failed)?;
             }
             Action::Detach => self.detach(w),
             Action::ReloadConfig => self.reload_config(w),
