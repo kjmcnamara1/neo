@@ -8,13 +8,13 @@ use crate::core::changeset::ChangeSet;
 use crate::core::explorer::{
     Explorer, ExplorerOpts, GUTTER, Node, diff, parse_line, root_label, visible_len,
 };
-use crate::core::ids::{BufferId, PaneId, WindowId};
+use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
 use crate::core::items::Target;
 use crate::core::layout::{Place, Rect};
 use crate::core::mode::Mode;
 use crate::core::multi_buffers::Location;
 use crate::core::selection::{Range, Selection};
-use crate::core::session::{Closing, Session};
+use crate::core::session::{Closing, GitTarget, Session};
 use crate::core::text::{first_non_ws, last_line};
 
 pub(crate) const DIRTY: &str = "explorer: write or undo changes first";
@@ -364,6 +364,7 @@ impl Session {
             .rects(self.window_area(w))
             .into_iter()
             .find(|(p, _)| *p == pane)?;
+        let r = self.pane_body(w, pane, r);
         let (left, top) = self.pane_chrome(w, pane);
         let (left, top) = (left.min(r.width), top.min(r.height));
         Some(Rect {
@@ -372,6 +373,25 @@ impl Session {
             width: r.width - left,
             height: r.height - top,
         })
+    }
+
+    /// Whether `pane` draws its own statusline on its last row: a tiled
+    /// pane with `pane_statusline`.
+    pub fn pane_has_statusline(&self, w: WindowId, pane: PaneId) -> bool {
+        self.window(w).is_some_and(|win| {
+            win.options.statusline
+                && win.options.pane_statusline
+                && win.layout.panel_of(pane).is_none()
+        })
+    }
+
+    /// `pane`'s `rect` without its own statusline.
+    pub fn pane_body(&self, w: WindowId, pane: PaneId, rect: Rect) -> Rect {
+        let bar = u16::from(self.pane_has_statusline(w, pane) && rect.height > 1);
+        Rect {
+            height: rect.height - bar,
+            ..rect
+        }
     }
 
     /// Queues a `git status` for explorer `buf`'s root (replacing a
@@ -384,13 +404,23 @@ impl Session {
         else {
             return;
         };
-        self.git_jobs.retain(|_, b| *b != buf);
-        let id = self.alloc();
-        self.git_jobs.insert(id, buf);
-        self.git_spawns.push(crate::git::GitJob { id, dir: root });
+        self.queue_git(GitTarget::Explorer(buf), root, crate::git::GitQuery::Status);
     }
 
-    /// `git status` runs for the server.
+    /// Queues a git query for `target` (replacing a pending one).
+    pub(crate) fn queue_git(
+        &mut self,
+        target: GitTarget,
+        dir: PathBuf,
+        query: crate::git::GitQuery,
+    ) {
+        self.git_jobs.retain(|_, t| *t != target);
+        let id = self.alloc();
+        self.git_jobs.insert(id, target);
+        self.git_spawns.push(crate::git::GitJob { id, dir, query });
+    }
+
+    /// Git queries for the server to run.
     pub fn take_git_spawns(&mut self) -> Vec<crate::git::GitJob> {
         let jobs = std::mem::take(&mut self.git_spawns);
         jobs.into_iter()
@@ -398,21 +428,36 @@ impl Session {
             .collect()
     }
 
-    /// A `git status` ended; a failure keeps the old status.
-    pub fn git_done(&mut self, id: u64, result: crate::git::GitResult) {
-        let Some(buf) = self.git_jobs.remove(&id) else {
-            return;
-        };
-        if let (Ok(map), Some(ex)) = (
-            result,
-            self.buffer_mut(buf).and_then(|b| b.explorer.as_mut()),
-        ) {
-            ex.git = map;
+    /// A git query ended; a failure keeps the old result.
+    pub fn git_done(&mut self, id: u64, reply: crate::git::GitReply) {
+        use crate::git::GitReply;
+        match (self.git_jobs.remove(&id), reply) {
+            (Some(GitTarget::Explorer(buf)), GitReply::Status(Ok(map))) => {
+                if let Some(ex) = self.buffer_mut(buf).and_then(|b| b.explorer.as_mut()) {
+                    ex.git = map;
+                }
+            }
+            (Some(GitTarget::Space(sp)), GitReply::Repo(Ok(info))) => {
+                if let Some(space) = self.spaces.get_mut(&sp) {
+                    space.git = info;
+                }
+            }
+            _ => {}
         }
     }
 
-    /// Refreshes the git status of every explorer whose root holds `path`.
-    pub(crate) fn explorer_path_changed(&mut self, path: &Path) {
+    /// Refreshes the git status of every explorer and space whose root
+    /// holds `path`.
+    pub(crate) fn path_changed(&mut self, path: &Path) {
+        let spaces: Vec<SpaceId> = self
+            .spaces
+            .values()
+            .filter(|s| path.starts_with(&s.root))
+            .map(|s| s.id)
+            .collect();
+        for sp in spaces {
+            self.space_refresh_git(sp);
+        }
         let bufs: Vec<BufferId> = self
             .buffers_iter()
             .filter(|b| {
@@ -1086,7 +1131,7 @@ impl Session {
         self.explorer_drop_walk(c.buf);
         self.explorer_render(c.buf);
         self.explorer_render_clean();
-        self.explorer_path_changed(&root);
+        self.path_changed(&root);
         match result {
             Ok(()) => {
                 let n = c.ops.len();
@@ -1729,8 +1774,6 @@ mod tests {
         let again = f.s.open_explorer(&root(&f)).unwrap();
         assert_eq!(again, b);
         assert!(!shown(&f, b).contains("README"));
-        let e = f.do_err(QuitSession { force: false });
-        assert!(e.to_string().contains("unsaved changes"), "{e}");
     }
 
     #[test]
@@ -1838,18 +1881,29 @@ mod tests {
 
     #[test]
     fn git_status_is_queued_and_the_latest_kept() {
-        use crate::git::GitStatus;
+        use crate::git::{GitQuery, GitReply, GitStatus};
         let (mut f, b) = setup();
         let r = root(&f);
-        let jobs = f.s.take_git_spawns();
+        let status = |f: &mut Fx| -> Vec<_> {
+            let jobs = f.s.take_git_spawns();
+            jobs.into_iter()
+                .filter(|j| j.query == GitQuery::Status)
+                .collect()
+        };
+        let jobs = status(&mut f);
         assert_eq!(jobs.len(), 1, "opening queues one");
         assert_eq!(jobs[0].dir, r);
         // A write under the root asks again; the older result is dropped.
-        f.s.explorer_path_changed(&r.join("src/main.rs"));
-        let newer = f.s.take_git_spawns();
+        f.s.path_changed(&r.join("src/main.rs"));
+        let newer = status(&mut f);
         assert_eq!(newer.len(), 1);
-        let map = |s| std::collections::HashMap::from([(r.join("README.md"), s)]);
-        f.s.git_done(jobs[0].id, Ok(map(GitStatus::Added)));
+        let map = |s| {
+            GitReply::Status(Ok(std::collections::HashMap::from([(
+                r.join("README.md"),
+                s,
+            )])))
+        };
+        f.s.git_done(jobs[0].id, map(GitStatus::Added));
         let ex = |f: &Fx| {
             f.s.buffer(b)
                 .unwrap()
@@ -1860,16 +1914,16 @@ mod tests {
                 .clone()
         };
         assert!(ex(&f).is_empty());
-        f.s.git_done(newer[0].id, Ok(map(GitStatus::Modified)));
+        f.s.git_done(newer[0].id, map(GitStatus::Modified));
         assert_eq!(ex(&f)[&r.join("README.md")], GitStatus::Modified);
         // A failure keeps what was known.
         f.s.explorer_refresh_git(b);
-        let j = f.s.take_git_spawns();
-        f.s.git_done(j[0].id, Err("git: boom".into()));
+        let j = status(&mut f);
+        f.s.git_done(j[0].id, GitReply::Status(Err("git: boom".into())));
         assert_eq!(ex(&f).len(), 1);
         assert!(f.message().is_none());
         // Paths outside the root ask nothing.
-        f.s.explorer_path_changed(std::path::Path::new("/elsewhere/x"));
+        f.s.path_changed(std::path::Path::new("/elsewhere/x"));
         assert!(f.s.take_git_spawns().is_empty());
     }
 

@@ -132,6 +132,16 @@ fn system_runtime_dir_in(
 }
 
 pub fn log_path(session: &str) -> io::Result<PathBuf> {
+    Ok(state_dir()?.join(format!("{session}.log")))
+}
+
+/// Where the server keeps a session's layout and open files across restarts.
+pub fn snapshot_path(session: &str) -> io::Result<PathBuf> {
+    Ok(state_dir()?.join(format!("{session}.json")))
+}
+
+/// `$XDG_STATE_HOME/neo` (if absolute), else `$HOME/.local/state/neo`.
+fn state_dir() -> io::Result<PathBuf> {
     let base = match absolute_env_dir(std::env::var_os("XDG_STATE_HOME")) {
         Some(b) => b,
         None => {
@@ -142,7 +152,7 @@ pub fn log_path(session: &str) -> io::Result<PathBuf> {
     };
     let dir = base.join("neo");
     std::fs::create_dir_all(&dir)?;
-    Ok(dir.join(format!("{session}.log")))
+    Ok(dir)
 }
 
 /// Nearest ancestor of `cwd` (inclusive) containing `.git`, else `cwd`.

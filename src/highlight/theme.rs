@@ -168,7 +168,7 @@ bg = "#3e4451"
         }
         assert_eq!(t.groups["Selection"].bg, Some(Color::Indexed(8)));
         assert_eq!(t.groups["ErrorMsg"].fg, Some(Color::Indexed(1)));
-        assert_eq!(t.groups["Cursor"].reverse, Some(true));
+        assert!(t.groups["ModeExtend"].bg.is_some());
         assert_eq!(t.groups["@keyword"].fg, Some(Color::Indexed(5)));
         assert_eq!(t.groups["@number"].fg, Some(Color::Indexed(6)));
         assert_eq!(t.groups["@comment"].fg, Some(Color::Indexed(8)));

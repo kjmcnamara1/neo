@@ -116,6 +116,7 @@ impl Session {
         let b = self.buffer_mut(id).expect("just made");
         let mut term = Terminal::new(cols, rows, cwd.clone(), program, integration, has_cmd_query);
         term.rename = name;
+        term.cmd = cmd.clone();
         b.term = Some(term);
         self.term_spawns.push(TermSpawn {
             buf: id,

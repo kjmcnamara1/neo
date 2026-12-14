@@ -95,7 +95,8 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "wa" | "write-all" => Ok(vec![Action::WriteAll]),
         "wq" | "x" | "write-quit" => Ok(vec![Action::WriteQuit { force }]),
         "q" | "quit" => Ok(vec![Action::ClosePane { force }]),
-        "qa" | "quit-all" | "quit-session" => Ok(vec![Action::QuitSession { force }]),
+        // Like tmux, quitting detaches: `neo --kill-server` ends the server.
+        "qa" | "quit-all" | "quit-session" => Ok(vec![Action::Detach]),
         "e" | "edit" | "o" | "open" => path()
             .map(|path| vec![Action::OpenFile { path, force }])
             .ok_or_else(|| "missing path".to_string()),
@@ -221,11 +222,8 @@ mod tests {
         );
         assert_eq!(parse("wq!").unwrap(), vec![WriteQuit { force: true }]);
         assert_eq!(parse("x").unwrap(), vec![WriteQuit { force: false }]);
-        assert_eq!(parse("qa").unwrap(), vec![QuitSession { force: false }]);
-        assert_eq!(
-            parse("quit-session!").unwrap(),
-            vec![QuitSession { force: true }]
-        );
+        assert_eq!(parse("qa").unwrap(), vec![Detach]);
+        assert_eq!(parse("quit-session!").unwrap(), vec![Detach]);
         assert_eq!(parse("sp").unwrap(), vec![SplitPane(Axis::Column)]);
         assert_eq!(
             parse("hsplit f").unwrap(),

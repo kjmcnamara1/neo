@@ -8,7 +8,7 @@ const OPTION_TABLE: [(&str, usize, usize); 3] = [
 ];
 
 /// The on/off options.
-const BOOL_OPTIONS: [&str; 8] = [
+const BOOL_OPTIONS: [&str; 11] = [
     "cursorline",
     "ignorecase",
     "smartcase",
@@ -17,10 +17,13 @@ const BOOL_OPTIONS: [&str; 8] = [
     "auto_close_terminal",
     "bufferline",
     "bufferline_auto_hide",
+    "statusline",
+    "pane_statusline",
+    "cursorblink",
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 11] = [
+pub const OPTION_NAMES: [&str; 14] = [
     OPTION_TABLE[0].0,
     OPTION_TABLE[1].0,
     OPTION_TABLE[2].0,
@@ -32,6 +35,9 @@ pub const OPTION_NAMES: [&str; 11] = [
     BOOL_OPTIONS[5],
     BOOL_OPTIONS[6],
     BOOL_OPTIONS[7],
+    BOOL_OPTIONS[8],
+    BOOL_OPTIONS[9],
+    BOOL_OPTIONS[10],
 ];
 
 /// Whether `name` is an on/off option (`:set name` turns it on).
@@ -62,6 +68,11 @@ pub struct Options {
     pub bufferline: bool,
     /// Hide the bufferline while it would hold one tab or none.
     pub bufferline_auto_hide: bool,
+    /// Show a statusline: one above the message row, or one per tiled
+    /// pane with `pane_statusline`.
+    pub statusline: bool,
+    pub pane_statusline: bool,
+    pub cursorblink: bool,
 }
 
 impl Default for Options {
@@ -78,6 +89,9 @@ impl Default for Options {
             auto_close_terminal: true,
             bufferline: true,
             bufferline_auto_hide: true,
+            statusline: true,
+            pane_statusline: false,
+            cursorblink: false,
         }
     }
 }
@@ -97,6 +111,9 @@ pub struct OptionsLayer {
     pub auto_close_terminal: Option<bool>,
     pub bufferline: Option<bool>,
     pub bufferline_auto_hide: Option<bool>,
+    pub statusline: Option<bool>,
+    pub pane_statusline: Option<bool>,
+    pub cursorblink: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -127,6 +144,9 @@ impl OptionsLayer {
             "auto_close_terminal" => Some(&mut self.auto_close_terminal),
             "bufferline" => Some(&mut self.bufferline),
             "bufferline_auto_hide" => Some(&mut self.bufferline_auto_hide),
+            "statusline" => Some(&mut self.statusline),
+            "pane_statusline" => Some(&mut self.pane_statusline),
+            "cursorblink" => Some(&mut self.cursorblink),
             _ => None,
         }
     }
@@ -193,6 +213,11 @@ impl Options {
             "number" => Some(self.number as usize),
             "relativenumber" => Some(self.relativenumber as usize),
             "auto_close_terminal" => Some(self.auto_close_terminal as usize),
+            "bufferline" => Some(self.bufferline as usize),
+            "bufferline_auto_hide" => Some(self.bufferline_auto_hide as usize),
+            "statusline" => Some(self.statusline as usize),
+            "pane_statusline" => Some(self.pane_statusline as usize),
+            "cursorblink" => Some(self.cursorblink as usize),
             _ => None,
         }
     }
@@ -212,6 +237,9 @@ impl Options {
             o.auto_close_terminal = l.auto_close_terminal.unwrap_or(o.auto_close_terminal);
             o.bufferline = l.bufferline.unwrap_or(o.bufferline);
             o.bufferline_auto_hide = l.bufferline_auto_hide.unwrap_or(o.bufferline_auto_hide);
+            o.statusline = l.statusline.unwrap_or(o.statusline);
+            o.pane_statusline = l.pane_statusline.unwrap_or(o.pane_statusline);
+            o.cursorblink = l.cursorblink.unwrap_or(o.cursorblink);
         }
         o
     }

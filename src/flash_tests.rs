@@ -70,12 +70,9 @@ fn f_highlights_live_as_you_type_and_the_label_key_jumps() {
     assert_eq!(frame.grid.get(8, 0).symbol, "a");
     assert_eq!(frame.grid.get(8, 0).style.fg, label_style.fg);
     assert_eq!(frame.grid.get(3, 1).symbol, "s");
-    // The current match keeps its char and gets FlashCurrent.
+    // The current match keeps its char under the cursor.
     assert_eq!(frame.grid.get(2, 0).symbol, "a");
-    assert_eq!(
-        frame.grid.get(2, 0).style.fg,
-        f.s.highlights.ui("FlashCurrent").fg
-    );
+    assert_eq!(frame.cursor, Some((2, 0)));
     // The backdrop dims non-matches.
     let backdrop = f.s.highlights.ui("FlashBackdrop");
     assert_eq!(frame.grid.get(4, 0).style.fg, backdrop.fg);

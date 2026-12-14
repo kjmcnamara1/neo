@@ -53,12 +53,22 @@ pub enum SpaceRequest {
     New,
 }
 
+/// What a git query is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GitTarget {
+    Explorer(BufferId),
+    Space(SpaceId),
+}
+
 pub struct Space {
     pub id: SpaceId,
     pub name: String,
     pub root: PathBuf,
     pub windows: Vec<WindowId>,
     pub buffers: Vec<BufferId>,
+    /// The root's work tree, for the statusline; `None` outside one or
+    /// until the first query ends.
+    pub git: Option<crate::git::RepoInfo>,
 }
 
 /// Per-window option layers above the session-wide `config.toml` layer.
@@ -210,7 +220,7 @@ const _: () = {
 
 pub struct Session {
     pub name: String,
-    spaces: BTreeMap<SpaceId, Space>,
+    pub(crate) spaces: BTreeMap<SpaceId, Space>,
     windows: BTreeMap<WindowId, Window>,
     panes: BTreeMap<PaneId, Pane>,
     buffers: BTreeMap<BufferId, Buffer>,
@@ -268,10 +278,9 @@ pub struct Session {
     pub(crate) replaying: usize,
     /// The options new explorers start with.
     pub(crate) explorer_opts: crate::core::explorer::ExplorerOpts,
-    /// Git status runs not yet taken by the server, and the explorer
-    /// each one is for.
+    /// Git queries not yet taken by the server, and what each one is for.
     pub(crate) git_spawns: Vec<crate::git::GitJob>,
-    pub(crate) git_jobs: HashMap<u64, BufferId>,
+    pub(crate) git_jobs: HashMap<u64, GitTarget>,
     /// Terminal processes queued to spawn, and writes/resizes/stops queued
     /// for the server PTY manager.
     pub(crate) term_spawns: Vec<crate::term::TermSpawn>,
@@ -330,6 +339,13 @@ impl Session {
     pub(crate) fn alloc(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        id
+    }
+
+    /// A new `[scratch]` buffer in no space.
+    pub(crate) fn add_scratch(&mut self) -> BufferId {
+        let id = BufferId(self.alloc());
+        self.buffers.insert(id, Buffer::scratch(id));
         id
     }
 
@@ -403,7 +419,7 @@ impl Session {
             .expect("unbounded range")
     }
 
-    fn create_space(&mut self, name: Option<&str>, root: PathBuf) -> SpaceId {
+    pub(crate) fn create_space(&mut self, name: Option<&str>, root: PathBuf) -> SpaceId {
         let base = match name {
             Some(n) => n.to_string(),
             None => root
@@ -421,8 +437,10 @@ impl Session {
                 root,
                 windows: Vec::new(),
                 buffers: Vec::new(),
+                git: None,
             },
         );
+        self.space_refresh_git(id);
         id
     }
 
@@ -457,17 +475,35 @@ impl Session {
             return id;
         }
 
-        let buffer = BufferId(self.alloc());
-        self.buffers.insert(buffer, Buffer::scratch(buffer));
+        let buffer = self.add_scratch();
         let pane = self.new_pane(buffer);
+        let id = self.new_window(space, Layout::new(pane), pane, width, height);
+        self.show_config_error(id);
+        self.spaces
+            .get_mut(&space)
+            .expect("space exists")
+            .buffers
+            .push(buffer);
+        id
+    }
+
+    /// An attached window of `space` showing `layout`.
+    pub(crate) fn new_window(
+        &mut self,
+        space: SpaceId,
+        layout: Layout,
+        focus: PaneId,
+        width: u16,
+        height: u16,
+    ) -> WindowId {
         let id = WindowId(self.alloc());
         self.windows.insert(
             id,
             Window {
                 id,
                 space,
-                layout: Layout::new(pane),
-                focus: pane,
+                layout,
+                focus,
                 width,
                 height,
                 detached_at: None,
@@ -495,10 +531,8 @@ impl Session {
             },
         );
         self.recompute_options(id);
-        self.show_config_error(id);
         let sp = self.spaces.get_mut(&space).expect("space exists");
         sp.windows.push(id);
-        sp.buffers.push(buffer);
         id
     }
 

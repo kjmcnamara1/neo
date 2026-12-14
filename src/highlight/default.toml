@@ -36,9 +36,6 @@ link = "@comment"
 [ErrorMsg]
 fg = "red"
 
-[Cursor]
-reverse = true
-
 [Pmenu]
 reverse = true
 
@@ -216,3 +213,56 @@ bold = true
 
 ["@markup.italic"]
 italic = true
+
+# Mode colours: the statusline's mode indicator and the terminal cursor
+# (whose cell is painted only by optional CursorNormal/Insert/Extend groups).
+[ModeNormal]
+fg = "black"
+bg = "blue"
+bold = true
+
+[ModeInsert]
+fg = "black"
+bg = "green"
+bold = true
+
+[ModeExtend]
+fg = "black"
+bg = "magenta"
+bold = true
+
+# Other cursors sit between the primary and Selection (bright_black):
+# secondary ones in the focused pane, then those in unfocused panes.
+[CursorSecondary]
+fg = "black"
+bg = 248
+
+[CursorInactive]
+fg = "black"
+bg = 243
+
+[StatusLine]
+fg = 252
+bg = 236
+
+[StatusLineNC]
+fg = 244
+bg = 235
+
+[StatusLineSession]
+fg = "cyan"
+
+[StatusLineSpace]
+fg = "red"
+
+[StatusLineBranch]
+fg = "magenta"
+
+[StatusLineAdded]
+fg = "green"
+
+[StatusLineChanged]
+fg = "yellow"
+
+[StatusLineRemoved]
+fg = "red"

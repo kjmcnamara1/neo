@@ -34,6 +34,8 @@ pub struct Terminal {
     /// A name the user gave, shown instead of the title or `<cwd>: <process>`.
     pub rename: Option<String>,
     pub failed: bool,
+    /// The command it runs (`None`: the user's shell); restored sessions rerun it.
+    pub cmd: Option<String>,
 }
 
 impl Terminal {
@@ -58,6 +60,7 @@ impl Terminal {
             process: None,
             rename: None,
             failed: false,
+            cmd: None,
         }
     }
 

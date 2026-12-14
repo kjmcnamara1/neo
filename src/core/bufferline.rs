@@ -41,11 +41,13 @@ impl Session {
             return false;
         };
         let o = &win.options;
-        o.bufferline && win.height > 1 && (!o.bufferline_auto_hide || self.tab_buffers(w).len() > 1)
+        o.bufferline
+            && win.area().height > 1
+            && (!o.bufferline_auto_hide || self.tab_buffers(w).len() > 1)
     }
 
-    /// The panes' area of window `w`: the whole window below the
-    /// bufferline.
+    /// The panes' area of window `w`: between the bufferline (if shown) and
+    /// the statusline/message rows.
     pub fn window_area(&self, w: WindowId) -> Rect {
         let Some(win) = self.window(w) else {
             return Rect {
@@ -55,12 +57,13 @@ impl Session {
                 height: 0,
             };
         };
-        let top = u16::from(self.bufferline_shown(w));
+        let area = win.area();
+        let top = u16::from(self.bufferline_shown(w)).min(area.height);
         Rect {
-            x: 0,
-            y: top,
-            width: win.width,
-            height: win.height - top,
+            x: area.x,
+            y: area.y + top,
+            width: area.width,
+            height: area.height - top,
         }
     }
 

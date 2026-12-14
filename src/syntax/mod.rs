@@ -579,6 +579,15 @@ impl Run<'_> {
         self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
+    /// [`warm`]s `lang`, outside the budget: compiling is once per cache
+    /// lifetime, and counting it would time out the first parse of a file
+    /// whose languages are new (markdown's are slow to compile).
+    fn warm(&mut self, loader: &mut SyntaxLoader, lang: &str) {
+        let started = Instant::now();
+        warm(loader, lang);
+        self.deadline = self.deadline.and_then(|d| d.checked_add(started.elapsed()));
+    }
+
     /// Every layer, breadth first, so layers are ordered by depth.
     fn layers(
         &mut self,
@@ -586,7 +595,7 @@ impl Run<'_> {
         lang: &str,
         language: &Language,
     ) -> Result<Vec<Layer>, Stop> {
-        warm(loader, lang);
+        self.warm(loader, lang);
         let old_root = match self.old.first_mut() {
             Some(slot)
                 if slot
@@ -623,7 +632,7 @@ impl Run<'_> {
                     let Some(language) = loader.language(&lang) else {
                         continue;
                     };
-                    warm(loader, &lang);
+                    self.warm(loader, &lang);
                     let ranges = clip(normalize(ranges), &layers[i].ranges);
                     let Some(first) = ranges.first().map(|r| r.start_byte) else {
                         continue;

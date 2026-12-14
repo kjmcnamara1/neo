@@ -426,6 +426,10 @@ pub fn rewrite_match_names(text: &str) -> String {
                     "any-match?" | "any-vim-match?" => Some("neo-any-vim-match?"),
                     "any-not-match?" | "not-any-match?" | "any-not-vim-match?"
                     | "not-any-vim-match?" => Some("neo-not-any-vim-match?"),
+                    // nvim's `(#set! @a key @b)` (a capture as the value,
+                    // e.g. markdown's link `url`) fails the crate's `set!`;
+                    // renamed, it is an ignored directive.
+                    "set!" if set_value_is_capture(&text[end..]) => Some("neo-set!"),
                     _ => None,
                 };
                 if let Some(new) = renamed {
@@ -440,6 +444,16 @@ pub fn rewrite_match_names(text: &str) -> String {
     }
     out.push_str(&text[copied.min(text.len())..]);
     out
+}
+
+/// Whether the `set!` arguments starting `rest` (up to its `)`) hold two
+/// captures: `@capture key @value`.
+fn set_value_is_capture(rest: &str) -> bool {
+    let args = rest.split(')').next().unwrap_or_default();
+    args.split_whitespace()
+        .filter(|t| t.starts_with('@'))
+        .count()
+        >= 2
 }
 
 /// Translates the vim regex subset nvim-treesitter uses (magic mode) to a
@@ -1229,6 +1243,22 @@ pub(crate) mod tests {
         );
         let (_, w) = compiled(&lang, "((word) @w (#set! priority \"high\"))");
         assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[test]
+    fn set_with_a_capture_value_is_ignored() {
+        let Some(rt) = fixture_runtime() else { return };
+        let lang = neotest(&rt);
+        let (q, w) = compiled(
+            &lang,
+            "((list (word) @_u) @l (#set! @l url @_u) (#set! @l kind \"x)\"))",
+        );
+        assert!(w.is_empty(), "{w:?}");
+        let m = metas(&lang, &q, "(a)", None, None);
+        assert_eq!(
+            m[0].props,
+            vec![("kind".to_string(), Some("x)".to_string()))]
+        );
     }
 
     #[test]

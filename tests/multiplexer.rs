@@ -209,20 +209,20 @@ fn close_space_exits_all_clients_in_space_only() {
 }
 
 #[test]
-fn quit_session_exits_everyone_and_removes_socket() {
+fn quit_session_only_detaches_its_client() {
     let tmp = tempfile::tempdir().unwrap();
-    let (sock, h) = start(tmp.path());
+    let (sock, _h) = start(tmp.path());
     let a = proj(tmp.path(), "a");
     let b = proj(tmp.path(), "b");
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
     let mut c2 = TestClient::connect(&sock, &b, SpaceRequest::Auto, &[]);
     c1.expect_draw();
     c2.expect_draw();
-    c1.send_ctrl_w('Z');
+    c1.send_keys(":qa!\r");
     assert!(c1.recv_until_exit().is_ok());
-    assert!(c2.recv_until_exit().is_ok());
-    h.join().unwrap().unwrap();
-    assert!(!sock.exists());
+    c2.send_ctrl_w('v');
+    assert!(matches!(c2.recv(), ServerMsg::Draw { .. }));
+    assert!(sock.exists());
 }
 
 #[test]
@@ -392,21 +392,6 @@ fn write_command_saves_file() {
 }
 
 #[test]
-fn quit_refused_with_unsaved_changes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (sock, _h) = start(tmp.path());
-    let a = proj(tmp.path(), "a");
-    std::fs::write(a.join("f.txt"), "abc").unwrap();
-    let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["f.txt"]);
-    c1.expect_draw();
-    c1.send_keys("iZ");
-    c1.send_key(esc());
-    c1.send_ctrl_w('Z');
-    c1.expect_draw_until(|g| g.lines()[23].starts_with("unsaved changes"));
-    assert!(sock.exists());
-}
-
-#[test]
 fn hello_open_error_shown_as_message() {
     let tmp = tempfile::tempdir().unwrap();
     let (sock, _h) = start(tmp.path());
@@ -572,7 +557,7 @@ fn stalled_client_does_not_block_shutdown() {
     let mut c = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
     c.expect_draw();
     let start = Instant::now();
-    c.send_keys(":qa!\r");
+    write_msg(&mut c.stream, &ClientMsg::Shutdown { force: true }).unwrap();
     c.recv_until_exit().unwrap();
     while !h.is_finished() {
         assert!(
@@ -584,26 +569,24 @@ fn stalled_client_does_not_block_shutdown() {
     h.join().unwrap().unwrap();
 }
 
-/// A mode change that changes no cell still redraws, for the cursor shape.
+/// A mode change redraws with its cursor shape.
 #[test]
-fn mode_change_alone_redraws_the_cursor_shape() {
+fn mode_change_redraws_the_cursor_shape() {
     use neo::render::CursorShape;
     let tmp = tempfile::tempdir().unwrap();
     let (sock, _h) = start(tmp.path());
     let a = proj(tmp.path(), "a");
     let mut c = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
     c.expect_draw();
-    c.send_keys("v");
+    c.send_keys("i");
     match c.recv() {
         ServerMsg::Draw {
-            cells,
             cursor_shape,
             clear,
             ..
         } => {
             assert!(!clear);
-            assert!(cells.is_empty(), "{cells:?}");
-            assert_eq!(cursor_shape, CursorShape::Underline);
+            assert_eq!(cursor_shape, CursorShape::Bar);
         }
         other => panic!("{other:?}"),
     }
