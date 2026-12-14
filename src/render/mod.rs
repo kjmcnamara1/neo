@@ -356,25 +356,32 @@ fn render_bufferline(grid: &mut Grid, session: &Session, w: WindowId, tab_width:
     }
 }
 
-/// The explorer's confirmation: a centred box titled with the count,
-/// one row per operation, cut with `… N more`, above the message row.
+/// Confirmation overlay: explorer file ops or unsaved buffers prompt.
 fn render_confirm(
     grid: &mut Grid,
     width: u16,
     height: u16,
-    c: &crate::core::explorer_buffers::Confirm,
+    c: &crate::core::session::Confirm,
     hl: &Highlights,
 ) {
     let avail = height.saturating_sub(1);
     if width < 6 || avail < 3 {
         return;
     }
-    let title = format!(
-        " Apply {}? [y/N] ",
-        crate::core::explorer_buffers::changes(c.ops.len())
-    );
+    let (title, mut rows) = match c {
+        crate::core::session::Confirm::Explorer(c) => (
+            format!(
+                " Apply {}? [y/N] ",
+                crate::core::explorer_buffers::changes(c.ops.len())
+            ),
+            c.lines.clone(),
+        ),
+        crate::core::session::Confirm::Unsaved(u) => (
+            " Save changes? [y]es / [n]o / [c]ancel ".to_string(),
+            u.names.clone(),
+        ),
+    };
     let fit_rows = (avail - 2) as usize;
-    let mut rows = c.lines.clone();
     if rows.len() > fit_rows {
         let keep = fit_rows - 1;
         let more = rows.len() - keep;
@@ -2036,12 +2043,13 @@ mod tests {
                 f.s.window(f.w)
                     .map(|w| f.s.pane(w.focus).unwrap().buffer)
                     .unwrap();
-            f.s.window_mut(f.w).unwrap().confirm = Some(Confirm {
-                buf,
-                ops,
-                lines,
-                close: None,
-            });
+            f.s.window_mut(f.w).unwrap().confirm =
+                Some(crate::core::session::Confirm::Explorer(Confirm {
+                    buf,
+                    ops,
+                    lines,
+                    close: None,
+                }));
         };
         set(&mut f, 2);
         let fr = frame(&f);

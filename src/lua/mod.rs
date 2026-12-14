@@ -2659,4 +2659,24 @@ mod tests {
             .into_function()
             .unwrap();
     }
+
+    #[test]
+    fn save_lua_helper_prompts_unnamed_and_saves_named() {
+        let mut f = fx(80, 24);
+        f.s.set_system_runtime(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+        f.s.load_config(f._tmp.path().join("cfg"));
+        lua(&mut f, "require('neo.save').save_or_prompt()").unwrap();
+        assert!(f.win().prompt.is_some());
+        for c in "from_lua.txt".chars() {
+            press(&mut f, &[Key::char(c)]);
+        }
+        press(
+            &mut f,
+            &[crate::core::keyparse::parse_keys("enter").unwrap()[0]],
+        );
+        assert!(f._tmp.path().join("proj/from_lua.txt").exists());
+    }
 }

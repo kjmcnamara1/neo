@@ -17,6 +17,8 @@ pub enum PromptKind {
     Regex(RegexOp),
     /// The query of the focused item buffer, applied as it is typed.
     Filter,
+    /// Save-as prompt triggered after answering `y` to unsaved close confirmation.
+    SaveAs,
 }
 
 /// What a regex prompt does with the selections.
@@ -88,10 +90,17 @@ impl Prompt {
         }
     }
 
+    pub fn save_as() -> Prompt {
+        Prompt {
+            label: "Save as: ".to_string(),
+            ..Prompt::new(PromptKind::SaveAs)
+        }
+    }
+
     /// What the prompt line starts with on screen.
     pub fn prefix_text(&self) -> String {
         match self.kind {
-            PromptKind::Lua(_) | PromptKind::Rename => self.label.clone(),
+            PromptKind::Lua(_) | PromptKind::Rename | PromptKind::SaveAs => self.label.clone(),
             PromptKind::Regex(op) => op.label().to_string(),
             PromptKind::Filter => "filter: ".to_string(),
             _ => self.prefix().to_string(),
@@ -100,9 +109,11 @@ impl Prompt {
 
     pub fn prefix(&self) -> char {
         match self.kind {
-            PromptKind::Lua(_) | PromptKind::Rename | PromptKind::Regex(_) | PromptKind::Filter => {
-                ':'
-            }
+            PromptKind::Lua(_)
+            | PromptKind::Rename
+            | PromptKind::Regex(_)
+            | PromptKind::Filter
+            | PromptKind::SaveAs => ':',
             PromptKind::Command => ':',
             PromptKind::Search { forward: true } => '/',
             PromptKind::Search { forward: false } => '?',

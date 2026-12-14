@@ -18,6 +18,7 @@ pub const COMMANDS: &[&str] = &[
     "e",
     "earlier",
     "edit",
+    "enew",
     "fmt",
     "format",
     "hsplit",
@@ -53,6 +54,7 @@ pub const COMMANDS: &[&str] = &[
     "write",
     "write-all",
     "write-quit",
+    "write-raw",
     "x",
 ];
 
@@ -60,7 +62,17 @@ pub const COMMANDS: &[&str] = &[
 pub fn takes_path(name: &str) -> bool {
     matches!(
         name,
-        "w" | "write" | "e" | "edit" | "o" | "open" | "sp" | "split" | "hsplit" | "vs" | "vsplit"
+        "w" | "write"
+            | "write-raw"
+            | "e"
+            | "edit"
+            | "o"
+            | "open"
+            | "sp"
+            | "split"
+            | "hsplit"
+            | "vs"
+            | "vsplit"
     )
 }
 
@@ -91,7 +103,20 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         }
     };
     match name {
-        "w" | "write" => Ok(vec![Action::Write { path: path() }]),
+        "w" | "write" => {
+            if args == "--no-format" {
+                Ok(vec![Action::WriteRaw { path: None }])
+            } else if let Some(rest) = args.strip_prefix("--no-format ") {
+                let p = rest.trim();
+                Ok(vec![Action::WriteRaw {
+                    path: (!p.is_empty()).then(|| PathBuf::from(p)),
+                }])
+            } else {
+                Ok(vec![Action::Write { path: path() }])
+            }
+        }
+        "write-raw" => Ok(vec![Action::WriteRaw { path: path() }]),
+        "enew" => Ok(vec![Action::NewBuffer { force }]),
         "wa" | "write-all" => Ok(vec![Action::WriteAll]),
         "wq" | "x" | "write-quit" => Ok(vec![Action::WriteQuit { force }]),
         "q" | "quit" => Ok(vec![Action::ClosePane { force }]),
@@ -317,5 +342,23 @@ mod tests {
                 force: true
             }]
         );
+        assert_eq!(
+            parse("w --no-format").unwrap(),
+            vec![WriteRaw { path: None }]
+        );
+        assert_eq!(
+            parse("w --no-format out.txt").unwrap(),
+            vec![WriteRaw {
+                path: Some("out.txt".into())
+            }]
+        );
+        assert_eq!(
+            parse("write-raw a.txt").unwrap(),
+            vec![WriteRaw {
+                path: Some("a.txt".into())
+            }]
+        );
+        assert_eq!(parse("enew").unwrap(), vec![NewBuffer { force: false }]);
+        assert_eq!(parse("enew!").unwrap(), vec![NewBuffer { force: true }]);
     }
 }

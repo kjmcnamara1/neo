@@ -127,11 +127,19 @@ pub enum Action {
     Write {
         path: Option<PathBuf>,
     },
+    /// `:w --no-format` / `:write-raw`: write immediately without LSP format-on-save.
+    WriteRaw {
+        path: Option<PathBuf>,
+    },
     WriteQuit {
         force: bool,
     },
     /// `:write-all`: every modified buffer with a path.
     WriteAll,
+    /// `:enew`: replace focused pane's buffer with a fresh scratch buffer.
+    NewBuffer {
+        force: bool,
+    },
     /// `:reload`: the focused buffer from its file.
     Reload {
         force: bool,
@@ -408,8 +416,14 @@ impl Session {
                     self.detach(w);
                     return Ok(());
                 }
-                if !force {
-                    self.check_unsaved(Closing::Pane(w, focus))?;
+                if !force
+                    && self.check_unsaved_or_confirm(
+                        w,
+                        Closing::Pane(w, focus),
+                        Action::ClosePane { force: true },
+                    )?
+                {
+                    return Ok(());
                 }
                 // A panel is one unit: closing any of its panes closes it.
                 if let Some(id) = panel {
@@ -541,6 +555,9 @@ impl Session {
                     Some(i) => list[(i + n - count % n) % n],
                     None => list[0],
                 };
+                if next != buf {
+                    self.maybe_autowrite(w, buf)?;
+                }
                 self.push_jump(w);
                 self.show_buffer(w, next);
             }
@@ -588,6 +605,10 @@ impl Session {
                     .and_then(|p| p.previous)
                     .filter(|b| self.buffer(*b).is_some())
                     .ok_or_else(|| failed("no previous buffer"))?;
+                let cur = self.focused_buffer(w);
+                if prev != cur {
+                    self.maybe_autowrite(w, cur)?;
+                }
                 self.push_jump(w);
                 self.show_buffer(w, prev);
             }
@@ -684,27 +705,86 @@ impl Session {
             }
             Action::OpenFile { path, force } => {
                 if !force {
-                    self.check_unsaved(Closing::Replace(focus))?;
+                    let cur = self.focused_buffer(w);
+                    self.maybe_autowrite(w, cur)?;
+                    if self.check_unsaved_or_confirm(
+                        w,
+                        Closing::Replace(focus),
+                        Action::OpenFile {
+                            path: path.clone(),
+                            force: true,
+                        },
+                    )? {
+                        return Ok(());
+                    }
                 }
                 let full = self.resolve_path(w, &path);
                 self.open_file(w, &full)?;
+            }
+            Action::NewBuffer { force } => {
+                if !force {
+                    let cur = self.focused_buffer(w);
+                    self.maybe_autowrite(w, cur)?;
+                    if self.check_unsaved_or_confirm(
+                        w,
+                        Closing::Replace(focus),
+                        Action::NewBuffer { force: true },
+                    )? {
+                        return Ok(());
+                    }
+                }
+                let scratch = self.add_scratch();
+                self.show_buffer(w, scratch);
             }
             Action::DeleteBuffer { target, force } => {
                 let buf = match target {
                     Some(arg) => self.resolve_buffer_target(w, &arg).map_err(failed)?,
                     None => self.focused_buffer(w),
                 };
+                if !force
+                    && self.buffer(buf).is_some_and(|b| b.modified())
+                    && self.buffer_options(w, buf).confirm
+                {
+                    let name = self
+                        .buffer(buf)
+                        .map(|b| b.display_name())
+                        .unwrap_or_default();
+                    self.window_mut(w).expect("window exists").confirm =
+                        Some(crate::core::session::Confirm::Unsaved(
+                            crate::core::session::UnsavedConfirm {
+                                bufs: vec![buf],
+                                names: vec![name],
+                                action: Action::DeleteBuffer {
+                                    target: Some(buf.0.to_string()),
+                                    force: true,
+                                },
+                            },
+                        ));
+                    return Ok(());
+                }
                 self.delete_buffer(buf, force).map_err(failed)?;
             }
             Action::CloseWindow { force } => {
-                if !force {
-                    self.check_unsaved(Closing::Window(w))?;
+                if !force
+                    && self.check_unsaved_or_confirm(
+                        w,
+                        Closing::Window(w),
+                        Action::CloseWindow { force: true },
+                    )?
+                {
+                    return Ok(());
                 }
                 self.close_window(w);
             }
             Action::CloseSpace { force } => {
-                if !force {
-                    self.check_unsaved(Closing::Space(space))?;
+                if !force
+                    && self.check_unsaved_or_confirm(
+                        w,
+                        Closing::Space(space),
+                        Action::CloseSpace { force: true },
+                    )?
+                {
+                    return Ok(());
                 }
                 self.close_space(space);
             }
@@ -714,7 +794,10 @@ impl Session {
             Action::EvalLua(code) => self.run_lua(w, LuaCall::Chunk(code))?,
             Action::SetOption { name, value } => self.set_option(w, &name, &value)?,
             Action::Write { path } => {
-                self.save(w, path, None)?;
+                self.save_with(w, path, None, false)?;
+            }
+            Action::WriteRaw { path } => {
+                self.save_with(w, path, None, true)?;
             }
             Action::WriteQuit { force } => {
                 if !self.save(w, None, Some(force))? {
@@ -1235,6 +1318,98 @@ impl Session {
         }
     }
 
+    pub(crate) fn maybe_autowrite(
+        &mut self,
+        w: WindowId,
+        buf: BufferId,
+    ) -> Result<(), ActionError> {
+        if !self.buffer_options(w, buf).autowrite {
+            return Ok(());
+        }
+        let save = self.buffer(buf).is_some_and(|b| {
+            b.modified() && b.path.is_some() && b.explorer.is_none() && b.term.is_none()
+        });
+        if save {
+            self.write_buffer(Some(w), buf, None)?;
+        }
+        Ok(())
+    }
+
+    fn check_unsaved_or_confirm(
+        &mut self,
+        w: WindowId,
+        closing: Closing,
+        action: Action,
+    ) -> Result<bool, ActionError> {
+        let lost = self.unsaved_lost_by(closing);
+        if lost.is_empty() {
+            return Ok(false);
+        }
+        let names: Vec<String> = lost
+            .iter()
+            .filter_map(|b| self.buffer(*b))
+            .map(|b| b.display_name())
+            .collect();
+        if !self.window_options(w).confirm {
+            return Err(failed(format!(
+                "unsaved changes: {}; add ! to override",
+                names.join(", ")
+            )));
+        }
+        self.window_mut(w).expect("window exists").confirm = Some(
+            crate::core::session::Confirm::Unsaved(crate::core::session::UnsavedConfirm {
+                bufs: lost,
+                names,
+                action,
+            }),
+        );
+        Ok(true)
+    }
+
+    pub(crate) fn confirm_unsaved_key(
+        &mut self,
+        w: WindowId,
+        u: crate::core::session::UnsavedConfirm,
+        key: crate::core::key::Key,
+    ) {
+        use crate::core::key::Key;
+        if key == Key::char('y') || key == Key::char('Y') {
+            let mut unnamed = None;
+            for b in &u.bufs {
+                let Some(buf) = self.buffer(*b) else {
+                    continue;
+                };
+                if !buf.modified() || buf.explorer.is_some() {
+                    continue;
+                }
+                if buf.path.is_none() {
+                    unnamed = Some(*b);
+                    continue;
+                }
+                if let Err(e) = self.write_buffer(Some(w), *b, None) {
+                    self.set_message(w, e.to_string(), true);
+                    return;
+                }
+            }
+            if let Some(buf) = unnamed {
+                if let Some(win) = self.window_mut(w) {
+                    win.after_save = Some((buf, u.action));
+                    win.prompt = Some(Prompt::save_as());
+                }
+                return;
+            }
+            if let Err(e) = self.apply(w, u.action) {
+                self.set_message(w, e.to_string(), true);
+            }
+        } else if key == Key::char('n') || key == Key::char('N') {
+            if let Err(e) = self.apply(w, u.action) {
+                self.set_message(w, e.to_string(), true);
+            }
+        } else {
+            self.set_message(w, "cancelled", false);
+        }
+    }
+
     /// Makes `p` absolute against the window's space root.
     pub(crate) fn resolve_path(&self, w: WindowId, p: &Path) -> PathBuf {
         let space = self.window(w).expect("window exists").space;
@@ -1268,6 +1443,16 @@ impl Session {
         path: Option<PathBuf>,
         close: Option<bool>,
     ) -> Result<bool, ActionError> {
+        self.save_with(w, path, close, false)
+    }
+
+    fn save_with(
+        &mut self,
+        w: WindowId,
+        path: Option<PathBuf>,
+        close: Option<bool>,
+        no_format: bool,
+    ) -> Result<bool, ActionError> {
         let buf = self.focused_buffer(w);
         if self.buffer(buf).is_some_and(|b| b.explorer.is_some()) {
             return self.explorer_write(w, buf, close).map_err(failed);
@@ -1285,7 +1470,7 @@ impl Session {
             return Ok(false);
         }
         let path = self.write_path(w, buf, path)?;
-        if self.park_write(w, buf, path.clone(), close) {
+        if !no_format && self.park_write(w, buf, path.clone(), close) {
             return Ok(true);
         }
         self.write_buffer(Some(w), buf, path)?;
@@ -3453,5 +3638,120 @@ pub(crate) mod tests {
         f.s.window_mut(f.w).unwrap().message = None;
         f.s.check_disk_changes();
         assert_eq!(msg(&f), None);
+    }
+
+    #[test]
+    fn save_mkdir_enew_autowrite_and_confirm() {
+        // 1. `:enew` refuses when replacing an unnamed modified scratch unless `!`.
+        let mut f = fx(80, 24);
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('a'));
+        f.do_(ExitInsert);
+        let err = f.s.apply(f.w, NewBuffer { force: false }).unwrap_err();
+        assert!(err.to_string().contains("unsaved changes"), "{err}");
+        f.do_(NewBuffer { force: true });
+        assert_eq!(
+            f.s.buffer(f.s.focused_buffer(f.w)).unwrap().display_name(),
+            "[scratch]"
+        );
+        assert_eq!(f.text(), "");
+
+        // 2. `:w nested/dir/file.txt` creates missing parent dirs.
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('z'));
+        f.do_(ExitInsert);
+        f.do_(Write {
+            path: Some("nested/sub/out.txt".into()),
+        });
+        assert!(f._tmp.path().join("proj/nested/sub/out.txt").exists());
+
+        // 3. `autowrite` saves modified file automatically on `:bn` (`CycleBuffer`).
+        let mut f = fx(80, 24);
+        f.do_(SetOption {
+            name: "autowrite".into(),
+            value: "true".into(),
+        });
+        let p1 = f._tmp.path().join("proj/one.txt");
+        let p2 = f._tmp.path().join("proj/two.txt");
+        std::fs::write(&p1, "1\n").unwrap();
+        std::fs::write(&p2, "2\n").unwrap();
+        f.s.open_file(f.w, &p1).unwrap();
+        f.s.open_file(f.w, &p2).unwrap();
+        f.do_(GotoPreviousBuffer); // now at one.txt
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('!'));
+        f.do_(ExitInsert);
+        f.do_(CycleBuffer { forward: true });
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "!1\n");
+
+        // 4. `confirm` handles c/cancel, n/discard, y/save, and SaveAs on unnamed buffer.
+        let mut f = fx(80, 24);
+        f.do_(SetOption {
+            name: "confirm".into(),
+            value: "true".into(),
+        });
+        f.open_text("base\n");
+        let p =
+            f.s.buffer(f.s.focused_buffer(f.w))
+                .unwrap()
+                .path
+                .clone()
+                .unwrap();
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('M'));
+        f.do_(ExitInsert);
+
+        // Cancel leaves modified buffer open (`:bd`).
+        f.do_(DeleteBuffer {
+            target: None,
+            force: false,
+        });
+        assert!(f.win().confirm.is_some());
+        f.s.handle_key(f.w, Key::char('c'));
+        assert!(f.win().confirm.is_none());
+        assert_eq!(f.text(), "Mbase\n");
+
+        // `y` writes file and finishes `:bd`.
+        f.do_(DeleteBuffer {
+            target: None,
+            force: false,
+        });
+        f.s.handle_key(f.w, Key::char('y'));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "Mbase\n");
+        assert_eq!(
+            f.s.buffer(f.s.focused_buffer(f.w)).unwrap().display_name(),
+            "[scratch]"
+        );
+
+        // `n` discards unnamed modified buffer on `:enew`.
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('D'));
+        f.do_(ExitInsert);
+        f.do_(NewBuffer { force: false });
+        f.s.handle_key(f.w, Key::char('n'));
+        assert_eq!(f.text(), "");
+
+        // `y` on unnamed modified buffer opens SaveAs prompt and runs action on submit.
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('S'));
+        f.do_(ExitInsert);
+        f.do_(NewBuffer { force: false });
+        f.s.handle_key(f.w, Key::char('y'));
+        assert!(f.win().prompt.is_some());
+        for c in "saved_as.txt".chars() {
+            f.s.handle_key(f.w, Key::char(c));
+        }
+        f.s.handle_key(
+            f.w,
+            Key {
+                code: KeyCode::Enter,
+                mods: Default::default(),
+            },
+        );
+        assert_eq!(
+            std::fs::read_to_string(f._tmp.path().join("proj/saved_as.txt")).unwrap(),
+            "S"
+        );
+        assert_eq!(f.text(), "");
     }
 }

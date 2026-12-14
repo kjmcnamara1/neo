@@ -499,6 +499,13 @@ pub(super) fn install<'s>(
                 }),
                 None => None,
             };
+            let in_panel = s
+                .window(w)
+                .is_some_and(|win| win.layout.panel_of(win.focus).is_some());
+            if !in_panel {
+                let cur = s.focused_buffer(w);
+                s.maybe_autowrite(w, cur).map_err(|e| rt(e.to_string()))?;
+            }
             let buf = match target {
                 Value::Integer(id) => {
                     let id = BufferId(id as u64);

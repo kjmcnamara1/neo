@@ -457,6 +457,9 @@ impl Buffer {
 
         // Write through symlinks, even to a dangling one's target.
         let target = write_target(&candidate);
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
         let name = target
             .file_name()
             .ok_or(WriteError::NoPath)?
@@ -895,11 +898,18 @@ mod tests {
         let mut b = Buffer::scratch(BufferId(1));
         let s = sel0();
         b.edit(ins(0, 0, "a"), &s, &s, None);
-        let bad = dir.path().join("missing_dir").join("x");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        let bad = blocker.join("x");
         assert!(b.write(Some(&bad)).is_err());
         assert!(b.path.is_none());
         assert!(b.modified());
-        assert!(!dir.path().join("missing_dir").exists());
+        assert!(blocker.is_file());
+
+        let nested = dir.path().join("a").join("b").join("c.txt");
+        b.write(Some(&nested)).unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "a");
+        assert!(!b.modified());
     }
 
     #[test]

@@ -1074,12 +1074,12 @@ impl Session {
         }
         let lines = confirm_lines(&ex.root, &ops);
         let win = self.window_mut(w).expect("window exists");
-        win.confirm = Some(Confirm {
+        win.confirm = Some(crate::core::session::Confirm::Explorer(Confirm {
             buf,
             ops,
             lines,
             close,
-        });
+        }));
         Ok(true)
     }
 
@@ -1803,7 +1803,10 @@ mod tests {
     }
 
     fn confirm_lines(f: &Fx) -> Option<Vec<String>> {
-        f.win().confirm.as_ref().map(|c| c.lines.clone())
+        match f.win().confirm.as_ref()? {
+            crate::core::session::Confirm::Explorer(c) => Some(c.lines.clone()),
+            _ => None,
+        }
     }
 
     fn rename_readme(f: &mut Fx, b: BufferId) {

@@ -116,8 +116,10 @@ pub struct Window {
     /// While a search prompt is open: the pane, selection and scroll it
     /// started from, restored by Esc and before each incremental search.
     pub search_origin: Option<(PaneId, Selection, usize)>,
-    /// Explorer file operations waiting for `y`; the next key decides.
-    pub confirm: Option<crate::core::explorer_buffers::Confirm>,
+    /// Confirmation waiting on `y`/`n`/`c` (`Window.confirm`).
+    pub confirm: Option<Confirm>,
+    /// Pending write + follow-up action after a `PromptKind::SaveAs` submit.
+    pub after_save: Option<(BufferId, crate::core::action::Action)>,
     /// The explorer's preview of the file under its cursor.
     pub explorer_preview: Option<crate::core::explorer_buffers::ExplorerPreview>,
     /// The preview the cursor last asked for, and when it asked.
@@ -126,6 +128,21 @@ pub struct Window {
     pub term_escape_pending: bool,
     pub options: Options,
     pub layers: WindowLayers,
+}
+
+/// Confirmation overlay in a window: explorer fs ops or unsaved buffer save prompt.
+#[derive(Clone, Debug)]
+pub enum Confirm {
+    Explorer(crate::core::explorer_buffers::Confirm),
+    Unsaved(UnsavedConfirm),
+}
+
+/// Modified buffers waiting on `[y]es / [n]o / [c]ancel` when `confirm` is enabled.
+#[derive(Clone, Debug)]
+pub struct UnsavedConfirm {
+    pub bufs: Vec<BufferId>,
+    pub names: Vec<String>,
+    pub action: crate::core::action::Action,
 }
 
 /// Flash's label alphabet (home row first, then uppercase). The Lua
@@ -636,6 +653,7 @@ impl Session {
                 yank_flash: None,
                 search_origin: None,
                 confirm: None,
+                after_save: None,
                 explorer_preview: None,
                 preview_wanted: None,
                 term_escape_pending: false,

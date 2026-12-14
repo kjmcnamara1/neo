@@ -67,10 +67,17 @@ impl Session {
         // A confirmation takes the next key: `y` applies, anything else
         // cancels.
         if let Some(c) = win.confirm.take() {
-            if key == Key::char('y') {
-                self.explorer_apply(w, c);
-            } else {
-                self.set_message(w, "explorer: changes not applied", false);
+            match c {
+                crate::core::session::Confirm::Explorer(c) => {
+                    if key == Key::char('y') {
+                        self.explorer_apply(w, c);
+                    } else {
+                        self.set_message(w, "explorer: changes not applied", false);
+                    }
+                }
+                crate::core::session::Confirm::Unsaved(u) => {
+                    self.confirm_unsaved_key(w, u, key);
+                }
             }
             return;
         }
@@ -147,6 +154,7 @@ impl Session {
             PromptEvent::Cancel => {
                 win.prompt = None;
                 win.flash = None;
+                win.after_save = None;
                 self.restore_search_origin(w);
                 self.window_mut(w).expect("window exists").search_origin = None;
                 if let Some(id) = id {
@@ -157,6 +165,7 @@ impl Session {
             PromptEvent::Submit(s) => {
                 win.prompt = None;
                 win.flash = None;
+                let after_save = win.after_save.take();
                 // The search runs again from where the prompt started.
                 self.restore_search_origin(w);
                 self.window_mut(w).expect("window exists").search_origin = None;
@@ -171,6 +180,18 @@ impl Session {
                         Ok(())
                     }
                     PromptKind::Lua(id) => self.run_lua(w, LuaCall::Prompt(id, s)),
+                    PromptKind::SaveAs => {
+                        let p = s.trim();
+                        if p.is_empty() {
+                            return Err(ActionError::Failed("no file name".into()));
+                        }
+                        if let Some((buf, next)) = after_save {
+                            let full = self.resolve_path(w, std::path::Path::new(p));
+                            self.write_buffer(Some(w), buf, Some(full))?;
+                            self.apply(w, next)?;
+                        }
+                        Ok(())
+                    }
                     PromptKind::Filter => unreachable!("filter keys go to filter_key"),
                     PromptKind::Rename => self.apply(w, Action::LspRename(s)),
                     PromptKind::Regex(op) => self.apply(w, Action::SelectRegex { op, pattern: s }),

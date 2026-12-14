@@ -978,3 +978,17 @@ fn transient_buffers_get_no_language_server() {
     l.f.s.show_buffer(l.f.w, b);
     assert_eq!(methods(&l.tick()), ["initialize"]);
 }
+
+#[test]
+fn write_raw_skips_format_on_save() {
+    let mut l = lfx("format_on_save = true\n");
+    l.running("a.fk", "a  b\n", caps(FMT_CAPS));
+    l.f.do_(Action::EnterInsert(InsertPos::Before));
+    l.f.do_(Action::InsertChar('x'));
+    l.f.do_(Action::ExitInsert);
+    l.tick();
+    l.f.do_(Action::WriteRaw { path: None });
+    assert_eq!(on_disk(&l, "a.fk"), "xa  b\n");
+    assert!(l.msg().starts_with("written"), "{}", l.msg());
+    assert!(methods(&l.f.s.take_lsp_outbox()).is_empty());
+}
