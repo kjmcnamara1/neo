@@ -1236,7 +1236,7 @@ impl Session {
     }
 
     /// Makes `p` absolute against the window's space root.
-    fn resolve_path(&self, w: WindowId, p: &Path) -> PathBuf {
+    pub(crate) fn resolve_path(&self, w: WindowId, p: &Path) -> PathBuf {
         let space = self.window(w).expect("window exists").space;
         let root = &self.space(space).expect("space exists").root;
         crate::paths::normalize_path(root, p)

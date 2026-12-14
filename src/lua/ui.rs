@@ -6,9 +6,11 @@ use std::path::PathBuf;
 
 use mlua::{Lua, Table, Value};
 
-use super::{FNS, Host, focused_buf_id, get_buf_option, rt, set_buf_option};
+use super::{
+    FNS, Host, ICONS_REG, add_pending, focused_buf_id, get_buf_option, rt, set_buf_option,
+};
 use crate::core::bindings::{Scope, binding_by_name};
-use crate::core::explorer::Preview;
+use crate::core::explorer::{Preview, devicon, folder_icon};
 use crate::core::ids::{BufferId, PaneId, PanelId, WindowId};
 use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line, pos_char};
 use crate::core::keymap::Binding;
@@ -772,7 +774,215 @@ pub(super) fn install<'s>(
         }),
     )?;
     neo.set("terminal", terminal)?;
+    neo.set(
+        "job",
+        scope.create_function(
+            move |lua, (cmd, opts_or_cb, cb): (Table, Value, Option<mlua::Function>)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let mut argv = Vec::with_capacity(cmd.raw_len());
+                for item in cmd.sequence_values::<Value>() {
+                    match item? {
+                        Value::String(st) => argv.push(st.to_str()?.to_string()),
+                        _ => return Err(rt("neo.job: cmd entries must be strings")),
+                    }
+                }
+                if argv.is_empty() {
+                    return Err(rt("neo.job: cmd must not be empty"));
+                }
+                let (opts, callback) = match opts_or_cb {
+                    Value::Function(f) if cb.is_none() => (None, f),
+                    Value::Table(t) => (
+                        Some(t),
+                        cb.ok_or_else(|| rt("neo.job: expected on_exit callback"))?,
+                    ),
+                    Value::Nil => (
+                        None,
+                        cb.ok_or_else(|| rt("neo.job: expected on_exit callback"))?,
+                    ),
+                    _ => return Err(rt("neo.job: expected opts table or callback")),
+                };
+                let (cwd, stdin, env, timeout) = parse_job_opts(s, w, opts.as_ref())?;
+                let cb_id = add_pending(lua, callback)?;
+                Ok(s.start_job(w, cb_id, argv, cwd, stdin, env, timeout))
+            },
+        )?,
+    )?;
+    neo.set(
+        "job_cancel",
+        run_fn!(|_lua, s, _w, id: u64| Ok(s.cancel_job(id))),
+    )?;
     Ok(())
+}
+
+/// Stateless helpers registered directly in `new_state` (available in `init.lua`).
+pub(super) fn install_stateless(lua: &Lua) -> mlua::Result<()> {
+    let neo: Table = lua.globals().get("neo")?;
+    let icons = lua.create_table()?;
+    icons.set(
+        "get",
+        lua.create_function(|lua, (name, kind): (String, Option<String>)| {
+            let tbl: Table = lua.named_registry_value(ICONS_REG)?;
+            let (glyph, color) = lookup_icon(&tbl, &name, kind.as_deref())?;
+            let out = lua.create_table()?;
+            out.set("glyph", glyph)?;
+            out.set("color", color)?;
+            Ok(out)
+        })?,
+    )?;
+    icons.set(
+        "add",
+        lua.create_function(|lua, overrides: Table| {
+            let tbl: Table = lua.named_registry_value(ICONS_REG)?;
+            for pair in overrides.pairs::<String, Table>() {
+                let (key, spec) = pair?;
+                let glyph: Option<String> = spec.get("glyph")?;
+                let color = match spec.get::<Value>("color")? {
+                    Value::Nil => None,
+                    Value::String(s) => Some(s.to_str()?.to_string()),
+                    Value::Integer(c) => Some(format!("#{:06x}", c as u32 & 0xff_ffff)),
+                    _ => {
+                        return Err(rt(
+                            "neo.icons.add: color must be a #rrggbb string or integer",
+                        ));
+                    }
+                };
+                let entry = lua.create_table()?;
+                if let Some(g) = glyph {
+                    entry.set("glyph", g)?;
+                }
+                if let Some(c) = color {
+                    entry.set("color", c)?;
+                }
+                tbl.set(key.to_lowercase(), entry)?;
+            }
+            Ok(())
+        })?,
+    )?;
+    neo.set("icons", icons)?;
+    Ok(())
+}
+
+fn read_icon_override(tbl: &Table, key: &str) -> Option<(Option<String>, Option<String>)> {
+    let entry: Table = tbl.get::<Option<Table>>(key).ok()??;
+    let g = entry.get::<Option<String>>("glyph").ok().flatten();
+    let c = entry.get::<Option<String>>("color").ok().flatten();
+    Some((g, c))
+}
+
+fn filetype_sample(ft: &str) -> &str {
+    match ft {
+        "rust" => "a.rs",
+        "python" => "a.py",
+        "lua" => "a.lua",
+        "markdown" => "a.md",
+        "javascript" => "a.js",
+        "typescript" => "a.ts",
+        "bash" | "sh" => "a.sh",
+        "yaml" => "a.yml",
+        "ruby" => "a.rb",
+        "toml" => "a.toml",
+        "json" => "a.json",
+        "html" => "a.html",
+        "css" => "a.css",
+        "nix" => "a.nix",
+        "c" => "a.c",
+        "cpp" => "a.cpp",
+        "go" => "a.go",
+        "fish" => "a.fish",
+        "xonsh" => "a.xsh",
+        "mojo" => "a.mojo",
+        "kdl" => "a.kdl",
+        _ => ft,
+    }
+}
+
+fn lookup_icon(tbl: &Table, name: &str, kind: Option<&str>) -> mlua::Result<(String, String)> {
+    let lower = name.to_lowercase();
+    let apply_ov = |key: &str, (dg, dc): (&str, u32)| -> (String, String) {
+        let def_c = format!("#{dc:06x}");
+        match read_icon_override(tbl, key) {
+            Some((og, oc)) => (og.unwrap_or_else(|| dg.to_string()), oc.unwrap_or(def_c)),
+            None => (dg.to_string(), def_c),
+        }
+    };
+    match kind {
+        Some("directory" | "dir") => {
+            if let Some((og, oc)) =
+                read_icon_override(tbl, &lower).or_else(|| read_icon_override(tbl, "directory"))
+            {
+                return Ok((
+                    og.unwrap_or_else(|| folder_icon(false).to_string()),
+                    oc.unwrap_or_else(|| "#7aa2f7".to_string()),
+                ));
+            }
+            Ok((folder_icon(false).to_string(), "#7aa2f7".to_string()))
+        }
+        Some("extension") => Ok(apply_ov(&lower, devicon(&format!("_.{lower}")))),
+        Some("filetype") => {
+            let sample = filetype_sample(&lower);
+            Ok(apply_ov(&lower, devicon(sample)))
+        }
+        None | Some("file") => {
+            if let Some((og, oc)) = read_icon_override(tbl, &lower) {
+                let (dg, dc) = devicon(&lower);
+                return Ok((
+                    og.unwrap_or_else(|| dg.to_string()),
+                    oc.unwrap_or_else(|| format!("#{dc:06x}")),
+                ));
+            }
+            let mut rest = lower.as_str();
+            while let Some((_, ext)) = rest.split_once('.') {
+                if let Some((og, oc)) = read_icon_override(tbl, ext) {
+                    let (dg, dc) = devicon(&lower);
+                    return Ok((
+                        og.unwrap_or_else(|| dg.to_string()),
+                        oc.unwrap_or_else(|| format!("#{dc:06x}")),
+                    ));
+                }
+                rest = ext;
+            }
+            let (dg, dc) = devicon(&lower);
+            Ok((dg.to_string(), format!("#{dc:06x}")))
+        }
+        Some(other) => Err(rt(format!(
+            "neo.icons.get: unknown kind \"{other}\" (expected file, directory, extension, or filetype)"
+        ))),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_job_opts(
+    s: &Session,
+    w: WindowId,
+    opts: Option<&Table>,
+) -> mlua::Result<(
+    Option<PathBuf>,
+    Option<Vec<u8>>,
+    Vec<(String, String)>,
+    Option<std::time::Duration>,
+)> {
+    let Some(opts) = opts else {
+        return Ok((None, None, Vec::new(), None));
+    };
+    let cwd = opts
+        .get::<Option<String>>("cwd")?
+        .map(|p| s.resolve_path(w, std::path::Path::new(&p)));
+    let stdin = match opts.get::<Value>("stdin")? {
+        Value::Nil => None,
+        Value::String(s) => Some(s.as_bytes().to_vec()),
+        _ => return Err(rt("neo.job: stdin must be a string")),
+    };
+    let mut env = Vec::new();
+    if let Some(tbl) = opts.get::<Option<Table>>("env")? {
+        for pair in tbl.pairs::<String, String>() {
+            env.push(pair?);
+        }
+    }
+    let timeout = opts
+        .get::<Option<u64>>("timeout_ms")?
+        .map(std::time::Duration::from_millis);
+    Ok((cwd, stdin, env, timeout))
 }
 
 fn space_root(s: &Session, w: WindowId) -> mlua::Result<PathBuf> {
@@ -1400,5 +1610,49 @@ mod tests {
         )
         .unwrap();
         assert!(f.s.buffer(buf_a2).is_none());
+    }
+
+    #[test]
+    fn lua_job_queue_and_icons_work() {
+        let mut f = fx(80, 24);
+        lua(
+            &mut f,
+            r#"
+            _G.job_res = nil
+            local jid = neo.job({"echo", "hi"}, { stdin = "in\n", timeout_ms = 500 }, function(res)
+                _G.job_res = res
+            end)
+            assert(type(jid) == "number" and jid > 0)
+            "#,
+        )
+        .unwrap();
+        let spawns = f.s.take_job_spawns();
+        assert_eq!(spawns.len(), 1);
+        assert_eq!(spawns[0].cmd, ["echo", "hi"]);
+        assert_eq!(spawns[0].stdin.as_deref(), Some(b"in\n".as_slice()));
+        f.s.job_done(
+            spawns[0].id,
+            crate::core::session::JobResult {
+                status: 0,
+                stdout: b"hi\n".to_vec(),
+                stderr: b"".to_vec(),
+                timed_out: false,
+                error: None,
+            },
+        );
+        lua(
+            &mut f,
+            r##"
+            assert(_G.job_res and _G.job_res.status == 0 and _G.job_res.stdout == "hi\n")
+            local lua_ic = neo.icons.get("init.lua")
+            assert(type(lua_ic.glyph) == "string" and lua_ic.color:match("^#%x%x%x%x%x%x$"))
+            local dir_ic = neo.icons.get("src", "directory")
+            assert(#dir_ic.glyph > 0)
+            neo.icons.add({ ["mycustom.ext"] = { glyph = "Z", color = "#123456" } })
+            local ov = neo.icons.get("mycustom.ext")
+            assert(ov.glyph == "Z" and ov.color == "#123456")
+            "##,
+        )
+        .unwrap();
     }
 }

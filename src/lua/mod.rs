@@ -71,6 +71,8 @@ const FNS: &str = "neo.fns";
 const PENDING: &str = "neo.pending";
 /// Registry table of autocmd entries `{ id, event, pattern, fn }` keyed by id.
 const AUTOCMDS: &str = "neo.autocmds";
+/// Registry table of custom `neo.icons.add` overrides.
+pub(super) const ICONS_REG: &str = "neo.icons";
 /// The last pending id handed out. Process-wide, so an id never repeats
 /// across states: a window still waiting on an old state's callback (an
 /// open prompt survives a reload) can't run a new state's.
@@ -237,8 +239,10 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     lua.set_named_registry_value(FNS, lua.create_table()?)?;
     lua.set_named_registry_value(PENDING, lua.create_table()?)?;
     lua.set_named_registry_value(AUTOCMDS, lua.create_table()?)?;
+    lua.set_named_registry_value(ICONS_REG, lua.create_table()?)?;
     lua.set_named_registry_value(PREDICATES, lua.create_table()?)?;
     lua.set_named_registry_value(ui::ITEMS, lua.create_table()?)?;
+    ui::install_stateless(&lua)?;
     // The server's stdout is /dev/null; stderr is the session log.
     let print = lua.create_function(|_, args: Variadic<Value>| {
         let parts: mlua::Result<Vec<String>> = args.iter().map(|v| v.to_string()).collect();
@@ -1423,6 +1427,47 @@ pub(crate) fn flush_events(session: &mut Session) {
         }
     }
     session.autocmd_depth -= 1;
+}
+
+/// Delivers the result of an async `neo.job` to its pending Lua callback.
+pub(crate) fn finish_job(
+    session: &mut Session,
+    w: WindowId,
+    cb_id: u32,
+    result: crate::core::session::JobResult,
+) {
+    let Some(lua) = session.lua.clone() else {
+        return;
+    };
+    let Ok(Some(f)) = take_pending(&lua, cb_id) else {
+        return;
+    };
+    let Ok(res_tbl) = lua.create_table() else {
+        return;
+    };
+    let _ = res_tbl.set("status", result.status);
+    let _ = res_tbl.set("code", result.status);
+    if let Ok(s) = lua.create_string(&result.stdout) {
+        let _ = res_tbl.set("stdout", s);
+    }
+    if let Ok(s) = lua.create_string(&result.stderr) {
+        let _ = res_tbl.set("stderr", s);
+    }
+    let _ = res_tbl.set("timed_out", result.timed_out);
+    let _ = res_tbl.set("error", result.error);
+
+    let was_in_lua = session.in_lua;
+    session.in_lua = true;
+    let res = with_host(&lua, Host::Run { session, w }, || f.call::<()>(res_tbl));
+    session.in_lua = was_in_lua;
+    if !session.in_lua {
+        flush_events(session);
+    }
+    if let Err(e) = res {
+        let msg = format!("lua: job: {}", flatten(&e, INIT));
+        eprintln!("{msg}");
+        session.push_error(w, msg);
+    }
 }
 
 #[cfg(test)]

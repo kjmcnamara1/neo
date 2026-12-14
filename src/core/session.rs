@@ -191,6 +191,26 @@ pub struct Pane {
     pub title: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct JobRequest {
+    pub id: u64,
+    pub cmd: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub stdin: Option<Vec<u8>>,
+    pub env: Vec<(String, String)>,
+    pub timeout: Option<std::time::Duration>,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobResult {
+    pub status: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+    pub error: Option<String>,
+}
+
 /// Supported `neo.on(event, ...)` autocmd events.
 pub const AUTOCMD_EVENTS: &[&str] = &[
     "BufOpen",
@@ -310,6 +330,8 @@ pub struct Session {
     last_system_clipboard: HashMap<char, String>,
     pub(crate) pending_events: std::collections::VecDeque<AutocmdEvent>,
     pub(crate) autocmd_depth: usize,
+    pub(crate) jobs: BTreeMap<u64, (WindowId, u32, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    pub(crate) job_spawns: Vec<JobRequest>,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -360,6 +382,8 @@ impl Session {
             last_system_clipboard: HashMap::new(),
             pending_events: std::collections::VecDeque::new(),
             autocmd_depth: 0,
+            jobs: BTreeMap::new(),
+            job_spawns: Vec::new(),
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -1700,6 +1724,65 @@ impl Session {
         for b in ids {
             self.drop_if_orphan(b);
         }
+        for (_, _, cancel) in std::mem::take(&mut self.jobs).into_values() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Queues an external child process job (called from Lua `neo.job`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_job(
+        &mut self,
+        w: WindowId,
+        cb_id: u32,
+        cmd: Vec<String>,
+        cwd: Option<PathBuf>,
+        stdin: Option<Vec<u8>>,
+        env: Vec<(String, String)>,
+        timeout: Option<std::time::Duration>,
+    ) -> u64 {
+        let id = self.alloc();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.jobs.insert(id, (w, cb_id, cancel.clone()));
+        self.job_spawns.push(JobRequest {
+            id,
+            cmd,
+            cwd,
+            stdin,
+            env,
+            timeout,
+            cancel,
+        });
+        id
+    }
+
+    pub fn take_job_spawns(&mut self) -> Vec<JobRequest> {
+        std::mem::take(&mut self.job_spawns)
+    }
+
+    pub fn cancel_job(&mut self, id: u64) -> bool {
+        let Some((_, cb_id, cancel)) = self.jobs.remove(&id) else {
+            return false;
+        };
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.drop_pending(cb_id);
+        true
+    }
+
+    pub fn job_done(&mut self, id: u64, result: JobResult) {
+        let Some((w, cb_id, _)) = self.jobs.remove(&id) else {
+            return;
+        };
+        let Some(w) = self
+            .windows
+            .contains_key(&w)
+            .then_some(w)
+            .or_else(|| self.windows.keys().next().copied())
+        else {
+            self.drop_pending(cb_id);
+            return;
+        };
+        crate::lua::finish_job(self, w, cb_id, result);
     }
 
     /// The buffer of the file at `path`: the same normalized path, or else
