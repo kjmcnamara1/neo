@@ -30,29 +30,29 @@
 
 ### Task 2: Lua primitives
 
-- [ ] `neo.treesitter.lang_at(row, col)`, `neo.highlight(ranges, ms?)`.
-- [ ] `textobjects.find(ai, id, opts)`.
-- [ ] Commit `feat: neo.treesitter.lang_at, neo.highlight, textobjects.find`.
+- [x] `neo.treesitter.lang_at(row, col)`, `neo.highlight(ranges, ms?)`.
+- [x] `textobjects.find(ai, id, opts)`.
+- [x] Commit `feat: neo.treesitter.lang_at, neo.highlight, textobjects.find`.
 
 ### Task 3: Comment toggling (`2.1`)
 
-- [ ] `runtime/lua/neo/comment.lua`: `toggle_lines{double?}`, `toggle_block()`; blank lines ignored; uncomment when every non-blank line is commented, else comment at the least indent.
-- [ ] Keys `ctrl-c`, `space c`, `space C`; tests in `src/editing_tests.rs`.
-- [ ] Commit `feat: comment toggling`.
+- [x] `runtime/lua/neo/comment.lua`: `toggle_lines{double?}`, `toggle_block()`; blank lines ignored; uncomment when every non-blank line is commented, else comment at the least indent.
+- [x] Keys `ctrl-c`, `space c`, `space C`; tests in `src/editing_tests.rs`.
+- [x] Commit `feat: comment toggling`.
 
 ### Task 4: Surround (`2.2`)
 
-- [ ] `runtime/lua/neo/surround.lua`: add (`m s`), delete (`m d`), replace (`m r`), find right/left (`m f`/`m F`), highlight (`m h`). Pairs: `)]}>` tight, `([{<` padded, `b`→`()`, `q`→`""`, `t` tag (prompt), `f` call (prompt), any other punctuation doubled.
-- [ ] Tests; commit `feat: surround`.
+- [x] `runtime/lua/neo/surround.lua`: add (`m s`), delete (`m d`), replace (`m r`), find right/left (`m f`/`m F`), highlight (`m h`). Pairs: `)]}>` tight, `([{<` padded, `b`→`()`, `q`→`""`, `t` tag (prompt), `f` call (prompt), any other punctuation doubled.
+- [x] Tests; commit `feat: surround`.
 
 ### Task 5: Dial (`2.5`)
 
-- [ ] `runtime/lua/neo/dial.lua`: augends decimal (non-negative), hex, `%Y/%m/%d`, `%m/%d`, `%H:%M`, weekdays (short, full), bools (`true`/`false`, `True`/`False`), semver, `and`/`or`, `&&`/`||`, months, case cycling (identifiers of 2+ parts), `let`/`const`, hex colours, markdown headers (markdown only). Pick: a match covering the cursor (earliest start, then longest), else the nearest after it on the line.
-- [ ] Keys `ctrl-a`/`ctrl-x`/`g ctrl-a`/`g ctrl-x` (count aware); tests; commit `feat: dial`.
+- [x] `runtime/lua/neo/dial.lua`: augends decimal (non-negative), hex, `%Y/%m/%d`, `%m/%d`, `%H:%M`, weekdays (short, full), bools (`true`/`false`, `True`/`False`), semver, `and`/`or`, `&&`/`||`, months, case cycling (identifiers of 2+ parts), `let`/`const`, hex colours, markdown headers (markdown only). Pick: a match covering the cursor (earliest start, then longest), else the nearest after it on the line.
+- [x] Keys `ctrl-a`/`ctrl-x`/`g ctrl-a`/`g ctrl-x` (count aware); tests; commit `feat: dial`.
 
 ### Task 6: Docs & personal config
 
-- [ ] README keymap, AGENTS.md architecture line, `runtime/lua/meta/neo.lua` stubs.
+- [x] README keymap, AGENTS.md architecture line, `runtime/lua/meta/neo.lua` stubs.
 - [ ] `~/.config/neo/init.lua`: `g c`, `g b`, `g #` (double comment).
 
 ---
