@@ -101,19 +101,110 @@ fn indent_of(text: &Rope, line: usize, limit: usize) -> String {
         .collect()
 }
 
-pub fn insert_newline(text: &Rope, sel: &Selection, le: LineEnding) -> (ChangeSet, Selection) {
+/// Enter. With `pair_indent` (autopairs), Enter between brackets (`{|}`)
+/// opens an empty line indented one more level, the closer on its own line.
+pub fn insert_newline(
+    text: &Rope,
+    sel: &Selection,
+    le: LineEnding,
+    pair_indent: Option<&str>,
+) -> (ChangeSet, Selection) {
+    let mut offsets = Vec::with_capacity(sel.ranges().len());
     let edits: Vec<Edit> = sel
         .ranges()
         .iter()
         .map(|r| {
             let pos = r.head;
             let indent = indent_of(text, text.char_to_line(pos), pos);
-            (pos, pos, format!("{}{}", le.as_str(), indent))
+            let first = format!("{}{}", le.as_str(), indent);
+            match pair_indent.filter(|_| pair_around(text, pos, true)) {
+                Some(unit) => {
+                    let open = format!("{first}{unit}");
+                    offsets.push(Some(open.chars().count()));
+                    (pos, pos, format!("{open}{first}"))
+                }
+                None => {
+                    offsets.push(None);
+                    (pos, pos, first)
+                }
+            }
         })
         .collect();
     let (cs, placed) = build(text.len_chars(), &edits);
-    let ranges = placed.iter().map(|&(_, e)| Range::new(e, e)).collect();
+    let ranges = placed
+        .iter()
+        .zip(offsets)
+        .map(|(&(s, e), off)| {
+            let at = off.map_or(e, |o| s + o);
+            Range::new(at, at)
+        })
+        .collect();
     (cs, selection_from(ranges, sel))
+}
+
+/// Autopairs' pairs (nvim-autopairs' defaults).
+const PAIRS: [(char, char); 6] = [
+    ('(', ')'),
+    ('[', ']'),
+    ('{', '}'),
+    ('"', '"'),
+    ('\'', '\''),
+    ('`', '`'),
+];
+
+/// Whether `pos` sits between an opener and its closer (`(|)`, `"|"`);
+/// `brackets` leaves quotes out.
+fn pair_around(t: &Rope, pos: usize, brackets: bool) -> bool {
+    if pos == 0 || pos >= t.len_chars() {
+        return false;
+    }
+    let (p, n) = (t.char(pos - 1), t.char(pos));
+    PAIRS[..if brackets { 3 } else { 6 }].contains(&(p, n))
+}
+
+/// Typing `c` in Insert mode with autopairs, or `None` when `c` is not a
+/// pair char. Per cursor: a closer (or quote) equal to the next char steps
+/// over it; an opener inserts its closer too unless the next char is a word
+/// char or one of `%'["`.$` (nvim-autopairs' `ignored_next_char`); a quote
+/// doesn't pair after a word char or where `inert` (inside a string or
+/// comment) says so.
+pub fn autopair_insert(
+    text: &Rope,
+    sel: &Selection,
+    c: char,
+    inert: impl Fn(usize) -> bool,
+) -> Option<(ChangeSet, Selection)> {
+    let &(open, close) = PAIRS.iter().find(|&&(o, cl)| o == c || cl == c)?;
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let len = text.len_chars();
+    let edits: Vec<Edit> = sel
+        .ranges()
+        .iter()
+        .map(|r| {
+            let h = r.head;
+            let next = (h < len).then(|| text.char(h));
+            let prev = (h > 0).then(|| text.char(h - 1));
+            if c == close && next == Some(c) {
+                return (h, h, String::new());
+            }
+            let quote = open == close;
+            let pairs = c == open
+                && !next.is_some_and(|n| word(n) || "%'[\".`$".contains(n))
+                && !(quote && (prev.is_some_and(word) || inert(h)));
+            let ins = if pairs {
+                format!("{open}{close}")
+            } else {
+                c.to_string()
+            };
+            (h, h, ins)
+        })
+        .collect();
+    let (cs, placed) = build(len, &edits);
+    let ranges = placed
+        .iter()
+        .map(|&(s, _)| Range::new(s + 1, s + 1))
+        .collect();
+    Some((cs, selection_from(ranges, sel)))
 }
 
 fn delete_gaps(
@@ -154,14 +245,35 @@ pub fn delete_indent_backward(
     sel: &Selection,
     width: usize,
 ) -> (ChangeSet, Selection) {
+    delete_gaps(text, sel, |t, pos| indent_before(t, pos, width))
+}
+
+fn indent_before(t: &Rope, pos: usize, width: usize) -> (usize, usize) {
     let width = width.max(1);
+    let start = line_start(t, t.char_to_line(pos));
+    let col = pos - start;
+    if col == 0 || (start..pos).any(|i| t.char(i) != ' ') {
+        return char_before(t, pos);
+    }
+    (start + (col - 1) / width * width, pos)
+}
+
+/// Backspace with autopairs: between an empty pair (`(|)`) it deletes both
+/// halves; elsewhere it is `delete_indent_backward` with `indent`, else
+/// `delete_backward`.
+pub fn delete_pair_backward(
+    text: &Rope,
+    sel: &Selection,
+    indent: Option<usize>,
+) -> (ChangeSet, Selection) {
     delete_gaps(text, sel, |t, pos| {
-        let start = line_start(t, t.char_to_line(pos));
-        let col = pos - start;
-        if col == 0 || (start..pos).any(|i| t.char(i) != ' ') {
-            return char_before(t, pos);
+        if pair_around(t, pos, false) {
+            (pos - 1, pos + 1)
+        } else if let Some(w) = indent {
+            indent_before(t, pos, w)
+        } else {
+            char_before(t, pos)
         }
-        (start + (col - 1) / width * width, pos)
     })
 }
 
@@ -815,11 +927,48 @@ mod tests {
     #[test]
     fn newline_copies_indent() {
         let t = Rope::from("    ab");
-        let (cs, s) = insert_newline(&t, &gaps(&[6]), LineEnding::Lf);
+        let (cs, s) = insert_newline(&t, &gaps(&[6]), LineEnding::Lf, None);
         assert_eq!(apply(&t, &cs), "    ab\n    ");
         assert_eq!(s.primary(), Range::new(11, 11));
-        let (cs2, _) = insert_newline(&t, &gaps(&[2]), LineEnding::Crlf);
+        let (cs2, _) = insert_newline(&t, &gaps(&[2]), LineEnding::Crlf, None);
         assert_eq!(apply(&t, &cs2), "  \r\n    ab");
+    }
+    #[test]
+    fn autopairs_insert_skip_and_delete() {
+        // Each case: text, cursor, typed char → text, cursor.
+        let typed = |t: &str, at: usize, c: char, inert: bool| {
+            let t = Rope::from(t);
+            let (cs, s) = autopair_insert(&t, &gaps(&[at]), c, |_| inert).unwrap();
+            (apply(&t, &cs), s.primary().head)
+        };
+        assert_eq!(typed("", 0, '(', false), ("()".into(), 1));
+        assert_eq!(typed("()", 1, ')', false), ("()".into(), 2));
+        assert_eq!(typed("a b", 2, '(', false), ("a (b".into(), 3));
+        assert_eq!(typed("a  ", 2, '{', false), ("a {} ".into(), 3));
+        assert_eq!(typed("x)", 1, '"', false), ("x\")".into(), 2));
+        assert_eq!(typed(" )", 1, '"', false), (" \"\")".into(), 2));
+        assert_eq!(typed("\"\"", 1, '"', false), ("\"\"".into(), 2));
+        assert_eq!(typed("", 0, '\'', true), ("'".into(), 1));
+        assert_eq!(typed("", 0, '(', true), ("()".into(), 1));
+        assert!(autopair_insert(&Rope::from(""), &gaps(&[0]), 'x', |_| false).is_none());
+
+        let t = Rope::from("a(){}x");
+        let (cs, s) = delete_pair_backward(&t, &gaps(&[2, 4, 6]), None);
+        assert_eq!(apply(&t, &cs), "a");
+        assert!(s.ranges().iter().all(|r| *r == Range::new(1, 1)));
+        let t = Rope::from("    ");
+        assert_eq!(
+            apply(&t, &delete_pair_backward(&t, &gaps(&[4]), Some(2)).0),
+            "  "
+        );
+
+        let t = Rope::from("  f{}");
+        let (cs, s) = insert_newline(&t, &gaps(&[4]), LineEnding::Lf, Some("  "));
+        assert_eq!(apply(&t, &cs), "  f{\n    \n  }");
+        assert_eq!(s.primary(), Range::new(9, 9));
+        let t = Rope::from("\"\"");
+        let (cs, _) = insert_newline(&t, &gaps(&[1]), LineEnding::Lf, Some("  "));
+        assert_eq!(apply(&t, &cs), "\"\n\"");
     }
     #[test]
     fn backspace_crlf_and_zero() {

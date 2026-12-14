@@ -28,6 +28,7 @@
 ---@field clipboard "none" | "unnamedplus" | "yank_only"
 ---@field commentstring string
 ---@field indent_guides boolean
+---@field autopairs boolean
 ---@field autoreload boolean
 ---@field autowrite boolean
 ---@field confirm boolean

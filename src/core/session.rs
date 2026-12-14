@@ -3396,6 +3396,30 @@ mod tests {
     }
 
     #[test]
+    fn autopairs_leave_quotes_alone_in_comments() {
+        use crate::core::action::Action::*;
+        use crate::core::action::InsertPos;
+        let Some(mut f) = syntax_fx() else { return };
+        let p = f._tmp.path().join("proj/f.nt");
+        std::fs::write(&p, "(x)  ; a  b\n").unwrap();
+        f.do_(OpenFile {
+            path: p,
+            force: false,
+        });
+        f.s.update_syntax();
+        let at = |f: &mut crate::core::action::tests::Fx, c: usize| {
+            let pane = f.s.window(f.w).unwrap().focus;
+            f.s.pane_mut(pane).unwrap().selection = Selection::single(Range::new(c, c));
+        };
+        f.do_(EnterInsert(InsertPos::Before));
+        at(&mut f, 9);
+        f.do_(InsertChar('"'));
+        at(&mut f, 4);
+        f.do_(InsertChar('"'));
+        assert_eq!(f.text(), "(x) \"\" ; a \" b\n");
+    }
+
+    #[test]
     fn query_errors_pushed_once_to_attached_windows() {
         use crate::core::action::Action::*;
         let Some(mut f) = syntax_fx() else { return };
