@@ -4,6 +4,7 @@ use crate::core::buffer::LineEnding;
 use crate::core::changeset::{Assoc, ChangeSet};
 use crate::core::selection::{Range, Selection};
 use crate::core::text::{char_class, last_line, line_end, line_start};
+use crate::core::visual::char_col;
 
 /// One replacement of `from..to` by `ins`.
 pub(crate) type Edit = (usize, usize, String);
@@ -53,6 +54,38 @@ pub fn insert_text(text: &Rope, sel: &Selection, s: &str) -> (ChangeSet, Selecti
         .ranges()
         .iter()
         .map(|r| (r.head, r.head, s.to_string()))
+        .collect();
+    let (cs, placed) = build(text.len_chars(), &edits);
+    let ranges = placed.iter().map(|&(_, e)| Range::new(e, e)).collect();
+    (cs, selection_from(ranges, sel))
+}
+
+/// Inserts spaces up to the next `indent_width` tab stop when `expandtab`
+/// is on, else a literal `\t`.
+pub fn insert_tab(
+    text: &Rope,
+    sel: &Selection,
+    tab_width: usize,
+    indent_width: usize,
+    expandtab: bool,
+) -> (ChangeSet, Selection) {
+    if !expandtab {
+        return insert_text(text, sel, "\t");
+    }
+    let step = indent_width.max(1);
+    let tw = tab_width.max(1);
+    let edits: Vec<Edit> = sel
+        .ranges()
+        .iter()
+        .map(|r| {
+            let line = text.char_to_line(r.head);
+            let ls = line_start(text, line);
+            let le = line_end(text, line);
+            let line_str = text.slice(ls..le).to_string();
+            let col = char_col(&line_str, r.head - ls, tw);
+            let n = step - (col % step);
+            (r.head, r.head, " ".repeat(n))
+        })
         .collect();
     let (cs, placed) = build(text.len_chars(), &edits);
     let ranges = placed.iter().map(|&(_, e)| Range::new(e, e)).collect();
@@ -424,11 +457,43 @@ fn map_inclusive(cs: &ChangeSet, sel: &Selection) -> Selection {
 }
 
 pub fn indent(text: &Rope, sel: &Selection, width: usize) -> (ChangeSet, Selection) {
+    indent_opts(text, sel, width, width, true, false)
+}
+
+pub fn indent_opts(
+    text: &Rope,
+    sel: &Selection,
+    width: usize,
+    tab_width: usize,
+    expandtab: bool,
+    shiftround: bool,
+) -> (ChangeSet, Selection) {
+    let w = width.max(1);
+    let tw = tab_width.max(1);
     let edits: Vec<Edit> = touched_lines(text, sel)
         .into_iter()
         .map(|l| {
             let s = line_start(text, l);
-            (s, s, " ".repeat(width))
+            let ins = if !expandtab {
+                "\t".to_string()
+            } else if shiftround {
+                let end = line_end(text, l);
+                let ws_end = (s..end)
+                    .find(|&i| !matches!(text.char(i), ' ' | '\t'))
+                    .unwrap_or(end);
+                let mut col = 0usize;
+                for i in s..ws_end {
+                    col += if text.char(i) == '\t' {
+                        tw - col % tw
+                    } else {
+                        1
+                    };
+                }
+                " ".repeat(w - (col % w))
+            } else {
+                " ".repeat(w)
+            };
+            (s, s, ins)
         })
         .collect();
     let (cs, _) = build(text.len_chars(), &edits);
@@ -437,22 +502,69 @@ pub fn indent(text: &Rope, sel: &Selection, width: usize) -> (ChangeSet, Selecti
 }
 
 pub fn unindent(text: &Rope, sel: &Selection, width: usize) -> (ChangeSet, Selection) {
+    unindent_opts(text, sel, width, width, false)
+}
+
+pub fn unindent_opts(
+    text: &Rope,
+    sel: &Selection,
+    width: usize,
+    tab_width: usize,
+    shiftround: bool,
+) -> (ChangeSet, Selection) {
+    let w = width.max(1);
+    let tw = tab_width.max(1);
     let edits: Vec<Edit> = touched_lines(text, sel)
         .into_iter()
         .filter_map(|l| {
             let s = line_start(text, l);
             let end = line_end(text, l);
-            let spaces = (s..end.min(s + width))
-                .take_while(|&i| text.char(i) == ' ')
-                .count();
-            let n = if spaces > 0 {
-                spaces
-            } else if s < end && text.char(s) == '\t' {
-                1
-            } else {
+            if !shiftround {
+                let spaces = (s..end.min(s + w))
+                    .take_while(|&i| text.char(i) == ' ')
+                    .count();
+                let n = if spaces > 0 {
+                    spaces
+                } else if s < end && text.char(s) == '\t' {
+                    1
+                } else {
+                    return None;
+                };
+                return Some((s, s + n, String::new()));
+            }
+            let ws_end = (s..end)
+                .find(|&i| !matches!(text.char(i), ' ' | '\t'))
+                .unwrap_or(end);
+            let mut lead_col = 0usize;
+            for i in s..ws_end {
+                lead_col += if text.char(i) == '\t' {
+                    tw - lead_col % tw
+                } else {
+                    1
+                };
+            }
+            if lead_col == 0 {
                 return None;
-            };
-            Some((s, s + n, String::new()))
+            }
+            let target = ((lead_col - 1) / w) * w;
+            let mut pos = s;
+            let mut col = 0usize;
+            while pos < ws_end {
+                let step = if text.char(pos) == '\t' {
+                    tw - col % tw
+                } else {
+                    1
+                };
+                if col + step > target {
+                    return Some((pos, ws_end, " ".repeat(target - col)));
+                }
+                col += step;
+                pos += 1;
+                if col == target {
+                    return Some((pos, ws_end, String::new()));
+                }
+            }
+            None
         })
         .collect();
     let (cs, _) = build(text.len_chars(), &edits);
@@ -851,5 +963,28 @@ mod tests {
         assert_eq!(n.to_string(), "x = 11, y = -1\nnone");
         assert_eq!(after.ranges()[0], Range::new(4, 6));
         assert!(increment(&t, &sel(&[(16, 17)]), 1).is_none());
+    }
+
+    #[test]
+    fn insert_tab_and_shiftround_indent() {
+        let t = Rope::from("a\n  b\n\t c");
+        let (cs, s) = insert_tab(&t, &gaps(&[0, 8]), 4, 4, true);
+        assert_eq!(apply(&t, &cs), "    a\n  b\n\t    c");
+        assert_eq!(s.ranges(), &[Range::new(4, 4), Range::new(15, 15)]);
+
+        let (cs_raw, _) = insert_tab(&t, &gaps(&[0]), 4, 4, false);
+        assert_eq!(apply(&t, &cs_raw), "\ta\n  b\n\t c");
+
+        let t2 = Rope::from("  x\n    y\n      z");
+        let (cs_i, _) = indent_opts(&t2, &sel(&[(0, 15)]), 4, 4, true, true);
+        assert_eq!(apply(&t2, &cs_i), "    x\n        y\n        z");
+        let (cs_u, _) = unindent_opts(&t2, &sel(&[(0, 15)]), 4, 4, true);
+        assert_eq!(apply(&t2, &cs_u), "x\ny\n    z");
+
+        let t_tab = Rope::from("\tx");
+        let (cs_ut, _) = unindent_opts(&t_tab, &sel(&[(0, 2)]), 2, 4, true);
+        assert_eq!(apply(&t_tab, &cs_ut), "  x");
+        let (cs_it, _) = indent_opts(&Rope::from("x"), &sel(&[(0, 1)]), 4, 4, false, true);
+        assert_eq!(apply(&Rope::from("x"), &cs_it), "\tx");
     }
 }

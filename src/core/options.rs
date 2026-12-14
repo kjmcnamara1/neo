@@ -40,14 +40,15 @@ pub enum OptionValue {
 }
 
 /// The one table of options: (name, min, max).
-const OPTION_TABLE: [(&str, usize, usize); 3] = [
+const OPTION_TABLE: [(&str, usize, usize); 4] = [
     ("tab_width", 1, 16),
     ("indent_width", 1, 16),
     ("scrolloff", 0, 50),
+    ("sidescrolloff", 0, 50),
 ];
 
 /// The on/off options.
-const BOOL_OPTIONS: [&str; 11] = [
+const BOOL_OPTIONS: [&str; 13] = [
     "cursorline",
     "ignorecase",
     "smartcase",
@@ -59,6 +60,8 @@ const BOOL_OPTIONS: [&str; 11] = [
     "statusline",
     "pane_statusline",
     "cursorblink",
+    "expandtab",
+    "shiftround",
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
@@ -66,6 +69,7 @@ pub const OPTION_NAMES: &[&str] = &[
     OPTION_TABLE[0].0,
     OPTION_TABLE[1].0,
     OPTION_TABLE[2].0,
+    OPTION_TABLE[3].0,
     BOOL_OPTIONS[0],
     BOOL_OPTIONS[1],
     BOOL_OPTIONS[2],
@@ -77,6 +81,8 @@ pub const OPTION_NAMES: &[&str] = &[
     BOOL_OPTIONS[8],
     BOOL_OPTIONS[9],
     BOOL_OPTIONS[10],
+    BOOL_OPTIONS[11],
+    BOOL_OPTIONS[12],
     "clipboard",
 ];
 
@@ -113,6 +119,9 @@ pub struct Options {
     pub statusline: bool,
     pub pane_statusline: bool,
     pub cursorblink: bool,
+    pub expandtab: bool,
+    pub shiftround: bool,
+    pub sidescrolloff: usize,
     pub clipboard: ClipboardMode,
 }
 
@@ -133,6 +142,9 @@ impl Default for Options {
             statusline: true,
             pane_statusline: false,
             cursorblink: false,
+            expandtab: true,
+            shiftround: true,
+            sidescrolloff: 0,
             clipboard: ClipboardMode::None,
         }
     }
@@ -145,6 +157,7 @@ pub struct OptionsLayer {
     pub tab_width: Option<usize>,
     pub indent_width: Option<usize>,
     pub scrolloff: Option<usize>,
+    pub sidescrolloff: Option<usize>,
     pub cursorline: Option<bool>,
     pub ignorecase: Option<bool>,
     pub smartcase: Option<bool>,
@@ -156,6 +169,8 @@ pub struct OptionsLayer {
     pub statusline: Option<bool>,
     pub pane_statusline: Option<bool>,
     pub cursorblink: Option<bool>,
+    pub expandtab: Option<bool>,
+    pub shiftround: Option<bool>,
     pub clipboard: Option<ClipboardMode>,
 }
 
@@ -173,6 +188,7 @@ impl OptionsLayer {
             "tab_width" => Some(&mut self.tab_width),
             "indent_width" => Some(&mut self.indent_width),
             "scrolloff" => Some(&mut self.scrolloff),
+            "sidescrolloff" => Some(&mut self.sidescrolloff),
             _ => None,
         }
     }
@@ -190,6 +206,8 @@ impl OptionsLayer {
             "statusline" => Some(&mut self.statusline),
             "pane_statusline" => Some(&mut self.pane_statusline),
             "cursorblink" => Some(&mut self.cursorblink),
+            "expandtab" => Some(&mut self.expandtab),
+            "shiftround" => Some(&mut self.shiftround),
             _ => None,
         }
     }
@@ -258,6 +276,7 @@ impl Options {
             "tab_width" => Some(OptionValue::Int(self.tab_width)),
             "indent_width" => Some(OptionValue::Int(self.indent_width)),
             "scrolloff" => Some(OptionValue::Int(self.scrolloff)),
+            "sidescrolloff" => Some(OptionValue::Int(self.sidescrolloff)),
             "cursorline" => Some(OptionValue::Bool(self.cursorline)),
             "ignorecase" => Some(OptionValue::Bool(self.ignorecase)),
             "smartcase" => Some(OptionValue::Bool(self.smartcase)),
@@ -269,6 +288,8 @@ impl Options {
             "statusline" => Some(OptionValue::Bool(self.statusline)),
             "pane_statusline" => Some(OptionValue::Bool(self.pane_statusline)),
             "cursorblink" => Some(OptionValue::Bool(self.cursorblink)),
+            "expandtab" => Some(OptionValue::Bool(self.expandtab)),
+            "shiftround" => Some(OptionValue::Bool(self.shiftround)),
             "clipboard" => Some(OptionValue::Str(self.clipboard.as_str().to_string())),
             _ => None,
         }
@@ -290,6 +311,7 @@ impl Options {
             o.tab_width = l.tab_width.unwrap_or(o.tab_width);
             o.indent_width = l.indent_width.unwrap_or(o.indent_width);
             o.scrolloff = l.scrolloff.unwrap_or(o.scrolloff);
+            o.sidescrolloff = l.sidescrolloff.unwrap_or(o.sidescrolloff);
             o.cursorline = l.cursorline.unwrap_or(o.cursorline);
             o.ignorecase = l.ignorecase.unwrap_or(o.ignorecase);
             o.smartcase = l.smartcase.unwrap_or(o.smartcase);
@@ -301,6 +323,8 @@ impl Options {
             o.statusline = l.statusline.unwrap_or(o.statusline);
             o.pane_statusline = l.pane_statusline.unwrap_or(o.pane_statusline);
             o.cursorblink = l.cursorblink.unwrap_or(o.cursorblink);
+            o.expandtab = l.expandtab.unwrap_or(o.expandtab);
+            o.shiftround = l.shiftround.unwrap_or(o.shiftround);
             o.clipboard = l.clipboard.unwrap_or(o.clipboard);
         }
         o

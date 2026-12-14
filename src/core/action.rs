@@ -910,7 +910,14 @@ impl Session {
             }
             Action::InsertTab => {
                 let v = self.view(w);
-                let (cs, after) = edit::insert_text(&v.text, &v.sel, "\t");
+                let opts = self.window_options(w);
+                let (cs, after) = edit::insert_tab(
+                    &v.text,
+                    &v.sel,
+                    opts.tab_width,
+                    opts.indent_width,
+                    opts.expandtab,
+                );
                 self.edit(w, cs, after, Some(w));
             }
             Action::InsertNewline => {
@@ -924,10 +931,14 @@ impl Session {
                 let explorer = self
                     .buffer(self.focused_buffer(w))
                     .is_some_and(|b| b.explorer.is_some());
+                let opts = self.window_options(w);
                 // An explorer's indentation is its tree: one level at a time.
-                let (cs, after) = match explorer {
-                    true => edit::delete_indent_backward(&v.text, &v.sel, 2),
-                    false => edit::delete_backward(&v.text, &v.sel),
+                let (cs, after) = if explorer {
+                    edit::delete_indent_backward(&v.text, &v.sel, 2)
+                } else if opts.expandtab {
+                    edit::delete_indent_backward(&v.text, &v.sel, opts.indent_width)
+                } else {
+                    edit::delete_backward(&v.text, &v.sel)
                 };
                 let (cs, after) = self.clamp_term_edit(w, cs, after);
                 self.edit(w, cs, after, Some(w));
@@ -993,16 +1004,45 @@ impl Session {
                 self.edit(w, cs, after, None);
             }
             Action::Indent => {
-                let width = self.indent_width(w);
-                self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
-                    edit::indent(t, s, width)
-                })
+                let explorer = self
+                    .buffer(self.focused_buffer(w))
+                    .is_some_and(|b| b.explorer.is_some());
+                if explorer {
+                    self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| edit::indent(t, s, 2));
+                } else {
+                    let opts = self.window_options(w);
+                    self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
+                        edit::indent_opts(
+                            t,
+                            s,
+                            opts.indent_width,
+                            opts.tab_width,
+                            opts.expandtab,
+                            opts.shiftround,
+                        )
+                    });
+                }
             }
             Action::Unindent => {
-                let width = self.indent_width(w);
-                self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
-                    edit::unindent(t, s, width)
-                })
+                let explorer = self
+                    .buffer(self.focused_buffer(w))
+                    .is_some_and(|b| b.explorer.is_some());
+                if explorer {
+                    self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
+                        edit::unindent(t, s, 2)
+                    });
+                } else {
+                    let opts = self.window_options(w);
+                    self.repeat_edit(w, count.min(MAX_EDIT_REPEAT), &|t, s| {
+                        edit::unindent_opts(
+                            t,
+                            s,
+                            opts.indent_width,
+                            opts.tab_width,
+                            opts.shiftround,
+                        )
+                    });
+                }
             }
             Action::Undo => self.step_history(w, Hist::Undo, count)?,
             Action::Redo => self.step_history(w, Hist::Redo, count)?,
@@ -1320,15 +1360,6 @@ impl Session {
             self.set_message(w, format!("written \"{name}\" {lines}L {bytes}B"), false);
         }
         Ok(())
-    }
-
-    /// `>`/`<` width: the option, or one level (2) in an explorer.
-    fn indent_width(&self, w: WindowId) -> usize {
-        let buf = self.focused_buffer(w);
-        match self.buffer(buf).is_some_and(|b| b.explorer.is_some()) {
-            true => 2,
-            false => self.window_options(w).indent_width,
-        }
     }
 
     pub(crate) fn focused_pane_id(&self, w: WindowId) -> PaneId {
@@ -3326,5 +3357,42 @@ pub(crate) mod tests {
         assert_eq!(f.win().mode, Mode::Insert);
         assert_eq!(f.text(), "a!a\nb!b");
         assert_eq!(f.sel().ranges(), &[Range::new(2, 2), Range::new(6, 6)]);
+    }
+
+    #[test]
+    fn expandtab_backspace_shiftround_and_sidescrolloff() {
+        let mut f = fx(20, 10);
+        f.open_text("abc");
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertTab);
+        assert_eq!(f.text(), "    abc");
+        f.do_(DeleteBackward);
+        assert_eq!(f.text(), "abc");
+
+        // `expandtab = false` inserts raw tab and deletes 1 char on backspace.
+        f.do_(SetOption {
+            name: "expandtab".into(),
+            value: "false".into(),
+        });
+        f.do_(InsertTab);
+        assert_eq!(f.text(), "\tabc");
+        f.do_(DeleteBackward);
+        assert_eq!(f.text(), "abc");
+
+        // `shiftround` rounds indent to multiple of indent_width.
+        let mut f = fx(20, 10);
+        f.open_text("  foo");
+        f.do_(Indent);
+        assert_eq!(f.text(), "    foo");
+
+        // `sidescrolloff` keeps horizontal margin around cursor.
+        let mut f = fx(20, 10);
+        f.open_text(&"x".repeat(40));
+        f.do_(SetOption {
+            name: "sidescrolloff".into(),
+            value: "3".into(),
+        });
+        f.with(Move(Motion::CharRight), 17, '"').unwrap();
+        assert_eq!(f.focused_pane().hscroll, 3);
     }
 }

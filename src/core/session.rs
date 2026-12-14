@@ -1947,10 +1947,11 @@ impl Session {
                 cursor - buf.text.line_to_char(line),
                 options.tab_width,
             );
-            if col < hscroll {
-                hscroll = col;
-            } else if col >= hscroll + width {
-                hscroll = col + 1 - width;
+            let sso = options.sidescrolloff.min((width - 1) / 2);
+            if col < hscroll + sso {
+                hscroll = col.saturating_sub(sso);
+            } else if col >= hscroll + width - sso {
+                hscroll = col + 1 + sso - width;
             }
         }
         let pane = self.panes.get_mut(&focus).expect("focused pane exists");
