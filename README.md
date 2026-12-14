@@ -343,6 +343,8 @@ local m = require("mine")                 -- loads lua/mine.lua from the config 
 
 If `init.lua` raises an error, the whole file is rejected, like a broken `config.toml`: on reload the previous Lua state and settings stay, and the window shows `init.lua: <error>`. At server start the runtime plugins (textobjects) still load without it. `:reload-config` reruns `init.lua` in a fresh Lua state. Errors in a bound function or `:lua` show as `lua: <error>`. Lua can't run more Lua (`neo.cmd("lua …")` inside Lua is an error). There is no time limit: a Lua infinite loop hangs the server.
 
+> **LuaLS completion:** `runtime/lua/meta/neo.lua` provides `---@meta` annotations for `neo.*`. Point `Lua.workspace.library` (or `.luarc.json`) at `$NEO_RUNTIME/lua` for editor type checking in your `init.lua`.
+
 ## Syntax highlighting and themes
 
 neo highlights with [tree-sitter](https://tree-sitter.github.io) and follows **Neovim's conventions**: nvim-treesitter's capture names, predicates and directives, nvim's query-file rules (`; extends`, `; inherits:`) and nvim-style highlight groups and namespaces. Query files written for Neovim work unchanged. Grammars are native shared objects loaded at runtime. None is compiled into neo. Truecolor output is assumed.

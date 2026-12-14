@@ -2649,4 +2649,14 @@ mod tests {
             .contains("read-only")
         );
     }
+
+    #[test]
+    fn meta_stubs_parse_as_valid_lua() {
+        let src = include_str!("../../runtime/lua/meta/neo.lua");
+        let lua = mlua::Lua::new();
+        lua.load(src)
+            .set_name("meta/neo.lua")
+            .into_function()
+            .unwrap();
+    }
 }
