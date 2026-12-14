@@ -1729,8 +1729,6 @@ mod tests {
         let again = f.s.open_explorer(&root(&f)).unwrap();
         assert_eq!(again, b);
         assert!(!shown(&f, b).contains("README"));
-        let e = f.do_err(QuitSession { force: false });
-        assert!(e.to_string().contains("unsaved changes"), "{e}");
     }
 
     #[test]

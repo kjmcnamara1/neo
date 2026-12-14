@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use neo::core::key::Key;
 use neo::core::session::SpaceRequest;
 use neo::protocol::{ClientMsg, ServerMsg, handshake, read_msg, write_msg};
 
@@ -96,8 +95,7 @@ fn binary_server_mode_serves_and_quits() {
         ServerMsg::Draw { .. } => {}
         other => panic!("expected Draw, got {other:?}"),
     }
-    write_msg(&mut s, &ClientMsg::Key(Key::ctrl('w'))).unwrap();
-    write_msg(&mut s, &ClientMsg::Key(Key::char('Z'))).unwrap();
+    write_msg(&mut s, &ClientMsg::Shutdown { force: true }).unwrap();
     loop {
         match read_msg::<ServerMsg>(&mut s).unwrap() {
             Some(ServerMsg::Exit { .. }) | None => break,
@@ -132,8 +130,7 @@ fn second_server_exits_quietly() {
         },
     )
     .unwrap();
-    write_msg(&mut s, &ClientMsg::Key(Key::ctrl('w'))).unwrap();
-    write_msg(&mut s, &ClientMsg::Key(Key::char('Z'))).unwrap();
+    write_msg(&mut s, &ClientMsg::Shutdown { force: true }).unwrap();
     assert!(wait_exit(&mut first.0).success());
 }
 
