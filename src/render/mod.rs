@@ -1154,28 +1154,6 @@ fn render_pane(
         hl.resolve(pane.hl_ns, "CursorSecondary"),
         hl.resolve(pane.hl_ns, "CursorInactive"),
     );
-    let mode_insert = hl.resolve(pane.hl_ns, "ModeInsert");
-    let sec_insert_hl = hl.resolve(pane.hl_ns, "CursorSecondaryInsert");
-    let insert_secondary_style = if sec_insert_hl != Style::default() {
-        sec_insert_hl
-    } else if mode_insert.bg != Color::Reset {
-        Style {
-            fg: mode_insert.fg,
-            bg: mode_insert.bg,
-            ..Style::default()
-        }
-    } else {
-        secondary_style
-    };
-    let insert_bar_fg = [
-        sec_insert_hl.bg,
-        sec_insert_hl.fg,
-        mode_insert.bg,
-        secondary_style.bg,
-    ]
-    .into_iter()
-    .find(|&c| c != Color::Reset)
-    .unwrap_or(Color::Reset);
     // A live terminal app draws its own cursor.
     let live_term = buffer
         .term
@@ -1490,43 +1468,9 @@ fn render_pane(
                     }
                 }
                 (false, _) => paint_block(grid, x, cw, inactive_style),
-                (true, false) => match mode {
-                    Mode::Normal => paint_block(grid, x, cw, secondary_style),
-                    Mode::Extend => {
-                        for c in 0..cw {
-                            let cx = x + c as u16;
-                            if cx >= rect.x + rect.width {
-                                break;
-                            }
-                            let cell = grid.get(cx, y);
-                            let mut style = cell.style;
-                            style.underline = true;
-                            if cell.symbol == " " && secondary_style.bg != Color::Reset {
-                                style.fg = secondary_style.bg;
-                            }
-                            grid.set_style(cx, y, style);
-                        }
-                    }
-                    Mode::Insert => {
-                        let put_bar = |grid: &mut Grid, bx: u16, sym: &str| {
-                            let mut style = grid.get(bx, y).style;
-                            if insert_bar_fg != Color::Reset {
-                                style.fg = insert_bar_fg;
-                            }
-                            grid.put(bx, y, sym, style);
-                        };
-                        if grid.get(x, y).symbol == " " {
-                            put_bar(grid, x, "▏");
-                        } else if x > rect.x
-                            && grid.get(x - 1, y).symbol == " "
-                            && !row_cursors.iter().any(|&(_, cx, _)| cx == x - 1)
-                        {
-                            put_bar(grid, x - 1, "▕");
-                        } else {
-                            paint_block(grid, x, cw, insert_secondary_style);
-                        }
-                    }
-                },
+                // Secondary cursors are blocks in every mode; only the
+                // primary takes the mode's shape and colour.
+                (true, false) => paint_block(grid, x, cw, secondary_style),
             }
         }
     }
@@ -3179,71 +3123,26 @@ mod tests {
     }
 
     #[test]
-    fn secondary_cursors_match_mode_shape() {
-        let sec = |f: &Fx| f.s.highlights.ui("CursorSecondary");
-        let mode_ins = |f: &Fx| f.s.highlights.ui("ModeInsert");
-        let sel_bg = |f: &Fx| f.s.highlights.ui("Selection").bg;
-
-        // "abc def\nxy z" — secondary cursor is placed in row 0.
+    fn secondary_cursors_stay_blocks_in_every_mode() {
+        let sec = |f: &Fx| f.s.highlights.ui("CursorSecondary").bg;
         let mut f = fx(20, 4, "abc def\nxy z");
         set_sel(&mut f, vec![Range::point(4, 12), Range::point(8, 12)], 1);
-
-        // Normal: solid CursorSecondary block.
         let fr = frame(&f);
         assert_eq!(fr.cursor_shape, CursorShape::Block);
-        assert_eq!(fr.grid.get(4, 0).style.bg, sec(&f).bg);
+        assert_eq!(fr.grid.get(4, 0).style.bg, sec(&f));
 
-        // Extend: underline (no solid CursorSecondary block bg), Selection stays.
         f.s.apply(f.w, Action::ToggleExtend).unwrap();
         let fr = frame(&f);
         assert_eq!(fr.cursor_shape, CursorShape::Underline);
-        assert!(fr.grid.get(4, 0).style.underline);
-        assert_eq!(fr.grid.get(4, 0).style.bg, sel_bg(&f));
+        assert_eq!(fr.grid.get(4, 0).style.bg, sec(&f));
 
-        // Insert: `▕` in preceding space at col 3 for col 4 ('d'); `▏` on space.
         f.s.apply(f.w, Action::ToggleExtend).unwrap();
         f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
             .unwrap();
         set_sel(&mut f, vec![Range::new(4, 4), Range::new(8, 8)], 1);
         let fr = frame(&f);
         assert_eq!(fr.cursor_shape, CursorShape::Bar);
-        assert_eq!(fr.grid.get(3, 0).symbol, "▕");
-        assert_eq!(fr.grid.get(3, 0).style.fg, mode_ins(&f).bg);
         assert_eq!(fr.grid.get(4, 0).symbol, "d");
-
-        // Secondary Insert cursor at col 0 ('a') never masks text: styled with ModeInsert.
-        set_sel(&mut f, vec![Range::new(0, 0), Range::new(8, 8)], 1);
-        let fr = frame(&f);
-        assert_eq!(fr.grid.get(0, 0).symbol, "a");
-        assert_eq!(fr.grid.get(0, 0).style.bg, mode_ins(&f).bg);
-        assert_eq!(fr.grid.get(0, 0).style.fg, mode_ins(&f).fg);
-
-        // Secondary Insert cursor on a space (' ' at col 3) draws `▏`.
-        set_sel(&mut f, vec![Range::new(3, 3), Range::new(8, 8)], 1);
-        let fr = frame(&f);
-        assert_eq!(fr.grid.get(3, 0).symbol, "▏");
-        assert_eq!(fr.grid.get(3, 0).style.fg, mode_ins(&f).bg);
-
-        // Custom `CursorSecondaryInsert` highlight overrides fallback cleanly.
-        f.s.apply(
-            f.w,
-            Action::EvalLua(
-                "neo.api.set_hl(0, 'CursorSecondaryInsert', { fg = '#112233', bg = '#445566' })"
-                    .into(),
-            ),
-        )
-        .unwrap();
-        set_opt(&mut f, "number", "false");
-        set_opt(&mut f, "relativenumber", "false");
-        set_opt(&mut f, "bufferline", "false");
-        set_sel(&mut f, vec![Range::new(0, 0), Range::new(8, 8)], 1);
-        let fr = frame(&f);
-        assert_eq!(fr.grid.get(0, 0).symbol, "a");
-        assert_eq!(fr.grid.get(0, 0).style.fg, Color::Rgb(0x11, 0x22, 0x33));
-        assert_eq!(fr.grid.get(0, 0).style.bg, Color::Rgb(0x44, 0x55, 0x66));
-        set_sel(&mut f, vec![Range::new(3, 3), Range::new(8, 8)], 1);
-        let fr = frame(&f);
-        assert_eq!(fr.grid.get(3, 0).symbol, "▏");
-        assert_eq!(fr.grid.get(3, 0).style.fg, Color::Rgb(0x44, 0x55, 0x66));
+        assert_eq!(fr.grid.get(4, 0).style.bg, sec(&f));
     }
 }

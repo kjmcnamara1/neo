@@ -636,6 +636,28 @@ mod tests {
         assert_eq!(cursor_line(&f), f.scroll() + h - 1 - so);
     }
     #[test]
+    fn a_appends_after_every_selection() {
+        let mut f = with_text("ab cd\nef\n");
+        k(&mut f.s, f.w, "%s\\w+");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        k(&mut f.s, f.w, "aX");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.text(), "abX cdX\nefX\n");
+        for (keys, want) in [
+            ("CaY", "aYb\ncYd\nef\n"),
+            ("CCaY", "aYb\ncYd\neYf\n"),
+            ("vjaY", "ab\ncYd\nef\n"),
+            ("jvkaY", "ab\ncYd\nef\n"),
+            ("xjxaY", "ab\ncd\nYef\n"),
+            ("CvlaY", "abY\ncdY\nef\n"),
+        ] {
+            let mut f = with_text("ab\ncd\nef\n");
+            k(&mut f.s, f.w, keys);
+            press(&mut f.s, f.w, KeyCode::Esc);
+            assert_eq!(f.text(), want, "{keys}");
+        }
+    }
+    #[test]
     fn x_grows_the_line_in_steps() {
         for (keys, want) in [
             ("Xd", "a\n  \nb\n"),
