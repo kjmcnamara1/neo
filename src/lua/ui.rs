@@ -15,6 +15,7 @@ use crate::core::keymap::Binding;
 use crate::core::keyparse::parse_keys;
 use crate::core::layout::{Axis, Dim, Edge, PanelSpec, Place, Tree};
 use crate::core::multi_buffers::Location;
+use crate::core::options::{OPTION_INFOS, OptionKind, Options};
 use crate::core::selection::{Range, Selection};
 use crate::core::session::Session;
 use crate::core::text;
@@ -505,6 +506,37 @@ pub(super) fn install<'s>(
                     e.set("source", d.source.as_deref())?;
                     out.push(e)?;
                 }
+            }
+            Ok(out)
+        }),
+    )?;
+    neo.set(
+        "options",
+        run_fn!(|lua, s, w, _args: ()| {
+            let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+            let defaults = Options::default();
+            let out = lua.create_table()?;
+            for info in OPTION_INFOS {
+                let e = lua.create_table()?;
+                let cur = win.options.get(info.name).unwrap_or(0);
+                let def = defaults.get(info.name).unwrap_or(0);
+                e.set("name", info.name)?;
+                e.set("description", info.description)?;
+                match info.kind {
+                    OptionKind::Bool => {
+                        e.set("type", "bool")?;
+                        e.set("value", cur != 0)?;
+                        e.set("default", def != 0)?;
+                    }
+                    OptionKind::Int { min, max } => {
+                        e.set("type", "int")?;
+                        e.set("value", cur)?;
+                        e.set("default", def)?;
+                        e.set("min", min)?;
+                        e.set("max", max)?;
+                    }
+                }
+                out.push(e)?;
             }
             Ok(out)
         }),

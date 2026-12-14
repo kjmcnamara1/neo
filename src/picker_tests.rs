@@ -255,3 +255,81 @@ fn alt_enter_sends_the_results_to_a_multibuffer() {
         "x b() {}\n"
     );
 }
+
+#[test]
+fn options_picker_lists_toggles_edits_and_steps() {
+    let mut f = px();
+    keys(&mut f, "space o");
+    let panel = &f.win().layout.panels()[0];
+    assert!(panel.is_float());
+    assert_eq!(panel.title.as_deref(), Some("Options"));
+    assert_eq!(panel.panes().len(), 1);
+    assert_eq!(f.text().lines().count(), 14);
+
+    // Filter to cursorline and toggle it twice in place (even over an earlier :set).
+    f.do_(crate::core::action::Action::SetOption {
+        name: "cursorline".into(),
+        value: "false".into(),
+    });
+    typed(&mut f, "'cursorline");
+    assert_eq!(f.text().lines().count(), 1);
+    assert!(f.text().contains("false"));
+    keys(&mut f, "enter");
+    assert!(f.win().options.cursorline);
+    assert_eq!(f.win().layout.panels().len(), 1);
+    assert!(f.text().contains("true"));
+    keys(&mut f, "enter");
+    assert!(!f.win().options.cursorline);
+    assert!(f.text().contains("false"));
+
+    // Integer option: edit via prompt, invalid value errors without changing.
+    keys(&mut f, "f");
+    // Clear filter with ctrl-u, then filter to tab_width.
+    f.s.handle_key(f.w, crate::core::key::Key::ctrl('u'));
+    typed(&mut f, "'tab_width");
+    keys(&mut f, "enter");
+    assert!(matches!(
+        f.win().prompt.as_ref().unwrap().kind,
+        PromptKind::Lua(_)
+    ));
+    typed(&mut f, "2");
+    keys(&mut f, "enter");
+    assert_eq!(f.win().options.tab_width, 2);
+    assert!(f.text().contains(" 2 "), "{}", f.text());
+
+    // ctrl-a / ctrl-x increment/decrement and clamp, r resets to default.
+    keys(&mut f, "ctrl-a");
+    assert_eq!(f.win().options.tab_width, 3);
+    keys(&mut f, "ctrl-x");
+    assert_eq!(f.win().options.tab_width, 2);
+    for _ in 0..5 {
+        keys(&mut f, "ctrl-x");
+    }
+    assert_eq!(f.win().options.tab_width, 1);
+    keys(&mut f, "r");
+    assert_eq!(f.win().options.tab_width, 4);
+
+    // Invalid value prompts error without changing tab_width.
+    keys(&mut f, "enter");
+    typed(&mut f, "99");
+    f.s.handle_key(
+        f.w,
+        crate::core::key::Key {
+            code: crate::core::key::KeyCode::Enter,
+            mods: Default::default(),
+        },
+    );
+    assert!(f.message().unwrap().error);
+    assert_eq!(f.message().unwrap().text, "tab_width must be 1-16");
+    assert_eq!(f.win().options.tab_width, 4);
+
+    keys(&mut f, "esc");
+    assert!(f.win().layout.panels().is_empty());
+
+    // `space p` lists and opens `options`.
+    keys(&mut f, "space p");
+    typed(&mut f, "'options");
+    keys(&mut f, "enter");
+    let panel = &f.win().layout.panels()[0];
+    assert_eq!(panel.title.as_deref(), Some("Options"));
+}
