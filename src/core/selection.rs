@@ -120,6 +120,13 @@ impl Selection {
         Selection::normalize(self.ranges, primary)
     }
 
+    /// The primary range swapped for `range`; the others stay.
+    pub fn replace_primary(mut self, range: Range) -> Selection {
+        let primary = self.primary;
+        self.ranges[primary] = range;
+        Selection::normalize(self.ranges, primary)
+    }
+
     pub fn remove(mut self, idx: usize) -> Selection {
         if self.ranges.len() <= 1 || idx >= self.ranges.len() {
             return self;

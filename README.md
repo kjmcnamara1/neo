@@ -146,7 +146,7 @@ Each buffer has its own undo tree. One insert session, or one normal-mode comman
 | Key | Action |
 |---|---|
 | `/` / `?` | search forward / backward (regex). The selection moves to the match as you type; `Esc` puts it back. An empty pattern repeats the last search |
-| `n` / `N` | next / previous match. The message `search wrapped` means the search went past the end |
+| `n` / `N` | next / previous match: moves the primary selection there and keeps the others (Extend mode adds the match as a new selection). The message `search wrapped` means the search went past the end |
 | `*` | use the current selection as the search pattern |
 | `Esc` | stop highlighting the matches (also `:noh`) |
 

@@ -2109,7 +2109,7 @@ impl Session {
         let next = if v.mode == Mode::Extend {
             sel.clone().push(range)
         } else {
-            Selection::single(range)
+            sel.clone().replace_primary(range)
         };
         self.set_selection(w, next);
         self.ensure_cursor_visible(w);
@@ -2220,7 +2220,7 @@ impl Session {
         let sel = if v.mode == Mode::Extend {
             v.sel.push(target)
         } else {
-            Selection::single(target)
+            v.sel.replace_primary(target)
         };
         self.set_selection(w, sel);
         self.ensure_cursor_visible(w);
@@ -2344,10 +2344,11 @@ impl Session {
         let Some((range, wrapped)) = found else {
             return Err(failed("pattern not found"));
         };
+        // Helix: Extend adds the match, Normal moves only the primary.
         let sel = if v.mode == Mode::Extend {
             v.sel.push(range)
         } else {
-            Selection::single(range)
+            v.sel.replace_primary(range)
         };
         self.set_selection(w, sel);
         if wrapped {
@@ -3054,6 +3055,21 @@ pub(crate) mod tests {
             forward: true,
         });
         assert!(matches!(e, ActionError::Failed(m) if m.starts_with("invalid pattern: ")));
+    }
+
+    #[test]
+    fn search_next_moves_only_the_primary() {
+        let mut f = fx(80, 24);
+        f.open_text("ab ab ab x");
+        let focus = f.focus();
+        f.s.pane_mut(focus).unwrap().selection =
+            Selection::new(vec![Range::new(9, 10), Range::new(0, 1)], 1);
+        f.do_(Search {
+            pattern: "ab".into(),
+            forward: true,
+        });
+        assert_eq!(f.sel().ranges(), &[Range::new(3, 5), Range::new(9, 10)]);
+        assert_eq!(f.sel().primary(), Range::new(3, 5));
     }
 
     #[test]
