@@ -113,31 +113,92 @@ impl Session {
         {
             return Ok(());
         }
-        let win = self.window_mut(w).expect("window exists");
-        let prompt = win.prompt.as_mut().expect("prompt open");
-        let kind = prompt.kind;
-        if kind == PromptKind::Command
-            && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
-            && key.mods == Default::default()
-        {
-            let space = win.space;
-            let root = self.space(space).expect("space exists").root.clone();
-            let win = self.window_mut(w).expect("window exists");
-            let prompt = win.prompt.as_mut().expect("prompt open");
-            prompt.complete(key.code == KeyCode::Tab, |before| {
-                complete_command_line(before, &root)
-            });
-            return Ok(());
+        let (space, options, kind, has_completion, active_start) = {
+            let win = self.window(w).expect("window exists");
+            let prompt = win.prompt.as_ref().expect("prompt open");
+            (
+                win.space,
+                win.options,
+                prompt.kind,
+                prompt.completion.is_some(),
+                (prompt.kind == PromptKind::Command)
+                    .then(|| prompt.completion.as_ref().map(|c| c.start))
+                    .flatten(),
+            )
+        };
+        if kind == PromptKind::Command {
+            let plain = key.mods == Default::default();
+            let ctrl = key.mods.ctrl && !key.mods.alt;
+            if plain && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                let root = self.space(space).expect("space exists").root.clone();
+                let prompt = self
+                    .window_mut(w)
+                    .expect("window exists")
+                    .prompt
+                    .as_mut()
+                    .expect("prompt open");
+                prompt.complete(key.code == KeyCode::Tab, |before| {
+                    complete_command_line(before, &root, &options)
+                });
+                return Ok(());
+            }
+            if has_completion {
+                let prompt = self
+                    .window_mut(w)
+                    .expect("window exists")
+                    .prompt
+                    .as_mut()
+                    .expect("prompt open");
+                if (plain && key.code == KeyCode::Down) || (ctrl && key.code == KeyCode::Char('n'))
+                {
+                    prompt.complete_step(true);
+                    return Ok(());
+                }
+                if (plain && key.code == KeyCode::Up) || (ctrl && key.code == KeyCode::Char('p')) {
+                    prompt.complete_step(false);
+                    return Ok(());
+                }
+                if plain && key.code == KeyCode::Enter {
+                    if prompt.accept_completion() {
+                        return Ok(());
+                    }
+                } else if ctrl && key.code == KeyCode::Char('y') {
+                    if !prompt.accept_completion() {
+                        prompt.completion = None;
+                    }
+                    return Ok(());
+                } else if (plain && key.code == KeyCode::Esc)
+                    || (ctrl && key.code == KeyCode::Char('e'))
+                {
+                    prompt.completion = None;
+                    return Ok(());
+                }
+            }
         }
         if kind == PromptKind::Filter {
             return self.filter_key(w, key);
         }
+        let is_edit_key = matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
+            || (matches!(key.code, KeyCode::Char(_)) && !key.mods.ctrl && !key.mods.alt);
         let id = match kind {
             PromptKind::Lua(id) => Some(id),
             _ => None,
         };
+        let win = self.window_mut(w).expect("window exists");
+        let prompt = win.prompt.as_mut().expect("prompt open");
         match prompt.handle(key) {
             PromptEvent::Pending => {
+                if let Some(orig_start) = active_start
+                    && is_edit_key
+                {
+                    let root = self.space(space).expect("space exists").root.clone();
+                    let win = self.window_mut(w).expect("window exists");
+                    let options = win.options;
+                    let prompt = win.prompt.as_mut().expect("prompt open");
+                    prompt.refresh_completion(orig_start, |before| {
+                        complete_command_line(before, &root, &options)
+                    });
+                }
                 if matches!(kind, PromptKind::Search { .. }) {
                     self.incsearch(w);
                     self.update_search_flash(w);
@@ -1027,5 +1088,155 @@ mod tests {
         k(&mut f.s, f.w, ":e rel.txt");
         press(&mut f.s, f.w, KeyCode::Enter);
         assert_eq!(f.text(), "hello");
+    }
+
+    #[test]
+    fn command_completion_fuzzy_set_and_bool() {
+        let mut f = with_text("x");
+        assert!(f.win().options.relativenumber);
+        k(&mut f.s, f.w, ":set rnb");
+        press(&mut f.s, f.w, KeyCode::Tab);
+        assert_eq!(f.win().prompt.as_ref().unwrap().line, "set relativenumber");
+        k(&mut f.s, f.w, " f");
+        press(&mut f.s, f.w, KeyCode::Tab);
+        assert_eq!(
+            f.win().prompt.as_ref().unwrap().line,
+            "set relativenumber false"
+        );
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert!(f.win().prompt.is_none());
+        assert!(!f.win().options.relativenumber);
+    }
+
+    #[test]
+    fn command_completion_live_filters_navigates_and_accepts() {
+        let mut f = with_text("x");
+        assert!(!f.win().options.cursorblink);
+        k(&mut f.s, f.w, ":set ");
+        press(&mut f.s, f.w, KeyCode::Tab);
+        // Opening completion leaves the prompt line unchanged.
+        assert_eq!(f.win().prompt.as_ref().unwrap().line, "set ");
+        assert_eq!(
+            f.win()
+                .prompt
+                .as_ref()
+                .unwrap()
+                .completion
+                .as_ref()
+                .unwrap()
+                .items
+                .len(),
+            14
+        );
+        // Typing live-filters the popup.
+        k(&mut f.s, f.w, "cul");
+        let c = f
+            .win()
+            .prompt
+            .as_ref()
+            .unwrap()
+            .completion
+            .as_ref()
+            .unwrap();
+        assert_eq!(c.items.len(), 2);
+        assert_eq!(c.items[0].text, "cursorline");
+        let second = c.items[1].text.clone();
+        assert_eq!(second, "cursorblink");
+        // Navigate with Down / ctrl-n / Up / ctrl-p, then accept with Enter.
+        press(&mut f.s, f.w, KeyCode::Down);
+        assert_eq!(
+            f.win()
+                .prompt
+                .as_ref()
+                .unwrap()
+                .completion
+                .as_ref()
+                .unwrap()
+                .selected,
+            1
+        );
+        press_key(&mut f.s, f.w, Key::ctrl('p'));
+        assert_eq!(
+            f.win()
+                .prompt
+                .as_ref()
+                .unwrap()
+                .completion
+                .as_ref()
+                .unwrap()
+                .selected,
+            0
+        );
+        press_key(&mut f.s, f.w, Key::ctrl('n'));
+        press(&mut f.s, f.w, KeyCode::Enter);
+        let p = f.win().prompt.as_ref().unwrap();
+        assert_eq!(p.line, "set cursorblink");
+        assert!(p.completion.is_none());
+        // Second Enter executes the command.
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert!(f.win().prompt.is_none());
+        assert!(f.win().options.cursorblink);
+    }
+
+    #[test]
+    fn command_completion_narrowed_to_one_accepts_on_tab_and_recovers_on_backspace() {
+        let mut f = with_text("x");
+        k(&mut f.s, f.w, ":set ");
+        press(&mut f.s, f.w, KeyCode::Tab);
+        k(&mut f.s, f.w, "zzz");
+        assert!(
+            f.win()
+                .prompt
+                .as_ref()
+                .unwrap()
+                .completion
+                .as_ref()
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        press(&mut f.s, f.w, KeyCode::Backspace);
+        k(&mut f.s, f.w, "rel");
+        assert_eq!(
+            f.win()
+                .prompt
+                .as_ref()
+                .unwrap()
+                .completion
+                .as_ref()
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+        press(&mut f.s, f.w, KeyCode::Tab);
+        let p = f.win().prompt.as_ref().unwrap();
+        assert_eq!(p.line, "set relativenumber");
+        assert!(p.completion.is_none());
+
+        // ctrl-y accepts too; Esc / ctrl-e close completion without closing the prompt.
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, ":set ");
+        press(&mut f.s, f.w, KeyCode::Tab);
+        k(&mut f.s, f.w, "tw");
+        press_key(&mut f.s, f.w, Key::ctrl('y'));
+        assert_eq!(f.win().prompt.as_ref().unwrap().line, "set tab_width");
+        press(&mut f.s, f.w, KeyCode::Esc);
+
+        k(&mut f.s, f.w, ":set ");
+        press(&mut f.s, f.w, KeyCode::Tab);
+        press(&mut f.s, f.w, KeyCode::Esc);
+        let p = f.win().prompt.as_ref().unwrap();
+        assert!(p.completion.is_none());
+        assert_eq!(p.line, "set ");
+        press(&mut f.s, f.w, KeyCode::Tab);
+        press_key(&mut f.s, f.w, Key::ctrl('e'));
+        let p = f.win().prompt.as_ref().unwrap();
+        assert!(p.completion.is_none());
+        assert_eq!(p.line, "set ");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert!(f.win().prompt.is_none());
     }
 }

@@ -294,7 +294,15 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             if let Some(c) = &prompt.completion
                 && y > 0
             {
-                render_completion(&mut grid, y - 1, win.width, c, &session.highlights);
+                let start_col = char_col(&text, prefix.chars().count() + c.start, tab_width);
+                let min_top = u16::from(session.bufferline_shown(w));
+                render_completion(
+                    &mut grid,
+                    (win.width, y, min_top),
+                    start_col.saturating_sub(skip),
+                    c,
+                    &session.highlights,
+                );
             }
         } else if let Some(msg) = &win.message {
             let style = if msg.error {
@@ -398,32 +406,76 @@ fn render_confirm(
     }
 }
 
-/// One row of candidates above the prompt, the selected one `PmenuSel`,
-/// starting late enough that the selection is visible.
-fn render_completion(grid: &mut Grid, y: u16, width: u16, c: &Completion, hl: &Highlights) {
-    let (menu, sel) = (hl.ui("Pmenu"), hl.ui("PmenuSel"));
-    let width = width as usize;
-    let cells: Vec<String> = c.items.iter().map(|i| format!(" {i} ")).collect();
-    let widths: Vec<usize> = cells
-        .iter()
-        .map(|s| layout_line(s, 1).iter().map(|g| g.width).sum())
-        .collect();
-    let mut first = 0;
-    while first < c.selected && widths[first..=c.selected].iter().sum::<usize>() > width {
-        first += 1;
+/// A vertical menu of completion candidates above the prompt, anchored near
+/// `anchor_x`, scrolling to keep the selection in view and highlighting
+/// fuzzy-matched characters with `PickerMatch`.
+fn render_completion(
+    grid: &mut Grid,
+    (width, bottom, min_top): (u16, u16, u16),
+    anchor_x: usize,
+    c: &Completion,
+    hl: &Highlights,
+) {
+    if c.items.is_empty() || bottom <= min_top || width < 4 {
+        return;
     }
-    grid.put_line(0, y, width as u16, "", menu, 1);
-    let mut x = 0;
-    for (i, cell) in cells.iter().enumerate().skip(first) {
-        if x >= width {
-            break;
+    let avail = (bottom - min_top) as usize;
+    let shown = c.items.len().min(MENU_ROWS).min(avail);
+    let sel_idx = c.selected.min(c.items.len() - 1);
+    let first = if sel_idx >= shown {
+        sel_idx + 1 - shown
+    } else {
+        0
+    };
+    let cells = |s: &str| layout_line(s, 1).iter().map(|g| g.width).sum::<usize>();
+    let label_w = c.items.iter().map(|i| cells(&i.text)).max().unwrap_or(0);
+    let detail_w = c.items.iter().map(|i| cells(&i.detail)).max().unwrap_or(0);
+    let inner = label_w + if detail_w > 0 { 2 + detail_w } else { 0 };
+    let box_w = (inner + 2).min(width as usize);
+    let x = anchor_x.min(width as usize - box_w);
+    let (menu, sel, matched) = (hl.ui("Pmenu"), hl.ui("PmenuSel"), hl.ui("PickerMatch"));
+    let top = bottom - shown as u16;
+    for (i, item) in c.items.iter().enumerate().skip(first).take(shown) {
+        let raw = if detail_w > 0 {
+            let pad = label_w.saturating_sub(cells(&item.text));
+            let dpad = detail_w.saturating_sub(cells(&item.detail));
+            format!(
+                " {}{}  {}{} ",
+                item.text,
+                " ".repeat(pad),
+                item.detail,
+                " ".repeat(dpad)
+            )
+        } else {
+            format!(" {} ", item.text)
+        };
+        let row_style = if i == sel_idx { sel } else { menu };
+        let row_y = top + (i - first) as u16;
+        let truncated = cells(&raw) > box_w;
+        grid.put_line(
+            x as u16,
+            row_y,
+            box_w as u16,
+            &fit(&raw, box_w),
+            row_style,
+            1,
+        );
+        let limit = if truncated {
+            box_w.saturating_sub(1)
+        } else {
+            box_w
+        };
+        let hit_style = row_style.overlaid(matched);
+        for g in layout_line(&item.text, 1) {
+            if 1 + g.col + g.width > limit {
+                break;
+            }
+            if item.hits.binary_search(&(g.char_start as u32)).is_ok() {
+                for dc in 0..g.width {
+                    grid.set_style((x + 1 + g.col + dc) as u16, row_y, hit_style);
+                }
+            }
         }
-        let style = if i == c.selected { sel } else { menu };
-        grid.put_line(x as u16, y, (width - x) as u16, cell, style, 1);
-        x += widths[i];
-    }
-    if x < width {
-        grid.put_line(x as u16, y, (width - x) as u16, "", menu, 1);
     }
 }
 
@@ -1613,7 +1665,7 @@ mod tests {
     }
 
     use crate::core::action::InsertPos;
-    use crate::core::prompt::{Prompt, PromptKind};
+    use crate::core::prompt::{CompletionItem, Prompt, PromptKind};
     use crate::core::selection::{Range, Selection};
     use crate::render::style::Color;
 
@@ -2618,40 +2670,84 @@ mod tests {
     }
 
     #[test]
-    fn completion_row_above_prompt() {
-        let mut f = fx(20, 4, "abc");
+    fn completion_popup_above_prompt_with_details_and_hits() {
+        let mut f = fx(32, 6, "abc");
         f.s.window_mut(f.w).unwrap().prompt = Some(Prompt {
             kind: PromptKind::Command,
             label: String::new(),
-            line: "write".into(),
-            cursor: 5,
+            line: "set cl".into(),
+            cursor: 6,
             completion: Some(Completion {
-                items: vec!["write".into(), "write-quit".into()],
+                items: vec![
+                    CompletionItem {
+                        text: "cursorline".into(),
+                        detail: "false".into(),
+                        hits: vec![0, 6],
+                    },
+                    CompletionItem {
+                        text: "cursorblink".into(),
+                        detail: "false".into(),
+                        hits: vec![0, 7],
+                    },
+                ],
                 selected: 0,
-                start: 0,
+                start: 4,
             }),
         });
         let fr = frame(&f);
-        assert_eq!(fr.grid.lines()[2], " write  write-quit  ");
-        assert!(fr.grid.get(1, 2).style.bold);
-        assert!(!fr.grid.get(8, 2).style.bold && fr.grid.get(8, 2).style.reverse);
+        // `:` + "set " = column 5; box width = 1 + 11 + 2 + 5 + 1 = 20.
+        assert_eq!(&fr.grid.lines()[3][5..25], " cursorline   false ");
+        assert_eq!(&fr.grid.lines()[4][5..25], " cursorblink  false ");
+        let matched = f.s.highlights.ui("PickerMatch");
+        // Row 3 is selected (PmenuSel: bold, not reverse), with hits at 'c' (6) and 'l' (12).
+        assert!(fr.grid.get(5, 3).style.bold);
+        assert!(!fr.grid.get(5, 3).style.reverse);
+        assert_eq!(fr.grid.get(6, 3).style.fg, matched.fg);
+        assert_eq!(fr.grid.get(12, 3).style.fg, matched.fg);
+        assert_ne!(fr.grid.get(7, 3).style.fg, matched.fg);
+        // Row 4 is unselected (Pmenu: reverse, not bold), with hits at 'c' (6) and 'l' (13).
+        assert!(fr.grid.get(5, 4).style.reverse && !fr.grid.get(5, 4).style.bold);
+        assert_eq!(fr.grid.get(6, 4).style.fg, matched.fg);
+        assert!(fr.grid.get(6, 4).style.reverse);
+        assert_eq!(fr.grid.get(13, 4).style.fg, matched.fg);
     }
 
     #[test]
-    fn completion_row_scrolls_to_selection() {
-        let mut f = fx(8, 4, "abc");
-        f.s.window_mut(f.w).unwrap().prompt = Some(Prompt {
-            kind: PromptKind::Command,
-            label: String::new(),
-            line: String::new(),
-            cursor: 0,
-            completion: Some(Completion {
-                items: vec!["aaaa".into(), "bbbb".into()],
-                selected: 1,
-                start: 0,
-            }),
-        });
-        assert_eq!(frame(&f).grid.lines()[2], " bbbb   ");
+    fn completion_popup_scrolls_and_respects_bufferline() {
+        let mut f = fx(14, 5, "abc");
+        {
+            let win = f.s.window_mut(f.w).unwrap();
+            win.options.bufferline = true;
+            win.options.bufferline_auto_hide = false;
+            win.prompt = Some(Prompt {
+                kind: PromptKind::Command,
+                label: String::new(),
+                line: String::new(),
+                cursor: 0,
+                completion: Some(Completion {
+                    items: vec![
+                        CompletionItem::plain("aaaa"),
+                        CompletionItem::plain("bbbb"),
+                        CompletionItem::plain("cccc"),
+                        CompletionItem::plain("dddd"),
+                    ],
+                    selected: 3,
+                    start: 0,
+                }),
+            });
+        }
+        let fr = frame(&f);
+        // Height 5: row 0 = bufferline, row 4 = prompt, rows 1..4 (3 rows) = completion.
+        assert_eq!(
+            fr.grid.lines()[1..4]
+                .iter()
+                .map(|r| &r[1..7])
+                .collect::<Vec<_>>(),
+            [" bbbb ", " cccc ", " dddd "]
+        );
+        // Row 0 keeps the bufferline, not overwritten by completion.
+        assert!(!fr.grid.lines()[0].contains("aaaa"));
+        assert!(fr.grid.get(1, 3).style.bold);
     }
 
     #[test]

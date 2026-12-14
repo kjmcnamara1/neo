@@ -57,8 +57,28 @@ pub struct Prompt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletionItem {
+    /// Full replacement for the completed word.
+    pub text: String,
+    /// Optional right-hand annotation (e.g. current option value / range).
+    pub detail: String,
+    /// Sorted char indices within `text` matched by the fuzzy query.
+    pub hits: Vec<u32>,
+}
+
+impl CompletionItem {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            detail: String::new(),
+            hits: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Completion {
-    pub items: Vec<String>,
+    pub items: Vec<CompletionItem>,
     pub selected: usize,
     /// Char index where the completed word starts; it ends at the cursor.
     pub start: usize,
@@ -116,47 +136,106 @@ impl Prompt {
             .map_or(self.line.len(), |(i, _)| i)
     }
 
+    /// Text left of the prompt cursor.
+    pub fn before_cursor(&self) -> &str {
+        &self.line[..self.byte_at(self.cursor)]
+    }
+
     /// Tab completion: the first press asks `candidates` (given the text left
-    /// of the cursor, returning the word's start and its replacements) and
-    /// inserts the first; a lone candidate is accepted outright. Later
-    /// presses cycle, backward when `forward` is false.
+    /// of the cursor, returning the word's start and its replacements). A lone
+    /// candidate is accepted outright; several open the completion list without
+    /// altering the prompt so typing continues to filter. Later presses cycle,
+    /// or accept if narrowed to a single item.
     pub fn complete(
         &mut self,
         forward: bool,
-        candidates: impl FnOnce(&str) -> (usize, Vec<String>),
+        candidates: impl FnOnce(&str) -> Option<(usize, Vec<CompletionItem>)>,
     ) {
-        let (start, selected) = match &mut self.completion {
-            Some(c) => {
-                let n = c.items.len();
-                c.selected = if forward {
-                    (c.selected + 1) % n
-                } else {
-                    (c.selected + n - 1) % n
-                };
-                (c.start, c.selected)
+        if self.completion.is_some() {
+            let single = self
+                .completion
+                .as_ref()
+                .filter(|c| c.items.len() == 1)
+                .map(|c| (c.start, c.items[0].text.clone()));
+            if let Some((start, text)) = single {
+                self.completion = None;
+                self.replace_word(start, &text);
+            } else {
+                self.complete_step(forward);
             }
-            None => {
-                let before = &self.line[..self.byte_at(self.cursor)];
-                let (start, items) = candidates(before);
-                if items.is_empty() {
-                    return;
-                }
-                let selected = if forward { 0 } else { items.len() - 1 };
-                if items.len() > 1 {
-                    self.completion = Some(Completion {
-                        items,
-                        selected,
-                        start,
-                    });
-                } else {
-                    self.replace_word(start, &items[0]);
-                    return;
-                }
-                (start, selected)
-            }
+            return;
+        }
+        let Some((start, items)) = candidates(self.before_cursor()) else {
+            return;
         };
-        let item = self.completion.as_ref().expect("completing").items[selected].clone();
-        self.replace_word(start, &item);
+        if items.is_empty() {
+            return;
+        }
+        if items.len() == 1 {
+            self.replace_word(start, &items[0].text);
+            return;
+        }
+        let selected = if forward { 0 } else { items.len() - 1 };
+        self.completion = Some(Completion {
+            items,
+            selected,
+            start,
+        });
+    }
+
+    /// Steps the completion selection forward or backward, wrapping around.
+    pub fn complete_step(&mut self, forward: bool) -> bool {
+        let Some(c) = &mut self.completion else {
+            return false;
+        };
+        let n = c.items.len();
+        if n == 0 {
+            return false;
+        }
+        c.selected = if forward {
+            (c.selected + 1) % n
+        } else {
+            (c.selected + n - 1) % n
+        };
+        true
+    }
+
+    /// Replaces the completed word with the selected completion item and closes
+    /// the popup.
+    pub fn accept_completion(&mut self) -> bool {
+        let Some(c) = self.completion.as_ref() else {
+            return false;
+        };
+        let Some(item) = c.items.get(c.selected) else {
+            return false;
+        };
+        let (start, text) = (c.start, item.text.clone());
+        self.completion = None;
+        self.replace_word(start, &text);
+        true
+    }
+
+    /// Re-runs `candidates` after an edit while completion was open, keeping
+    /// the popup active while the completed word still starts at `orig_start`.
+    pub fn refresh_completion(
+        &mut self,
+        orig_start: usize,
+        candidates: impl FnOnce(&str) -> Option<(usize, Vec<CompletionItem>)>,
+    ) {
+        if self.cursor < orig_start {
+            self.completion = None;
+            return;
+        }
+        match candidates(self.before_cursor()) {
+            Some((start, items)) if start == orig_start => {
+                self.completion = Some(Completion {
+                    items,
+                    selected: 0,
+                    start,
+                });
+            }
+            _ => self.completion = None,
+        }
     }
 
     fn replace_word(&mut self, start: usize, with: &str) {
@@ -259,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn complete_cycles_and_keeps_text_after_cursor() {
+    fn complete_opens_cycles_and_accepts_keeping_text_after_cursor() {
         let mut p = Prompt::new(PromptKind::Command);
         for c in "e a tail".chars() {
             p.handle(Key::char(c));
@@ -267,30 +346,84 @@ mod tests {
         p.cursor = 3;
         let cands = |before: &str| {
             assert_eq!(before, "e a");
-            (2, vec!["ab".to_string(), "abc/".to_string()])
+            Some((
+                2,
+                vec![CompletionItem::plain("ab"), CompletionItem::plain("abc/")],
+            ))
         };
         p.complete(true, cands);
-        assert_eq!((p.line.as_str(), p.cursor), ("e ab tail", 4));
+        // Opening completion does not overwrite the prompt line yet.
+        assert_eq!((p.line.as_str(), p.cursor), ("e a tail", 3));
+        assert_eq!(p.completion.as_ref().unwrap().selected, 0);
         p.complete(true, |_| unreachable!());
-        assert_eq!((p.line.as_str(), p.cursor), ("e abc/ tail", 6));
+        assert_eq!(p.completion.as_ref().unwrap().selected, 1);
         p.complete(true, |_| unreachable!());
-        assert_eq!(p.line, "e ab tail");
+        assert_eq!(p.completion.as_ref().unwrap().selected, 0);
         p.complete(false, |_| unreachable!());
-        assert_eq!(p.line, "e abc/ tail");
-        p.handle(key(KeyCode::End));
+        assert_eq!(p.completion.as_ref().unwrap().selected, 1);
+        assert!(p.accept_completion());
+        assert_eq!((p.line.as_str(), p.cursor), ("e abc/ tail", 6));
         assert!(p.completion.is_none());
+        assert!(!p.accept_completion());
     }
 
     #[test]
-    fn complete_single_candidate_is_accepted() {
+    fn complete_single_candidate_is_accepted_and_empty_noop() {
         let mut p = Prompt::new(PromptKind::Command);
         p.handle(Key::char('w'));
-        p.complete(true, |_| (0, vec!["write".to_string()]));
+        p.complete(true, |_| Some((0, vec![CompletionItem::plain("write")])));
         assert_eq!(
             (p.line.as_str(), p.cursor, p.completion.is_none()),
             ("write", 5, true)
         );
-        p.complete(true, |_| (0, vec![]));
-        assert_eq!(p.line, "write");
+        p.complete(true, |_| Some((0, vec![])));
+        assert_eq!((p.line.as_str(), p.completion.is_none()), ("write", true));
+        p.complete(true, |_| None);
+        assert_eq!((p.line.as_str(), p.completion.is_none()), ("write", true));
+    }
+
+    #[test]
+    fn complete_narrowed_to_one_accepts_on_tab_and_refresh_recovers() {
+        let mut p = Prompt::new(PromptKind::Command);
+        for c in "set ".chars() {
+            p.handle(Key::char(c));
+        }
+        p.complete(true, |_| {
+            Some((
+                4,
+                vec![
+                    CompletionItem::plain("cursorblink"),
+                    CompletionItem::plain("cursorline"),
+                ],
+            ))
+        });
+        assert_eq!(p.completion.as_ref().unwrap().items.len(), 2);
+        // Narrow to 0 matches: completion stays open with empty items.
+        p.handle(Key::char('z'));
+        p.refresh_completion(4, |_| Some((4, vec![])));
+        assert_eq!(p.completion.as_ref().unwrap().items.len(), 0);
+        // Backspace and narrow to 1 match, then Tab accepts it immediately.
+        p.handle(key(KeyCode::Backspace));
+        p.handle(Key::char('c'));
+        p.handle(Key::char('l'));
+        p.refresh_completion(4, |_| Some((4, vec![CompletionItem::plain("cursorline")])));
+        assert_eq!(p.completion.as_ref().unwrap().items.len(), 1);
+        p.complete(true, |_| unreachable!());
+        assert_eq!(p.line, "set cursorline");
+        assert_eq!(p.cursor, 14);
+        assert!(p.completion.is_none());
+    }
+
+    #[test]
+    fn refresh_completion_closes_when_cursor_moves_before_start_or_start_changes() {
+        let mut p = Prompt::new(PromptKind::Command);
+        for c in "set ab".chars() {
+            p.handle(Key::char(c));
+        }
+        p.refresh_completion(4, |_| Some((0, vec![CompletionItem::plain("set")])));
+        assert!(p.completion.is_none());
+        p.cursor = 3;
+        p.refresh_completion(4, |_| unreachable!());
+        assert!(p.completion.is_none());
     }
 }

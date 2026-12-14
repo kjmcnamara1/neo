@@ -148,6 +148,109 @@ M.lsp_workspace_symbols = lsp("workspace_symbols", "Workspace symbols", true)
 -- Items already in `opts.buf` (multi-result goto).
 M.locations = { title = "Locations" }
 
+local function apply_option(p, opt, value)
+  local in_list = p.panel and neo.win.valid(p.panel) and neo.win.current() == p.panes.list
+  local row = in_list and neo.selections()[1].head[1] or 0
+  local ok, err = pcall(neo.cmd, "set " .. opt.name .. " " .. tostring(value))
+  if not ok then
+    local msg = tostring(err):match("^([^\n]*)"):gsub("^runtime error: ", ""):gsub("^lua: ", "")
+    neo.notify(msg, true)
+    return
+  end
+  if p.panel and neo.win.valid(p.panel) then
+    p:refresh()
+    if neo.win.current() == p.panes.list then
+      local shown = neo.items.shown(p.buf)
+      local target
+      for i, it in ipairs(shown) do
+        if it.option and it.option.name == opt.name then
+          target = i - 1
+          break
+        end
+      end
+      if not target and #shown > 0 then
+        target = math.min(row, #shown - 1)
+      end
+      if target then
+        neo.set_selections({ { cursor = { target, 0 } } })
+      end
+    end
+  end
+end
+
+local function step_option(delta)
+  return function(p)
+    local item = p:current()
+    if not item or not item.option then
+      return
+    end
+    local opt = item.option
+    if opt.type == "bool" then
+      apply_option(p, opt, not opt.value)
+    else
+      apply_option(p, opt, math.max(opt.min, math.min(opt.max, opt.value + delta)))
+    end
+  end
+end
+
+M.options = {
+  title = "Options",
+  layout = { float = { width = 0.7, height = 0.6 }, "list" },
+  items = function()
+    local opts = neo.options()
+    local name_w, val_w = 0, 5
+    for _, o in ipairs(opts) do
+      name_w = math.max(name_w, #o.name)
+      val_w = math.max(val_w, #tostring(o.value))
+    end
+    local out = {}
+    for _, o in ipairs(opts) do
+      local val = tostring(o.value)
+      local val_group = o.type == "int" and "PickerKind" or (o.value and "StatusLineAdded" or "PickerDir")
+      local desc = o.description
+      if o.type == "int" then
+        desc = desc .. " (" .. o.min .. "-" .. o.max .. ")"
+      end
+      out[#out + 1] = {
+        segments = {
+          { o.name .. string.rep(" ", name_w - #o.name + 2) },
+          { val, val_group },
+          { string.rep(" ", val_w - #val + 2) },
+          { desc, "PickerDir" },
+        },
+        option = o,
+      }
+    end
+    return out
+  end,
+  confirm = function(p, item)
+    if not item or not item.option then
+      return
+    end
+    local opt = item.option
+    if opt.type == "bool" then
+      apply_option(p, opt, not opt.value)
+    else
+      neo.prompt(opt.name .. " (" .. opt.min .. "-" .. opt.max .. ") [" .. opt.value .. "]: ", function(val)
+        val = val:match("^%s*(.-)%s*$")
+        if val ~= "" then
+          apply_option(p, opt, val)
+        end
+      end)
+    end
+  end,
+  keys = {
+    ["ctrl-a"] = step_option(1),
+    ["ctrl-x"] = step_option(-1),
+    r = function(p)
+      local item = p:current()
+      if item and item.option then
+        apply_option(p, item.option, item.option.default)
+      end
+    end,
+  },
+}
+
 M.pickers = {
   title = "Pickers",
   layout = "select",

@@ -617,6 +617,7 @@ fn with_host<R>(
                 s.pane_mut(focus)
                     .ok_or_else(|| rt("no focused pane"))?
                     .selection = sel;
+                s.ensure_cursor_visible(w);
                 Ok(())
             })?,
         )?;
@@ -2000,5 +2001,38 @@ mod tests {
             &[crate::core::keyparse::parse_keys("esc").unwrap()[0]],
         );
         assert_eq!(text_of(&f), None);
+    }
+
+    #[test]
+    fn options_lists_all_with_types_ranges_and_window_values() {
+        let mut f = fx(80, 24);
+        f.open_text("a\n");
+        init(&mut f, "");
+        f.do_(SetOption {
+            name: "tab_width".into(),
+            value: "2".into(),
+        });
+        f.do_(SetOption {
+            name: "cursorline".into(),
+            value: "true".into(),
+        });
+        lua(
+            &mut f,
+            r#"
+            local opts = neo.options()
+            assert(#opts == 14)
+            local by = {}
+            for _, o in ipairs(opts) do
+                by[o.name] = o
+                assert(type(o.description) == "string" and #o.description > 0)
+            end
+            assert(by.tab_width.type == "int")
+            assert(by.tab_width.value == 2 and by.tab_width.default == 4)
+            assert(by.tab_width.min == 1 and by.tab_width.max == 16)
+            assert(by.cursorline.type == "bool")
+            assert(by.cursorline.value == true and by.cursorline.default == false)
+            "#,
+        )
+        .unwrap();
     }
 }
