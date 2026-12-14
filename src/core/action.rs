@@ -235,6 +235,11 @@ pub enum Action {
     RenamePrompt,
     /// Renames the symbol under the cursor everywhere (`:rename <name>`).
     LspRename(String),
+    /// Prompts for a new name for the current space (`rename_space`).
+    RenameSpacePrompt,
+    /// Renames the current space; `None` restores the default name
+    /// derived from its root (`:rename-space [name]`).
+    RenameSpace(Option<String>),
     /// Names the focused terminal buffer; `None` restores the default
     /// `<cwd>: <process>` name (`:rename-terminal [name]`).
     RenameTerminal(Option<String>),
@@ -820,6 +825,20 @@ impl Session {
             }
             Action::RenamePrompt => self.rename_prompt(w).map_err(failed)?,
             Action::LspRename(name) => self.lsp_rename(w, &name).map_err(failed)?,
+            Action::RenameSpacePrompt => {
+                let cur = self
+                    .space(space)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+                let mut prompt = Prompt::new(PromptKind::RenameSpace);
+                prompt.label = "rename space: ".to_string();
+                prompt.cursor = cur.chars().count();
+                prompt.line = cur;
+                self.window_mut(w).expect("window exists").prompt = Some(prompt);
+            }
+            Action::RenameSpace(name) => {
+                self.rename_space(space, name.as_deref()).map_err(failed)?;
+            }
             Action::RenameTerminal(name) => {
                 let buf = self.focused_buffer(w);
                 let term = self.buffer_mut(buf).and_then(|b| b.term.as_mut());
@@ -2070,6 +2089,73 @@ pub(crate) mod tests {
         f.s.apply(f.w, CloseSpace { force: false }).unwrap();
         assert!(f.s.window(w2).is_none());
         assert!(f.s.window(f.w).is_none());
+    }
+
+    #[test]
+    fn rename_space_command_and_prompt() {
+        let mut f = fx(80, 24);
+        let space = f.win().space;
+        assert_eq!(f.s.space(space).unwrap().name, "proj");
+
+        let key = |code| Key {
+            code,
+            mods: Default::default(),
+        };
+        let type_str = |f: &mut Fx, s: &str| {
+            for c in s.chars() {
+                f.s.handle_key(f.w, Key::char(c));
+            }
+        };
+
+        // `:rename-space backend` via command prompt.
+        f.s.handle_key(f.w, Key::char(':'));
+        type_str(&mut f, "rename-space backend");
+        f.s.handle_key(f.w, key(KeyCode::Enter));
+        assert_eq!(f.s.space(space).unwrap().name, "backend");
+
+        // `:rename-space` alone restores the directory name.
+        f.s.handle_key(f.w, Key::char(':'));
+        type_str(&mut f, "rename-space");
+        f.s.handle_key(f.w, key(KeyCode::Enter));
+        assert_eq!(f.s.space(space).unwrap().name, "proj");
+
+        // `RenameSpacePrompt` prefills the current name; Esc cancels.
+        f.do_(RenameSpacePrompt);
+        let p = f.win().prompt.as_ref().unwrap();
+        assert_eq!(p.kind, PromptKind::RenameSpace);
+        assert_eq!(p.prefix_text(), "rename space: ");
+        assert_eq!(p.line, "proj");
+        f.s.handle_key(f.w, key(KeyCode::Esc));
+        assert!(f.win().prompt.is_none());
+        assert_eq!(f.s.space(space).unwrap().name, "proj");
+
+        // Submitting a new name from the prompt renames the space.
+        f.do_(RenameSpacePrompt);
+        f.s.handle_key(f.w, Key::ctrl('u'));
+        type_str(&mut f, "api");
+        f.s.handle_key(f.w, key(KeyCode::Enter));
+        assert_eq!(f.s.space(space).unwrap().name, "api");
+
+        // Submitting an empty name from the prompt reports an error.
+        f.do_(RenameSpacePrompt);
+        f.s.handle_key(f.w, Key::ctrl('u'));
+        f.s.handle_key(f.w, key(KeyCode::Enter));
+        assert_eq!(
+            f.win().message.as_ref().unwrap().text,
+            "space name cannot be empty"
+        );
+        assert!(f.win().message.as_ref().unwrap().error);
+        assert_eq!(f.s.space(space).unwrap().name, "api");
+
+        // Renaming to another space's name shows an error.
+        let other = f._tmp.path().join("other");
+        std::fs::create_dir_all(other.join(".git")).unwrap();
+        f.s.attach(&other, &SpaceRequest::Auto, 80, 24);
+        let err =
+            f.s.apply(f.w, RenameSpace(Some("other".into())))
+                .unwrap_err();
+        assert_eq!(err.to_string(), "space \"other\" already exists");
+        assert_eq!(f.s.space(space).unwrap().name, "api");
     }
 
     #[test]

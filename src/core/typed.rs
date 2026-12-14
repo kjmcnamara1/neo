@@ -39,6 +39,7 @@ pub const COMMANDS: &[&str] = &[
     "reload-all",
     "reload-config",
     "rename",
+    "rename-space",
     "rename-terminal",
     "set",
     "sp",
@@ -138,6 +139,7 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "lsp-info" => Ok(vec![Action::LspInfo]),
         "rename" if args.is_empty() => Err("usage: :rename <name>".to_string()),
         "rename" => Ok(vec![Action::LspRename(args.to_string())]),
+        "rename-space" => Ok(vec![Action::RenameSpace(name_arg())]),
         "rename-terminal" => Ok(vec![Action::RenameTerminal(name_arg())]),
         "lsp-stop" => Ok(vec![Action::LspStop(name_arg())]),
         "lsp-restart" => Ok(vec![Action::LspRestart(name_arg())]),
@@ -171,6 +173,11 @@ mod tests {
             ]
         );
         assert_eq!(parse("earlier 3").unwrap(), vec![Earlier(3)]);
+        assert_eq!(parse("rename-space").unwrap(), vec![RenameSpace(None)]);
+        assert_eq!(
+            parse("rename-space my space").unwrap(),
+            vec![RenameSpace(Some("my space".into()))]
+        );
         assert_eq!(
             parse("rename-terminal").unwrap(),
             vec![RenameTerminal(None)]

@@ -244,6 +244,7 @@ mod tests {
         )
         .unwrap();
         f.do_(SplitPane(Axis::Column));
+        f.do_(RenameSpace(Some("backend".into())));
         let term =
             f.s.create_terminal(f.root(), Some("top".into()), None, 80, 24);
         f.s.show_buffer(f.w, term);
@@ -255,6 +256,7 @@ mod tests {
         assert_eq!(s.snapshot(), snap.renumbered(&s.snapshot()));
         let w = s.attach(&f.root(), &SpaceRequest::Auto, 80, 24);
         let win = s.window(w).unwrap();
+        assert_eq!(s.space(win.space).unwrap().name, "backend");
         assert_eq!(win.layout.tiled_panes().len(), 3);
         let first = s.pane(win.layout.tiled_panes()[0]).unwrap().buffer;
         assert!(s.buffer(first).unwrap().modified(), "unsaved edit restored");
