@@ -411,8 +411,18 @@ impl Session {
             .unwrap_or_else(|| layout.tiled_panes()[0])
     }
 
-    fn unique_space_name(&self, base: &str) -> String {
-        let taken = |n: &str| self.spaces.values().any(|s| s.name == n);
+    fn default_space_name(root: &Path) -> String {
+        root.file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "root".to_string())
+    }
+
+    fn unique_space_name(&self, base: &str, exclude: Option<SpaceId>) -> String {
+        let taken = |n: &str| {
+            self.spaces
+                .values()
+                .any(|s| Some(s.id) != exclude && s.name == n)
+        };
         if !taken(base) {
             return base.to_string();
         }
@@ -422,15 +432,49 @@ impl Session {
             .expect("unbounded range")
     }
 
+    pub(crate) fn rename_space(
+        &mut self,
+        space: SpaceId,
+        name: Option<&str>,
+    ) -> Result<(), String> {
+        let root = self
+            .spaces
+            .get(&space)
+            .ok_or_else(|| "no space".to_string())?
+            .root
+            .clone();
+        let next = match name {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("space name cannot be empty".into());
+                }
+                if trimmed.chars().any(char::is_control) {
+                    return Err("space name cannot contain control characters".into());
+                }
+                if self
+                    .spaces
+                    .values()
+                    .any(|s| s.id != space && s.name == trimmed)
+                {
+                    return Err(format!("space \"{trimmed}\" already exists"));
+                }
+                trimmed.to_string()
+            }
+            None => self.unique_space_name(&Self::default_space_name(&root), Some(space)),
+        };
+        if let Some(sp) = self.spaces.get_mut(&space) {
+            sp.name = next;
+        }
+        Ok(())
+    }
+
     pub(crate) fn create_space(&mut self, name: Option<&str>, root: PathBuf) -> SpaceId {
         let base = match name {
             Some(n) => n.to_string(),
-            None => root
-                .file_name()
-                .map(|f| f.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "root".to_string()),
+            None => Self::default_space_name(&root),
         };
-        let name = self.unique_space_name(&base);
+        let name = self.unique_space_name(&base, None);
         let id = SpaceId(self.alloc());
         self.spaces.insert(
             id,
@@ -2245,6 +2289,46 @@ mod tests {
         let sp = s.space(space_of(&s, w1)).unwrap();
         assert_eq!(sp.name, "x");
         assert_eq!(sp.root, a);
+    }
+
+    #[test]
+    fn rename_space_validates_uniqueness_and_restores_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = project(&tmp, "proj");
+        let mut s = Session::new("t");
+        let w1 = s.attach(&root, &Auto, 80, 24);
+        let w2 = s.attach(&root, &New, 80, 24);
+        let sp1 = space_of(&s, w1);
+        let sp2 = space_of(&s, w2);
+        assert_eq!(s.space(sp1).unwrap().name, "proj");
+        assert_eq!(s.space(sp2).unwrap().name, "proj-2");
+
+        // Renaming to own name succeeds as a no-op.
+        s.rename_space(sp1, Some("  proj  ")).unwrap();
+        assert_eq!(s.space(sp1).unwrap().name, "proj");
+
+        // Empty or control names are rejected.
+        assert!(s.rename_space(sp1, Some("   ")).is_err());
+        assert!(s.rename_space(sp1, Some("a\nb")).is_err());
+
+        // Renaming to another space's name is rejected.
+        assert_eq!(
+            s.rename_space(sp2, Some("proj")).unwrap_err(),
+            "space \"proj\" already exists"
+        );
+
+        // Renaming to a free name updates lookup by Named.
+        s.rename_space(sp1, Some("backend")).unwrap();
+        assert_eq!(s.space(sp1).unwrap().name, "backend");
+        let w3 = s.attach(&tmp.path().join("other"), &Named("backend".into()), 80, 24);
+        assert_eq!(space_of(&s, w3), sp1);
+
+        // Restoring default name for sp2 picks "proj" now that it is free;
+        // restoring sp1 then dedupes to "proj-2".
+        s.rename_space(sp2, None).unwrap();
+        assert_eq!(s.space(sp2).unwrap().name, "proj");
+        s.rename_space(sp1, None).unwrap();
+        assert_eq!(s.space(sp1).unwrap().name, "proj-2");
     }
 
     #[test]

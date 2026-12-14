@@ -13,6 +13,8 @@ pub enum PromptKind {
     Lua(u32),
     /// The new name for the symbol under the cursor.
     Rename,
+    /// The new name for the current space.
+    RenameSpace,
     /// A regex for `s`, `S`, `K` or `alt-K`.
     Regex(RegexOp),
     /// The query of the focused item buffer, applied as it is typed.
@@ -111,7 +113,7 @@ impl Prompt {
     /// What the prompt line starts with on screen.
     pub fn prefix_text(&self) -> String {
         match self.kind {
-            PromptKind::Lua(_) | PromptKind::Rename => self.label.clone(),
+            PromptKind::Lua(_) | PromptKind::Rename | PromptKind::RenameSpace => self.label.clone(),
             PromptKind::Regex(op) => op.label().to_string(),
             PromptKind::Filter => "filter: ".to_string(),
             _ => self.prefix().to_string(),
@@ -120,9 +122,11 @@ impl Prompt {
 
     pub fn prefix(&self) -> char {
         match self.kind {
-            PromptKind::Lua(_) | PromptKind::Rename | PromptKind::Regex(_) | PromptKind::Filter => {
-                ':'
-            }
+            PromptKind::Lua(_)
+            | PromptKind::Rename
+            | PromptKind::RenameSpace
+            | PromptKind::Regex(_)
+            | PromptKind::Filter => ':',
             PromptKind::Command => ':',
             PromptKind::Search { forward: true } => '/',
             PromptKind::Search { forward: false } => '?',

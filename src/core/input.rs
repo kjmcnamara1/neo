@@ -241,6 +241,7 @@ impl Session {
                     PromptKind::Lua(id) => self.run_lua(w, LuaCall::Prompt(id, s)),
                     PromptKind::Filter => unreachable!("filter keys go to filter_key"),
                     PromptKind::Rename => self.apply(w, Action::LspRename(s)),
+                    PromptKind::RenameSpace => self.apply(w, Action::RenameSpace(Some(s))),
                     PromptKind::Regex(op) => self.apply(w, Action::SelectRegex { op, pattern: s }),
                     PromptKind::Search { forward } => {
                         let a = if s.is_empty() {

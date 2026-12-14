@@ -213,6 +213,7 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:vs [path]` / `:vsplit` | vertical split, optionally opening `path` |
 | `:sp [path]` / `:split` | horizontal split, optionally opening `path` |
 | `:close-space` | close this space |
+| `:rename-space [name]` | rename the current space; no name restores the directory name |
 | `:space <name-or-path>` / `:workspace <name-or-path>` | switch to a space by name/id, or open a directory as a space |
 | `:detach` | detach this terminal, keeping everything |
 | `:earlier [n]` / `:later [n]` | step through history by time |
@@ -313,7 +314,7 @@ Action names:
 
 **Search and prompt:** `search_forward` `search_backward` `search_next` `search_prev` `search_selection` `command_prompt`
 
-**Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `delete_buffer` `delete_buffer_force` `close_window` `close_space` `write` `write_quit` `write_all` `detach`
+**Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `delete_buffer` `delete_buffer_force` `close_window` `close_space` `rename_space` `write` `write_quit` `write_all` `detach`
 
 **Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `format_selections` `completion` `rename_symbol` `code_action` `select_references` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
 
