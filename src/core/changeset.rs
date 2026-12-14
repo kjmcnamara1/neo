@@ -4,10 +4,11 @@
 use std::collections::VecDeque;
 
 use ropey::Rope;
+use serde::{Deserialize, Serialize};
 
 use crate::core::selection::{Range, Selection};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
     Retain(usize),
     Delete(usize),
@@ -20,7 +21,7 @@ pub enum Assoc {
     After,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ChangeSet {
     ops: Vec<Operation>,
     len: usize,
@@ -114,6 +115,42 @@ impl ChangeSet {
         }
         push_op(&mut ops, Operation::Retain(len - pos));
         ChangeSet::from_ops(ops, len)
+    }
+
+    pub fn len_before(&self) -> usize {
+        self.len
+    }
+
+    pub fn ops_valid(&self) -> bool {
+        let mut before = 0usize;
+        let mut after = 0usize;
+        for op in &self.ops {
+            match op {
+                Operation::Retain(n) => {
+                    before = match before.checked_add(*n) {
+                        Some(v) => v,
+                        None => return false,
+                    };
+                    after = match after.checked_add(*n) {
+                        Some(v) => v,
+                        None => return false,
+                    };
+                }
+                Operation::Delete(n) => {
+                    before = match before.checked_add(*n) {
+                        Some(v) => v,
+                        None => return false,
+                    };
+                }
+                Operation::Insert(s) => {
+                    after = match after.checked_add(char_len(s)) {
+                        Some(v) => v,
+                        None => return false,
+                    };
+                }
+            }
+        }
+        before == self.len && after == self.len_after
     }
 
     /// The changes as `(from, to, inserted)` in the old text's positions,

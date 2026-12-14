@@ -141,7 +141,7 @@ pub fn snapshot_path(session: &str) -> io::Result<PathBuf> {
 }
 
 /// `$XDG_STATE_HOME/neo` (if absolute), else `$HOME/.local/state/neo`.
-fn state_dir() -> io::Result<PathBuf> {
+pub fn state_dir() -> io::Result<PathBuf> {
     let base = match absolute_env_dir(std::env::var_os("XDG_STATE_HOME")) {
         Some(b) => b,
         None => {

@@ -53,6 +53,16 @@ pub enum SpaceRequest {
     New,
 }
 
+fn should_skip_last_pos(path: &Path, lang: Option<&str>) -> bool {
+    if lang == Some("gitcommit") {
+        return true;
+    }
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("COMMIT_EDITMSG" | "MERGE_MSG" | "REBASE_EDITMSG" | "SQUASH_MSG" | "TAG_EDITMSG")
+    )
+}
+
 /// What a git query is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GitTarget {
@@ -299,6 +309,8 @@ pub struct Session {
     pub(crate) syntax: SyntaxLoader,
     config_dir: Option<PathBuf>,
     site_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    pub(crate) last_positions: Vec<(PathBuf, usize, usize)>,
     /// Grammars being installed in the background.
     installing: BTreeSet<String>,
     /// Buffers waiting on each install (beyond those of that language),
@@ -374,6 +386,8 @@ impl Session {
             syntax: SyntaxLoader::new(),
             config_dir: None,
             site_dir: None,
+            state_dir: None,
+            last_positions: Vec::new(),
             installing: BTreeSet::new(),
             install_buffers: BTreeMap::new(),
             install_failed: BTreeSet::new(),
@@ -728,6 +742,10 @@ impl Session {
     /// loaded from a copy under `<dir>/parsers`.
     pub fn set_cache_dir(&mut self, dir: PathBuf) {
         self.syntax.languages.set_copy_dir(dir.join("parsers"));
+    }
+
+    pub fn set_state_dir(&mut self, dir: PathBuf) {
+        self.state_dir = Some(dir);
     }
 
     /// The system runtime: its `lua/` is on `package.path` and its
@@ -1332,7 +1350,34 @@ impl Session {
             Some(b) => b,
             None => {
                 let id = BufferId(self.next_id);
-                let buffer = Buffer::open(id, path)?;
+                let mut buffer = Buffer::open(id, path)?;
+                if let Some(dir) = &self.state_dir {
+                    let lang = self.config.filetype.detect(path).or_else(|| {
+                        crate::syntax::filetype::Filetypes::merged(
+                            &self.config.filetype,
+                            &self.lua_layer.filetype,
+                        )
+                        .detect(path)
+                    });
+                    let mut opts =
+                        Options::resolve(&[&self.config.options, &self.lua_layer.options]);
+                    if let Some(l) = lang.as_deref() {
+                        if let Some(fl) = self.config.filetype_options.get(l) {
+                            opts.apply(fl);
+                        }
+                        if let Some(fl) = self.lua_layer.filetype_options.get(l) {
+                            opts.apply(fl);
+                        }
+                    }
+                    if opts.undofile
+                        && let Some((mut hist, saved)) =
+                            crate::core::persist::load_undo_file(dir, path, &buffer.text)
+                    {
+                        let mut saved = saved;
+                        hist.trim_to(opts.undolevels, &mut saved);
+                        buffer.set_history(hist, saved);
+                    }
+                }
                 self.next_id += 1;
                 self.buffers.insert(id, buffer);
                 id
@@ -1347,13 +1392,18 @@ impl Session {
     }
 
     /// Shows `buf` in the window's focused pane with the cursor at the
-    /// start, and adds it to the window's space. A scratch buffer it
-    /// replaces is dropped if no other pane shows it.
+    /// start (or restored last position for file buffers), and adds it to
+    /// the window's space. A scratch buffer it replaces is dropped if no
+    /// other pane shows it.
     pub(crate) fn show_buffer(&mut self, w: WindowId, buf: BufferId) {
         let Some(win) = self.windows.get(&w) else {
             return;
         };
         let (space, focus) = (win.space, win.focus);
+        let old = self.panes.get(&focus).map(|p| p.buffer);
+        if old.is_some_and(|o| o != buf) {
+            self.record_pane_position(focus);
+        }
         let len = self.buffers.get(&buf).map_or(0, |b| b.text.len_chars());
         let pane = self.panes.get_mut(&focus).expect("focused pane exists");
         let old = pane.buffer;
@@ -1372,6 +1422,7 @@ impl Session {
             b.transient = false;
         }
         if old != buf {
+            self.restore_last_position(w, buf);
             self.drop_if_orphan(old);
         }
     }
@@ -1383,6 +1434,7 @@ impl Session {
         let mut shown = Vec::new();
         for p in win.layout.panes() {
             if let Some(pane) = self.panes.remove(&p) {
+                self.record_position(pane.buffer, &pane.selection);
                 shown.push(pane.buffer);
             }
         }
@@ -1427,6 +1479,13 @@ impl Session {
 
     /// The one way a buffer leaves the session.
     pub(crate) fn remove_buffer(&mut self, b: BufferId) {
+        if self
+            .buffers
+            .get(&b)
+            .is_some_and(|buf| !buf.modified() && !buf.has_pending())
+        {
+            self.save_buffer_undo(None, b);
+        }
         let Some(removed) = self.buffers.remove(&b) else {
             return;
         };
@@ -2081,6 +2140,15 @@ impl Session {
         if !force && let Some(names) = self.unsaved_names(Closing::Session) {
             return Err(format!("unsaved changes: {names}; use --force to override"));
         }
+        let clean: Vec<BufferId> = self
+            .buffers
+            .values()
+            .filter(|b| !b.modified() && !b.has_pending())
+            .map(|b| b.id)
+            .collect();
+        for b in clean {
+            self.save_buffer_undo(None, b);
+        }
         self.quit();
         Ok(())
     }
@@ -2178,6 +2246,7 @@ impl Session {
         {
             b.edit(changes.clone(), &before, &after, group);
         }
+        self.trim_buffer_history(Some(w), buf);
         self.sync_panes(Some((focus, after)), buf, &changes);
         true
     }
@@ -2210,7 +2279,53 @@ impl Session {
         if let Some(b) = self.buffers.get_mut(&buf) {
             b.edit(changes.clone(), &before, &after, group);
         }
+        self.trim_buffer_history(None, buf);
         self.sync_panes(None, buf, &changes);
+    }
+
+    pub(crate) fn trim_buffer_history(&mut self, w: Option<WindowId>, buf: BufferId) {
+        let Some(b) = self.buffers.get(&buf) else {
+            return;
+        };
+        if b.has_pending() {
+            return;
+        }
+        let w = w.or_else(|| self.window_for_buffer(buf));
+        let max_levels = match w {
+            Some(w) => self.buffer_options(w, buf).undolevels,
+            None => Options::resolve(&[&self.config.options, &self.lua_layer.options]).undolevels,
+        };
+        if let Some(b) = self.buffers.get_mut(&buf) {
+            b.trim_history(max_levels);
+        }
+    }
+
+    pub(crate) fn save_buffer_undo(&mut self, w: Option<WindowId>, buf: BufferId) {
+        let Some(dir) = self.state_dir.clone() else {
+            return;
+        };
+        let w = w.or_else(|| self.window_for_buffer(buf));
+        let opts = match w {
+            Some(w) => self.buffer_options(w, buf),
+            None => Options::resolve(&[&self.config.options, &self.lua_layer.options]),
+        };
+        if !opts.undofile {
+            return;
+        }
+        if let Some(b) = self.buffers.get_mut(&buf) {
+            if b.nofile || b.explorer.is_some() || b.term.is_some() || b.multi.is_some() {
+                return;
+            }
+            if b.has_pending() {
+                return;
+            }
+            let Some(path) = b.path.clone() else {
+                return;
+            };
+            b.trim_history(opts.undolevels);
+            let (hist, saved) = b.history_for_save();
+            crate::core::persist::save_undo_file(&dir, &path, &b.text, hist, saved);
+        }
     }
 
     /// After `changes` landed in `buf`: the pane in `focus` takes its
@@ -2340,7 +2455,69 @@ impl Session {
         let Some(pane) = self.panes.remove(&id) else {
             return;
         };
+        self.record_position(pane.buffer, &pane.selection);
         self.drop_if_orphan(pane.buffer);
+    }
+
+    pub(crate) fn pane_file_position(
+        &self,
+        buf: BufferId,
+        sel: &Selection,
+    ) -> Option<(PathBuf, usize, usize)> {
+        let b = self.buffers.get(&buf)?;
+        let path = b.path.as_ref()?;
+        if b.nofile || b.explorer.is_some() || b.term.is_some() || b.multi.is_some() {
+            return None;
+        }
+        if should_skip_last_pos(path, self.buffer_language(buf).as_deref()) {
+            return None;
+        }
+        let pos = sel.primary().cursor().min(b.text.len_chars());
+        let line = b.text.char_to_line(pos);
+        let col = pos - crate::core::text::line_start(&b.text, line);
+        Some((path.clone(), line, col))
+    }
+
+    pub(crate) fn record_position(&mut self, buf: BufferId, sel: &Selection) {
+        if let Some((path, line, col)) = self.pane_file_position(buf, sel) {
+            crate::core::persist::push_last_position(&mut self.last_positions, path, line, col);
+        }
+    }
+
+    fn record_pane_position(&mut self, pid: PaneId) {
+        if let Some(p) = self.panes.get(&pid) {
+            let (buf, sel) = (p.buffer, p.selection.clone());
+            self.record_position(buf, &sel);
+        }
+    }
+
+    fn restore_last_position(&mut self, w: WindowId, buf: BufferId) {
+        let Some(b) = self.buffers.get(&buf) else {
+            return;
+        };
+        let Some(path) = b.path.as_ref() else {
+            return;
+        };
+        if b.nofile || b.explorer.is_some() || b.term.is_some() || b.multi.is_some() {
+            return;
+        }
+        if should_skip_last_pos(path, self.buffer_language(buf).as_deref()) {
+            return;
+        }
+        let Some(&(_, line, col)) = self.last_positions.iter().rfind(|(p, _, _)| p == path) else {
+            return;
+        };
+        let focus = self.focused_pane_id(w);
+        let len = b.text.len_chars();
+        let line = line.min(last_line(&b.text));
+        let start = crate::core::text::line_start(&b.text, line);
+        let end = crate::core::text::line_end(&b.text, line);
+        let pos = (start + col).min(end);
+        let sel = crate::core::text::crlf_safe(&b.text, Selection::single(Range::point(pos, len)));
+        if let Some(pane) = self.panes.get_mut(&focus) {
+            pane.selection = sel;
+        }
+        self.ensure_cursor_visible(w);
     }
 
     pub fn enable_system_clipboard(&mut self) {

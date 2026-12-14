@@ -436,6 +436,20 @@ impl Buffer {
         self.pending.is_some()
     }
 
+    pub(crate) fn trim_history(&mut self, max_revisions: usize) {
+        self.history.trim_to(max_revisions, &mut self.saved);
+    }
+
+    pub(crate) fn set_history(&mut self, history: History, saved: usize) {
+        self.history = history;
+        self.saved = saved;
+        self.saved_in_pending = false;
+    }
+
+    pub(crate) fn history_for_save(&self) -> (&History, usize) {
+        (&self.history, self.saved)
+    }
+
     pub fn mark_saved(&mut self) {
         self.commit_pending();
         self.saved = self.history.current();

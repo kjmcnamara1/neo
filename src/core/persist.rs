@@ -5,19 +5,26 @@
 //! and terminal scrollback are not kept.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::changeset::ChangeSet;
+use crate::core::history::History;
 use crate::core::ids::{BufferId, PaneId, SpaceId};
 use crate::core::layout::{Layout, Tree};
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Session, Window};
 
+pub(crate) const MAX_LAST_POSITIONS: usize = 500;
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Default)]
 pub struct Snapshot {
     pub spaces: Vec<SpaceSnap>,
+    #[serde(default)]
+    pub last_positions: Vec<(PathBuf, usize, usize)>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -65,18 +72,33 @@ pub enum Shows {
 
 impl Session {
     pub fn snapshot(&self) -> Snapshot {
-        let spaces = self.spaces().map(|sp| {
-            let mut wins: Vec<&Window> =
-                sp.windows.iter().filter_map(|w| self.window(*w)).collect();
-            wins.sort_by_key(|w| w.detached_at.unwrap_or(u64::MAX));
-            SpaceSnap {
-                name: sp.name.clone(),
-                root: sp.root.clone(),
-                windows: wins.into_iter().map(|w| self.window_snap(w)).collect(),
-            }
-        });
+        let mut last_positions = self.last_positions.clone();
+        let spaces: Vec<SpaceSnap> = self
+            .spaces()
+            .map(|sp| {
+                let mut wins: Vec<&Window> =
+                    sp.windows.iter().filter_map(|w| self.window(*w)).collect();
+                wins.sort_by_key(|w| w.detached_at.unwrap_or(u64::MAX));
+                for w in &wins {
+                    for pid in w.layout.tiled_tree().panes() {
+                        if let Some(p) = self.pane(pid)
+                            && let Some((path, line, col)) =
+                                self.pane_file_position(p.buffer, &p.selection)
+                        {
+                            push_last_position(&mut last_positions, path, line, col);
+                        }
+                    }
+                }
+                SpaceSnap {
+                    name: sp.name.clone(),
+                    root: sp.root.clone(),
+                    windows: wins.into_iter().map(|w| self.window_snap(w)).collect(),
+                }
+            })
+            .collect();
         Snapshot {
-            spaces: spaces.collect(),
+            spaces,
+            last_positions,
         }
     }
 
@@ -134,6 +156,11 @@ impl Session {
     /// Recreates the snapshot's spaces with every window detached, so the
     /// next `neo` in a project reattaches its most recent window.
     pub fn restore(&mut self, snap: Snapshot) {
+        self.last_positions = snap.last_positions;
+        if self.last_positions.len() > MAX_LAST_POSITIONS {
+            let drop_n = self.last_positions.len() - MAX_LAST_POSITIONS;
+            self.last_positions.drain(..drop_n);
+        }
         for sp in snap.spaces {
             let space = self.create_space(Some(&sp.name), sp.root);
             for w in sp.windows {
@@ -221,6 +248,132 @@ impl Session {
     }
 }
 
+pub(crate) fn push_last_position(
+    list: &mut Vec<(PathBuf, usize, usize)>,
+    path: PathBuf,
+    line: usize,
+    col: usize,
+) {
+    list.retain(|(p, _, _)| p != &path);
+    list.push((path, line, col));
+    if list.len() > MAX_LAST_POSITIONS {
+        let extra = list.len() - MAX_LAST_POSITIONS;
+        list.drain(..extra);
+    }
+}
+
+pub(crate) fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+pub(crate) fn fnv1a_rope(rope: &ropey::Rope) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in rope.chunks() {
+        for &b in chunk.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+#[derive(Serialize, Deserialize)]
+struct UndoFile {
+    version: u8,
+    path: PathBuf,
+    content_hash: u64,
+    saved: usize,
+    history: History,
+}
+
+const UNDO_FILE_VERSION: u8 = 1;
+
+fn undo_file_path(state_dir: &Path, path: &Path) -> PathBuf {
+    let key = fnv1a_bytes(path.as_os_str().as_encoded_bytes());
+    state_dir.join("undo").join(format!("{key:016x}.bin"))
+}
+
+pub(crate) fn save_undo_file(
+    state_dir: &Path,
+    path: &Path,
+    text: &ropey::Rope,
+    history: &History,
+    saved: usize,
+) {
+    let target = undo_file_path(state_dir, path);
+    if history.len() <= 1 {
+        let _ = std::fs::remove_file(&target);
+        return;
+    }
+    let Some(dir) = target.parent() else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!("undo: {}: {e}", dir.display());
+        return;
+    }
+    let payload = UndoFile {
+        version: UNDO_FILE_VERSION,
+        path: path.to_path_buf(),
+        content_hash: fnv1a_rope(text),
+        saved,
+        history: history.clone(),
+    };
+    let Ok(bytes) = postcard::to_allocvec(&payload) else {
+        return;
+    };
+    let tmp = target.with_extension(format!("neo-{}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, &target)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("undo: {}: {e}", target.display());
+    }
+}
+
+pub(crate) fn load_undo_file(
+    state_dir: &Path,
+    path: &Path,
+    text: &ropey::Rope,
+) -> Option<(History, usize)> {
+    let file = undo_file_path(state_dir, path);
+    let bytes = match std::fs::read(&file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            eprintln!("undo: {}: {e}", file.display());
+            return None;
+        }
+    };
+    let Ok(data) = postcard::from_bytes::<UndoFile>(&bytes) else {
+        eprintln!("undo: ignoring corrupt undo file {}", file.display());
+        return None;
+    };
+    if data.version != UNDO_FILE_VERSION
+        || data.path != path
+        || data.content_hash != fnv1a_rope(text)
+        || !data.history.validate(text.len_chars())
+    {
+        eprintln!("undo: ignoring stale undo file for {}", path.display());
+        return None;
+    }
+    Some((data.history, data.saved))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +434,108 @@ mod tests {
                 }
             }
             self
+        }
+    }
+
+    #[test]
+    fn restores_last_cursor_position_and_skips_commit_msg() {
+        let mut f = fx(80, 24);
+        let root = f.root();
+        let p = root.join("notes.txt");
+        let other = root.join("other.txt");
+        let commit = root.join("COMMIT_EDITMSG");
+        std::fs::write(&p, "aaa\nbbbbb\nccc\n").unwrap();
+        std::fs::write(&other, "hello\n").unwrap();
+        std::fs::write(&commit, "msg\n").unwrap();
+
+        f.s.open_file(f.w, &p).unwrap();
+        // Move to line 1, col 3 (`bbb|bb`).
+        f.do_(Move(crate::core::motion::Motion::LineDown));
+        f.with(Move(crate::core::motion::Motion::CharRight), 3, '"')
+            .unwrap();
+        assert_eq!(f.sel().primary(), Range::new(7, 8));
+
+        // Switch away to record `p`'s cursor, then open `COMMIT_EDITMSG` at line 0 col 2.
+        f.s.open_file(f.w, &other).unwrap();
+        f.s.open_file(f.w, &commit).unwrap();
+        f.with(Move(crate::core::motion::Motion::CharRight), 2, '"')
+            .unwrap();
+        let snap = f.s.snapshot();
+
+        // Snapshot into a fresh session preserves cursor position for `p`, skips `COMMIT_EDITMSG`.
+        let mut s = Session::new("t");
+        s.restore(serde_json::from_slice(&serde_json::to_vec(&snap).unwrap()).unwrap());
+        let w = s.attach(&root, &SpaceRequest::Auto, 80, 24);
+        s.open_file(w, &p).unwrap();
+        let pane = s.window(w).unwrap().focus;
+        assert_eq!(s.pane(pane).unwrap().selection.primary(), Range::new(7, 8));
+        s.open_file(w, &commit).unwrap();
+        let pane = s.window(w).unwrap().focus;
+        assert_eq!(s.pane(pane).unwrap().selection.primary(), Range::new(0, 1));
+
+        // Cap evicts oldest entry beyond MAX_LAST_POSITIONS (500).
+        let mut list = Vec::new();
+        for i in 0..505 {
+            push_last_position(&mut list, root.join(format!("f{i}.txt")), i, 0);
+        }
+        assert_eq!(list.len(), MAX_LAST_POSITIONS);
+        assert_eq!(list[0].0, root.join("f5.txt"));
+    }
+
+    #[test]
+    fn persistent_undo_survives_restart_and_rejects_external_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        let file_path = root.join("work.txt");
+        std::fs::write(&file_path, "first\n").unwrap();
+
+        {
+            let mut s = Session::new("t1");
+            s.set_state_dir(state.clone());
+            let w = s.attach(&root, &SpaceRequest::Auto, 80, 24);
+            s.open_file(w, &file_path).unwrap();
+            s.apply(w, EnterInsert(crate::core::action::InsertPos::LineEnd))
+                .unwrap();
+            for c in " second".chars() {
+                s.apply(w, InsertChar(c)).unwrap();
+            }
+            s.apply(w, ExitInsert).unwrap();
+            s.apply(w, crate::core::action::Action::Write { path: None })
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&file_path).unwrap(),
+                "first second\n"
+            );
+            s.try_shutdown(false).unwrap();
+        }
+
+        // Reopen in fresh session: undo restores pre-save text ("first\n").
+        {
+            let mut s = Session::new("t2");
+            s.set_state_dir(state.clone());
+            let w = s.attach(&root, &SpaceRequest::Auto, 80, 24);
+            s.open_file(w, &file_path).unwrap();
+            let b = s.pane(s.window(w).unwrap().focus).unwrap().buffer;
+            assert_eq!(s.buffer(b).unwrap().text.to_string(), "first second\n");
+            s.apply(w, Undo).unwrap();
+            assert_eq!(s.buffer(b).unwrap().text.to_string(), "first\n");
+        }
+
+        // External edit on disk invalidates stale undo file cleanly.
+        std::fs::write(&file_path, "external\n").unwrap();
+        {
+            let mut s = Session::new("t3");
+            s.set_state_dir(state);
+            let w = s.attach(&root, &SpaceRequest::Auto, 80, 24);
+            s.open_file(w, &file_path).unwrap();
+            let b = s.pane(s.window(w).unwrap().focus).unwrap().buffer;
+            assert_eq!(s.buffer(b).unwrap().text.to_string(), "external\n");
+            s.apply(w, Undo).unwrap();
+            assert_eq!(s.buffer(b).unwrap().text.to_string(), "external\n");
+            let msg = s.window(w).unwrap().message.as_ref().unwrap().text.clone();
+            assert!(msg.contains("already at oldest change"), "{msg}");
         }
     }
 }

@@ -981,6 +981,7 @@ impl Session {
                             && b.pending_owner() == Some(w)
                         {
                             b.commit_pending();
+                            self.trim_buffer_history(Some(w), buf);
                         }
                         self.multi_exit_insert(w, buf);
                         self.set_selection(w, edit::gaps_to_points(&v.text, &v.sel));
@@ -1577,6 +1578,7 @@ impl Session {
         if let Some(w) = w {
             self.set_message(w, format!("written \"{name}\" {lines}L {bytes}B"), false);
         }
+        self.save_buffer_undo(w, buf);
         self.emit_event("BufWritePost", w, Some(buf), detail);
         Ok(())
     }

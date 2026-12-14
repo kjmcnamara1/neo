@@ -1,8 +1,13 @@
 //! Undo tree: every buffer's revision history. Revision 0 is the root.
 
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
 use crate::core::changeset::ChangeSet;
 use crate::core::selection::{Range, Selection};
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Revision {
     parent: usize,
     last_child: Option<usize>,
@@ -12,6 +17,7 @@ struct Revision {
     selection_after: Selection,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct History {
     revisions: Vec<Revision>,
     current: usize,
@@ -41,6 +47,167 @@ impl History {
 
     pub fn current(&self) -> usize {
         self.current
+    }
+
+    pub fn len(&self) -> usize {
+        self.revisions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.revisions.is_empty()
+    }
+
+    /// Structural validation of an untrusted/loaded history tree against the
+    /// current document char length.
+    pub fn validate(&self, current_text_len: usize) -> bool {
+        let Some(root) = self.revisions.first() else {
+            return false;
+        };
+        if self.current >= self.revisions.len() || root.parent != 0 {
+            return false;
+        }
+        if !root.changes.ops_valid() || !root.inversion.ops_valid() {
+            return false;
+        }
+        if self.revisions.len() == 1 {
+            return self.current == 0 && root.last_child.is_none();
+        }
+        for (i, r) in self.revisions.iter().enumerate() {
+            if let Some(c) = r.last_child
+                && (c <= i || c >= self.revisions.len() || self.revisions[c].parent != i)
+            {
+                return false;
+            }
+            if i == 0 {
+                continue;
+            }
+            if r.parent >= i
+                || !r.changes.ops_valid()
+                || !r.inversion.ops_valid()
+                || r.changes.len_before() != r.inversion.len_after()
+                || r.changes.len_after() != r.inversion.len_before()
+            {
+                return false;
+            }
+            if r.parent > 0
+                && r.changes.len_before() != self.revisions[r.parent].changes.len_after()
+            {
+                return false;
+            }
+        }
+        self.current == 0 || self.revisions[self.current].changes.len_after() == current_text_len
+    }
+
+    /// Caps stored revisions (excluding root) at `max_revisions`, promoting a
+    /// safe ancestor on the current chain to root so tree invariants hold.
+    pub fn trim_to(&mut self, max_revisions: usize, saved: &mut usize) {
+        if max_revisions == 0 {
+            *saved = if *saved == self.current {
+                0
+            } else {
+                usize::MAX
+            };
+            *self = History::new();
+            return;
+        }
+        if self.revisions.len() <= max_revisions + 1 {
+            return;
+        }
+        let mut chain = Vec::new();
+        let mut idx = self.current;
+        loop {
+            chain.push(idx);
+            if idx == 0 {
+                break;
+            }
+            idx = self.revisions[idx].parent;
+        }
+        chain.reverse();
+        let cut = chain.len().saturating_sub(max_revisions + 1);
+        let new_root = chain[cut];
+
+        let n = self.revisions.len();
+        let mut in_subtree = vec![false; n];
+        in_subtree[new_root] = true;
+        for i in (new_root + 1)..n {
+            let p = self.revisions[i].parent;
+            in_subtree[i] = in_subtree[p];
+        }
+
+        let mut kept = vec![false; n];
+        let mut kept_count = 0usize;
+        for &c in &chain[cut..] {
+            if !kept[c] {
+                kept[c] = true;
+                kept_count += 1;
+            }
+        }
+        let limit = max_revisions + 1;
+        for i in (new_root + 1..n).rev() {
+            if kept_count >= limit {
+                break;
+            }
+            if !in_subtree[i] || kept[i] {
+                continue;
+            }
+            // Count missing ancestors up to the already-kept subtree.
+            let mut missing = Vec::new();
+            let mut cur = i;
+            while !kept[cur] {
+                missing.push(cur);
+                cur = self.revisions[cur].parent;
+            }
+            if kept_count + missing.len() <= limit {
+                for m in missing {
+                    kept[m] = true;
+                    kept_count += 1;
+                }
+            }
+        }
+
+        let mut map = HashMap::with_capacity(kept_count);
+        let mut out = Vec::with_capacity(kept_count);
+        for (old_idx, rev) in self.revisions.iter().enumerate() {
+            if !kept[old_idx] {
+                continue;
+            }
+            let new_idx = out.len();
+            map.insert(old_idx, new_idx);
+            if old_idx == new_root {
+                let sel = rev.selection_after.clone();
+                out.push(Revision {
+                    parent: 0,
+                    last_child: None,
+                    changes: ChangeSet::default(),
+                    inversion: ChangeSet::default(),
+                    selection_before: sel.clone(),
+                    selection_after: sel,
+                });
+            } else {
+                out.push(Revision {
+                    parent: map[&rev.parent],
+                    last_child: None,
+                    changes: rev.changes.clone(),
+                    inversion: rev.inversion.clone(),
+                    selection_before: rev.selection_before.clone(),
+                    selection_after: rev.selection_after.clone(),
+                });
+            }
+        }
+        for (old_idx, &new_idx) in &map {
+            if let Some(c) = self.revisions[*old_idx].last_child
+                && let Some(&nc) = map.get(&c)
+            {
+                out[new_idx].last_child = Some(nc);
+            }
+        }
+        self.revisions = out;
+        self.current = map[&self.current];
+        *saved = if *saved == usize::MAX {
+            usize::MAX
+        } else {
+            map.get(saved).copied().unwrap_or(usize::MAX)
+        };
     }
 
     pub fn commit(
@@ -255,5 +422,39 @@ mod tests {
             Selection::single(Range::new(0, 0)),
         );
         assert_eq!(h.undo().unwrap().1.primary(), Range::new(3, 4));
+    }
+
+    #[test]
+    fn validate_and_trim_preserve_tree_invariants() {
+        let mut h = History::new();
+        let mut t = Rope::from("x");
+        for c in ["a", "b", "c", "d", "e"] {
+            let n = t.len_chars();
+            edit(&mut h, &mut t, n, n, c);
+        }
+        assert_eq!(t.to_string(), "xabcde");
+        assert!(h.validate(t.len_chars()));
+        assert!(!h.validate(999));
+
+        let mut saved = 4; // "xabcd"
+        h.trim_to(2, &mut saved);
+        assert_eq!(h.len(), 3);
+        assert_eq!(saved, 1);
+        assert!(h.validate(t.len_chars()));
+
+        // Undo 2 levels back to new root ("xabc"), then redo to "xabcde".
+        undo_apply(&mut h, &mut t);
+        undo_apply(&mut h, &mut t);
+        assert_eq!(t.to_string(), "xabc");
+        assert!(h.undo().is_none());
+        redo_apply(&mut h, &mut t);
+        redo_apply(&mut h, &mut t);
+        assert_eq!(t.to_string(), "xabcde");
+
+        // Zero undolevels clears history.
+        h.trim_to(0, &mut saved);
+        assert_eq!(h.len(), 1);
+        assert!(h.undo().is_none());
+        assert!(h.validate(t.len_chars()));
     }
 }

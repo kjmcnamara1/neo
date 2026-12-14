@@ -40,15 +40,16 @@ pub enum OptionValue {
 }
 
 /// The one table of options: (name, min, max).
-const OPTION_TABLE: [(&str, usize, usize); 4] = [
+const OPTION_TABLE: [(&str, usize, usize); 5] = [
     ("tab_width", 1, 16),
     ("indent_width", 1, 16),
     ("scrolloff", 0, 50),
     ("sidescrolloff", 0, 50),
+    ("undolevels", 0, 100_000),
 ];
 
 /// The on/off options.
-const BOOL_OPTIONS: [&str; 17] = [
+const BOOL_OPTIONS: [&str; 18] = [
     "cursorline",
     "ignorecase",
     "smartcase",
@@ -66,6 +67,7 @@ const BOOL_OPTIONS: [&str; 17] = [
     "autoreload",
     "autowrite",
     "confirm",
+    "undofile",
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
@@ -74,6 +76,7 @@ pub const OPTION_NAMES: &[&str] = &[
     OPTION_TABLE[1].0,
     OPTION_TABLE[2].0,
     OPTION_TABLE[3].0,
+    OPTION_TABLE[4].0,
     BOOL_OPTIONS[0],
     BOOL_OPTIONS[1],
     BOOL_OPTIONS[2],
@@ -91,6 +94,7 @@ pub const OPTION_NAMES: &[&str] = &[
     BOOL_OPTIONS[14],
     BOOL_OPTIONS[15],
     BOOL_OPTIONS[16],
+    BOOL_OPTIONS[17],
     "clipboard",
     "commentstring",
 ];
@@ -137,6 +141,8 @@ pub struct Options {
     pub autoreload: bool,
     pub autowrite: bool,
     pub confirm: bool,
+    pub undofile: bool,
+    pub undolevels: usize,
 }
 
 impl Default for Options {
@@ -165,6 +171,8 @@ impl Default for Options {
             autoreload: true,
             autowrite: false,
             confirm: false,
+            undofile: true,
+            undolevels: 10_000,
         }
     }
 }
@@ -177,6 +185,7 @@ pub struct OptionsLayer {
     pub indent_width: Option<usize>,
     pub scrolloff: Option<usize>,
     pub sidescrolloff: Option<usize>,
+    pub undolevels: Option<usize>,
     pub cursorline: Option<bool>,
     pub ignorecase: Option<bool>,
     pub smartcase: Option<bool>,
@@ -196,6 +205,7 @@ pub struct OptionsLayer {
     pub autoreload: Option<bool>,
     pub autowrite: Option<bool>,
     pub confirm: Option<bool>,
+    pub undofile: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -213,6 +223,7 @@ impl OptionsLayer {
             "indent_width" => Some(&mut self.indent_width),
             "scrolloff" => Some(&mut self.scrolloff),
             "sidescrolloff" => Some(&mut self.sidescrolloff),
+            "undolevels" => Some(&mut self.undolevels),
             _ => None,
         }
     }
@@ -236,6 +247,7 @@ impl OptionsLayer {
             "autoreload" => Some(&mut self.autoreload),
             "autowrite" => Some(&mut self.autowrite),
             "confirm" => Some(&mut self.confirm),
+            "undofile" => Some(&mut self.undofile),
             _ => None,
         }
     }
@@ -257,6 +269,7 @@ impl OptionsLayer {
         ov!(indent_width);
         ov!(scrolloff);
         ov!(sidescrolloff);
+        ov!(undolevels);
         ov!(cursorline);
         ov!(ignorecase);
         ov!(smartcase);
@@ -275,6 +288,7 @@ impl OptionsLayer {
         ov!(autoreload);
         ov!(autowrite);
         ov!(confirm);
+        ov!(undofile);
         if let Some(cs) = &top.commentstring {
             self.commentstring = Some(cs.clone());
         }
@@ -353,6 +367,7 @@ impl Options {
             "indent_width" => Some(OptionValue::Int(self.indent_width)),
             "scrolloff" => Some(OptionValue::Int(self.scrolloff)),
             "sidescrolloff" => Some(OptionValue::Int(self.sidescrolloff)),
+            "undolevels" => Some(OptionValue::Int(self.undolevels)),
             "cursorline" => Some(OptionValue::Bool(self.cursorline)),
             "ignorecase" => Some(OptionValue::Bool(self.ignorecase)),
             "smartcase" => Some(OptionValue::Bool(self.smartcase)),
@@ -370,6 +385,7 @@ impl Options {
             "autoreload" => Some(OptionValue::Bool(self.autoreload)),
             "autowrite" => Some(OptionValue::Bool(self.autowrite)),
             "confirm" => Some(OptionValue::Bool(self.confirm)),
+            "undofile" => Some(OptionValue::Bool(self.undofile)),
             "clipboard" => Some(OptionValue::Str(self.clipboard.as_str().to_string())),
             "commentstring" => Some(OptionValue::Str(self.commentstring.clone())),
             _ => None,
@@ -391,6 +407,7 @@ impl Options {
         self.indent_width = l.indent_width.unwrap_or(self.indent_width);
         self.scrolloff = l.scrolloff.unwrap_or(self.scrolloff);
         self.sidescrolloff = l.sidescrolloff.unwrap_or(self.sidescrolloff);
+        self.undolevels = l.undolevels.unwrap_or(self.undolevels);
         self.cursorline = l.cursorline.unwrap_or(self.cursorline);
         self.ignorecase = l.ignorecase.unwrap_or(self.ignorecase);
         self.smartcase = l.smartcase.unwrap_or(self.smartcase);
@@ -409,6 +426,7 @@ impl Options {
         self.autoreload = l.autoreload.unwrap_or(self.autoreload);
         self.autowrite = l.autowrite.unwrap_or(self.autowrite);
         self.confirm = l.confirm.unwrap_or(self.confirm);
+        self.undofile = l.undofile.unwrap_or(self.undofile);
         if let Some(cs) = &l.commentstring {
             self.commentstring = cs.clone();
         }

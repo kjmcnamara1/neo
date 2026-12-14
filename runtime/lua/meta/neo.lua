@@ -28,6 +28,11 @@
 ---@field clipboard "none" | "unnamedplus" | "yank_only"
 ---@field commentstring string
 ---@field indent_guides boolean
+---@field autoreload boolean
+---@field autowrite boolean
+---@field confirm boolean
+---@field undofile boolean
+---@field undolevels integer 0..100000 (default 10000)
 
 ---@class NeoBufOptions : NeoOptions
 ---@field filetype string

@@ -63,6 +63,9 @@ fn run_server(session: &str) -> ExitCode {
         if let Some(dir) = neo::paths::cache_dir() {
             server.session_mut().set_cache_dir(dir);
         }
+        if let Ok(dir) = neo::paths::state_dir() {
+            server.session_mut().set_state_dir(dir);
+        }
         match neo::paths::system_runtime_dir() {
             Some(dir) => server.session_mut().set_system_runtime(dir),
             None => {
