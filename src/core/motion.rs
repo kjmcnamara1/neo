@@ -152,6 +152,7 @@ pub fn cursor_cols(text: &Rope, sel: &Selection, tab_width: usize) -> Vec<usize>
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Moves every range `count` visible lines up or down, onto the char
 /// under display column `cols[i]` (the line's end when it is shorter),
 /// so a column survives short lines in between. Lines hidden inside
