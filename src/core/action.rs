@@ -48,6 +48,10 @@ pub enum Action {
     EqualizePanes,
     /// `alt-k` (Insert): shows or hides LSP signature help.
     ToggleSignature,
+    /// `:cd [dir]`: sets the space root (home without an argument).
+    ChangeDir(Option<PathBuf>),
+    /// `:pwd`: shows the space root.
+    Pwd,
     /// `:move`: moves the focused buffer's file (servers told).
     MoveFile(PathBuf),
     /// `] ]` / `[ [`: the next or previous highlighted LSP reference.
@@ -547,6 +551,25 @@ impl Session {
             Action::TogglePin => self.toggle_pin(w),
             Action::DismissToasts => self.dismiss_toasts(w),
             Action::ToggleSignature => self.signature_toggle(w).map_err(ActionError::Failed)?,
+            Action::ChangeDir(dir) => {
+                let dir = dir
+                    .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                    .ok_or_else(|| failed("cd: no HOME".to_string()))?;
+                let dir = self.resolve_path(w, &dir);
+                if !dir.is_dir() {
+                    return Err(failed(format!("cd: not a directory: {}", dir.display())));
+                }
+                let sp = self.window(w).ok_or(ActionError::NoSuchWindow)?.space;
+                if let Some(space) = self.spaces.get_mut(&sp) {
+                    space.root = dir.clone();
+                }
+                self.space_refresh_git(sp);
+                self.set_message(w, dir.display().to_string(), false);
+            }
+            Action::Pwd => {
+                let root = self.resolve_path(w, Path::new("."));
+                self.set_message(w, root.display().to_string(), false);
+            }
             Action::MoveFile(to) => self.move_file(w, &to).map_err(ActionError::Failed)?,
             Action::GotoReference(fwd) => {
                 self.goto_reference(w, fwd).map_err(ActionError::Failed)?
@@ -2787,6 +2810,34 @@ pub(crate) mod tests {
         f.s.apply(f.w, ScrollLines(7)).unwrap();
         f.s.apply(f.w, SplitPane(Axis::Column)).unwrap();
         assert_eq!(f.scroll(), 7);
+    }
+
+    #[test]
+    fn cd_and_pwd() {
+        let mut f = fx(40, 10);
+        let root = f.root();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let msg = |f: &Fx| {
+            f.s.window(f.w)
+                .unwrap()
+                .message
+                .as_ref()
+                .unwrap()
+                .text
+                .clone()
+        };
+        for a in crate::core::typed::parse("cd sub").unwrap() {
+            f.do_(a);
+        }
+        assert_eq!(f.s.resolve_path(f.w, Path::new("x")), root.join("sub/x"));
+        for a in crate::core::typed::parse("pwd").unwrap() {
+            f.do_(a);
+        }
+        assert_eq!(msg(&f), root.join("sub").display().to_string());
+        assert!(
+            f.s.apply(f.w, Action::ChangeDir(Some("nope".into())))
+                .is_err()
+        );
     }
 
     #[test]

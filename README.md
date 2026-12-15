@@ -238,6 +238,7 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:format` / `:fmt` | have the language server format the buffer |
 | `:rename <name>` | rename the symbol under the cursor everywhere |
 | `:move <path>` | move the file (language servers are told) |
+| `:cd [dir]` / `:pwd` | change / show the space root (relative paths resolve against it; no argument: home) |
 | `:wa` / `:write-all` | save every modified buffer that has a file |
 | `:bn` / `:bnext`, `:bp` / `:bprev` | show the space's next / previous buffer |
 | `:bd [buf]` / `:bdelete` / `:buffer-delete` | delete any buffer (current, or by id, path, or name; `:bd!` discards unsaved changes) |
