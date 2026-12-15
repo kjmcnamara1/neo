@@ -215,7 +215,9 @@ function neo_api.set_theme(name) end
 ---@field sign_hl_group? string
 ---@field number_hl_group? string
 ---@field line_hl_group? string
----@field virt_text? {[1]: string, [2]?: string}[] end-of-line chunks
+---@field virt_text? {[1]: string, [2]?: string}[] virtual text chunks
+---@field virt_text_pos? "eol"|"inline"|"overlay" where virt_text goes (default "eol")
+---@field virt_lines? {[1]: string, [2]?: string}[][] virtual lines below the mark's line
 
 ---@class NeoExtmark
 ---@field id integer

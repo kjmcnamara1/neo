@@ -1566,6 +1566,45 @@ fn render_pane(
             .filter(|r| !r.is_empty())
             .collect();
 
+        // Inline/overlay virtual text starting on this row, by
+        // absolute char (fold rows show none).
+        let chunks_width = |chunks: &[(String, Style)]| -> usize {
+            chunks
+                .iter()
+                .map(|(t, _)| {
+                    layout_line(t, tab_width)
+                        .last()
+                        .map_or(0, |g| g.col + g.width)
+                })
+                .sum()
+        };
+        type Chunks<'a> = &'a Vec<(String, Style)>;
+        let mut row_inline: Vec<(usize, usize, Chunks)> = Vec::new();
+        let mut row_overlay: Vec<(usize, Chunks)> = Vec::new();
+        if !is_fold {
+            for (k, chunks) in &ext.inline {
+                if *k >= line_start && *k < line_end {
+                    row_inline.push((*k, chunks_width(chunks), chunks));
+                }
+            }
+            for (k, chunks) in &ext.overlay {
+                if *k >= line_start && *k < line_end {
+                    row_overlay.push((*k, chunks));
+                }
+            }
+            row_inline.sort_by_key(|(k, _, _)| *k);
+            row_overlay.sort_by_key(|(k, _)| *k);
+        }
+        let inline_before = |rel: usize| -> usize {
+            row_inline
+                .iter()
+                .filter(|(k, _, _)| *k - line_start <= rel)
+                .map(|(_, w, _)| *w)
+                .sum()
+        };
+        let mut shift_acc = 0usize;
+        let mut overlay_cells: Vec<(String, Style)> = Vec::new();
+        let mut overlay_idx = 0usize;
         for g in &glyphs {
             if decor.is_some_and(|d| g.char_start >= d.visible) {
                 break;
@@ -1574,10 +1613,43 @@ fn render_pane(
                 continue;
             }
             let gcol = (g.col as isize + shift).max(0) as usize;
-            if gcol + g.width <= hscroll {
+            let (abs_start, abs_end) = (line_start + g.char_start, line_start + g.char_end);
+            // Inline virtual text at this glyph paints before it and
+            // pushes it and everything after right.
+            for &(k, _, chunks) in &row_inline {
+                if k == abs_start {
+                    let mut col = gcol + shift_acc;
+                    for (text, st) in chunks {
+                        col = draw_eol_span(
+                            grid,
+                            (rect, y),
+                            hscroll,
+                            col,
+                            text,
+                            row_normal.overlaid(*st),
+                            tab_width,
+                        );
+                    }
+                    shift_acc = col.saturating_sub(gcol);
+                }
+            }
+            if let Some(&(_, chunks)) = row_overlay.iter().find(|(k, _)| *k == abs_start) {
+                overlay_cells.clear();
+                overlay_idx = 0;
+                for (text, st) in chunks {
+                    let style = row_normal.overlaid(*st);
+                    for og in layout_line(text, tab_width) {
+                        overlay_cells.push((og.symbol.clone(), style));
+                        for _ in 1..og.width {
+                            overlay_cells.push((String::new(), style));
+                        }
+                    }
+                }
+            }
+            let pcol = gcol + shift_acc;
+            if pcol + g.width <= hscroll {
                 continue;
             }
-            let (abs_start, abs_end) = (line_start + g.char_start, line_start + g.char_end);
             let selected = row_ranges
                 .iter()
                 .any(|r| r.from() < abs_end && abs_start < r.to());
@@ -1652,9 +1724,9 @@ fn render_pane(
                 None => style,
             };
             if let Some(ListGlyph::Tab((a, b, c_opt))) = list_glyph {
-                let end_col = (gcol + g.width).min(hscroll + width);
-                for col in gcol.max(hscroll)..end_col {
-                    let k = col - gcol;
+                let end_col = (pcol + g.width).min(hscroll + width);
+                for col in pcol.max(hscroll)..end_col {
+                    let k = col - pcol;
                     let ch = if k == 0 {
                         label.map_or(a, |(l, _)| l)
                     } else if let Some(c) = c_opt.filter(|_| k + 1 == g.width) {
@@ -1670,19 +1742,19 @@ fn render_pane(
                         style,
                     );
                 }
-                if gcol + g.width > hscroll + width {
+                if pcol + g.width > hscroll + width {
                     break;
                 }
                 continue;
             }
-            if gcol < hscroll {
+            if pcol < hscroll {
                 // Cut by the left edge: the visible part is blank.
-                for c in hscroll..(gcol + g.width).min(hscroll + width) {
+                for c in hscroll..(pcol + g.width).min(hscroll + width) {
                     grid.put(rect.x + (c - hscroll) as u16, y, " ", style);
                 }
                 continue;
             }
-            let off = gcol - hscroll;
+            let off = pcol - hscroll;
             if off + g.width > width {
                 break;
             }
@@ -1701,14 +1773,23 @@ fn render_pane(
             };
             let blank = label.is_none() && symbol.chars().all(|c| c == ' ');
             for c in 0..g.width {
-                let sym = if blank {
-                    " "
-                } else if c == 0 {
-                    symbol
+                let (sym, cstyle) = if overlay_idx < overlay_cells.len() {
+                    let (s, st) = overlay_cells[overlay_idx].clone();
+                    overlay_idx += 1;
+                    (s, st)
                 } else {
-                    ""
+                    (
+                        if blank {
+                            " ".to_string()
+                        } else if c == 0 {
+                            symbol.to_string()
+                        } else {
+                            String::new()
+                        },
+                        style,
+                    )
                 };
-                grid.put(rect.x + (off + c) as u16, y, sym, style);
+                grid.put(rect.x + (off + c) as u16, y, &sym, cstyle);
             }
         }
 
@@ -1721,7 +1802,8 @@ fn render_pane(
             let col = glyphs
                 .last()
                 .map_or(0, |g| (g.col + g.width) as isize + shift)
-                .max(0) as usize;
+                .max(0) as usize
+                + inline_before(line_end - line_start);
             if col >= hscroll && col - hscroll < width {
                 grid.put(
                     rect.x + (col - hscroll) as u16,
@@ -1858,7 +1940,8 @@ fn render_pane(
 
         let mut eol_col = glyphs
             .last()
-            .map_or(0, |g| ((g.col + g.width) as isize + shift).max(0) as usize);
+            .map_or(0, |g| ((g.col + g.width) as isize + shift).max(0) as usize)
+            + inline_before(line_end - line_start);
         // End-of-line virtual text belongs to the line's last row.
         if !is_fold && is_last_seg {
             if let Some(d) = diags.eol.get(&idx) {
@@ -1937,12 +2020,14 @@ fn render_pane(
                 .iter()
                 .find(|g| g.char_start <= rel && rel < g.char_end);
             let (col, cw) = match found {
-                Some(g) if g.char_start >= seg.char_start && g.char_start < seg.char_end => {
-                    (((g.col as isize + shift).max(0)) as usize, g.width)
-                }
+                Some(g) if g.char_start >= seg.char_start && g.char_start < seg.char_end => (
+                    ((g.col as isize + shift).max(0) as usize) + inline_before(g.char_start),
+                    g.width,
+                ),
                 Some(_) => continue,
                 None if is_last_seg => (
-                    ((char_col(&line, rel, tab_width) as isize + shift).max(0) as usize),
+                    ((char_col(&line, rel, tab_width) as isize + shift).max(0) as usize)
+                        + inline_before(rel),
                     1,
                 ),
                 None => continue,
@@ -1987,6 +2072,10 @@ struct ExtMarks {
     hl: Vec<Style>,
     line_hl: HashMap<usize, Style>,
     virt_text: HashMap<usize, Vec<(String, Style)>>,
+    /// Inline virtual text by absolute char (the mark's start).
+    inline: HashMap<usize, Vec<(String, Style)>>,
+    /// Overlay virtual text by absolute char (the mark's start).
+    overlay: HashMap<usize, Vec<(String, Style)>>,
     /// Virtual lines per buffer line, marks in (priority, id) order.
     virt_rows: HashMap<usize, Vec<Vec<(String, Style)>>>,
     signs: HashMap<usize, (String, Style)>,
@@ -2053,10 +2142,18 @@ fn extmark_layers<'a>(
                 }
             }
         }
-        if !m.virt_text.is_empty() && m.virt_text_pos == crate::core::extmark::VirtTextPos::Eol {
+        if !m.virt_text.is_empty() {
             let row = buffer.text.char_to_line(m.start.min(len));
             if lines.contains(&row) {
-                let entry = out.virt_text.entry(row).or_default();
+                let entry = match m.virt_text_pos {
+                    crate::core::extmark::VirtTextPos::Eol => out.virt_text.entry(row).or_default(),
+                    crate::core::extmark::VirtTextPos::Inline => {
+                        out.inline.entry(m.start).or_default()
+                    }
+                    crate::core::extmark::VirtTextPos::Overlay => {
+                        out.overlay.entry(m.start).or_default()
+                    }
+                };
                 for (text, group) in &m.virt_text {
                     let st = group.as_deref().map_or(Style::default(), &mut resolve);
                     entry.push((text.clone(), st));
@@ -2961,6 +3058,70 @@ mod tests {
             shown.iter().any(|r| r.trim_end() == "dd"),
             "last wrapped row visible: {shown:?}"
         );
+    }
+
+    fn add_mark(f: &mut Fx, mark: crate::core::extmark::Extmark) {
+        let win = f.s.window(f.w).unwrap();
+        let buf = f.s.pane(win.focus).unwrap().buffer;
+        f.s.buffer_mut(buf).unwrap().extmarks.set(mark);
+    }
+
+    #[test]
+    fn inline_virt_text_pushes_glyphs_right() {
+        use crate::core::extmark::{Extmark, VirtTextPos};
+        let mut f = fx(10, 3, "abcd\n");
+        add_mark(
+            &mut f,
+            Extmark {
+                ns: 1,
+                start: 1,
+                end: 1,
+                virt_text: vec![("XY".into(), Some("Comment".into()))],
+                virt_text_pos: VirtTextPos::Inline,
+                ..Default::default()
+            },
+        );
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 0).trim_end(), "aXYbcd");
+    }
+
+    #[test]
+    fn overlay_virt_text_replaces_glyphs() {
+        use crate::core::extmark::{Extmark, VirtTextPos};
+        let mut f = fx(10, 3, "abcd\n");
+        add_mark(
+            &mut f,
+            Extmark {
+                ns: 1,
+                start: 1,
+                end: 1,
+                virt_text: vec![("ZZ".into(), Some("Comment".into()))],
+                virt_text_pos: VirtTextPos::Overlay,
+                ..Default::default()
+            },
+        );
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 0).trim_end(), "aZZd");
+    }
+
+    #[test]
+    fn virt_lines_insert_rows_below_their_line() {
+        use crate::core::extmark::Extmark;
+        let mut f = fx(10, 4, "abcd\nxy\n");
+        add_mark(
+            &mut f,
+            Extmark {
+                ns: 1,
+                start: 0,
+                end: 0,
+                virt_lines: vec![vec![("virt".into(), Some("Comment".into()))]],
+                ..Default::default()
+            },
+        );
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 0).trim_end(), "abcd");
+        assert_eq!(row_of(&fr, 1).trim_end(), "virt");
+        assert_eq!(row_of(&fr, 2).trim_end(), "xy");
     }
 
     #[test]

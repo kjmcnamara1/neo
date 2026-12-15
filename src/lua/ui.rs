@@ -174,6 +174,22 @@ pub(super) fn install<'s>(
                         virt_text.push((c.get::<String>(1)?, c.get::<Option<String>>(2)?));
                     }
                 }
+                let virt_text_pos = match opts.get::<Option<String>>("virt_text_pos")? {
+                    Some(s) => crate::core::extmark::VirtTextPos::parse(&s).map_err(rt)?,
+                    None => Default::default(),
+                };
+                let mut virt_lines = Vec::new();
+                if let Some(rows) = opts.get::<Option<Table>>("virt_lines")? {
+                    for r in rows.sequence_values::<Table>() {
+                        let r = r?;
+                        let mut vline = Vec::new();
+                        for c in r.sequence_values::<Table>() {
+                            let c = c?;
+                            vline.push((c.get::<String>(1)?, c.get::<Option<String>>(2)?));
+                        }
+                        virt_lines.push(vline);
+                    }
+                }
                 let sign: Option<String> = opts.get("sign_text")?;
                 if let Some(ref st) = sign {
                     let w: usize = crate::core::visual::layout_line(st, 1)
@@ -198,8 +214,8 @@ pub(super) fn install<'s>(
                     number_hl: opts.get("number_hl_group")?,
                     line_hl: opts.get("line_hl_group")?,
                     virt_text,
-                    virt_text_pos: Default::default(),
-                    virt_lines: Vec::new(),
+                    virt_text_pos,
+                    virt_lines,
                 };
                 Ok(s.buffer_mut(b).expect("resolved").extmarks.set(mark))
             }
