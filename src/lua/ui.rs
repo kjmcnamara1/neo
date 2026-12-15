@@ -1212,7 +1212,7 @@ pub(super) fn install<'s>(
                     ),
                     _ => return Err(rt("neo.job: expected opts table or callback")),
                 };
-                let (cwd, stdin, env, timeout) = parse_job_opts(s, w, opts.as_ref())?;
+                let (cwd, stdin, env, timeout) = parse_job_opts(Some(s), Some(w), opts.as_ref())?;
                 let cb_id = add_pending(lua, callback)?;
                 Ok(s.start_job(w, cb_id, argv, cwd, stdin, env, timeout))
             },
@@ -1226,8 +1226,15 @@ pub(super) fn install<'s>(
             }
             let req = {
                 let mut h = borrow()?;
-                let (s, w) = h.run()?;
-                let (cwd, stdin, env, timeout) = parse_job_opts(s, w, opts.as_ref())?;
+                // Unlike `neo.job`, `neo.system` also runs while `init.lua`
+                // loads (no window): a relative `cwd` then has nothing to
+                // resolve against and is an error.
+                let (cwd, stdin, env, timeout) = if matches!(&*h, Host::Init { .. }) {
+                    parse_job_opts(None, None, opts.as_ref())?
+                } else {
+                    let (s, w) = h.run()?;
+                    parse_job_opts(Some(s), Some(w), opts.as_ref())?
+                };
                 crate::core::session::JobRequest {
                     id: 0,
                     cmd,
@@ -1398,8 +1405,8 @@ fn lookup_icon(tbl: &Table, name: &str, kind: Option<&str>) -> mlua::Result<(Str
 
 #[allow(clippy::type_complexity)]
 fn parse_job_opts(
-    s: &Session,
-    w: WindowId,
+    s: Option<&Session>,
+    w: Option<WindowId>,
     opts: Option<&Table>,
 ) -> mlua::Result<(
     Option<PathBuf>,
@@ -1410,9 +1417,20 @@ fn parse_job_opts(
     let Some(opts) = opts else {
         return Ok((None, None, Vec::new(), None));
     };
-    let cwd = opts
-        .get::<Option<String>>("cwd")?
-        .map(|p| s.resolve_path(w, std::path::Path::new(&p)));
+    let cwd = match opts.get::<Option<String>>("cwd")? {
+        None => None,
+        Some(p) => match (s, w) {
+            (Some(s), Some(w)) => Some(s.resolve_path(w, std::path::Path::new(&p))),
+            _ => {
+                let pb = PathBuf::from(p);
+                if pb.is_absolute() {
+                    Some(pb)
+                } else {
+                    return Err(rt("cwd must be absolute while init.lua runs"));
+                }
+            }
+        },
+    };
     let stdin = match opts.get::<Value>("stdin")? {
         Value::Nil => None,
         Value::String(s) => Some(s.as_bytes().to_vec()),

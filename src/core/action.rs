@@ -147,6 +147,12 @@ pub enum Action {
     CallLua(usize),
     /// Runs a Lua chunk (`:lua <code>`).
     EvalLua(String),
+    /// `:Name args` with a capitalised name no built-in claims: the Lua
+    /// plugin manager (`neo.plugins`) dispatches it to a plugin command.
+    PluginCommand {
+        name: String,
+        args: String,
+    },
     SetOption {
         name: String,
         value: String,
@@ -944,6 +950,12 @@ impl Session {
             Action::ReloadConfig => self.reload_config(w),
             Action::CallLua(f) => self.run_lua(w, LuaCall::Function(f, count))?,
             Action::EvalLua(code) => self.run_lua(w, LuaCall::Chunk(code))?,
+            Action::PluginCommand { name, args } => self.run_lua(
+                w,
+                LuaCall::Chunk(format!(
+                    "require(\"neo.plugins\").run_command({name:?}, {args:?})"
+                )),
+            )?,
             Action::SetOption { name, value } => self.set_option(w, &name, &value)?,
             Action::Write { path } => {
                 self.save_with(w, path, None, false)?;

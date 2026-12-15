@@ -383,6 +383,8 @@ pub struct Session {
     pub(crate) syntax: SyntaxLoader,
     config_dir: Option<PathBuf>,
     site_dir: Option<PathBuf>,
+    /// Where the plugin manager clones git plugins (`neo.plugins` root).
+    plugins_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     pub(crate) last_positions: Vec<(PathBuf, usize, usize)>,
     /// Bufferline tab order set by moving tabs (others follow, oldest first).
@@ -474,6 +476,7 @@ impl Session {
             syntax: SyntaxLoader::new(),
             config_dir: None,
             site_dir: None,
+            plugins_dir: None,
             state_dir: None,
             last_positions: Vec::new(),
             tab_order: Vec::new(),
@@ -900,6 +903,20 @@ impl Session {
         self.site_dir = Some(dir);
     }
 
+    /// The plugin manager's root: git plugins live in its subdirectories,
+    /// and each installed one joins the runtime path.
+    pub fn set_plugins_dir(&mut self, dir: PathBuf) {
+        self.plugins_dir = Some(dir);
+    }
+
+    pub fn plugins_dir(&self) -> Option<&Path> {
+        self.plugins_dir.as_deref()
+    }
+
+    pub(crate) fn config_dir_path(&self) -> Option<&Path> {
+        self.config_dir.as_deref()
+    }
+
     /// The cache dir: a parser reinstalled at a path already loaded is
     /// loaded from a copy under `<dir>/parsers`.
     pub fn set_cache_dir(&mut self, dir: PathBuf) {
@@ -925,19 +942,39 @@ impl Session {
         self.runtime_missing = true;
     }
 
-    /// Config dir, site dir, `config.runtimepath`, then the system runtime;
-    /// missing ones skipped.
+    /// Config dir, site dir, `config.runtimepath`, every installed plugin
+    /// under the plugins dir (sorted), then the system runtime; missing
+    /// ones skipped. Plugin dirs contribute `lua/`, `plugin/` sources are
+    /// the manager's job, and `queries/`/`parser/`/`themes/` work as in
+    /// any runtime dir.
     pub fn runtime_dirs(&self) -> Vec<PathBuf> {
         self.runtime_dirs_for(&self.config)
     }
 
     fn runtime_dirs_for(&self, config: &Config) -> Vec<PathBuf> {
-        crate::syntax::runtime::runtime_dirs(
+        let mut dirs = crate::syntax::runtime::runtime_dirs(
             self.config_dir.as_deref(),
             self.site_dir.as_deref(),
             &config.runtimepath,
-            self.system_runtime.as_deref(),
-        )
+            None,
+        );
+        if let Some(root) = &self.plugins_dir
+            && let Ok(rd) = std::fs::read_dir(root)
+        {
+            let mut subs: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect();
+            subs.sort();
+            dirs.extend(subs);
+        }
+        if let Some(system) = &self.system_runtime
+            && system.is_dir()
+        {
+            dirs.push(system.clone());
+        }
+        dirs
     }
 
     /// The highlight stack for `config` with `lua` on top: the Lua theme,

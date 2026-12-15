@@ -24,6 +24,12 @@ pub const COMMANDS: &[&str] = &[
     "fmt",
     "format",
     "hsplit",
+    "Pack",
+    "PackClean",
+    "PackInstall",
+    "PackRestore",
+    "PackSync",
+    "PackUpdate",
     "inspect",
     "inspect-tree",
     "later",
@@ -86,6 +92,14 @@ pub fn takes_path(name: &str) -> bool {
             | "workspace"
             | "move"
     )
+}
+
+fn join_cmd(sub: &str, args: &str) -> String {
+    if args.is_empty() {
+        sub.to_string()
+    } else {
+        format!("{sub} {args}")
+    }
 }
 
 /// Parses a `:` command line into the actions it runs, in order.
@@ -219,6 +233,38 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
             cmd: name_arg(),
             force,
         }]),
+        // The plugin manager's commands (`neo.plugins`); the subcommand
+        // (and an optional plugin name) rides along as a plain string.
+        "Pack" => Ok(vec![Action::EvalLua(format!(
+            "require(\"neo.plugins\").command({args:?})"
+        ))]),
+        "PackSync" => Ok(vec![Action::EvalLua(format!(
+            "require(\"neo.plugins\").command({:?})",
+            join_cmd("sync", args)
+        ))]),
+        "PackInstall" => Ok(vec![Action::EvalLua(format!(
+            "require(\"neo.plugins\").command({:?})",
+            join_cmd("install", args)
+        ))]),
+        "PackUpdate" => Ok(vec![Action::EvalLua(format!(
+            "require(\"neo.plugins\").command({:?})",
+            join_cmd("update", args)
+        ))]),
+        "PackClean" => Ok(vec![Action::EvalLua(
+            "require(\"neo.plugins\").command(\"clean\")".to_string(),
+        )]),
+        "PackRestore" => Ok(vec![Action::EvalLua(
+            "require(\"neo.plugins\").command(\"restore\")".to_string(),
+        )]),
+        // A capitalised name no built-in claims is a plugin command
+        // (`neo.plugins`): loading its plugin runs it. Anything else is
+        // unknown, as before.
+        _ if name.starts_with(|c: char| c.is_ascii_uppercase()) => {
+            Ok(vec![Action::PluginCommand {
+                name: name.to_string(),
+                args: raw_args.to_string(),
+            }])
+        }
         _ => Err(format!("unknown command: {name}")),
     }
 }
@@ -432,5 +478,49 @@ mod tests {
         );
         assert_eq!(parse("enew").unwrap(), vec![NewBuffer { force: false }]);
         assert_eq!(parse("enew!").unwrap(), vec![NewBuffer { force: true }]);
+    }
+
+    #[test]
+    fn typed_plugins() {
+        assert_eq!(
+            parse("Pack").unwrap(),
+            vec![EvalLua(
+                "require(\"neo.plugins\").command(\"\")".to_string()
+            )]
+        );
+        assert_eq!(
+            parse("Pack sync").unwrap(),
+            vec![EvalLua(
+                "require(\"neo.plugins\").command(\"sync\")".to_string()
+            )]
+        );
+        assert_eq!(
+            parse("PackUpdate foo").unwrap(),
+            vec![EvalLua(
+                "require(\"neo.plugins\").command(\"update foo\")".to_string()
+            )]
+        );
+        assert_eq!(
+            parse("PackClean").unwrap(),
+            vec![EvalLua(
+                "require(\"neo.plugins\").command(\"clean\")".to_string()
+            )]
+        );
+        // A capitalised unknown name is a plugin command; a lowercase
+        // typo still errors (see `typed_table`).
+        assert_eq!(
+            parse("Zap now please").unwrap(),
+            vec![PluginCommand {
+                name: "Zap".into(),
+                args: "now please".into()
+            }]
+        );
+        assert_eq!(
+            parse("Zap").unwrap(),
+            vec![PluginCommand {
+                name: "Zap".into(),
+                args: String::new()
+            }]
+        );
     }
 }

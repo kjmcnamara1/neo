@@ -486,11 +486,89 @@ function neo_icons.get(name, kind) end
 ---@param overrides table<string, NeoIconSpec>
 function neo_icons.add(overrides) end
 
+---@class NeoPluginSpec
+---@field [1]? string `"owner/repo"` shorthand (or a URL)
+---@field name? string
+---@field url? string
+---@field dir? string local plugin directory (not cloned)
+---@field dependencies? (string | NeoPluginSpec)[]
+---@field enabled? boolean | fun(): boolean
+---@field cond? boolean | fun(): boolean
+---@field lazy? boolean
+---@field priority? integer default 50
+---@field branch? string
+---@field tag? string
+---@field version? string tag, or a `*`-wildcard pattern resolved to the newest match
+---@field commit? string
+---@field ft? string | string[]
+---@field event? string | string[] `neo.on` events, plus `"VeryLazy"`
+---@field keys? (string | { [1]: string, [2]?: string | fun(count?: integer), mode?: string | string[], desc?: string, rhs?: string | fun(count?: integer) }[]) | string
+---@field cmd? string | string[]
+---@field init? fun(p: NeoPlugin)
+---@field config? boolean | fun(p: NeoPlugin, opts: table)
+---@field opts? table | fun(p: NeoPlugin, opts: table): table
+---@field main? string module whose `setup(opts)` runs when there is no `config`
+---@field build? string | fun(p: NeoPlugin)
+
+---@class NeoPlugin
+---@field name string
+---@field url? string
+---@field dir? string
+---@field dir_path string where the plugin lives (cloned or `dir`)
+---@field loaded boolean
+---@field installed boolean
+---@field disabled boolean
+
+---@class NeoPluginsApi
+local neo_plugins = {}
+
+---@param specs NeoPluginSpec[]
+---@param opts? { root?: string, lockfile?: string, install_missing?: boolean, timeout_ms?: integer, git?: string }
+function neo_plugins.setup(specs, opts) end
+
+---@param name string
+---@return boolean
+function neo_plugins.load(name) end
+
+---@param name string
+---@return NeoPlugin?
+function neo_plugins.get(name) end
+
+---@return NeoPlugin[] in load order (dependencies first)
+function neo_plugins.list() end
+
+---@param name? string
+---@return { installed: string[], errors: string[] }
+function neo_plugins.install(name) end
+
+---@param name? string
+---@return { updated: string[], errors: string[] }
+function neo_plugins.update(name) end
+
+---@return { removed: string[] }
+function neo_plugins.clean() end
+
+---@return { restored: string[], errors: string[] }
+function neo_plugins.restore() end
+
+---@param name? string
+---@return { installed: string[], updated: string[], removed: string[] }
+function neo_plugins.sync(name) end
+
+---@return integer buf_id of the status float
+function neo_plugins.status() end
+
+---@param name string
+---@param fn fun(args: string)
+function neo_plugins.register_command(name, fn) end
+
 ---@class neo
 ---@field o NeoOptions
 ---@field bo NeoBufOptions
 ---@field keys NeoKeysTable
 ---@field api NeoApi
+---@field plugin_root? string where git plugins clone (nil when unset)
+---@field config_dir? string the config directory (nil when unset)
 ---@field buf NeoBufApi
 ---@field win NeoWinApi
 ---@field items NeoItemsApi

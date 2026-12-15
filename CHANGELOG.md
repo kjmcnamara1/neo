@@ -8,6 +8,11 @@ All notable changes to neo are documented here. The format is based on
 
 ### Added
 
+- A lazy.nvim-style plugin manager (`require("neo.plugins").setup{...}` in
+  `init.lua`): specs clone from git into the data dir's `plugins/`, pin to the
+  `pack-lock.json` lockfile in the config dir, and load eagerly or lazily on
+  key, filetype, event, command or `require()` triggers, with `:Pack`,
+  `:PackSync`, `:PackInstall`, `:PackUpdate`, `:PackClean` and `:PackRestore`.
 - Release workflow: tagging `vX.Y.Z` builds Linux x86_64 and aarch64 archives, publishes a GitHub
   release with notes from this file, and updates the AUR packages `neo`, `neo-bin` and `neo-git`.
 - `mise run check`, `mise run bump` and the `release:*` tasks.

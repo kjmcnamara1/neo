@@ -22,6 +22,8 @@ mod multi_tests;
 pub mod paths;
 #[cfg(test)]
 mod picker_tests;
+#[cfg(test)]
+mod plugins_tests;
 pub mod protocol;
 pub mod render;
 pub mod server;

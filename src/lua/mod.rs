@@ -226,12 +226,26 @@ fn metatable(t: &Table) -> mlua::Result<Table> {
 }
 
 /// A fresh state with the `neo` table. Each of `dirs` adds `dir/lua` to
-/// `package.path`, in order, ahead of the defaults.
-fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
+/// `package.path`, in order, ahead of the defaults. `plugin_root` and
+/// `config_dir` become the plain string fields `neo.plugin_root` /
+/// `neo.config_dir` (nil when unset), for the plugin manager.
+fn new_state(
+    dirs: &[PathBuf],
+    plugin_root: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> mlua::Result<Lua> {
     let lua = Lua::new();
     let neo = lua.create_table()?;
     neo.set("o", proxy(&lua)?)?;
     neo.set("bo", proxy(&lua)?)?;
+    match plugin_root {
+        Some(p) => neo.set("plugin_root", p.display().to_string())?,
+        None => neo.set("plugin_root", Value::Nil)?,
+    }
+    match config_dir {
+        Some(p) => neo.set("config_dir", p.display().to_string())?,
+        None => neo.set("config_dir", Value::Nil)?,
+    }
     let keys = lua.create_table()?;
     for (name, _) in SCOPES {
         keys.set(name, proxy(&lua)?)?;
@@ -1422,7 +1436,10 @@ fn source_plugins(
 /// given, and its layer. Plugin errors go to `session.runtime_errors`.
 fn build_state(session: &mut Session, init: Option<&str>) -> Result<(Lua, LuaLayer), String> {
     let dirs = session.runtime_dirs();
-    let lua = new_state(&dirs).map_err(|e| flatten(&e, INIT))?;
+    let plugin_root = session.plugins_dir().map(Path::to_path_buf);
+    let config_dir = session.config_dir_path().map(Path::to_path_buf);
+    let lua = new_state(&dirs, plugin_root.as_deref(), config_dir.as_deref())
+        .map_err(|e| flatten(&e, INIT))?;
     let mut layer = LuaLayer::default();
     let base = session.config.options.clone();
     // Namespaces outlive reloads, so they are lent to init and put back.
@@ -1452,6 +1469,16 @@ fn build_state(session: &mut Session, init: Option<&str>) -> Result<(Lua, LuaLay
     };
     session.hl_namespaces = namespaces;
     session.runtime_errors = plugin_errors;
+    // The plugin manager collects install/load failures instead of raising
+    // them; startup has no message line yet, so show them like these.
+    if let Ok(errors) = lua
+        .load(r#"local m = package.loaded["neo.plugins"]; return m and m.errors or {}"#)
+        .eval::<Vec<String>>()
+    {
+        session
+            .runtime_errors
+            .extend(errors.into_iter().map(|e| format!("plugins: {e}")));
+    }
     result.map_err(|e| flatten(&e, INIT))?;
     Ok((lua, layer))
 }
@@ -1508,7 +1535,12 @@ impl Session {
         let lua = match &self.lua {
             Some(l) => l.clone(),
             None => {
-                let l = new_state(&self.runtime_dirs()).map_err(|e| fail(flatten(&e, CHUNK)))?;
+                let l = new_state(
+                    &self.runtime_dirs(),
+                    self.plugins_dir(),
+                    self.config_dir_path(),
+                )
+                .map_err(|e| fail(flatten(&e, CHUNK)))?;
                 self.lua = Some(l.clone());
                 l
             }
@@ -1680,64 +1712,77 @@ pub(crate) fn flush_events(session: &mut Session) {
         let Ok(tbl) = lua.named_registry_value::<Table>(AUTOCMDS) else {
             continue;
         };
-        let mut callbacks: Vec<(u32, Function)> = Vec::new();
-        for pair in tbl.pairs::<u32, Table>() {
-            let Ok((id, entry)) = pair else { continue };
-            let Ok(name) = entry.get::<String>("event") else {
-                continue;
-            };
-            if name != ev.event {
-                continue;
+        // Handlers registered while this event runs (a plugin lazy-loaded
+        // by it, as in lazy.nvim) get it too: ids only grow, so each round
+        // takes the ones newer than the last.
+        let mut after = 0u32;
+        for _round in 0..8 {
+            let mut callbacks: Vec<(u32, Function)> = Vec::new();
+            for pair in tbl.pairs::<u32, Table>() {
+                let Ok((id, entry)) = pair else { continue };
+                if id <= after {
+                    continue;
+                }
+                let Ok(name) = entry.get::<String>("event") else {
+                    continue;
+                };
+                if name != ev.event {
+                    continue;
+                }
+                let pat = entry.get::<Option<String>>("pattern").ok().flatten();
+                if let Some(p) = pat.as_deref()
+                    && !matches_autocmd_pattern(
+                        p,
+                        ev.event,
+                        path.as_deref(),
+                        filetype.as_deref(),
+                        ev.detail.as_deref(),
+                    )
+                {
+                    continue;
+                }
+                if let Ok(f) = entry.get::<Function>("fn") {
+                    callbacks.push((id, f));
+                }
             }
-            let pat = entry.get::<Option<String>>("pattern").ok().flatten();
-            if let Some(p) = pat.as_deref()
-                && !matches_autocmd_pattern(
-                    p,
-                    ev.event,
-                    path.as_deref(),
-                    filetype.as_deref(),
-                    ev.detail.as_deref(),
-                )
-            {
-                continue;
-            }
-            if let Ok(f) = entry.get::<Function>("fn") {
-                callbacks.push((id, f));
-            }
-        }
-        callbacks.sort_by_key(|(id, _)| *id);
-
-        for (_, f) in callbacks {
-            if session.window(w).is_none() {
+            callbacks.sort_by_key(|(id, _)| *id);
+            let Some(&(last, _)) = callbacks.last() else {
                 break;
-            }
-            let Ok(info) = lua.create_table() else {
-                continue;
             };
-            let _ = info.set("event", ev.event);
-            let _ = info.set("buf", buf_id.map(|b| b.0));
-            let _ = info.set("path", path.as_deref());
-            let _ = info.set("filetype", filetype.as_deref());
-            let _ = info.set("mode", mode.as_deref());
-            let _ = info.set("win", w.0);
-            let _ = info.set("detail", ev.detail.as_deref());
+            after = last;
 
-            session.in_lua = true;
-            let switch_pos = session.window_switches.len();
-            let res = with_host(
-                &lua,
-                Host::Run {
-                    session,
-                    w,
-                    switch_pos,
-                },
-                || f.call::<()>(info),
-            );
-            session.in_lua = false;
-            if let Err(e) = res {
-                let err_msg = format!("lua: autocmd {}: {}", ev.event, flatten(&e, INIT));
-                eprintln!("{err_msg}");
-                session.push_error(w, err_msg);
+            for (_, f) in callbacks {
+                if session.window(w).is_none() {
+                    break;
+                }
+                let Ok(info) = lua.create_table() else {
+                    continue;
+                };
+                let _ = info.set("event", ev.event);
+                let _ = info.set("buf", buf_id.map(|b| b.0));
+                let _ = info.set("path", path.as_deref());
+                let _ = info.set("filetype", filetype.as_deref());
+                let _ = info.set("mode", mode.as_deref());
+                let _ = info.set("win", w.0);
+                let _ = info.set("detail", ev.detail.as_deref());
+
+                session.in_lua = true;
+                let switch_pos = session.window_switches.len();
+                let res = with_host(
+                    &lua,
+                    Host::Run {
+                        session,
+                        w,
+                        switch_pos,
+                    },
+                    || f.call::<()>(info),
+                );
+                session.in_lua = false;
+                if let Err(e) = res {
+                    let err_msg = format!("lua: autocmd {}: {}", ev.event, flatten(&e, INIT));
+                    eprintln!("{err_msg}");
+                    session.push_error(w, err_msg);
+                }
             }
         }
     }

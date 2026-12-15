@@ -2,7 +2,7 @@
 
 A modal terminal text editor modeled on [Helix](https://helix-editor.com), built like tmux: a background **session server** owns every buffer, layout and undo history, and each `neo` you run in a terminal is a thin client attached to it over a Unix socket. Close a terminal, or detach, and nothing is lost. Run `neo` again to pick up where you left off, or open a second terminal that edits the same buffers live.
 
-> Status: early. It has core Helix-style editing, splits, multiple terminals and sessions. It has a `config.toml` and an `init.lua` for options and keymaps, tree-sitter syntax highlighting with nvim-style queries and themes, and language servers for diagnostics, completion, goto, hover, rename, code actions and formatting. It has no clipboard or buffer picker yet (see [Limitations](#limitations)).
+> Status: early. It has core Helix-style editing, splits, multiple terminals and sessions. It has a `config.toml` and an `init.lua` for options and keymaps, a lazy.nvim-style [plugin manager](#plugins) for Lua plugins from git, tree-sitter syntax highlighting with nvim-style queries and themes, and language servers for diagnostics, completion, goto, hover, rename, code actions and formatting. It has no clipboard or buffer picker yet (see [Limitations](#limitations)).
 
 ## Build and run
 
@@ -253,6 +253,8 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:set <option> <value>` (or `:set <option>=<value>`) | set an [option](#options) for this terminal only; an invalid value changes nothing |
 | `:reload-config` | re-read `config.toml` and `init.lua` (see [Configuration](#configuration)), and reload parsers, queries and themes |
 | `:lua <code>` | run Lua in this window (see [Lua](#lua-initlua)) |
+| `:Pack` | the [plugin manager's](#plugins) status float (`q` closes, `r` refreshes) |
+| `:PackSync` / `:PackInstall [name]` / `:PackUpdate [name]` / `:PackClean` / `:PackRestore` | install+update+clean / install missing / update to the spec's ref / remove undeclared plugins / check out the lockfile's commits (see [Plugins](#plugins)) |
 | `:noh` / `:nohlsearch` | stop highlighting search matches |
 | `:s/pat/repl/[flags]` | replace `pat` (a search regex; empty: the last search) with `repl` on the selections' lines; `:%s` on every line. Any non-alphanumeric delimiter. `repl`: `&` or `\0` the match, `\1`..`\9` groups, `\n` a line break, `\&`, `\\` and the escaped delimiter literal. Flags: `g` every match on a line (else the first), `i`/`I` ignore/match case (else `ignorecase`/`smartcase`). One undo step. While typing it, matches are highlighted and the changed lines are previewed in a box at the bottom (`Substitute`) |
 | `:term [cmd]` / `:terminal [cmd]` | open a [terminal buffer](#terminal-buffers) running `$SHELL` (or `cmd`) |
@@ -406,6 +408,30 @@ local m = require("mine")                 -- loads lua/mine.lua from the config 
 If `init.lua` raises an error, the whole file is rejected, like a broken `config.toml`: on reload the previous Lua state and settings stay, and the window shows `init.lua: <error>`. At server start the runtime plugins (textobjects) still load without it. `:reload-config` reruns `init.lua` in a fresh Lua state. Errors in a bound function or `:lua` show as `lua: <error>`. Lua can't run more Lua (`neo.cmd("lua …")` inside Lua is an error). There is no time limit: a Lua infinite loop hangs the server.
 
 > **LuaLS completion:** `runtime/lua/meta/neo.lua` provides `---@meta` annotations for `neo.*`. Point `Lua.workspace.library` (or `.luarc.json`) at `$NEO_RUNTIME/lua` for editor type checking in your `init.lua`.
+
+## Plugins
+
+A plugin manager in the style of [lazy.nvim](https://github.com/folke/lazy.nvim) lives in `runtime/lua/neo/plugins.lua`. Declare plugins as specs in `init.lua`; git plugins clone into `$XDG_DATA_HOME/neo/plugins/<name>` (else `~/.local/share/neo/plugins`), and pinned commits go to `pack-lock.json` in the config directory.
+
+```lua
+require("neo.plugins").setup({
+  "owner/repo",                                        -- github.com shorthand
+  { "owner/repo", branch = "dev" },
+  { url = "https://example.com/repo.git", name = "repo" },
+  { dir = "~/code/my-plugin" },                        -- local, never cloned
+  { "owner/big", lazy = true, keys = { "space b" },
+    dependencies = { "owner/dep" }, opts = { ... } },
+  { "owner/ft", ft = "lua", config = function(p, opts) ... end },
+}, { install_missing = true })                         -- opts optional
+```
+
+Spec fields: `name`, `url`, `dir`, `dependencies` (specs, loaded first), `enabled`/`cond` (bool or function), `lazy`, `priority` (default 50), `branch`/`tag`/`version`/`commit`, the lazy triggers `ft`, `event`, `keys`, `cmd`, and the hooks `init(p)` (runs at setup for every installed plugin), `config(p, opts)`, `opts` (table or `function(p, opts) -> table`), `main` (a module whose `setup(opts)` runs when there is no `config`; guessed from the plugin name when `opts` is given), and `build` (function, or a shell string run in the plugin dir after an install or an update changes it). Several fragments for one plugin merge: scalar fields are overridden, list fields extended.
+
+Loading a plugin loads its dependencies first, sources its `plugin/**/*.lua` files (sorted), then runs `config` or `main.setup(opts)`. Plugins with no triggers (or `lazy = false`) load during `setup`, highest priority first. The rest wait for a trigger: a key stub (`keys = { "space b" }`, `{ "space b", handler }`, or `{ "space b", mode = "insert" }` — a string entry re-dispatches to the binding the plugin installs while loading), a filetype (`ft = "lua"`) or event (`event = "BufOpen"`, any `neo.on` event, plus `"VeryLazy"` for after the start plugins), a `:Command` stub (`cmd = "Zap"`), or `require()` of one of the plugin's modules (scanned from its `lua/`, plus `main`). Installed plugin dirs are on the runtime path, so their `lua/`, `queries/`, `parser/` and `themes/` work like any runtime dir's.
+
+Refs and the lockfile: `branch`, `tag`, `version` (a tag, or a `*` pattern resolved to the newest matching tag), and `commit` choose what to check out. A fresh clone checks out the lockfile's commit when the spec pins nothing, so installs are reproducible; `:PackUpdate` moves to the spec's ref and rewrites the lock; `:PackRestore` checks locked commits back out; `:PackClean` removes plugin dirs no spec claims. `:Pack` opens a status float (`q` close, `r` refresh) listing each plugin's ref, commit and state. Git work runs through `neo.system` and blocks the editor for its duration (`timeout_ms` in setup opts, default 300000 per git operation); a failed clone is removed. Set `install_missing = false` to never clone at startup.
+
+Plugins are neo Lua, written against the `neo.*` API below — Neovim plugins (using `vim.*`) do not run unmodified. A plugin that wants a `:` command registers its handler while loading, `require("neo.plugins").register_command("Zap", function(args) ... end)`; a capitalised `:Zap` then loads its plugin and calls the handler with the raw arguments (built-in commands win).
 
 ## Syntax highlighting and themes
 

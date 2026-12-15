@@ -90,6 +90,21 @@ fn site_dir_in(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
     Some(base.join("neo/site"))
 }
 
+/// `$XDG_DATA_HOME/neo/plugins` (if absolute), else
+/// `$HOME/.local/share/neo/plugins`. Where the plugin manager clones
+/// git plugins.
+pub fn plugins_dir() -> Option<PathBuf> {
+    plugins_dir_in(
+        absolute_env_dir(std::env::var_os("XDG_DATA_HOME")),
+        absolute_env_dir(std::env::var_os("HOME")),
+    )
+}
+
+fn plugins_dir_in(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let base = xdg.or_else(|| home.map(|h| h.join(".local/share")))?;
+    Some(base.join("neo/plugins"))
+}
+
 /// `$XDG_CACHE_HOME/neo` (if absolute), else `$HOME/.cache/neo`.
 pub fn cache_dir() -> Option<PathBuf> {
     cache_dir_in(
@@ -256,6 +271,12 @@ mod tests {
         assert_eq!(cache_dir_in(p("/x"), p("/h")), p("/x/neo"));
         assert_eq!(cache_dir_in(None, p("/h")), p("/h/.cache/neo"));
         assert_eq!(cache_dir_in(None, None), None);
+        assert_eq!(plugins_dir_in(p("/x"), p("/h")), p("/x/neo/plugins"));
+        assert_eq!(
+            plugins_dir_in(None, p("/h")),
+            p("/h/.local/share/neo/plugins")
+        );
+        assert_eq!(plugins_dir_in(None, None), None);
     }
 
     #[test]
