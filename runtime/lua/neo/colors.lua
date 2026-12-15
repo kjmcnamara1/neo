@@ -127,7 +127,7 @@ function M.scan(buf)
     neo.buf.set_extmark(buf, ns, m.row, m.col, {
       end_row = m.row,
       end_col = m.col,
-      virt_text = { { "■", mint(m.hex) } },
+      virt_text = { { "■ ", mint(m.hex) } },
       virt_text_pos = "inline",
       priority = 4096,
     })
