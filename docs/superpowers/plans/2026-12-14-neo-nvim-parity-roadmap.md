@@ -62,6 +62,8 @@ Executed as Task 0 of Plan 8. No engine changes required:
 
 ### Plan 10 — Extmarks, Rendering, Folding & Syntax Visuals
 
+*(Plan 10a — `2026-12-14-neo-plan-10a-extmarks.md` — is done: `3.1` core extmarks/signs/number & line highlights/eol virtual text, `3.2`, `3.3`, `3.5` sign column, `3.11`.)*
+
 15 items (`3.1`–`3.15`):
 
 - **3.1** Unified **Extmark / Sign / Virtual Text / Virtual Line** engine on `Buffer` (namespaced, mapped through `ChangeSet` edits, Lua `neo.buf.extmark` API). Foundation for signs, inlay hints, inline diagnostics, gitsigns, todo-comments, scrollview, and color swatches.

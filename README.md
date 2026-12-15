@@ -278,7 +278,10 @@ Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the f
 | `tab_width` | 1-16 | 4 | display width of a tab character |
 | `indent_width` | 1-16 | 4 | spaces per `>` / `<` step |
 | `scrolloff` | 0-50 | 5 | lines kept visible around the cursor (still clamped to `(pane height - 1) / 2`) |
-| `cursorline` | on/off | off | highlight the cursor's line (`CursorLine`); explorer panes always do |
+| `cursorline` | on/off | off | highlight the cursor's line (`CursorLine`) in the focused pane outside Insert mode; explorer panes always do |
+| `list` | on/off | off | show invisible whitespace characters (`listchars`, `Whitespace` / `NonText`) |
+| `listchars` | string | `tab:> ,trail:-,nbsp:+` | markers for `list`: `tab` (2–3 chars), `trail`, `nbsp`, `extends`, `precedes` |
+| `signcolumn` | `auto`/`yes`/`no` | `auto` | show a 2-cell sign column left of line numbers (`auto` shows it while diagnostics or sign extmarks exist) |
 | `autopairs` | on/off | on | insert and delete bracket and quote pairs together in Insert mode |
 | `ignorecase` | on/off | on | search (`/`, `?`, flash) ignores case |
 | `smartcase` | on/off | on | with `ignorecase`, a pattern containing an uppercase letter is case-sensitive (both on: smart-case search, the default) |
@@ -475,11 +478,11 @@ link = "@string"
 bg = "#3e4451"
 ```
 
-Attributes: `fg`, `bg`, `bold`, `italic`, `underline`, `strikethrough`, `reverse` and `link`. Colors are `"#rrggbb"`, a palette index `0`–`255`, an ANSI name (`black` `red` `green` `yellow` `blue` `magenta` `cyan` `white`, or `bright_` plus one of those), or `"none"` (the terminal default). Any other key is an error.
+Attributes: `fg`, `bg`, `sp` (underline colour), `bold`, `italic`, `underline`, `undercurl`, `strikethrough`, `reverse` and `link`. Colors are `"#rrggbb"`, a palette index `0`–`255`, an ANSI name (`black` `red` `green` `yellow` `blue` `magenta` `cyan` `white`, or `bright_` plus one of those), or `"none"` (the terminal default). Any other key is an error.
 
 `link = "Other"` starts from `Other`'s fully resolved style, and the group's own keys then override it. **This differs from Neovim**, where `link` ignores the group's other keys. Link cycles are an error.
 
-The UI groups are `Normal` (text and empty areas), `Selection`, `Cursor` (secondary and unfocused cursors), `ErrorMsg`, `WinSeparator`, `Pmenu` (the which-key popup, the `:` prompt's completions and the completion and code action menus), `PmenuSel` (the selected item, and the current parameter in signature help), `FlashMatch` (linked to `Search`), `FlashCurrent` (linked to `IncSearch`) and `FlashLabel` (the label after a flash match), `FlashRainbow1`..`FlashRainbow6` (tree-sitter flash labels), `FlashBackdrop` (linked to `Comment`, which links to `@comment`), `Substitute` (replacements in the `:s` preview; linked to `IncSearch`) and `NormalFloat` (the hover popup; linked to `Pmenu` by default). Diagnostics use `DiagnosticUnderline{Error,Warn,Info,Hint}` for the underlined text and `DiagnosticVirtualText{…}` (linked to `Diagnostic{…}`) for the message at the end of the line.
+The UI groups are `Normal` (text and empty areas), `NormalNC` (overlaid on `Normal` in unfocused panes), `Selection`, `Cursor` (secondary and unfocused cursors), `MatchParen` (the bracket under the cursor and its match in Normal/Extend mode), `SignColumn`, `LineNr`, `Whitespace` (`tab`/`trail`/`nbsp` with `list`), `NonText` (`extends`/`precedes` with `list`), `ErrorMsg`, `WinSeparator`, `Pmenu` (the which-key popup, the `:` prompt's completions and the completion and code action menus), `PmenuSel` (the selected item, and the current parameter in signature help), `FlashMatch` (linked to `Search`), `FlashCurrent` (linked to `IncSearch`) and `FlashLabel` (the label after a flash match), `FlashRainbow1`..`FlashRainbow6` (tree-sitter flash labels), `FlashBackdrop` (linked to `Comment`, which links to `@comment`), `Substitute` (replacements in the `:s` preview; linked to `IncSearch`) and `NormalFloat` (the hover popup; linked to `Pmenu` by default). Diagnostics use `DiagnosticUnderline{Error,Warn,Info,Hint}` (undercurl + `sp` by default) for the underlined text, `DiagnosticSign{Error,Warn,Info,Hint}` for the sign column (`●`), and `DiagnosticVirtualText{…}` (linked to `Diagnostic{…}`) for the message at the end of the line. Todo comments use `Todo{Bg,Fg,Sign}{FIX,TODO,DONE,HACK,WARN,PERF,NOTE,TEST}`.
 
 Select a theme by its `name`, and override single groups, in `config.toml`:
 
@@ -584,7 +587,10 @@ The functions underneath (like the plugin API, they need a window):
 | Function | Does |
 |---|---|
 | `neo.buf.create{ name?, lines?, readonly?, keep? }` | a scratch buffer (never "modified"); returns its id. Without `keep` it goes when no pane shows it |
-| `neo.buf.set_lines(buf, lines)` / `neo.buf.lines(buf, first?, last?)` | replace a scratch buffer's lines / read any buffer's lines (rows `[first, last)`, default all) |
+| `neo.buf.set_lines(buf, lines)` / `neo.buf.lines(buf, first?, last?)` | replace a scratch buffer's lines / read any buffer's lines (`0` for focused; rows `[first, last)`, default all) |
+| `neo.buf.set_extmark(buf, ns, row, col, opts?)` | add or update an extmark (`0` for focused, returns its id). `opts`: `id`, `end_row`, `end_col`, `hl_group`, `priority` (default `4096`), `sign_text` (1–2 cells), `sign_hl_group`, `number_hl_group`, `line_hl_group`, `virt_text = { {text, hl?}, … }` (end-of-line) |
+| `neo.buf.del_extmark(buf, ns, id)` / `neo.buf.clear_namespace(buf, ns, first?, last?)` | remove one extmark / clear `ns` marks (or all namespaces for `0`) starting in rows `[first, last)` |
+| `neo.buf.get_extmarks(buf, ns, first?, last?)` | list marks (`{ id, ns, row, col, end_row, end_col }`) in `ns` (or all for `0`) starting in rows `[first, last)` |
 | `neo.buf.keys(buf, mode, keys, fn \| action \| false)` | bind keys in that buffer only (`"normal"`, `"insert"`, `"extend"`) |
 | `neo.buf.delete(buf[, { force? }])` / `neo.buf.valid(buf)` | delete any buffer (closing panels, keeping splits open; `force` discards unsaved changes) / check one exists |
 | `neo.win.open(spec)` | a panel: `{ float = { width, height, row?, col? } }` or `{ dock = "left", size = 40 }`, plus `title`, `border`, `box = "row"\|"column"`, panes in the list part (`{ buf, name?, title?, input?, hidden? }`, or a nested box) and `enter = name`. Returns `{ id, panes = { [name] = pane } }`. Closing any of its panes closes it |
@@ -736,7 +742,7 @@ Textobjects follow [mini.ai](https://github.com/echasnovski/mini.nvim/blob/main/
 | `m i <id>` | select inside the object |
 | `g [ <id>` | move to the left edge of the object (Extend: extend there) |
 | `g ] <id>` | move to the right edge of the object (Extend: extend there) |
-| `] <id>` / `[ <id>` | select the next / previous `a` object (letter and digit ids; cursor ends in the direction of travel; `] d` stays the diagnostic jump) |
+| `] <id>` / `[ <id>` | select the next / previous `a` object (letter and digit ids; cursor ends in the direction of travel; `] d` stays the diagnostic jump and `] t` the todo comment jump) |
 | `n` or `l` after the prefix | search the **n**ext or **l**ast object instead of the one around the cursor: `m a n f`, `g ] l q` |
 | `esc` | cancel |
 
@@ -847,6 +853,7 @@ Comments, surround and dial ship as Lua in the runtime (`runtime/lua/neo/`), key
 - **Comments** (`require("neo.comment")`): `toggle_lines{ double? }` comments every non-blank selected line at their least indent, or uncomments when all already are; `double = true` doubles the token (`##`). `toggle_block()` wraps each selection in the block template (`x` first for the whole line). The template comes from `commentstring` for the buffer's own language, else from the table `comment.langs[lang] = { line, block }` (extend it in `init.lua`); the language is the syntax layer at the line, so injected code gets its own. Comment.nvim's keys: `neo.keys.normal["g c"] = function() require("neo.comment").toggle_lines() end`.
 - **Surround** (`require("neo.surround")`, mini.surround's model): `m s` adds, `m d` deletes, `m r` replaces, `m f`/`m F` move to the right/left edge, `m h` highlights the delimiters. A char is the pair to add or find: `enter` puts the selection on its own lines, `(`, `[`, `{`, `<` pad with spaces, `)`, `]`, `}`, `>` and `b` don't, `q` is `"`, `t` asks for a tag, `f` for a function name, and any other punctuation surrounds with itself. Finding uses the [textobjects](#textobjects) of the same id, searched from each cursor.
 - **Dial** (`require("neo.dial")`, dial.nvim's defaults): decimal and hex numbers, `%Y/%m/%d`, `%m/%d` and `%H:%M` (the field under the cursor, carrying over), weekdays, months, `true`/`false`, `True`/`False`, semver, `and`/`or`, `&&`/`||`, `let`/`const`, hex colours (the channel under the cursor, else all), markdown headers and identifier case (`snake_case` → `camelCase` → `PascalCase` → `kebab-case` → `SCREAMING_SNAKE_CASE`). The match under the cursor wins, else the next one on its line. Add your own to `dial.augends`.
+- **Todo comments** (`require("neo.todo")`, `runtime/plugin/todo.lua`): scans file buffers on `BufOpen` and `TextChanged` for `KEYWORD:` / `KEYWORD(x):` (`FIX`/`FIXME`/`BUG`/`FIXIT`/`ISSUE`, `TODO`, `DONE`, `HACK`, `WARN`/`WARNING`/`XXX`, `PERF`/`OPTIM`/`PERFORMANCE`/`OPTIMIZE`, `NOTE`/`INFO`, `TEST`/`TESTING`/`PASSED`/`FAILED`), painting extmarks in namespace `"todo"` (`TodoBg*`, `TodoFg*`, `TodoSign*`). `] t` / `[ t` jump between matches. `require("neo.todo").setup{ keywords = … }` replaces the keyword table. `neo.on` events include `BufOpen`, `BufWritePre`, `BufWritePost`, `FileType`, `ModeChanged`, `PaneEnter`, `LspAttach`, `TermExit` and `TextChanged`.
 
 ## Terminal buffers
 
@@ -882,7 +889,7 @@ These are known gaps; they are planned for later:
 - Configuration covers only three options, key bindings and highlighting.
 - No marks or surround. Only language server gotos, buffer cycling and `ctrl-s` record jumps.
 - Textobject patterns and pairs search only the `n_lines` window around each selection.
-- Language servers: completion flattens snippets (no tab stops). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. Diagnostics have no sign column, and are plain-underlined (no undercurl). A server that never answers a request isn't timed out.
+- Language servers: completion flattens snippets (no tab stops). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. A server that never answers a request isn't timed out.
 - Highlighting uses only `highlights.scm` and `injections.scm`: no folds, indents, locals or conceal. There is no 256-color fallback for RGB colors (truecolor is assumed), no in-editor install command and no `ensure_installed` list. Parsers stay loaded until the server exits.
 - A custom Lua predicate has no time limit, like `:lua`: an infinite loop in one hangs the server.
 - A file over the parse time limit stays unhighlighted while you edit it. It is retried only after `:reload-config`, or once its size drops below half of what it was when parsing timed out. Injections are re-queried over the whole tree on each update.

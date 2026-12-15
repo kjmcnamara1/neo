@@ -1,6 +1,6 @@
 # neo Plan 10a: Extmarks, Signs, Style Polish, Listchars & Todo Comments
 
-> **For agentic workers:** Steps use checkbox (`- [ ]`) syntax for tracking. Implement task by task, committing each.
+> **For agentic workers:** Steps use checkbox (`- [x]`) syntax for tracking. Implement task by task, committing each.
 
 **Goal:** the first third of Plan 10 (`2026-12-14-neo-nvim-parity-roadmap.md`): the decoration items that paint cells without changing which text lands on which screen row. `3.1` extmarks (highlights, signs, number/line highlights, end-of-line virtual text), `3.2` undercurl + `sp`, `NormalNC`, focus/Insert-aware `CursorLine`, `MatchParen`, `3.3` `list`/`listchars`, `3.5` the sign column, `3.11` todo comments.
 
@@ -26,40 +26,40 @@
 
 ### Task 1: Undercurl and underline colour (`3.2`, protocol 10)
 
-- [ ] `Style { undercurl, sp }`, `overlaid`; `HlAttrs` `undercurl`/`sp`; client SGR; `PROTOCOL_VERSION = 10` + wire snapshot.
-- [ ] Default theme: `DiagnosticUnderline*` undercurl + `sp`.
-- [ ] Commit `feat: undercurl and underline colour (protocol 10)`.
+- [x] `Style { undercurl, sp }`, `overlaid`; `HlAttrs` `undercurl`/`sp`; client SGR; `PROTOCOL_VERSION = 10` + wire snapshot.
+- [x] Default theme: `DiagnosticUnderline*` undercurl + `sp`.
+- [x] Commit `feat: undercurl and underline colour (protocol 10)`.
 
 ### Task 2: NormalNC, focus-aware CursorLine, MatchParen
 
-- [ ] Render: `NormalNC` for unfocused panes; `CursorLine` only focused + not Insert (explorers always); `MatchParen`.
-- [ ] Tests in `render/mod.rs`; commit `feat: NormalNC, focus-aware cursorline, MatchParen`.
+- [x] Render: `NormalNC` for unfocused panes; `CursorLine` only focused + not Insert (explorers always); `MatchParen`.
+- [x] Tests in `render/mod.rs`; commit `feat: NormalNC, focus-aware cursorline, MatchParen`.
 
 ### Task 3: Extmarks (`3.1`)
 
-- [ ] `core/extmark.rs` (struct, map, tests); `Buffer.extmarks`; mapping in `note_change`, cleared in `set_text_untracked`.
-- [ ] Lua `neo.buf.{set_extmark,del_extmark,clear_namespace,get_extmarks}`.
-- [ ] Render: `hl_group`, `line_hl_group`, eol `virt_text`.
-- [ ] Commit `feat: extmarks`.
+- [x] `core/extmark.rs` (struct, map, tests); `Buffer.extmarks`; mapping in `note_change`, cleared in `set_text_untracked`.
+- [x] Lua `neo.buf.{set_extmark,del_extmark,clear_namespace,get_extmarks}`.
+- [x] Render: `hl_group`, `line_hl_group`, eol `virt_text`.
+- [x] Commit `feat: extmarks`.
 
 ### Task 4: Sign column (`3.5`)
 
-- [ ] Option `signcolumn`; `pane_chrome` width; render signs (marks, diagnostics) and `number_hl_group`; `DiagnosticSign*` groups.
-- [ ] Commit `feat: sign column`.
+- [x] Option `signcolumn`; `pane_chrome` width; render signs (marks, diagnostics) and `number_hl_group`; `DiagnosticSign*` groups.
+- [x] Commit `feat: sign column`.
 
 ### Task 5: `list` / `listchars` (`3.3`)
 
-- [ ] Options `list`, `listchars` (parsed and validated); render; `Whitespace`/`NonText` groups.
-- [ ] Commit `feat: list and listchars`.
+- [x] Options `list`, `listchars` (parsed and validated); render; `Whitespace`/`NonText` groups.
+- [x] Commit `feat: list and listchars`.
 
 ### Task 6: Todo comments (`3.11`)
 
-- [ ] `TextChanged` autocmd; `neo/todo.lua`, `plugin/todo.lua` (`] t`, `[ t`); default groups; tests.
-- [ ] Commit `feat: todo comments`.
+- [x] `TextChanged` autocmd; `neo/todo.lua`, `plugin/todo.lua` (`] t`, `[ t`); default groups; tests.
+- [x] Commit `feat: todo comments`.
 
 ### Task 7: Docs
 
-- [ ] README, AGENTS.md, `runtime/lua/meta/neo.lua`, roadmap note, TODO.md.
+- [x] README, AGENTS.md, `runtime/lua/meta/neo.lua`, roadmap note, TODO.md.
 
 ---
 

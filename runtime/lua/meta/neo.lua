@@ -25,6 +25,9 @@
 ---@field cursorblink boolean
 ---@field expandtab boolean
 ---@field shiftround boolean
+---@field list boolean
+---@field listchars string
+---@field signcolumn "auto" | "yes" | "no"
 ---@field clipboard "none" | "unnamedplus" | "yank_only"
 ---@field commentstring string
 ---@field indent_guides boolean
@@ -75,7 +78,7 @@
 ---@field text string
 
 ---@class NeoAutocmdEvent
----@field event "BufOpen"|"BufWritePre"|"BufWritePost"|"FileType"|"ModeChanged"|"PaneEnter"|"LspAttach"|"TermExit"
+---@field event "BufOpen"|"BufWritePre"|"BufWritePost"|"FileType"|"ModeChanged"|"PaneEnter"|"LspAttach"|"TermExit"|"TextChanged"
 ---@field buf? integer
 ---@field path? string
 ---@field filetype? string
@@ -202,6 +205,26 @@ function neo_api.set_auto_install(on) end
 ---@param name string
 function neo_api.set_theme(name) end
 
+---@class NeoExtmarkOpts
+---@field id? integer
+---@field end_row? integer
+---@field end_col? integer
+---@field hl_group? string
+---@field priority? integer default 4096
+---@field sign_text? string 1..2 display cells
+---@field sign_hl_group? string
+---@field number_hl_group? string
+---@field line_hl_group? string
+---@field virt_text? {[1]: string, [2]?: string}[] end-of-line chunks
+
+---@class NeoExtmark
+---@field id integer
+---@field ns integer
+---@field row integer
+---@field col integer
+---@field end_row integer
+---@field end_col integer
+
 ---@class NeoBufApi
 local neo_buf = {}
 
@@ -213,11 +236,38 @@ function neo_buf.create(opts) end
 ---@param edits NeoBufEdit[]
 function neo_buf.edit(id, edits) end
 
+---@param id integer 0 for focused buffer
+---@param ns integer
+---@param row integer
+---@param col integer
+---@param opts? NeoExtmarkOpts
+---@return integer extmark_id
+function neo_buf.set_extmark(id, ns, row, col, opts) end
+
+---@param id integer 0 for focused buffer
+---@param ns integer
+---@param mark_id integer
+---@return boolean
+function neo_buf.del_extmark(id, ns, mark_id) end
+
+---@param id integer 0 for focused buffer
+---@param ns integer 0 clears every namespace
+---@param first? integer 0-based inclusive start row
+---@param last? integer 0-based exclusive end row
+function neo_buf.clear_namespace(id, ns, first, last) end
+
+---@param id integer 0 for focused buffer
+---@param ns integer 0 returns every namespace
+---@param first? integer 0-based inclusive start row
+---@param last? integer 0-based exclusive end row
+---@return NeoExtmark[]
+function neo_buf.get_extmarks(id, ns, first, last) end
+
 ---@param id integer
 ---@param lines string[]
 function neo_buf.set_lines(id, lines) end
 
----@param id integer
+---@param id integer 0 for focused buffer
 ---@param first? integer
 ---@param last? integer
 ---@return string[] rows `[first, last)` (default all)
@@ -438,7 +488,7 @@ function neo_icons.add(overrides) end
 ---@field icons NeoIconsApi
 neo = {}
 
----@param event "BufOpen"|"BufWritePre"|"BufWritePost"|"FileType"|"ModeChanged"|"PaneEnter"|"LspAttach"|"TermExit"
+---@param event "BufOpen"|"BufWritePre"|"BufWritePost"|"FileType"|"ModeChanged"|"PaneEnter"|"LspAttach"|"TermExit"|"TextChanged"
 ---@param fn_or_opts (fun(ev: NeoAutocmdEvent)) | NeoAutocmdOpts
 ---@return integer autocmd_id
 function neo.on(event, fn_or_opts) end
