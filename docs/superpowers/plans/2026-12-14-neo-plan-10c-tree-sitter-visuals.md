@@ -42,8 +42,8 @@
 
 ### Task 4: Scrollbar (`3.12`)
 
-- [ ] Marker map per pane (diagnostics, extmark signs, search, trailing whitespace); thumb + marker overlay on the last text column; tests.
-- [ ] Commit `feat: scrollbar with diagnostic/search/todo markers`.
+- [x] Marker map per pane (diagnostics, extmark signs, search, trailing whitespace); thumb + marker overlay on the last text column; tests.
+- [x] Commit `feat: scrollbar with diagnostic/search/todo markers`.
 
 ### Task 5: Colour swatches and visual toggles (`3.10`)
 

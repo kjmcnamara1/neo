@@ -1284,7 +1284,7 @@ fn render_pane(
         indent_guides,
         dim_scope,
         rainbow_delimiters,
-        scrollbar: _scrollbar,
+        scrollbar,
         bigfile,
     } = *ctx;
     let yanked: &[(usize, usize)] = yank_flash
@@ -1573,6 +1573,67 @@ fn render_pane(
             .min_by_key(|&(a, b)| b - a)
     } else {
         None
+    };
+
+    // Scrollbar markers per buffer line, by priority (diagnostics win
+    // over extmark signs over search over trailing whitespace). Screen
+    // rows are derived from these after the glyph loop.
+    let scrollbar_ok = scrollbar && !special && !bigfile && rect.width >= 2 && rect.height > 0;
+    let thumb_style = hl.resolve(pane.hl_ns, "ScrollbarThumb");
+    let sb_by_line: HashMap<usize, (u8, Style)> = if scrollbar_ok {
+        let mut map: HashMap<usize, (u8, Style)> = HashMap::new();
+        let put = |line: usize, prio: u8, st: Style, map: &mut HashMap<usize, (u8, Style)>| {
+            let e = map.entry(line).or_insert((0, st));
+            if prio > e.0 {
+                *e = (prio, st);
+            }
+        };
+        for d in diagnostics {
+            let l = buffer
+                .text
+                .char_to_line(d.range.start.min(buffer.text.len_chars()));
+            put(
+                l,
+                100 - d.severity as u8 * 10,
+                diag_sign[d.severity as usize - 1],
+                &mut map,
+            );
+        }
+        let mut sign_styles: HashMap<&str, Style> = HashMap::new();
+        for m in buffer.extmarks.all() {
+            if m.sign.is_some() {
+                let st = match m.sign_hl.as_deref() {
+                    Some(g) => *sign_styles
+                        .entry(g)
+                        .or_insert_with(|| hl.resolve(pane.hl_ns, g)),
+                    None => sign_col,
+                };
+                let l = buffer
+                    .text
+                    .char_to_line(m.start.min(buffer.text.len_chars()));
+                put(l, 50, st, &mut map);
+            }
+        }
+        if let Some(re) = search {
+            for r in crate::core::search::matches_in(&buffer.text, re, 0..buffer.text.len_chars()) {
+                let l = buffer.text.char_to_line(r.from());
+                put(l, 40, search_style, &mut map);
+            }
+        }
+        for (i, l) in buffer.text.lines().enumerate() {
+            let mut last = None;
+            for c in l.chars() {
+                if c != '\n' && c != '\r' {
+                    last = Some(c);
+                }
+            }
+            if matches!(last, Some(' ') | Some('\t')) {
+                put(i, 10, nontext_style, &mut map);
+            }
+        }
+        map
+    } else {
+        HashMap::new()
     };
 
     let folded_style = hl.resolve(pane.hl_ns, "Folded");
@@ -2224,6 +2285,36 @@ fn render_pane(
                 // primary takes the mode's shape and colour.
                 (true, false) => paint_block(grid, x, cw, secondary_style),
             }
+        }
+    }
+    // Scrollbar: thumb over the visible window, markers over it, on the
+    // pane's last text column.
+    if scrollbar_ok && main_h > 0 {
+        let total = shown_lines.max(1);
+        let h = main_h as usize;
+        let row_of_line = |l: usize| (l * h / total).min(h - 1);
+        let mut sb_rows: HashMap<usize, (u8, Style)> = HashMap::new();
+        for (&line, &(prio, st)) in &sb_by_line {
+            let r = row_of_line(line);
+            let e = sb_rows.entry(r).or_insert((0, st));
+            if prio > e.0 {
+                *e = (prio, st);
+            }
+        }
+        let (t0, t1) = (
+            row_of_line(first),
+            row_of_line(last.saturating_sub(1).max(first)),
+        );
+        let x = rect.x + rect.width - 1;
+        for r in 0..h {
+            let (sym, st) = match sb_rows.get(&r) {
+                Some(&(_, st)) => ("●", st),
+                None if (t0..=t1).contains(&r) => ("█", thumb_style),
+                None => continue,
+            };
+            let y = rect.y + sticky_rows as u16 + r as u16;
+            let style = grid.get(x, y).style.overlaid(st);
+            grid.put(x, y, sym, style);
         }
     }
     terminal_cursor
@@ -3289,7 +3380,7 @@ mod tests {
         assert_eq!(row_of(&fr, 1).trim_end(), "let b = 1;");
         f.s.apply(f.w, Action::Fold(FoldOp::Toggle)).unwrap();
         let fr = frame(&f);
-        assert_eq!(row_of(&fr, 1).trim_end(), "    x();");
+        assert_eq!(row_of(&fr, 1).trim_end(), "   │x();");
     }
 
     #[test]
@@ -3333,7 +3424,7 @@ mod tests {
         let fr = frame(&f);
         assert_eq!(row_of(&fr, 0).trim_end(), "fn a() {");
         assert_eq!(row_of(&fr, 1).trim_end(), "    if y {");
-        assert_eq!(row_of(&fr, 2).trim_end(), "        z();");
+        assert_eq!(row_of(&fr, 2).trim_end(), "   │   │z();");
     }
 
     #[test]
@@ -3447,6 +3538,25 @@ mod tests {
             Color::Indexed(3),
             "off keeps @punctuation"
         );
+    }
+
+    #[test]
+    fn scrollbar_thumb_and_markers_on_last_column() {
+        let mut f = fx(20, 4, "l0\nl1 \nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n");
+        f.s.window_mut(f.w).unwrap().options.scrollbar = true;
+        let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        // Error on line 9 (char 28); line 1 has trailing whitespace.
+        f.s.buffer_mut(b).unwrap().diagnostics = vec![diag(28, 29, Severity::Error, "e")];
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(19, 3).symbol, "●", "diagnostic marker");
+        assert_eq!(fr.grid.get(19, 3).style.fg, Color::Indexed(1));
+        assert_eq!(fr.grid.get(19, 0).symbol, "●", "trailing-whitespace marker");
+        assert_eq!(fr.grid.get(19, 1).symbol, "█", "thumb");
+        assert_eq!(fr.grid.get(19, 1).style.fg, Color::Indexed(245));
+        assert_eq!(fr.grid.get(19, 2).symbol, " ", "no marker, no thumb");
+        f.s.window_mut(f.w).unwrap().options.scrollbar = false;
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(19, 1).symbol, " ");
     }
 
     fn add_mark(f: &mut Fx, mark: crate::core::extmark::Extmark) {
