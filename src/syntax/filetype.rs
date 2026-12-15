@@ -33,6 +33,24 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("css", "css"),
     ("nix", "nix"),
     ("rb", "ruby"),
+    // systemd units (and podman quadlets) are INI-style, as nvim treats them.
+    ("service", "ini"),
+    ("socket", "ini"),
+    ("timer", "ini"),
+    ("target", "ini"),
+    ("mount", "ini"),
+    ("automount", "ini"),
+    ("swap", "ini"),
+    ("path", "ini"),
+    ("slice", "ini"),
+    ("scope", "ini"),
+    ("network", "ini"),
+    ("netdev", "ini"),
+    ("link", "ini"),
+    ("container", "ini"),
+    ("volume", "ini"),
+    ("pod", "ini"),
+    ("kube", "ini"),
 ];
 
 const FILENAMES: &[(&str, &str)] = &[
@@ -225,6 +243,18 @@ mod tests {
         Filetypes {
             extension: m(ext),
             filename: m(name),
+        }
+    }
+
+    #[test]
+    fn systemd_units_are_ini() {
+        let u = Filetypes::default();
+        for p in [
+            "/etc/systemd/system/neo.service",
+            "x.timer",
+            "web.container",
+        ] {
+            assert_eq!(u.detect(Path::new(p), None).as_deref(), Some("ini"), "{p}");
         }
     }
 

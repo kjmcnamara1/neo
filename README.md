@@ -431,7 +431,7 @@ A parser is `parser/<lang>.so` in the first directory that has one. Language nam
 
 ### Filetypes
 
-A buffer's language comes from its file name, then its extension. neo has a built-in table of common ones (`rs`→rust, `py`→python, `sh`→bash, `toml`, `lua`, `Makefile`→make, …). Add to it or override it:
+A buffer's language comes from its file name, then its extension. neo has a built-in table of common ones (`rs`→rust, `py`→python, `sh`→bash, `toml`, `lua`, `Makefile`→make, systemd units and podman quadlets (`.service`, `.timer`, `.socket`, `.container`, …)→ini, …). Add to it or override it:
 
 ```toml
 [filetype.extension]
