@@ -18,6 +18,7 @@ use crossterm::event::{
 use crossterm::queue;
 use crossterm::style::{
     Attribute, Color as CtColor, Print, SetAttribute, SetBackgroundColor, SetForegroundColor,
+    SetUnderlineColor,
 };
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -267,6 +268,12 @@ fn queue_style(out: &mut impl Write, style: Style) -> io::Result<()> {
     }
     if style.strikethrough {
         queue!(out, SetAttribute(Attribute::CrossedOut))?;
+    }
+    if style.undercurl {
+        queue!(out, SetAttribute(Attribute::Undercurled))?;
+    }
+    if style.sp != Color::Reset && (style.underline || style.undercurl) {
+        queue!(out, SetUnderlineColor(to_ct_color(style.sp)))?;
     }
     Ok(())
 }

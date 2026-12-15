@@ -177,16 +177,20 @@ fg = "blue"
 fg = "cyan"
 
 [DiagnosticUnderlineError]
-underline = true
+undercurl = true
+sp = "red"
 
 [DiagnosticUnderlineWarn]
-underline = true
+undercurl = true
+sp = "yellow"
 
 [DiagnosticUnderlineInfo]
-underline = true
+undercurl = true
+sp = "blue"
 
 [DiagnosticUnderlineHint]
-underline = true
+undercurl = true
+sp = "cyan"
 
 [DiagnosticVirtualTextError]
 link = "DiagnosticError"

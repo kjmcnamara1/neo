@@ -2400,8 +2400,9 @@ mod tests {
             diag(4, 5, Severity::Error, "bad thing\nmore"),
         ];
         let fr = frame(&f);
-        assert!(fr.grid.get(4, 0).style.underline);
-        assert!(!fr.grid.get(3, 0).style.underline);
+        assert!(fr.grid.get(4, 0).style.undercurl);
+        assert_eq!(fr.grid.get(4, 0).style.sp, crate::render::style::Color::Indexed(1));
+        assert!(!fr.grid.get(3, 0).style.undercurl);
         // "let x" is 5 cells; one blank, then the most severe one, clipped.
         assert_eq!(fr.grid.lines()[0], "let x ■ bad th");
         assert_eq!(fr.grid.get(6, 0).style.fg, Color::Indexed(1));
@@ -2431,8 +2432,8 @@ mod tests {
         let header = f.s.highlights.ui("MultiHeader");
         assert_eq!(fr.grid.get(2, 0).style, header);
         assert_eq!(fr.grid.get(0, 1).style, f.s.highlights.ui("LineNr"));
-        assert!(fr.grid.get(2, 3).style.underline);
-        assert!(!fr.grid.get(2, 1).style.underline);
+        assert!(fr.grid.get(2, 3).style.undercurl);
+        assert!(!fr.grid.get(2, 1).style.undercurl);
     }
 
     #[test]
@@ -2441,8 +2442,8 @@ mod tests {
         let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
         f.s.buffer_mut(b).unwrap().diagnostics = vec![diag(1, 1, Severity::Hint, "h")];
         let fr = frame(&f);
-        assert!(fr.grid.get(1, 0).style.underline);
-        assert!(!fr.grid.get(2, 0).style.underline);
+        assert!(fr.grid.get(1, 0).style.undercurl);
+        assert!(!fr.grid.get(2, 0).style.undercurl);
     }
 
     fn popup(f: &mut Fx, lines: &[&str]) {

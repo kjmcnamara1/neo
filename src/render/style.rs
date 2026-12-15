@@ -17,6 +17,10 @@ pub struct Style {
     pub italic: bool,
     pub underline: bool,
     pub strikethrough: bool,
+    /// A curly underline (SGR 4:3).
+    pub undercurl: bool,
+    /// The underline's colour; `Reset` draws it in the text's colour.
+    pub sp: Color,
 }
 
 impl Style {
@@ -35,6 +39,10 @@ impl Style {
         self.italic |= top.italic;
         self.underline |= top.underline;
         self.strikethrough |= top.strikethrough;
+        self.undercurl |= top.undercurl;
+        if top.sp != Color::Reset {
+            self.sp = top.sp;
+        }
         self
     }
 }

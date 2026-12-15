@@ -15,10 +15,12 @@ const MAX_LINK_DEPTH: usize = 32;
 pub struct HlAttrs {
     pub fg: Option<Color>,
     pub bg: Option<Color>,
+    pub sp: Option<Color>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
     pub underline: Option<bool>,
     pub strikethrough: Option<bool>,
+    pub undercurl: Option<bool>,
     pub reverse: Option<bool>,
     pub link: Option<String>,
 }
@@ -67,10 +69,12 @@ impl HlAttrs {
             match k.as_str() {
                 "fg" => a.fg = Some(parse_color(v).map_err(|e| format!("fg: {e}"))?),
                 "bg" => a.bg = Some(parse_color(v).map_err(|e| format!("bg: {e}"))?),
+                "sp" => a.sp = Some(parse_color(v).map_err(|e| format!("sp: {e}"))?),
                 "bold" => a.bold = Some(boolean(k, v)?),
                 "italic" => a.italic = Some(boolean(k, v)?),
                 "underline" => a.underline = Some(boolean(k, v)?),
                 "strikethrough" => a.strikethrough = Some(boolean(k, v)?),
+                "undercurl" => a.undercurl = Some(boolean(k, v)?),
                 "reverse" => a.reverse = Some(boolean(k, v)?),
                 "link" => {
                     a.link = Some(
@@ -104,6 +108,12 @@ impl HlAttrs {
         }
         if let Some(b) = self.strikethrough {
             base.strikethrough = b;
+        }
+        if let Some(b) = self.undercurl {
+            base.undercurl = b;
+        }
+        if let Some(c) = self.sp {
+            base.sp = c;
         }
         if let Some(b) = self.reverse {
             base.reverse = b;
