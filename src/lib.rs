@@ -35,3 +35,5 @@ mod test_support;
 mod textobjects_tests;
 #[cfg(test)]
 mod todo_tests;
+#[cfg(test)]
+mod ui_tests;

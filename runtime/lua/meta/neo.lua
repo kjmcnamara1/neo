@@ -310,7 +310,7 @@ function neo_buf.keys(id, mode, keys, binding) end
 ---@class NeoWinApi
 local neo_win = {}
 
----@param spec table `{ float? = {...}, dock? = "left"|"right"|"top"|"bottom", ... }`
+---@param spec table `{ float? = {...}, dock? = "left"|"right"|"top"|"bottom", ... }`; each child (`{ buf, ... }` or a nested `{ box, ... }`) may set `weight`, its relative share of its box (default 1)
 ---@return { id: integer, panes: table<string, integer> }
 function neo_win.open(spec) end
 

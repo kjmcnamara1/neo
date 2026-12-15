@@ -41,6 +41,13 @@ pub enum Action {
         force: bool,
     },
     FocusPane(Direction),
+    /// Exchanges the focused pane with its neighbor; focus follows it.
+    SwapPane(Direction),
+    /// Grows the focused pane along the axis by `count × n` cells.
+    ResizePane(Axis, i32),
+    EqualizePanes,
+    /// Toggles showing the focused tiled pane alone.
+    ZoomPane,
     ScrollLines(isize),
     ScrollHalfPage {
         down: bool,
@@ -502,8 +509,41 @@ impl Session {
                 }
             }
             Action::FocusPane(dir) => {
+                let zoomed = win.layout.zoomed().is_some();
+                let win = self.window_mut(w).expect("window exists");
+                win.layout.set_zoom(None);
+                match win.layout.neighbor(area, focus, dir) {
+                    Some(next) => self.focus_pane(w, next),
+                    None if zoomed => win.layout.set_zoom(Some(focus)),
+                    None => {}
+                }
+            }
+            Action::SwapPane(dir) => {
+                let win = self.window_mut(w).expect("window exists");
+                win.layout.set_zoom(None);
                 if let Some(next) = win.layout.neighbor(area, focus, dir) {
-                    self.focus_pane(w, next);
+                    win.layout.swap(focus, next);
+                }
+            }
+            Action::ResizePane(axis, n) => {
+                let cells = n.saturating_mul(count.min(i32::MAX as usize) as i32);
+                let win = self.window_mut(w).expect("window exists");
+                if !win.layout.resize(area, focus, axis, cells) {
+                    self.set_message(w, "no split to resize", false);
+                }
+            }
+            Action::EqualizePanes => {
+                self.window_mut(w).expect("window exists").layout.equalize();
+            }
+            Action::ZoomPane => {
+                let win = self.window_mut(w).expect("window exists");
+                let next = match win.layout.zoomed() {
+                    Some(_) => None,
+                    None => Some(focus),
+                };
+                win.layout.set_zoom(next);
+                if next.is_some() && win.layout.zoomed().is_none() {
+                    self.set_message(w, "zoom: only tiled panes zoom", false);
                 }
             }
             Action::ScrollLines(n) => self.scroll_lines(w, n),
@@ -2727,6 +2767,39 @@ pub(crate) mod tests {
         f.s.apply(f.w, ScrollLines(7)).unwrap();
         f.s.apply(f.w, SplitPane(Axis::Column)).unwrap();
         assert_eq!(f.scroll(), 7);
+    }
+
+    #[test]
+    fn pane_swap_resize_zoom() {
+        let mut f = fx(81, 24);
+        let a = f.focus();
+        f.do_(SplitPane(Axis::Row));
+        let b = f.focus();
+        f.do_(SwapPane(Direction::Left));
+        assert_eq!(f.win().layout.tiled_panes(), vec![b, a]);
+        assert_eq!(f.focus(), b);
+        f.with(ResizePane(Axis::Row, 1), 5, '"').unwrap();
+        let width = |f: &Fx, p| {
+            let area = f.s.window_area(f.w);
+            f.win()
+                .layout
+                .rects(area)
+                .into_iter()
+                .find(|r| r.0 == p)
+                .unwrap()
+                .1
+                .width
+        };
+        assert_eq!((width(&f, b), width(&f, a)), (45, 35));
+        f.do_(EqualizePanes);
+        assert_eq!(width(&f, b), 40);
+        f.do_(ZoomPane);
+        assert_eq!(f.win().layout.zoomed(), Some(b));
+        // Moving focus unzooms.
+        f.do_(FocusPane(Direction::Right));
+        assert_eq!((f.focus(), f.win().layout.zoomed()), (a, None));
+        f.do_(ResizePane(Axis::Column, 1));
+        assert!(f.message().is_some());
     }
 
     /// A centred float holding two new panes on the focused buffer.

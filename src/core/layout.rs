@@ -43,7 +43,20 @@ pub enum Direction {
 #[derive(Clone, Debug)]
 enum Node {
     Leaf(PaneId),
-    Split { axis: Axis, children: Vec<Node> },
+    /// `weights[i]` is child `i`'s relative share of the span.
+    Split {
+        axis: Axis,
+        children: Vec<Node>,
+        weights: Vec<f32>,
+    },
+}
+
+fn split2(axis: Axis, a: Node, b: Node) -> Node {
+    Node::Split {
+        axis,
+        children: vec![a, b],
+        weights: vec![1.0, 1.0],
+    }
 }
 
 /// A size along one axis: whole cells, or a fraction (`0 < f <= 1`) of the
@@ -88,10 +101,12 @@ pub enum Place {
 }
 
 /// A pane tree to build a panel or a layout from.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Tree {
     Pane(PaneId),
     Split(Axis, Vec<Tree>),
+    /// A child of a split with a relative weight other than 1.
+    Sized(f32, Box<Tree>),
 }
 
 impl Tree {
@@ -100,6 +115,7 @@ impl Tree {
         match self {
             Tree::Pane(p) => vec![*p],
             Tree::Split(_, children) => children.iter().flat_map(Tree::panes).collect(),
+            Tree::Sized(_, t) => t.panes(),
         }
     }
 
@@ -109,19 +125,32 @@ impl Tree {
             Tree::Split(axis, children) => {
                 Tree::Split(axis, children.into_iter().map(|c| c.map(f)).collect())
             }
+            Tree::Sized(w, t) => Tree::Sized(w, Box::new(t.map(f))),
         }
     }
 
     fn into_node(self) -> Option<Node> {
+        self.into_weighted().map(|(n, _)| n)
+    }
+
+    fn into_weighted(self) -> Option<(Node, f32)> {
         match self {
-            Tree::Pane(p) => Some(Node::Leaf(p)),
+            Tree::Pane(p) => Some((Node::Leaf(p), 1.0)),
+            Tree::Sized(w, t) => t.into_node().map(|n| (n, w.max(0.01))),
             Tree::Split(axis, children) => {
-                let mut children: Vec<Node> =
-                    children.into_iter().filter_map(Tree::into_node).collect();
+                let (mut children, weights): (Vec<Node>, Vec<f32>) =
+                    children.into_iter().filter_map(Tree::into_weighted).unzip();
                 match children.len() {
                     0 => None,
-                    1 => children.pop(),
-                    _ => Some(Node::Split { axis, children }),
+                    1 => children.pop().map(|n| (n, 1.0)),
+                    _ => Some((
+                        Node::Split {
+                            axis,
+                            children,
+                            weights,
+                        },
+                        1.0,
+                    )),
                 }
             }
         }
@@ -181,6 +210,8 @@ pub struct PanelFrame {
 pub struct Layout {
     root: Node,
     panels: Vec<Panel>,
+    /// A tiled pane shown alone over the whole tiled area.
+    zoom: Option<PaneId>,
 }
 
 /// The window area after docking: each dock's panel index and rect, the
@@ -194,18 +225,34 @@ struct Carved {
 /// No hidden panes.
 const NONE: &BTreeSet<PaneId> = &BTreeSet::new();
 
-/// Sizes of `n` children along span `span`, with one separator cell between neighbors.
-fn sizes(n: usize, span: u16) -> Vec<u16> {
+/// Sizes of children weighted `weights` along span `span`, with one
+/// separator cell between neighbors: each gets its share rounded down,
+/// and the cells left go to the largest remainders (earliest first).
+fn sizes(weights: &[f32], span: u16) -> Vec<u16> {
+    let n = weights.len();
     let avail = (span as usize).saturating_sub(n.saturating_sub(1));
-    let base = avail / n.max(1);
-    let extra = avail % n.max(1);
-    (0..n)
-        .map(|i| (base + usize::from(i < extra)) as u16)
+    let total: f32 = weights.iter().sum::<f32>().max(f32::EPSILON);
+    let exact: Vec<f32> = weights.iter().map(|w| w / total * avail as f32).collect();
+    let mut out: Vec<usize> = exact.iter().map(|e| e.floor() as usize).collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| {
+        let fa = exact[a] - out[a] as f32;
+        let fb = exact[b] - out[b] as f32;
+        fb.partial_cmp(&fa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    let left = avail.saturating_sub(out.iter().sum());
+    for &i in order.iter().cycle().take(left) {
+        out[i] += 1;
+    }
+    out.into_iter()
+        .map(|s| s.min(u16::MAX as usize) as u16)
         .collect()
 }
 
 /// Child areas of a split in order, each paired with the separator rect that follows it (if any).
-fn child_areas(axis: Axis, n: usize, area: Rect) -> Vec<Rect> {
+fn child_areas(axis: Axis, weights: &[f32], area: Rect) -> Vec<Rect> {
     let span = match axis {
         Axis::Row => area.width,
         Axis::Column => area.height,
@@ -214,7 +261,7 @@ fn child_areas(axis: Axis, n: usize, area: Rect) -> Vec<Rect> {
         Axis::Row => area.x,
         Axis::Column => area.y,
     };
-    sizes(n, span)
+    sizes(weights, span)
         .into_iter()
         .map(|size| {
             let r = match axis {
@@ -254,11 +301,16 @@ impl Node {
     fn shown<'a>(
         axis: Axis,
         children: &'a [Node],
+        weights: &[f32],
         area: Rect,
         hidden: &BTreeSet<PaneId>,
     ) -> Vec<(&'a Node, Rect)> {
-        let shown: Vec<&Node> = children.iter().filter(|c| c.visible(hidden)).collect();
-        let areas = child_areas(axis, shown.len(), area);
+        let (shown, ws): (Vec<&Node>, Vec<f32>) = children
+            .iter()
+            .zip(weights)
+            .filter(|(c, _)| c.visible(hidden))
+            .unzip();
+        let areas = child_areas(axis, &ws, area);
         shown.into_iter().zip(areas).collect()
     }
 
@@ -269,8 +321,12 @@ impl Node {
                     out.push((*p, area))
                 }
             }
-            Node::Split { axis, children } => {
-                for (c, a) in Node::shown(*axis, children, area, hidden) {
+            Node::Split {
+                axis,
+                children,
+                weights,
+            } => {
+                for (c, a) in Node::shown(*axis, children, weights, area, hidden) {
                     c.rects(a, hidden, out);
                 }
             }
@@ -278,10 +334,15 @@ impl Node {
     }
 
     fn separators(&self, area: Rect, hidden: &BTreeSet<PaneId>, out: &mut Vec<(Rect, Axis)>) {
-        let Node::Split { axis, children } = self else {
+        let Node::Split {
+            axis,
+            children,
+            weights,
+        } = self
+        else {
             return;
         };
-        let areas = Node::shown(*axis, children, area, hidden);
+        let areas = Node::shown(*axis, children, weights, area, hidden);
         let n = areas.len();
         for (i, (c, a)) in areas.iter().enumerate() {
             c.separators(*a, hidden, out);
@@ -310,6 +371,60 @@ impl Node {
         }
     }
 
+    /// Resizes the child holding `pane` of the innermost split along
+    /// `axis` by `cells`, taking them from (or giving them to) the next
+    /// sibling (the previous for the last). Weights become cell sizes.
+    fn resize(&mut self, area: Rect, pane: PaneId, axis: Axis, cells: i32) -> bool {
+        let Node::Split {
+            axis: own,
+            children,
+            weights,
+        } = self
+        else {
+            return false;
+        };
+        let areas = child_areas(*own, weights, area);
+        let Some(i) = children.iter().position(|c| c.contains(pane)) else {
+            return false;
+        };
+        if children[i].resize(areas[i], pane, axis, cells) {
+            return true;
+        }
+        if *own != axis {
+            return false;
+        }
+        let span = |r: &Rect| i32::from(if axis == Axis::Row { r.width } else { r.height });
+        let j = if i + 1 < children.len() { i + 1 } else { i - 1 };
+        let pair = span(&areas[i]) + span(&areas[j]);
+        let new_i = (span(&areas[i]) + cells).clamp(1, (pair - 1).max(1));
+        for (w, a) in weights.iter_mut().zip(&areas) {
+            *w = span(a).max(1) as f32;
+        }
+        weights[i] = new_i as f32;
+        weights[j] = (pair - new_i).max(1) as f32;
+        true
+    }
+
+    fn equalize(&mut self) {
+        if let Node::Split {
+            children, weights, ..
+        } = self
+        {
+            weights.iter_mut().for_each(|w| *w = 1.0);
+            children.iter_mut().for_each(Node::equalize);
+        }
+    }
+
+    /// Exchanges leaves `a` and `b`.
+    fn swap(&mut self, a: PaneId, b: PaneId) {
+        match self {
+            Node::Leaf(p) if *p == a => *p = b,
+            Node::Leaf(p) if *p == b => *p = a,
+            Node::Leaf(_) => {}
+            Node::Split { children, .. } => children.iter_mut().for_each(|c| c.swap(a, b)),
+        }
+    }
+
     fn contains(&self, pane: PaneId) -> bool {
         match self {
             Node::Leaf(p) => *p == pane,
@@ -320,10 +435,7 @@ impl Node {
     /// Splits `target` (which may be this node), placing `new` after it.
     fn split_at(&mut self, target: PaneId, new: PaneId, axis: Axis) -> bool {
         if matches!(self, Node::Leaf(p) if *p == target) {
-            *self = Node::Split {
-                axis,
-                children: vec![Node::Leaf(target), Node::Leaf(new)],
-            };
+            *self = split2(axis, Node::Leaf(target), Node::Leaf(new));
             return true;
         }
         self.split(target, new, axis)
@@ -333,6 +445,7 @@ impl Node {
         let Node::Split {
             axis: own,
             children,
+            weights,
         } = self
         else {
             return false;
@@ -342,12 +455,12 @@ impl Node {
             .position(|c| matches!(c, Node::Leaf(p) if *p == target))
         {
             if *own == axis {
+                // The new pane takes half of the one it splits.
+                weights[i] /= 2.0;
                 children.insert(i + 1, Node::Leaf(new));
+                weights.insert(i + 1, weights[i]);
             } else {
-                children[i] = Node::Split {
-                    axis,
-                    children: vec![Node::Leaf(target), Node::Leaf(new)],
-                };
+                children[i] = split2(axis, Node::Leaf(target), Node::Leaf(new));
             }
             return true;
         }
@@ -355,27 +468,46 @@ impl Node {
     }
 
     fn remove(&mut self, pane: PaneId) -> bool {
-        let Node::Split { axis, children } = self else {
+        let Node::Split {
+            axis,
+            children,
+            weights,
+        } = self
+        else {
             return false;
         };
         if let Some(i) = children
             .iter()
             .position(|c| matches!(c, Node::Leaf(p) if *p == pane))
         {
+            // Its share goes to the neighbor before it, else after.
             children.remove(i);
+            let w = weights.remove(i);
+            let j = i.saturating_sub(1).min(weights.len() - 1);
+            weights[j] += w;
         } else if children.iter_mut().any(|c| c.remove(pane)) {
             // A collapsed child may now be a split along our own axis; flatten it.
             let mut flat = Vec::with_capacity(children.len());
-            for c in children.drain(..) {
+            let mut flat_w = Vec::with_capacity(children.len());
+            for (c, w) in children.drain(..).zip(weights.drain(..)) {
                 match c {
                     Node::Split {
                         axis: a,
                         children: inner,
-                    } if a == *axis => flat.extend(inner),
-                    other => flat.push(other),
+                        weights: inner_w,
+                    } if a == *axis => {
+                        let total: f32 = inner_w.iter().sum::<f32>().max(f32::EPSILON);
+                        flat_w.extend(inner_w.iter().map(|x| x / total * w));
+                        flat.extend(inner);
+                    }
+                    other => {
+                        flat.push(other);
+                        flat_w.push(w);
+                    }
                 }
             }
             *children = flat;
+            *weights = flat_w;
         } else {
             return false;
         }
@@ -391,6 +523,7 @@ impl Layout {
         Layout {
             root: Node::Leaf(pane),
             panels: Vec::new(),
+            zoom: None,
         }
     }
 
@@ -399,6 +532,7 @@ impl Layout {
         Some(Layout {
             root: tree.into_node()?,
             panels: Vec::new(),
+            zoom: None,
         })
     }
 
@@ -407,16 +541,63 @@ impl Layout {
         fn tree(n: &Node) -> Tree {
             match n {
                 Node::Leaf(p) => Tree::Pane(*p),
-                Node::Split { axis, children } => {
-                    Tree::Split(*axis, children.iter().map(tree).collect())
-                }
+                Node::Split {
+                    axis,
+                    children,
+                    weights,
+                } => Tree::Split(
+                    *axis,
+                    children
+                        .iter()
+                        .zip(weights)
+                        .map(|(c, w)| match tree(c) {
+                            t if *w == 1.0 => t,
+                            t => Tree::Sized(*w, Box::new(t)),
+                        })
+                        .collect(),
+                ),
             }
         }
         tree(&self.root)
     }
 
+    /// Grows (or shrinks, `cells < 0`) tiled pane `pane` along `axis`
+    /// within window area `area`; false if no split along `axis` holds it.
+    pub fn resize(&mut self, area: Rect, pane: PaneId, axis: Axis, cells: i32) -> bool {
+        let rest = self.carve(area).rest;
+        self.root.resize(rest, pane, axis, cells)
+    }
+
+    /// Gives every tiled pane an equal share.
+    pub fn equalize(&mut self) {
+        self.root.equalize();
+    }
+
+    /// Exchanges two panes of the same tree (tiled or one panel's).
+    pub fn swap(&mut self, a: PaneId, b: PaneId) {
+        if self.root.contains(a) && self.root.contains(b) {
+            self.root.swap(a, b);
+        } else if let Some(p) = self
+            .panels
+            .iter_mut()
+            .find(|p| p.root.contains(a) && p.root.contains(b))
+        {
+            p.root.swap(a, b);
+        }
+    }
+
+    pub fn zoomed(&self) -> Option<PaneId> {
+        self.zoom
+    }
+
+    /// Shows tiled pane `pane` alone (`None` shows them all again).
+    pub fn set_zoom(&mut self, pane: Option<PaneId>) {
+        self.zoom = pane.filter(|p| self.root.contains(*p));
+    }
+
     /// Splits `target`, placing `new` after it. No-op if `target` is absent.
     pub fn split(&mut self, target: PaneId, new: PaneId, axis: Axis) {
+        self.zoom = None;
         if self.root.split_at(target, new, axis) {
             return;
         }
@@ -431,7 +612,11 @@ impl Layout {
     /// pane or absent. A panel losing its last pane is removed.
     pub fn remove(&mut self, pane: PaneId) -> bool {
         if self.root.contains(pane) {
-            return self.root.remove(pane);
+            let removed = self.root.remove(pane);
+            if removed && self.zoom == Some(pane) {
+                self.zoom = None;
+            }
+            return removed;
         }
         let Some(i) = self.panels.iter().position(|p| p.root.contains(pane)) else {
             return false;
@@ -681,7 +866,11 @@ impl Layout {
     /// `rects` with each pane's float panel (None for tiled and docked).
     fn layered_rects(&self, area: Rect) -> Vec<(PaneId, Rect, Option<PanelId>)> {
         let mut out = Vec::new();
-        self.root.rects(self.carve(area).rest, NONE, &mut out);
+        let rest = self.carve(area).rest;
+        match self.zoom {
+            Some(z) => out.push((z, rest)),
+            None => self.root.rects(rest, NONE, &mut out),
+        }
         let mut out: Vec<_> = out.into_iter().map(|(p, r)| (p, r, None)).collect();
         for f in self.frames(area) {
             let panel = self.panel(f.panel).expect("framed panel exists");
@@ -696,7 +885,9 @@ impl Layout {
     pub fn separators(&self, area: Rect) -> Vec<(Rect, Axis)> {
         let Carved { rest, seps, .. } = self.carve(area);
         let mut out = seps;
-        self.root.separators(rest, NONE, &mut out);
+        if self.zoom.is_none() {
+            self.root.separators(rest, NONE, &mut out);
+        }
         for f in self.frames(area) {
             let panel = self.panel(f.panel).expect("framed panel exists");
             if !panel.is_float() {
@@ -831,8 +1022,43 @@ mod tests {
         l.split(P1, P2, Axis::Row);
         l.split(P1, P3, Axis::Row);
         assert_eq!(l.panes(), vec![P1, P3, P2]);
-        let widths: Vec<u16> = l.rects(A).iter().map(|(_, r)| r.width).collect();
-        assert_eq!(widths, vec![27, 26, 26]);
+        // Splitting halves the split pane; equalizing evens them out.
+        let widths = |l: &Layout| {
+            l.rects(A)
+                .iter()
+                .map(|(_, r)| r.width)
+                .collect::<Vec<u16>>()
+        };
+        assert_eq!(widths(&l), vec![20, 20, 39]);
+        l.equalize();
+        assert_eq!(widths(&l), vec![27, 26, 26]);
+    }
+
+    #[test]
+    fn resize_swap_zoom_and_weights() {
+        let mut l = Layout::new(P1);
+        l.split(P1, P2, Axis::Row);
+        l.split(P2, P3, Axis::Column);
+        let width = |l: &Layout, p| rect_of(l, p).width;
+        assert_eq!((width(&l, P1), width(&l, P2)), (40, 40));
+        // P3 sits in a column split inside the row split: the row split resizes.
+        assert!(l.resize(A, P3, Axis::Row, -10));
+        assert_eq!((width(&l, P1), width(&l, P3)), (50, 30));
+        assert!(l.resize(A, P1, Axis::Row, 100));
+        assert_eq!(width(&l, P2), 1);
+        assert!(!l.resize(A, P1, Axis::Column, 1));
+        // Weights survive a round trip through a tree.
+        let again = Layout::from_tree(l.tiled_tree()).unwrap();
+        assert_eq!(width(&again, P2), 1);
+        l.equalize();
+        l.swap(P1, P3);
+        assert_eq!(l.panes(), vec![P3, P2, P1]);
+        l.set_zoom(Some(P2));
+        assert_eq!(l.rects(A), vec![(P2, A)]);
+        assert!(l.separators(A).is_empty());
+        l.remove(P2);
+        assert_eq!(l.zoomed(), None);
+        assert_eq!(l.rects(A).len(), 2);
     }
 
     #[test]

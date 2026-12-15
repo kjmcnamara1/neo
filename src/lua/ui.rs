@@ -1497,6 +1497,8 @@ struct Leaf {
 enum Node {
     Leaf(Leaf),
     Box(Axis, Vec<Node>),
+    /// A child with a `weight` (relative share of its box).
+    Weighted(f32, Box<Node>),
 }
 
 fn parse_box(s: &Session, t: &Table) -> mlua::Result<Node> {
@@ -1509,7 +1511,11 @@ fn parse_box(s: &Session, t: &Table) -> mlua::Result<Node> {
     for c in t.sequence_values::<Table>() {
         let c = c?;
         let nested = c.contains_key("box")? || c.raw_len() > 0;
-        children.push(if nested {
+        let weight: Option<f32> = c.get("weight")?;
+        if weight.is_some_and(|w| !(w > 0.0 && w.is_finite())) {
+            return Err(rt("weight must be a positive number"));
+        }
+        let node = if nested {
             parse_box(s, &c)?
         } else {
             let id: u64 = c
@@ -1525,6 +1531,10 @@ fn parse_box(s: &Session, t: &Table) -> mlua::Result<Node> {
                 input: c.get::<Option<bool>>("input")?.unwrap_or(false),
                 hidden: c.get::<Option<bool>>("hidden")?.unwrap_or(false),
             })
+        };
+        children.push(match weight {
+            Some(w) => Node::Weighted(w, Box::new(node)),
+            None => node,
         });
     }
     if children.is_empty() {
@@ -1555,6 +1565,7 @@ fn build(s: &mut Session, node: Node, made: &mut Made) -> Tree {
             axis,
             children.into_iter().map(|c| build(s, c, made)).collect(),
         ),
+        Node::Weighted(w, n) => Tree::Sized(w, Box::new(build(s, *n, made))),
     }
 }
 

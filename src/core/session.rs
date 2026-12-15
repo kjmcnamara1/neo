@@ -570,6 +570,12 @@ impl Session {
         };
         let changed = win.focus != next;
         win.focus = next;
+        // Focusing a tiled pane hidden by the zoom shows them all again.
+        if win.layout.zoomed().is_some_and(|z| z != next)
+            && win.layout.tiled_panes().contains(&next)
+        {
+            win.layout.set_zoom(None);
+        }
         win.term_escape_pending = false;
         if changed {
             let buf = self.panes.get(&next).map(|p| p.buffer);

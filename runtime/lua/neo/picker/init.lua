@@ -203,10 +203,15 @@ local function build(layout, list, preview, hidden)
     end
   end
   for _, child in ipairs(layout) do
-    if child == "list" then
-      spec[#spec + 1] = { buf = list, name = "list", input = true }
-    elseif child == "preview" then
-      spec[#spec + 1] = { buf = preview, name = "preview", hidden = hidden }
+    -- `{ pane = "list", weight = 2 }` sizes a placeholder.
+    local name, weight = child, nil
+    if type(child) == "table" and child.pane then
+      name, weight = child.pane, child.weight
+    end
+    if name == "list" then
+      spec[#spec + 1] = { buf = list, name = "list", input = true, weight = weight }
+    elseif name == "preview" then
+      spec[#spec + 1] = { buf = preview, name = "preview", hidden = hidden, weight = weight }
     else
       spec[#spec + 1] = build(child, list, preview, hidden)
     end
@@ -216,7 +221,7 @@ end
 
 local function has_preview(layout)
   for _, child in ipairs(layout) do
-    if child == "preview" or (type(child) == "table" and has_preview(child)) then
+    if child == "preview" or (type(child) == "table" and (child.pane == "preview" or has_preview(child))) then
       return true
     end
   end
