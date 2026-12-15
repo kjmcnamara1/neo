@@ -73,6 +73,10 @@ Any motion can take a count prefix, e.g. `3w`.
 | `PageDown` / `PageUp` | page down / up |
 | `zz` / `zt` / `zb` | scroll so the cursor's line is centred / at the top / at the bottom |
 | `zj` / `zk` | scroll down / up a line |
+| `gj` / `gk` | down / up one display row (within a wrapped line when `wrap` is on; counts and Extend mode work) |
+| `za` / `zc` / `zo` | toggle / close / open the fold at the cursor |
+| `zC` / `zO` | close / open the fold at the cursor and everything inside it |
+| `zM` / `zR` | close all folds / open all folds |
 | `gt` / `gc` / `gb` | go to the top / middle / bottom line of the view |
 | `ctrl-s` | save the position in the jumplist |
 | `gn` / `gp` | show the space's next / previous buffer in this pane |
@@ -282,6 +286,13 @@ Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the f
 | `list` | on/off | off | show invisible whitespace characters (`listchars`, `Whitespace` / `NonText`) |
 | `listchars` | string | `tab:> ,trail:-,nbsp:+` | markers for `list`: `tab` (2–3 chars), `trail`, `nbsp`, `extends`, `precedes` |
 | `signcolumn` | `auto`/`yes`/`no` | `auto` | show a 2-cell sign column left of line numbers (`auto` shows it while diagnostics or sign extmarks exist) |
+| `wrap` | on/off | off | soft-wrap long lines onto continuation rows instead of horizontal scrolling (`gj`/`gk` move by display row) |
+| `linebreak` | on/off | off | when wrapping, break at whitespace where it fits instead of mid-word |
+| `breakindent` | on/off | off | indent wrapped continuation lines to the line's indent |
+| `foldenable` | on/off | on | enable folding; closed folds hide their lines behind their first line |
+| `foldmethod` | `indent`/`syntax` | `indent` | fold ranges from indentation, or from `@fold` captures in `folds.scm` |
+| `foldlevel` | 0-99 | 99 | folds deeper than this start closed (99: all open; `zM` closes all, `zR` opens all) |
+| `sticky_context` | 0-20 | 0 | pinned fold-ancestor lines above the cursor view (0: off) |
 | `autopairs` | on/off | on | insert and delete bracket and quote pairs together in Insert mode |
 | `ignorecase` | on/off | on | search (`/`, `?`, flash) ignores case |
 | `smartcase` | on/off | on | with `ignorecase`, a pattern containing an uppercase letter is case-sensitive (both on: smart-case search, the default) |
@@ -588,7 +599,7 @@ The functions underneath (like the plugin API, they need a window):
 |---|---|
 | `neo.buf.create{ name?, lines?, readonly?, keep? }` | a scratch buffer (never "modified"); returns its id. Without `keep` it goes when no pane shows it |
 | `neo.buf.set_lines(buf, lines)` / `neo.buf.lines(buf, first?, last?)` | replace a scratch buffer's lines / read any buffer's lines (`0` for focused; rows `[first, last)`, default all) |
-| `neo.buf.set_extmark(buf, ns, row, col, opts?)` | add or update an extmark (`0` for focused, returns its id). `opts`: `id`, `end_row`, `end_col`, `hl_group`, `priority` (default `4096`), `sign_text` (1–2 cells), `sign_hl_group`, `number_hl_group`, `line_hl_group`, `virt_text = { {text, hl?}, … }` (end-of-line) |
+| `neo.buf.set_extmark(buf, ns, row, col, opts?)` | add or update an extmark (`0` for focused, returns its id). `opts`: `id`, `end_row`, `end_col`, `hl_group`, `priority` (default `4096`), `sign_text` (1–2 cells), `sign_hl_group`, `number_hl_group`, `line_hl_group`, `virt_text = { {text, hl?}, … }` (placed by `virt_text_pos`: `"eol"` default, `"inline"` at the mark pushing following text right, or `"overlay"` replacing the text there), `virt_lines = { { {text, hl?}, … }, … }` (extra rows below the mark's line) |
 | `neo.buf.del_extmark(buf, ns, id)` / `neo.buf.clear_namespace(buf, ns, first?, last?)` | remove one extmark / clear `ns` marks (or all namespaces for `0`) starting in rows `[first, last)` |
 | `neo.buf.get_extmarks(buf, ns, first?, last?)` | list marks (`{ id, ns, row, col, end_row, end_col }`) in `ns` (or all for `0`) starting in rows `[first, last)` |
 | `neo.buf.keys(buf, mode, keys, fn \| action \| false)` | bind keys in that buffer only (`"normal"`, `"insert"`, `"extend"`) |

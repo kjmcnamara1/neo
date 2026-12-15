@@ -22,48 +22,48 @@
 
 ### Task 1: Options (`wrap`, `linebreak`, `breakindent`, `foldenable`, `foldmethod`, `foldlevel`, `sticky_context`)
 
-- [ ] `OPTION_INFOS`/layers/`apply` plumbing for all seven; `FoldMethod` enum (`indent`|`syntax`) like `SignColumn`.
-- [ ] Commit `feat: wrap and fold options`.
+- [x] `OPTION_INFOS`/layers/`apply` plumbing for all seven; `FoldMethod` enum (`indent`|`syntax`) like `SignColumn`.
+- [x] Commit `feat: wrap and fold options`.
 
 ### Task 2: Display segments (`core/display.rs`)
 
-- [ ] `line_segments` (greedy + `linebreak` + `breakindent` origin), `rows_from` (segments, closed folds, virtual-line counts), `rows_between`; unit tests.
-- [ ] Commit `feat: display rows for wrap, folds and virtual lines`.
+- [x] `line_segments` (greedy + `linebreak` + `breakindent` origin), `rows_from` (segments, closed folds, virtual-line counts), `rows_between`; unit tests.
+- [x] Commit `feat: display rows for wrap, folds and virtual lines`.
 
 ### Task 3: Wrap rendering + `gj`/`gk`
 
-- [ ] `render_pane` iterates display rows; gutter numbers only on a line's first segment; `hscroll` ignored while wrapping.
-- [ ] `ensure_cursor_visible` display-aware when wrap/folds/virt/sticky apply (fast path unchanged otherwise).
-- [ ] `Action::DisplayLine { down }`, `g j`/`g k` bindings; session + render tests.
-- [ ] Commit `feat: soft wrap with gj/gk`.
+- [x] `render_pane` iterates display rows; gutter numbers only on a line's first segment; `hscroll` ignored while wrapping.
+- [x] `ensure_cursor_visible` display-aware when wrap/folds/virt/sticky apply (fast path unchanged otherwise).
+- [x] `Action::DisplayLine { down }`, `g j`/`g k` bindings; session + render tests.
+- [x] Commit `feat: soft wrap with gj/gk`.
 
 ### Task 4: Inline/overlay virtual text & virtual lines (`3.1` remainder)
 
-- [ ] `Extmark { virt_text_pos, virt_lines }`; Lua `virt_text_pos` / `virt_lines` opts; `meta/neo.lua` stubs.
-- [ ] Render inline (shift) and overlay (replace) in the segment glyph loop; virtual lines as display rows.
-- [ ] Commit `feat: inline virtual text and virtual lines`.
+- [x] `Extmark { virt_text_pos, virt_lines }`; Lua `virt_text_pos` / `virt_lines` opts; `meta/neo.lua` stubs.
+- [x] Render inline (shift) and overlay (replace) in the segment glyph loop; virtual lines as display rows.
+- [x] Commit `feat: inline virtual text and virtual lines`.
 
 ### Task 5: Folding (`3.6`)
 
-- [ ] `core/fold.rs`: indent folds, levels, hidden-line stepping; `Syntax::fold_ranges` + warm `folds`; `Buffer.syntax_folds` refreshed in `update_syntax`.
-- [ ] `Pane.folded` + foldlevel initialisation; `z a/zc/zo/zC/zO/zM/zR` actions + bindings; vertical motions skip hidden lines; cursor inside a fold opens it.
-- [ ] Render fold rows (`Folded` group, `… +N` suffix); tests.
-- [ ] Commit `feat: folding`.
+- [x] `core/fold.rs`: indent folds, levels, hidden-line stepping; `Syntax::fold_ranges` + warm `folds`; `Buffer.syntax_folds` refreshed in `update_syntax`.
+- [x] `Pane.folded` + foldlevel initialisation; `z a/zc/zo/zC/zO/zM/zR` actions + bindings; vertical motions skip hidden lines; cursor inside a fold opens it.
+- [x] Render fold rows (`Folded` group, `… +N` suffix); tests.
+- [x] Commit `feat: folding`.
 
 ### Task 6: Sticky context (`3.9`)
 
-- [ ] Ancestor fold starts above the cursor, reserved rows at the pane top (`Context` group); `ensure_cursor_visible` accounts for them.
-- [ ] Commit `feat: sticky context`.
+- [x] Ancestor fold starts above the cursor, reserved rows at the pane top (`Context` group); `ensure_cursor_visible` accounts for them.
+- [x] Commit `feat: sticky context`.
 
 ### Task 7: Docs
 
-- [ ] README, AGENTS.md, roadmap note.
+- [x] README, AGENTS.md, roadmap note.
 
 ---
 
 ## Known Omissions (Plan 10b)
 
-- Folding: no LSP `foldingRange` source, no `foldmethod=manual` (z-commands act on computed folds), no `zj`/`zk` or `h`/`l` fold navigation, no `scrollLeftOnCaret`; `:set foldlevel` applies on the next buffer switch in a pane, not immediately. Word motions and search land inside folds without opening them (vertical motions and cursor visibility do open).
-- Wrap: continuations keep whole-line tab widths; inline virtual text may be clipped at a segment edge; no `sidescroll` interplay while wrapping (horizontal scrolling is off).
-- Sticky: ancestors come from fold ranges, not the syntax tree, so an ancestor that is not a fold start does not pin; numbers in sticky rows are blank.
+- Folding: no LSP `foldingRange` source, no `foldmethod=manual` (z-commands act on computed folds), no `zj`/`zk` or `h`/`l` fold navigation, no `scrollLeftOnCaret`; `:set foldlevel` re-derives panes a fold command has not touched yet. Word motions and search land inside folds without opening them (vertical motions, `gj`/`gk` and cursor visibility do open/skip). `folds.scm` patterns run without predicate evaluation. Indent folds are cached at the configured `tab_width`; a per-window override recomputes them on the fly.
+- Wrap: continuations keep whole-line tab widths; `list`/`listchars` are off while wrapping; inline virtual text is clipped at a segment edge and marks at the line end or inside a grapheme are not drawn; horizontal scrolling is off.
+- Sticky: ancestors come from fold ranges, not the syntax tree, so an ancestor that is not a fold start does not pin; numbers in sticky rows are blank; `ensure_cursor_visible` reserves ancestor rows even when some are already on screen.
 - Virtual lines on lines hidden inside a closed fold stay hidden with them.
