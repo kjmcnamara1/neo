@@ -1,5 +1,7 @@
 pub mod client;
 pub mod clipboard;
+#[cfg(test)]
+mod colors_tests;
 pub mod config;
 pub mod core;
 #[cfg(test)]

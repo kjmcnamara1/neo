@@ -47,8 +47,8 @@
 
 ### Task 5: Colour swatches and visual toggles (`3.10`)
 
-- [ ] `runtime/lua/neo/colors.lua` + `runtime/lua/neo/visual.lua` + `runtime/plugin/visual.lua` (`\ I`, `\ D`, `\ H`); meta stubs if needed; Lua tests.
-- [ ] Commit `feat: colour swatches and visual toggles`.
+- [x] `runtime/lua/neo/colors.lua + `runtime/lua/neo/visual.lua` + `runtime/plugin/visual.lua` (`\ I`, `\ D`, `\ H`); meta stubs if needed; Lua tests.
+- [x] Commit `feat: colour swatches and visual toggles`.
 
 ### Task 6: Custom directives and template filetypes (`3.14`)
 
