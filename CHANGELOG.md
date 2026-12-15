@@ -44,6 +44,8 @@ All notable changes to neo are documented here. The format is based on
 
 ### Changed
 
+- Smooth scrolling is now opt-in: enable it in `init.lua` with
+  `require("neo.scroll").setup()`.
 - File search and grep walk in parallel, and picker matching runs on background threads.
 - The scrollbar is on by default and shows only the thumb (no markers).
 - Normal/Extend `l`, `j` and `k` no longer put the cursor on a line's newline.

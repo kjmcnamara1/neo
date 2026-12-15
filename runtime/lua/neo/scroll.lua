@@ -15,8 +15,7 @@
 --   lines it jumped sideways, and each move re-asked the language server
 --   for reference highlights. It scrolls into view with the text.
 --
--- Enabled by `runtime/plugin/scroll.lua`; retune from init.lua with
--- snacks' options:
+-- Opt-in: enable from init.lua with `setup()` (snacks' options):
 --
 --   require("neo.scroll").setup {
 --     animate = { duration = { step = 10, total = 200 }, easing = "linear" },

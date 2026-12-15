@@ -3044,7 +3044,7 @@ mod tests {
     #[test]
     fn smooth_scroll_replays_the_scroll_over_time() {
         let mut f = fx(80, 24);
-        scroll_fx(&mut f, "");
+        scroll_fx(&mut f, "require('neo.scroll').setup()");
         let t0 = std::time::Instant::now();
         press_keys(&mut f, "g e");
         // Rewound to the scroll before; the cursor is already at the end.
@@ -3076,7 +3076,7 @@ mod tests {
     #[test]
     fn smooth_scroll_yields_to_a_key_mid_animation() {
         let mut f = fx(80, 24);
-        scroll_fx(&mut f, "");
+        scroll_fx(&mut f, "require('neo.scroll').setup()");
         press_keys(&mut f, "g e");
         std::thread::sleep(std::time::Duration::from_millis(20));
         fire_due_timers(&mut f);
