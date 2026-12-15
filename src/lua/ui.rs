@@ -11,6 +11,7 @@ use super::{
 };
 use crate::core::bindings::{Scope, binding_by_name};
 use crate::core::explorer::{Preview, devicon, folder_icon};
+use crate::core::extmark::Extmark;
 use crate::core::ids::{BufferId, PaneId, PanelId, SpaceId, WindowId};
 use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line, pos_char};
 use crate::core::keymap::Binding;
@@ -143,13 +144,117 @@ pub(super) fn install<'s>(
         }),
     )?;
     buf.set(
+        "set_extmark",
+        run_fn!(
+            |_lua, s, w, (id, ns, row, col, opts): (u64, u32, usize, usize, Option<Table>)| {
+                let b = resolve_buf(s, w, id)?;
+                let t = &s.buffer(b).expect("resolved").text;
+                let opts = match opts {
+                    Some(o) => o,
+                    None => _lua.create_table()?,
+                };
+                let start = text::pos_to_char(t, row, col).map_err(rt)?;
+                let end = match opts.get::<Option<usize>>("end_row")? {
+                    Some(er) => {
+                        let ec = opts.get::<Option<usize>>("end_col")?.unwrap_or(0);
+                        text::pos_to_char(t, er, ec).map_err(rt)?
+                    }
+                    None => match opts.get::<Option<usize>>("end_col")? {
+                        Some(ec) => text::pos_to_char(t, row, ec).map_err(rt)?,
+                        None => start,
+                    },
+                };
+                if end < start {
+                    return Err(rt("set_extmark: end before start"));
+                }
+                let mut virt_text = Vec::new();
+                if let Some(chunks) = opts.get::<Option<Table>>("virt_text")? {
+                    for c in chunks.sequence_values::<Table>() {
+                        let c = c?;
+                        virt_text.push((c.get::<String>(1)?, c.get::<Option<String>>(2)?));
+                    }
+                }
+                let sign: Option<String> = opts.get("sign_text")?;
+                if let Some(ref st) = sign {
+                    let w: usize = crate::core::visual::layout_line(st, 1)
+                        .iter()
+                        .map(|g| g.width)
+                        .sum();
+                    if w == 0 || w > 2 {
+                        return Err(rt("set_extmark: sign_text must be 1-2 cells"));
+                    }
+                }
+                let mark = Extmark {
+                    id: opts.get::<Option<u32>>("id")?.unwrap_or(0),
+                    ns,
+                    start,
+                    end,
+                    priority: opts
+                        .get::<Option<u32>>("priority")?
+                        .unwrap_or(crate::core::extmark::DEFAULT_PRIORITY),
+                    hl: opts.get("hl_group")?,
+                    sign,
+                    sign_hl: opts.get("sign_hl_group")?,
+                    number_hl: opts.get("number_hl_group")?,
+                    line_hl: opts.get("line_hl_group")?,
+                    virt_text,
+                };
+                Ok(s.buffer_mut(b).expect("resolved").extmarks.set(mark))
+            }
+        ),
+    )?;
+    buf.set(
+        "del_extmark",
+        run_fn!(|_lua, s, w, (id, ns, mark): (u64, u32, u32)| {
+            let b = resolve_buf(s, w, id)?;
+            Ok(s.buffer_mut(b).expect("resolved").extmarks.del(ns, mark))
+        }),
+    )?;
+    buf.set(
+        "clear_namespace",
+        run_fn!(
+            |_lua, s, w, (id, ns, first, last): (u64, u32, Option<usize>, Option<usize>)| {
+                let b = resolve_buf(s, w, id)?;
+                let buffer = s.buffer_mut(b).expect("resolved");
+                let chars = row_chars(&buffer.text, first, last);
+                buffer.extmarks.clear(ns, chars);
+                Ok(())
+            }
+        ),
+    )?;
+    buf.set(
+        "get_extmarks",
+        run_fn!(
+            |lua, s, w, (id, ns, first, last): (u64, u32, Option<usize>, Option<usize>)| {
+                let b = resolve_buf(s, w, id)?;
+                let buffer = s.buffer(b).expect("resolved");
+                let chars = row_chars(&buffer.text, first, last);
+                let out = lua.create_table()?;
+                for m in buffer.extmarks.all() {
+                    if (ns != 0 && m.ns != ns) || !chars.contains(&m.start) {
+                        continue;
+                    }
+                    let (row, col) = text::char_to_pos(&buffer.text, m.start);
+                    let (end_row, end_col) = text::char_to_pos(&buffer.text, m.end);
+                    let e = lua.create_table()?;
+                    e.set("id", m.id)?;
+                    e.set("ns", m.ns)?;
+                    e.set("row", row)?;
+                    e.set("col", col)?;
+                    e.set("end_row", end_row)?;
+                    e.set("end_col", end_col)?;
+                    out.push(e)?;
+                }
+                Ok(out)
+            }
+        ),
+    )?;
+    buf.set(
         "lines",
         run_fn!(
-            |lua, s, _w, (id, first, last): (u64, Option<usize>, Option<usize>)| {
-                let b = s
-                    .buffer(BufferId(id))
-                    .ok_or_else(|| rt(format!("no buffer {id}")))?;
-                let t = &b.text;
+            |lua, s, w, (id, first, last): (u64, Option<usize>, Option<usize>)| {
+                let bid = resolve_buf(s, w, id)?;
+                let t = &s.buffer(bid).expect("resolved").text;
                 let out = lua.create_table()?;
                 // Rows `[first, last)`, clamped; all of them by default.
                 let last = last.unwrap_or(usize::MAX).min(t.len_lines());
@@ -1498,6 +1603,26 @@ fn open_panel(lua: &Lua, s: &mut Session, w: WindowId, spec: &Table) -> mlua::Re
     Ok(out)
 }
 
+/// Buffer `id`, the focused one for 0; an error if it doesn't exist.
+fn resolve_buf(s: &Session, w: WindowId, id: u64) -> mlua::Result<BufferId> {
+    let b = match id {
+        0 => focused_buf_id(s, w)?,
+        id => BufferId(id),
+    };
+    s.buffer(b)
+        .map(|_| b)
+        .ok_or_else(|| rt(format!("no buffer {id}")))
+}
+
+/// The chars of rows `[first, last)` (all rows by default; clamped).
+fn row_chars(t: &ropey::Rope, first: Option<usize>, last: Option<usize>) -> std::ops::Range<usize> {
+    let row = |r: usize| match r >= t.len_lines() {
+        true => t.len_chars() + 1,
+        false => t.line_to_char(r),
+    };
+    row(first.unwrap_or(0))..last.map_or(usize::MAX, row)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::core::action::Action::EvalLua;
@@ -2088,5 +2213,94 @@ mod tests {
         );
         f.s.handle_key(f.w, Key::char('F'));
         assert!(f.win().prompt.is_some());
+    }
+
+    #[test]
+    fn extmark_lua_api_sets_reads_clears_and_maps_across_edits() {
+        let mut f = fx(80, 24);
+        f.open_text("alpha\nbeta\ngamma\n");
+        lua(
+            &mut f,
+            r#"
+            local ns1 = neo.api.create_namespace("ext1")
+            local ns2 = neo.api.create_namespace("ext2")
+            local m1 = neo.buf.set_extmark(0, ns1, 0, 1, {
+                end_col = 4,
+                hl_group = "Search",
+                priority = 100,
+                sign_text = "!",
+                sign_hl_group = "DiagnosticError",
+                number_hl_group = "DiagnosticWarn",
+                line_hl_group = "CursorLine",
+                virt_text = { { "note", "Comment" }, { "!" } },
+            })
+            local m2 = neo.buf.set_extmark(0, ns2, 2, 0, { end_row = 2, end_col = 5 })
+            assert(m1 == 1 and m2 == 2)
+            -- Replacing by id moves and keeps id.
+            local r1 = neo.buf.set_extmark(0, ns1, 1, 1, { id = m1, end_col = 3, hl_group = "Search" })
+            assert(r1 == m1)
+            local got = neo.buf.get_extmarks(0, ns1)
+            assert(#got == 1 and got[1].id == m1 and got[1].row == 1 and got[1].col == 1 and got[1].end_col == 3)
+            -- ns=0 returns all namespaces; [first, last) filters by start row.
+            local all = neo.buf.get_extmarks(0, 0)
+            assert(#all == 2)
+            local slice = neo.buf.get_extmarks(0, 0, 2, 3)
+            assert(#slice == 1 and slice[1].id == m2)
+            -- Edit before mark moves it through ChangeSet.
+            neo.buf.edit(0, { { start_row = 1, start_col = 0, end_row = 1, end_col = 0, text = "XX" } })
+            local moved = neo.buf.get_extmarks(0, ns1)
+            assert(moved[1].col == 3 and moved[1].end_col == 5)
+            -- clear_namespace and del_extmark.
+            neo.buf.clear_namespace(0, ns1, 0, 1)
+            assert(#neo.buf.get_extmarks(0, ns1) == 1)
+            assert(neo.buf.del_extmark(0, ns1, m1) == true)
+            assert(neo.buf.del_extmark(0, ns1, m1) == false)
+            assert(#neo.buf.get_extmarks(0, ns1) == 0)
+            assert(#neo.buf.get_extmarks(0, ns2) == 1)
+            neo.buf.clear_namespace(0, 0)
+            assert(#neo.buf.get_extmarks(0, 0) == 0)
+            -- buf.lines(0) reads focused buffer.
+            local lines = neo.buf.lines(0, 0, 2)
+            assert(#lines == 2 and lines[1] == "alpha" and lines[2] == "XXbeta")
+            "#,
+        )
+        .unwrap();
+
+        assert!(
+            lua(
+                &mut f,
+                "local ns = neo.api.create_namespace('e'); neo.buf.set_extmark(0, ns, 0, 2, { end_col = 1 })"
+            )
+            .is_err()
+        );
+        assert!(
+            lua(
+                &mut f,
+                "local ns = neo.api.create_namespace('e'); neo.buf.set_extmark(0, ns, 0, 0, { sign_text = '' })"
+            )
+            .is_err()
+        );
+        assert!(
+            lua(
+                &mut f,
+                "local ns = neo.api.create_namespace('e'); neo.buf.set_extmark(0, ns, 0, 0, { sign_text = 'abc' })"
+            )
+            .is_err()
+        );
+        // Wide char (2 cells) is accepted; 2 wide chars (4 cells) rejected.
+        assert!(
+            lua(
+                &mut f,
+                "local ns = neo.api.create_namespace('e'); neo.buf.set_extmark(0, ns, 0, 0, { sign_text = '界' })"
+            )
+            .is_ok()
+        );
+        assert!(
+            lua(
+                &mut f,
+                "local ns = neo.api.create_namespace('e'); neo.buf.set_extmark(0, ns, 0, 0, { sign_text = '界x' })"
+            )
+            .is_err()
+        );
     }
 }

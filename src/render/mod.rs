@@ -1230,22 +1230,26 @@ fn render_pane(
     let first = pane.scroll.min(lines);
     let last = pane.scroll.saturating_add(rect.height as usize).min(lines);
     let visible = buffer.text.line_to_char(first)..buffer.text.line_to_char(last);
+    let base_zero = Style::default();
     let syntax = match (&buffer.items, &buffer.multi, &buffer.term) {
-        (Some(layer), _, _) => item_styles(buffer, layer, first..last, pane.hl_ns, normal, hl),
+        (Some(layer), _, _) => item_styles(buffer, layer, first..last, pane.hl_ns, base_zero, hl),
         (None, Some(multi), _) => {
-            multi_styles(session, multi, visible.clone(), pane.hl_ns, normal, hl)
+            multi_styles(session, multi, visible.clone(), pane.hl_ns, base_zero, hl)
         }
-        (None, None, Some(term)) => term_styles(buffer, term, first..last, visible.clone(), normal),
+        (None, None, Some(term)) => {
+            term_styles(buffer, term, first..last, visible.clone(), base_zero)
+        }
         (None, None, None) => syntax_styles(
             buffer,
             visible.clone(),
             pane.hl_ns,
-            normal,
+            base_zero,
             hl,
             loader,
             user_lua,
         ),
     };
+    let ext = extmark_layers(buffer, first..last, visible.clone(), pane.hl_ns, hl);
     let multi_diags;
     let diagnostics = match &buffer.multi {
         Some(_) => {
@@ -1314,9 +1318,8 @@ fn render_pane(
     let search_style = hl.resolve(pane.hl_ns, "Search");
     let underline: [Style; 4] =
         SEVERITIES.map(|s| hl.resolve(pane.hl_ns, &format!("DiagnosticUnderline{}", s.group())));
-    let virtual_text: [Style; 4] = SEVERITIES.map(|s| {
-        normal.overlaid(hl.resolve(pane.hl_ns, &format!("DiagnosticVirtualText{}", s.group())))
-    });
+    let virtual_text: [Style; 4] =
+        SEVERITIES.map(|s| hl.resolve(pane.hl_ns, &format!("DiagnosticVirtualText{}", s.group())));
     let selection = hl.resolve(pane.hl_ns, "Selection");
     let (_, mode_group) = statusline::mode_name(mode, pane.frozen().is_some());
     let primary_style = hl.resolve(pane.hl_ns, &format!("Cursor{mode_group}"));
@@ -1405,10 +1408,15 @@ fn render_pane(
         let glyphs = layout_line(&line, tab_width);
         let decor = decors.as_ref().and_then(|d| d.get(idx - first));
         let on_cursor = cursor_row == Some(idx);
+        let row_base = ext
+            .line_hl
+            .get(&idx)
+            .copied()
+            .map_or(normal, |lh| normal.overlaid(lh));
         let row_normal = if on_cursor {
-            normal.overlaid(cursorline_style)
+            row_base.overlaid(cursorline_style)
         } else {
-            normal
+            row_base
         };
         grid.put_line(full.x, y, full.width, "", row_normal, tab_width);
         // The selected ranges touching this row (ranges are sorted and
@@ -1432,7 +1440,11 @@ fn render_pane(
                 .iter()
                 .any(|r| r.from() < abs_end && abs_start < r.to());
             let rel = abs_start.checked_sub(visible.start);
-            let mut base = rel.and_then(|i| syntax.get(i)).copied().unwrap_or(normal);
+            let mut base =
+                row_base.overlaid(rel.and_then(|i| syntax.get(i)).copied().unwrap_or_default());
+            if let Some(&st) = rel.and_then(|i| ext.hl.get(i)) {
+                base = base.overlaid(st);
+            }
             if let Some(sev) = rel.and_then(|i| diags.under.get(i)).copied().flatten() {
                 base = base.overlaid(underline[sev as usize - 1]);
             }
@@ -1597,18 +1609,30 @@ fn render_pane(
             _ => {}
         }
 
+        let mut eol_col = glyphs.last().map_or(0, |g| g.col + g.width);
         if let Some(d) = diags.eol.get(&idx) {
             // One cell after the line's last cell.
-            let col = glyphs.last().map_or(0, |g| g.col + g.width) + 1;
-            if col >= hscroll && col - hscroll < width {
-                let off = col - hscroll;
-                let first = d.message.lines().next().unwrap_or("");
-                grid.put_line(
-                    rect.x + off as u16,
-                    y,
-                    (width - off) as u16,
-                    &format!("■ {first}"),
-                    virtual_text[d.severity as usize - 1],
+            let first = d.message.lines().next().unwrap_or("");
+            eol_col = draw_eol_span(
+                grid,
+                (rect, y),
+                hscroll,
+                eol_col + 1,
+                &format!("■ {first}"),
+                row_normal.overlaid(virtual_text[d.severity as usize - 1]),
+                tab_width,
+            );
+        }
+        if let Some(chunks) = ext.virt_text.get(&idx) {
+            let mut col = eol_col + 1;
+            for (text, st) in chunks {
+                col = draw_eol_span(
+                    grid,
+                    (rect, y),
+                    hscroll,
+                    col,
+                    text,
+                    row_normal.overlaid(*st),
                     tab_width,
                 );
             }
@@ -1670,6 +1694,124 @@ fn render_pane(
         }
     }
     terminal_cursor
+}
+
+#[derive(Default)]
+struct ExtMarks {
+    hl: Vec<Style>,
+    line_hl: HashMap<usize, Style>,
+    virt_text: HashMap<usize, Vec<(String, Style)>>,
+}
+
+fn extmark_layers<'a>(
+    buffer: &'a Buffer,
+    lines: std::ops::Range<usize>,
+    visible: std::ops::Range<usize>,
+    ns: u32,
+    hl: &Highlights,
+) -> ExtMarks {
+    if buffer.extmarks.all().is_empty() || lines.start >= lines.end {
+        return ExtMarks::default();
+    }
+    let len = buffer.text.len_chars();
+    let mark_end = if lines.end >= buffer.line_count() {
+        len + 1
+    } else {
+        visible.end
+    };
+    let mut marks: Vec<_> = buffer
+        .extmarks
+        .overlapping(visible.start..mark_end)
+        .collect();
+    if marks.is_empty() {
+        return ExtMarks::default();
+    }
+    marks.sort_by_key(|m| (m.priority, m.id));
+    let mut resolved: HashMap<&'a str, Style> = HashMap::new();
+    let mut resolve = |name: &'a str| *resolved.entry(name).or_insert_with(|| hl.resolve(ns, name));
+    let mut out = ExtMarks::default();
+    for m in marks {
+        if let Some(name) = m.hl.as_deref() {
+            let st = resolve(name);
+            if st != Style::default() {
+                let from = m.start.max(visible.start) - visible.start;
+                let to = m.end.min(visible.end).saturating_sub(visible.start);
+                if from < to {
+                    if out.hl.is_empty() {
+                        out.hl = vec![Style::default(); visible.len()];
+                    }
+                    for slot in &mut out.hl[from..to] {
+                        *slot = slot.overlaid(st);
+                    }
+                }
+            }
+        }
+        if let Some(name) = m.line_hl.as_deref() {
+            let st = resolve(name);
+            if st != Style::default() {
+                let r0 = buffer.text.char_to_line(m.start.min(len));
+                let r1 = if m.end > m.start {
+                    buffer.text.char_to_line((m.end - 1).min(len))
+                } else {
+                    r0
+                };
+                for r in r0.max(lines.start)..=r1.min(lines.end - 1) {
+                    out.line_hl
+                        .entry(r)
+                        .and_modify(|e| *e = e.overlaid(st))
+                        .or_insert(st);
+                }
+            }
+        }
+        if !m.virt_text.is_empty() {
+            let row = buffer.text.char_to_line(m.start.min(len));
+            if lines.contains(&row) {
+                let entry = out.virt_text.entry(row).or_default();
+                for (text, group) in &m.virt_text {
+                    let st = group.as_deref().map_or(Style::default(), &mut resolve);
+                    entry.push((text.clone(), st));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Draws `text` starting at display column `col` on row `y`, clipped to
+/// `rect` without clearing cells past the span. Returns the column after `text`.
+fn draw_eol_span(
+    grid: &mut Grid,
+    (rect, y): (Rect, u16),
+    hscroll: usize,
+    col: usize,
+    text: &str,
+    style: Style,
+    tab_width: usize,
+) -> usize {
+    let width = rect.width as usize;
+    let glyphs = layout_line(text, tab_width);
+    let end = col + glyphs.last().map_or(0, |g| g.col + g.width);
+    for g in glyphs {
+        let g_col = col + g.col;
+        if g_col + g.width <= hscroll || g_col < hscroll {
+            continue;
+        }
+        let off = g_col - hscroll;
+        if off + g.width > width {
+            break;
+        }
+        if g.symbol.chars().all(|c| c == ' ') {
+            for c in 0..g.width {
+                grid.put(rect.x + (off + c) as u16, y, " ", style);
+            }
+        } else {
+            grid.put(rect.x + off as u16, y, &g.symbol, style);
+            for c in 1..g.width {
+                grid.put(rect.x + (off + c) as u16, y, "", style);
+            }
+        }
+    }
+    end
 }
 
 const SEVERITIES: [Severity; 4] = [
@@ -2522,6 +2664,95 @@ mod tests {
         let fr = frame(&f);
         assert!(fr.grid.get(1, 0).style.undercurl);
         assert!(!fr.grid.get(2, 0).style.undercurl);
+    }
+
+    #[test]
+    fn extmarks_paint_hl_line_hl_and_eol_virt_text() {
+        use crate::core::extmark::Extmark;
+        let mut f = fx(24, 3, "abcd\nef\n");
+        f.s.config.options.number = Some(false);
+        f.s.config.options.relativenumber = Some(false);
+        f.s.config.options.bufferline = Some(false);
+        f.s.config.highlight.insert(
+            "Normal".into(),
+            crate::highlight::HlAttrs {
+                bg: Some(Color::Indexed(234)),
+                ..Default::default()
+            },
+        );
+        f.s.config.highlight.insert(
+            "ExtLow".into(),
+            crate::highlight::HlAttrs {
+                fg: Some(Color::Indexed(2)),
+                bold: Some(true),
+                ..Default::default()
+            },
+        );
+        f.s.config.highlight.insert(
+            "ExtHigh".into(),
+            crate::highlight::HlAttrs {
+                fg: Some(Color::Indexed(3)),
+                ..Default::default()
+            },
+        );
+        f.s.config.highlight.insert(
+            "ExtLine".into(),
+            crate::highlight::HlAttrs {
+                bg: Some(Color::Indexed(238)),
+                ..Default::default()
+            },
+        );
+        f.s.rebuild_config_raw().unwrap();
+        let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        let buf = f.s.buffer_mut(b).unwrap();
+        buf.diagnostics = vec![diag(2, 3, Severity::Warn, "w")];
+        buf.extmarks.set(Extmark {
+            ns: 1,
+            start: 1,
+            end: 3,
+            priority: 10,
+            hl: Some("ExtLow".into()),
+            ..Default::default()
+        });
+        buf.extmarks.set(Extmark {
+            ns: 1,
+            start: 2,
+            end: 4,
+            priority: 20,
+            hl: Some("ExtHigh".into()),
+            virt_text: vec![("VT".into(), Some("ExtLow".into())), ("!".into(), None)],
+            ..Default::default()
+        });
+        buf.extmarks.set(Extmark {
+            ns: 1,
+            start: 5,
+            end: 7,
+            priority: 5,
+            line_hl: Some("ExtLine".into()),
+            hl: Some("ExtHigh".into()),
+            virt_text: vec![("end".into(), Some("ExtHigh".into()))],
+            ..Default::default()
+        });
+        set_sel(&mut f, vec![Range::point(0, 10)], 0);
+        let fr = frame(&f);
+        // Priority order on row 0: char 1 is ExtLow (fg=2, bold); char 2 has ExtHigh fg=3 + keeps bold + diagnostic undercurl.
+        assert_eq!(fr.grid.get(1, 0).style.fg, Color::Indexed(2));
+        assert!(fr.grid.get(1, 0).style.bold);
+        assert_eq!(fr.grid.get(2, 0).style.fg, Color::Indexed(3));
+        assert!(fr.grid.get(2, 0).style.bold);
+        assert!(fr.grid.get(2, 0).style.undercurl);
+        // Line highlight paints row 1 under hl_group and over Normal bg 234 (including blank tail).
+        assert_eq!(fr.grid.get(0, 1).style.fg, Color::Indexed(3));
+        assert_eq!(fr.grid.get(0, 1).style.bg, Color::Indexed(238));
+        assert_eq!(fr.grid.get(15, 1).style.bg, Color::Indexed(238));
+        // Row 0 EOL: "abcd ■ w VT!" (1 cell after line, 1 cell after diagnostic).
+        assert_eq!(row_of(&fr, 0).trim_end(), "abcd ■ w VT!");
+        assert_eq!(fr.grid.get(9, 0).style.fg, Color::Indexed(2));
+        assert_eq!(fr.grid.get(11, 0).style.fg, Color::Reset);
+        // Row 1 EOL: "ef end" with ExtLine bg underneath.
+        assert_eq!(row_of(&fr, 1).trim_end(), "ef end");
+        assert_eq!(fr.grid.get(3, 1).style.fg, Color::Indexed(3));
+        assert_eq!(fr.grid.get(3, 1).style.bg, Color::Indexed(238));
     }
 
     fn popup(f: &mut Fx, lines: &[&str]) {

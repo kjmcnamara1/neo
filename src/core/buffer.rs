@@ -87,6 +87,7 @@ pub struct Buffer {
     pub lsp_sync: Option<(ropey::Rope, ChangeSet)>,
     /// From language servers, sorted by start; mapped through edits.
     pub diagnostics: Vec<Diagnostic>,
+    pub extmarks: crate::core::extmark::Extmarks,
     /// Shown for a pathless buffer instead of `[scratch]`.
     pub name: Option<String>,
     /// Never counts as modified and is never written (`neo.buf.create`).
@@ -148,6 +149,7 @@ impl Buffer {
             save_count: 0,
             lsp_sync: None,
             diagnostics: Vec::new(),
+            extmarks: Default::default(),
             name: None,
             nofile: false,
             readonly: false,
@@ -190,6 +192,7 @@ impl Buffer {
             save_count: 0,
             lsp_sync: None,
             diagnostics: Vec::new(),
+            extmarks: Default::default(),
             name: None,
             nofile: false,
             readonly: false,
@@ -282,6 +285,7 @@ impl Buffer {
         self.syntax = None;
         self.lsp_sync = None;
         self.diagnostics.clear();
+        self.extmarks.clear_all();
     }
 
     /// Clears undo/redo history and pending insert state (e.g. when a
@@ -347,6 +351,7 @@ impl Buffer {
             syntax.edit(&self.text, cs);
         }
         diagnostic::map(&mut self.diagnostics, cs);
+        self.extmarks.map(cs);
         self.version = self.version.wrapping_add(1);
         self.lsp_sync = Some(match self.lsp_sync.take() {
             Some((old, prev)) => (old, prev.compose(cs.clone())),
