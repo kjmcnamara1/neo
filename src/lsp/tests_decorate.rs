@@ -176,3 +176,25 @@ fn cursor_line_diagnostics_show_below_it() {
     let m = marks(&mut l, b, super::decorate::NS_DIAGNOSTIC_LINES);
     assert_eq!((m.len(), m[0].start), (1, 3));
 }
+
+#[test]
+fn alt_k_asks_for_signature_help_then_hides_it() {
+    let mut l = lfx("");
+    let c = r#"{"textDocumentSync": 2, "signatureHelpProvider": {"triggerCharacters": ["("]}}"#;
+    let (id, _) = l.running("a.fk", "f(x)\n", caps(c));
+    l.f.do_(Action::EnterInsert(crate::core::action::InsertPos::Before));
+    l.f.do_(Action::ToggleSignature);
+    let out = l.f.s.take_lsp_outbox();
+    let rid = request_id(&out, "textDocument/signatureHelp");
+    assert_eq!(
+        super::tests::params(&out, "textDocument/signatureHelp")["context"]["triggerKind"],
+        1
+    );
+    l.input(
+        id,
+        Message::reply(rid, json!({"signatures": [{"label": "f(x)"}]})),
+    );
+    assert!(l.f.win().signature.is_some());
+    l.f.do_(Action::ToggleSignature);
+    assert!(l.f.win().signature.is_none());
+}

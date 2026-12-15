@@ -214,6 +214,7 @@ pub const ACTION_NAMES: &[&str] = &[
     "pin_buffer",
     "dismiss_toasts",
     "goto_next_reference",
+    "toggle_signature",
     "goto_prev_reference",
     "move_tab_left",
     "move_tab_right",
@@ -440,6 +441,7 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "pin_buffer" => act(Action::TogglePin),
         "dismiss_toasts" => act(Action::DismissToasts),
         "goto_next_reference" => act(Action::GotoReference(true)),
+        "toggle_signature" => act(Action::ToggleSignature),
         "goto_prev_reference" => act(Action::GotoReference(false)),
         "move_tab_left" => act(Action::MoveTab(-1)),
         "move_tab_right" => act(Action::MoveTab(1)),
@@ -686,6 +688,7 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Insert, "ctrl-v", "paste_clipboard"),
     (Scope::Insert, "ctrl-?", "which_key_all"),
     (Scope::Insert, "f1", "which_key"),
+    (Scope::Insert, "alt-k", "toggle_signature"),
     (Scope::Insert, "shift-f1", "which_key_all"),
 ];
 

@@ -90,6 +90,8 @@ pub struct Buffer {
     /// From language servers, sorted by start; mapped through edits.
     pub diagnostics: Vec<Diagnostic>,
     pub extmarks: crate::core::extmark::Extmarks,
+    /// The snippet being filled in (Tab / Shift-Tab jump between stops).
+    pub snippet: Option<crate::core::snippet::Active>,
     /// Shown for a pathless buffer instead of `[scratch]`.
     pub name: Option<String>,
     /// Never counts as modified and is never written (`neo.buf.create`).
@@ -163,6 +165,7 @@ impl Buffer {
             lsp_sync: None,
             diagnostics: Vec::new(),
             extmarks: Default::default(),
+            snippet: None,
             name: None,
             nofile: false,
             readonly: false,
@@ -212,6 +215,7 @@ impl Buffer {
             lsp_sync: None,
             diagnostics: Vec::new(),
             extmarks: Default::default(),
+            snippet: None,
             name: None,
             nofile: false,
             readonly: false,
@@ -310,6 +314,7 @@ impl Buffer {
         self.lsp_sync = None;
         self.diagnostics.clear();
         self.extmarks.clear_all();
+        self.snippet = None;
     }
 
     /// Clears undo/redo history and pending insert state (e.g. when a
@@ -376,6 +381,9 @@ impl Buffer {
         }
         diagnostic::map(&mut self.diagnostics, cs);
         self.extmarks.map(cs);
+        if let Some(sn) = self.snippet.as_mut() {
+            sn.map(cs);
+        }
         self.version = self.version.wrapping_add(1);
         self.lsp_sync = Some(match self.lsp_sync.take() {
             Some((old, prev)) => (old, prev.compose(cs.clone())),

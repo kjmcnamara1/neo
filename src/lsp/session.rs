@@ -68,7 +68,7 @@ pub(super) fn initialize_params(c: &Client) -> Value {
                     "dynamicRegistration": false,
                     "contextSupport": true,
                     "completionItem": {
-                        "snippetSupport": false,
+                        "snippetSupport": true,
                         "insertReplaceSupport": true,
                         "labelDetailsSupport": true,
                         "documentationFormat": ["markdown", "plaintext"],

@@ -199,3 +199,45 @@ fn breadcrumbs_list_named_nodes_around_the_cursor() {
     keys(&mut f, "space ; o u t e r enter");
     assert_eq!(f.sel().primary().cursor(), 0);
 }
+
+#[test]
+fn snippets_expand_with_tab_stops_and_words_complete_locally() {
+    let mut f = ux("");
+    let dir = f.root().join("rt");
+    std::fs::create_dir_all(dir.join("snippets")).unwrap();
+    std::fs::write(
+        dir.join("snippets/rust.json"),
+        r#"{"fn": {"prefix": "fnx", "body": ["fn ${1:name}($2) -> $1 {", "\t$0", "}"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("lib.rs"), "fn other_thing() {}\n").unwrap();
+    let cfg = f._tmp.path().join("cfg");
+    std::fs::write(
+        cfg.join("config.toml"),
+        format!("runtimepath = [{:?}]\n", dir.display().to_string()),
+    )
+    .unwrap();
+    f.s.load_config(cfg);
+    f.do_(crate::core::action::Action::OpenFile {
+        path: dir.join("lib.rs"),
+        force: false,
+    });
+    keys(&mut f, "g e o f n x");
+    let menu = f.win().menu.as_ref().expect("local completion menu");
+    assert_eq!(menu.items[0].label, "fnx");
+    keys(&mut f, "down enter");
+    // `name` is selected in both places; typing replaces both.
+    keys(&mut f, "g o tab u 8 tab");
+    assert_eq!(f.text(), "fn other_thing() {}\nfn go(u8) -> go {\n\t\n}\n");
+    assert_eq!(f.sel().primary().cursor(), 39);
+    assert!(
+        f.s.buffer(f.buffer_of(f.focus()))
+            .unwrap()
+            .snippet
+            .is_none()
+    );
+    // Buffer words complete too.
+    keys(&mut f, "o t h");
+    let menu = f.win().menu.as_ref().expect("word menu");
+    assert_eq!(menu.items[0].label, "other_thing");
+}

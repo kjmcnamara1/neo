@@ -385,6 +385,8 @@ pub struct Session {
     pub toast_history: std::collections::VecDeque<crate::core::notify::Toast>,
     /// `:` (`':'`) and `/`/`?` (`'/'`) lines entered, oldest first.
     pub(crate) prompt_history: HashMap<char, Vec<String>>,
+    /// Snippet definitions loaded per language, until `:reload-config`.
+    pub(crate) snippet_defs: HashMap<String, Vec<crate::core::snippet::Def>>,
     /// Pinned buffers: their tabs come first.
     pub(crate) pinned: BTreeSet<BufferId>,
     /// Grammars being installed in the background.
@@ -470,6 +472,7 @@ impl Session {
             toast_history: std::collections::VecDeque::new(),
             pinned: BTreeSet::new(),
             prompt_history: HashMap::new(),
+            snippet_defs: HashMap::new(),
             installing: BTreeSet::new(),
             install_buffers: BTreeMap::new(),
             install_failed: BTreeSet::new(),
@@ -1373,6 +1376,7 @@ impl Session {
     /// replaces an error that is already remembered: the layer in use is
     /// still the last good one. Returns this read's errors.
     fn read_config(&mut self, startup: bool) -> Vec<String> {
+        self.snippet_defs.clear();
         let Some(dir) = self.config_dir.clone() else {
             return vec!["config: no config directory".to_string()];
         };

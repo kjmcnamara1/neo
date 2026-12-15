@@ -619,6 +619,12 @@ impl Session {
     }
 
     pub(crate) fn insert_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
+        if key.mods == Default::default()
+            && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+            && self.snippet_jump(w, key.code == KeyCode::Tab)
+        {
+            return Ok(());
+        }
         let action = match self.binding_for(w, Mode::Insert, &[key]) {
             Some(Binding::Action(a)) => a,
             _ => match plain_char(&key) {
@@ -626,7 +632,9 @@ impl Session {
                 None => return Ok(()),
             },
         };
-        self.apply(w, action.clone())?;
+        if !self.snippet_before_insert(w, &action) {
+            self.apply(w, action.clone())?;
+        }
         self.lsp_after_insert(w, &action);
         Ok(())
     }

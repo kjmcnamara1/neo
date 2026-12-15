@@ -98,6 +98,25 @@ pub fn signature_popup(v: &Value) -> Option<Popup> {
 }
 
 impl Session {
+    /// `alt-k` in Insert mode: closes the signature popup, or asks for it.
+    pub(crate) fn signature_toggle(&mut self, w: WindowId) -> Result<(), String> {
+        let win = self.window_mut(w).expect("window exists");
+        if win.signature.take().is_some() {
+            return Ok(());
+        }
+        let buf = self.focused_buffer(w);
+        let id = self.lsp_client_for(buf, "signatureHelpProvider", "signature help")?;
+        let mut params = self.lsp_position_params(w, id);
+        params["context"] = json!({ "triggerKind": 1, "isRetrigger": false });
+        let c = self.lsp.clients.get_mut(&id).expect("client exists");
+        c.request(
+            "textDocument/signatureHelp",
+            params,
+            Pending::Signature { w, buf },
+        );
+        Ok(())
+    }
+
     /// After text changed in Insert mode (`typed` is the char inserted,
     /// if any): asks for signature help on a trigger character, or again
     /// while the popup is open.

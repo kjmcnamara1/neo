@@ -40,6 +40,35 @@ pub struct CompletionState {
 }
 
 /// LSP `CompletionItemKind` short names, from 1.
+/// Nerd-font icons per `CompletionItemKind`, from 1.
+const ICONS: [&str; 25] = [
+    "\u{f77e}",
+    "\u{f0a7}",
+    "\u{f0295}",
+    "\u{f0ad}",
+    "\u{f02a}",
+    "\u{f0ae7}",
+    "\u{f0be9}",
+    "\u{f0b01}",
+    "\u{f0ab2}",
+    "\u{f0ad}",
+    "\u{f0a07}",
+    "\u{f0a0c}",
+    "\u{f0a7a}",
+    "\u{f030b}",
+    "\u{f0c1}",
+    "\u{f0e6c}",
+    "\u{f0214}",
+    "\u{f0c1}",
+    "\u{f024b}",
+    "\u{f02a}",
+    "\u{f03ff}",
+    "\u{f0bf0}",
+    "\u{f0213}",
+    "\u{f0bdd}",
+    "\u{f0e8b}",
+];
+
 const KINDS: [&str; 25] = [
     "text", "method", "fn", "ctor", "field", "var", "class", "iface", "module", "prop", "unit",
     "value", "enum", "keyword", "snippet", "color", "file", "ref", "folder", "member", "const",
@@ -67,7 +96,8 @@ fn subsequence(needle: &str, hay: &str) -> bool {
 /// by `sortText` (else label).
 pub fn filter(items: &[Value], prefix: &str) -> Vec<usize> {
     let p = prefix.to_lowercase();
-    let mut keyed: Vec<(u8, &str, usize)> = items
+    // Local items (`neoLocal`: words, paths, snippets) follow a server's.
+    let mut keyed: Vec<(u8, bool, &str, usize)> = items
         .iter()
         .enumerate()
         .filter_map(|(i, item)| {
@@ -82,11 +112,12 @@ pub fn filter(items: &[Value], prefix: &str) -> Vec<usize> {
             let sort = str_of(item, "sortText")
                 .or_else(|| str_of(item, "label"))
                 .unwrap_or("");
-            Some((group, sort, i))
+            let local = item.get("neoLocal").is_some();
+            Some((group, local, sort, i))
         })
         .collect();
-    keyed.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-    keyed.into_iter().map(|(_, _, i)| i).collect()
+    keyed.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    keyed.into_iter().map(|(_, _, _, i)| i).collect()
 }
 
 /// The row text of an item: its label (plus label details) and, as
@@ -96,12 +127,12 @@ fn row(item: &Value) -> MenuItem {
     if let Some(d) = item.get("labelDetails").and_then(|d| str_of(d, "detail")) {
         label.push_str(d);
     }
-    let kind = item
+    let i = item
         .get("kind")
         .and_then(Value::as_u64)
-        .and_then(|k| KINDS.get((k as usize).wrapping_sub(1)));
-    let detail = match kind {
-        Some(k) => k.to_string(),
+        .map(|k| (k as usize).wrapping_sub(1));
+    let detail = match i.and_then(|i| Some((ICONS.get(i)?, KINDS.get(i)?))) {
+        Some((icon, k)) => format!("{icon} {k}"),
         None => str_of(item, "detail")
             .and_then(|d| d.lines().next())
             .unwrap_or("")
@@ -134,7 +165,7 @@ fn item_doc(item: &Value) -> Vec<String> {
 impl Session {
     /// The primary cursor (Insert mode: the head) of `w` and where the
     /// word before it starts.
-    fn word_before_cursor(&self, w: WindowId) -> (usize, usize) {
+    pub(crate) fn word_before_cursor(&self, w: WindowId) -> (usize, usize) {
         let buf = self.focused_buffer(w);
         let pane = self
             .pane(self.focused_pane_id(w))
@@ -213,10 +244,8 @@ impl Session {
     }
 
     fn completion_on_char(&mut self, w: WindowId, c: char) {
-        let Ok(ids) = self.completion_clients(w) else {
-            self.close_completion(w);
-            return;
-        };
+        // Without a server, local sources (words, paths, snippets) still run.
+        let ids = self.completion_clients(w).unwrap_or_default();
         let triggered: Vec<ClientId> = ids
             .iter()
             .copied()
@@ -229,9 +258,12 @@ impl Session {
                 })
             })
             .collect();
-        if !triggered.is_empty() {
+        if !triggered.is_empty() || c == '/' {
             for id in triggered {
                 self.request_completion(w, id, Some(c));
+            }
+            if c == '/' {
+                self.local_completion(w);
             }
             return;
         }
@@ -255,14 +287,16 @@ impl Session {
             for id in ids {
                 self.request_completion(w, id, None);
             }
+            self.local_completion(w);
         }
     }
 
     /// `ctrl-x`.
     pub(crate) fn lsp_complete(&mut self, w: WindowId) -> Result<(), String> {
-        for id in self.completion_clients(w)? {
+        for id in self.completion_clients(w).unwrap_or_default() {
             self.request_completion(w, id, None);
         }
+        self.local_completion(w);
         Ok(())
     }
 
@@ -510,10 +544,11 @@ impl Session {
                     (head.saturating_sub(st.start), 0, raw)
                 }
             };
-        let (new, cursor_at) = if item.get("insertTextFormat").and_then(Value::as_u64) == Some(2) {
-            snippet::flatten(raw)
-        } else {
-            (raw.to_string(), raw.chars().count())
+        let parsed = (item.get("insertTextFormat").and_then(Value::as_u64) == Some(2))
+            .then(|| snippet::parse(raw));
+        let (new, cursor_at) = match &parsed {
+            Some(p) => (p.text.clone(), p.stops.last().map_or(0, |g| g[0].0)),
+            None => (raw.to_string(), raw.chars().count()),
         };
         let mains: Vec<Edit> = sel
             .ranges()
@@ -571,6 +606,12 @@ impl Session {
             .collect();
         let after_sel = Selection::new(ranges, sel.primary_index());
         self.edit(w, cs, after_sel, Some(w));
+        // shortcut: tab stops follow the primary cursor's copy only; the
+        // others get the flattened text.
+        if let Some(p) = parsed.filter(|p| p.stops.len() > 1) {
+            let at = placed[sel.primary_index()].0;
+            self.start_snippet(w, st.buf, at, p.stops);
+        }
         if skipped {
             self.set_message(w, "completion: extra edits skipped", true);
         }
@@ -601,7 +642,7 @@ mod tests {
             row(&json!({"label": "len", "kind": 2, "labelDetails": {"detail": "()"}})),
             MenuItem {
                 label: "len()".into(),
-                detail: "method".into()
+                detail: "\u{f0a7} method".into()
             }
         );
         assert_eq!(

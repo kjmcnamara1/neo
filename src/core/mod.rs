@@ -40,6 +40,7 @@ pub mod select;
 pub mod selection;
 pub mod session;
 pub mod snippet;
+pub mod snippet_session;
 pub mod statusline;
 pub mod substitute;
 pub mod term_buffers;
