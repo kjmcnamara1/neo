@@ -497,6 +497,9 @@ impl Session {
         let mut overlay = |m: &crate::core::keymap::Keymap| {
             for (k, b) in m.entries() {
                 out.bind(&[*k], b.clone());
+                if let Some(l) = m.label(k) {
+                    out.set_label(&[*k], Some(l.to_string()));
+                }
             }
         };
         if mode != Mode::Insert && buffer.is_some_and(|b| b.explorer.is_some()) {

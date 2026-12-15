@@ -38,6 +38,9 @@ use crate::syntax::predicates::{DIRECTIVES, PREDICATES, is_builtin};
 pub struct LuaLayer {
     pub options: OptionsLayer,
     pub keys: Vec<KeyEntry>,
+    /// Which-key labels (`desc` / `group`) set from Lua, applied in order
+    /// after every key (`None` clears one).
+    pub labels: Vec<(Scope, Vec<crate::core::key::Key>, Option<String>)>,
     /// Theme chosen from Lua; wins over `config.toml`'s `theme`.
     pub theme: Option<String>,
     /// Highlight groups set from Lua, by namespace (0 is global).
@@ -439,7 +442,11 @@ fn with_host<R>(
                             ks.iter().map(crate::core::keyparse::key_name).collect();
                         e.set("mode", mode)?;
                         e.set("keys", keys.join(" "))?;
-                        e.set("desc", crate::core::bindings::binding_label(b))?;
+                        let desc = map.label_at(&ks).map_or_else(
+                            || crate::core::bindings::binding_label(b),
+                            str::to_string,
+                        );
+                        e.set("desc", desc)?;
                         if let Binding::Action(Action::CallLua(i)) = b {
                             e.set("fn", fns.raw_get::<Value>(*i)?)?;
                         }
@@ -1255,6 +1262,26 @@ fn focused_buffer(s: &Session, w: WindowId) -> mlua::Result<&crate::core::buffer
 fn bind_key(lua: &Lua, scope: Scope, keystr: &str, v: Value, h: &mut Host) -> Result<(), String> {
     let seq = parse_keys(keystr)?;
     let lua_err = |e: mlua::Error| e.to_string();
+    // `{ action_or_fn, desc = "…" }`, or `{ group = "…" }` to name a prefix.
+    let (v, label) = match v {
+        Value::Table(t) => {
+            let desc: Option<String> = t.get("desc").map_err(lua_err)?;
+            let group: Option<String> = t.get("group").map_err(lua_err)?;
+            let v: Value = t.raw_get(1).map_err(lua_err)?;
+            if v.is_nil() {
+                let Some(group) = group.or(desc) else {
+                    return Err("a table needs [1] (the binding) or group".to_string());
+                };
+                h.layer().labels.push((scope, seq, Some(group)));
+                return h.changed().map_err(|e| {
+                    h.layer().labels.pop();
+                    flatten(&e, CHUNK)
+                });
+            }
+            (v, desc)
+        }
+        v => (v, None),
+    };
     let (binding, name) = match &v {
         Value::Nil | Value::Boolean(false) => (None, String::new()),
         Value::String(name) => {
@@ -1275,9 +1302,11 @@ fn bind_key(lua: &Lua, scope: Scope, keystr: &str, v: Value, h: &mut Host) -> Re
         }
         _ => binding,
     };
-    h.layer().keys.push((scope, seq, binding));
+    h.layer().keys.push((scope, seq.clone(), binding));
+    h.layer().labels.push((scope, seq, label));
     h.changed().map_err(|e| {
         h.layer().keys.pop();
+        h.layer().labels.pop();
         flatten(&e, CHUNK)
     })
 }

@@ -555,6 +555,8 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Normal, "/", "search_forward"),
     (Scope::Normal, "?", "which_key"),
     (Scope::Normal, "ctrl-?", "which_key_all"),
+    (Scope::Normal, "f1", "which_key"),
+    (Scope::Normal, "shift-f1", "which_key_all"),
     (Scope::Normal, "n", "search_next"),
     (Scope::Normal, "N", "search_prev"),
     (Scope::Normal, "*", "search_selection"),
@@ -666,6 +668,8 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Insert, "ctrl-k", "delete_to_line_end"),
     (Scope::Insert, "ctrl-v", "paste_clipboard"),
     (Scope::Insert, "ctrl-?", "which_key_all"),
+    (Scope::Insert, "f1", "which_key"),
+    (Scope::Insert, "shift-f1", "which_key_all"),
 ];
 
 #[derive(Clone, Debug, Default)]
@@ -708,6 +712,20 @@ impl Keymaps {
                 Some(b) => m.bind(keys, b.clone()),
                 None => m.unbind(keys),
             }
+        }
+    }
+
+    /// Sets (or clears) the which-key label of `keys` in `scope`.
+    pub fn set_label(&mut self, scope: Scope, keys: &[Key], label: Option<String>) {
+        let maps: &mut [&mut Keymap] = match scope {
+            Scope::Normal => &mut [&mut self.normal, &mut self.extend],
+            Scope::Extend => &mut [&mut self.extend],
+            Scope::Insert => &mut [&mut self.insert],
+            Scope::Explorer => &mut [&mut self.explorer],
+            Scope::Terminal => &mut [&mut self.terminal],
+        };
+        for m in maps {
+            m.set_label(keys, label.clone());
         }
     }
 

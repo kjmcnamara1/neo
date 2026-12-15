@@ -157,7 +157,7 @@
 ---@field reverse? boolean
 ---@field link? string
 
----@alias NeoKeyBinding string | false | fun(count?: integer) | nil
+---@alias NeoKeyBinding string | false | fun(count?: integer) | { [1]: string|fun(count?: integer), desc?: string } | { group: string } | nil
 
 ---@class NeoKeysTable
 ---@field normal table<string, NeoKeyBinding>

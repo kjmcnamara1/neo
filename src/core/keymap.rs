@@ -26,6 +26,8 @@ pub enum Binding {
 #[derive(Clone, Debug, Default)]
 pub struct Keymap {
     map: HashMap<Key, Binding>,
+    /// Which-key descriptions (`desc`, or a prefix's group name) by key.
+    labels: HashMap<Key, String>,
 }
 
 impl Keymap {
@@ -68,6 +70,39 @@ impl Keymap {
 
     pub fn get(&self, key: &Key) -> Option<&Binding> {
         self.map.get(key)
+    }
+
+    /// Sets (or with `None`, clears) the label of `keys`; a no-op when a
+    /// key before the last is not a prefix.
+    pub fn set_label(&mut self, keys: &[Key], label: Option<String>) {
+        let Some((first, rest)) = keys.split_first() else {
+            return;
+        };
+        if rest.is_empty() {
+            match label {
+                Some(l) => self.labels.insert(*first, l),
+                None => self.labels.remove(first),
+            };
+        } else if let Some(Binding::Prefix(inner)) = self.map.get_mut(first) {
+            inner.set_label(rest, label);
+        }
+    }
+
+    pub fn label(&self, key: &Key) -> Option<&str> {
+        self.labels.get(key).map(String::as_str)
+    }
+
+    /// The label of sequence `keys`, followed through prefixes.
+    pub fn label_at(&self, keys: &[Key]) -> Option<&str> {
+        let (last, init) = keys.split_last()?;
+        let mut m = self;
+        for k in init {
+            match m.get(k)? {
+                Binding::Prefix(inner) => m = inner,
+                _ => return None,
+            }
+        }
+        m.label(last)
     }
 
     /// Follows `keys` through prefixes; `None` if unbound or empty.

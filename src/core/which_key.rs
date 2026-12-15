@@ -47,7 +47,12 @@ pub fn max_size(width: u16, height: u16) -> (u16, u16) {
 fn rows_of(map: &Keymap) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = map
         .entries()
-        .map(|(k, b)| (key_name(k), binding_label(b)))
+        .map(|(k, b)| {
+            let label = map
+                .label(k)
+                .map_or_else(|| binding_label(b), str::to_string);
+            (key_name(k), label)
+        })
         .collect();
     rows.sort();
     rows
@@ -69,7 +74,10 @@ fn all(session: &Session) -> Sections {
             .into_iter()
             .map(|(ks, b)| {
                 let keys: Vec<String> = ks.iter().map(key_name).collect();
-                (keys.join(" "), binding_label(b))
+                let label = map
+                    .label_at(&ks)
+                    .map_or_else(|| binding_label(b), str::to_string);
+                (keys.join(" "), label)
             })
             .collect();
         (Some(name.to_string()), rows)
@@ -140,7 +148,14 @@ impl Session {
             }
             None if win.prompt.is_none() && win.keys.awaiting.is_none() => {
                 match self.binding_for(w, mode, &win.keys.pending) {
-                    Some(Binding::Prefix(map)) => vec![(None, rows_of(&map))],
+                    Some(Binding::Prefix(map)) => {
+                        // A named prefix (`{ group = "…" }`) titles its keys.
+                        let group = self
+                            .context_keymap(w, mode)
+                            .label_at(&win.keys.pending)
+                            .map(str::to_string);
+                        vec![(group, rows_of(&map))]
+                    }
                     _ => return None,
                 }
             }

@@ -852,6 +852,9 @@ impl Session {
         for (scope, keys, binding) in self.config.keys.iter().chain(&self.lua_layer.keys) {
             keymaps.bind(*scope, keys, binding.clone());
         }
+        for (scope, keys, label) in &self.lua_layer.labels {
+            keymaps.set_label(*scope, keys, label.clone());
+        }
         self.keymaps = keymaps;
         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
         for id in ids {
