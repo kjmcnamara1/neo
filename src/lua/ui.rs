@@ -741,6 +741,76 @@ pub(super) fn install<'s>(
         }),
     )?;
     neo.set(
+        "set_diagnostics",
+        run_fn!(
+            |_lua, s, w, (id, source, list): (u64, String, Vec<Table>)| {
+                use crate::core::diagnostic::{Diagnostic, Severity};
+                let b = if id == 0 {
+                    focused_buf_id(s, w)?
+                } else {
+                    BufferId(id)
+                };
+                let buf = s.buffer(b).ok_or_else(|| rt(format!("no buffer {id}")))?;
+                let t = &buf.text;
+                let mut new = Vec::with_capacity(list.len());
+                for d in list {
+                    let r: Vec<usize> = d.get("range")?;
+                    let [sr, sc, er, ec] = r[..] else {
+                        return Err(rt(
+                            "set_diagnostics: range is { start_row, start_col, end_row, end_col }",
+                        ));
+                    };
+                    let start = text::pos_to_char(t, sr, sc).map_err(rt)?;
+                    let end = text::pos_to_char(t, er, ec).map_err(rt)?.max(start);
+                    let severity = match d.get::<Option<String>>("severity")?.as_deref() {
+                        None | Some("error") => Severity::Error,
+                        Some("warn" | "warning") => Severity::Warn,
+                        Some("info") => Severity::Info,
+                        Some("hint") => Severity::Hint,
+                        Some(o) => return Err(rt(format!("unknown severity \"{o}\""))),
+                    };
+                    new.push(Diagnostic {
+                        range: start..end,
+                        severity,
+                        message: d.get("message")?,
+                        source: Some(source.clone()),
+                        code: None,
+                        client: crate::lsp::LOCAL,
+                    });
+                }
+                // Replaces this source's earlier set; servers' stay.
+                let buf = s.buffer_mut(b).expect("checked");
+                buf.diagnostics.retain(|d| {
+                    d.client != crate::lsp::LOCAL || d.source.as_deref() != Some(&source)
+                });
+                buf.diagnostics.extend(new);
+                buf.diagnostics.sort_by_key(|d| (d.range.start, d.severity));
+                Ok(())
+            }
+        ),
+    )?;
+    neo.set(
+        "lsp_servers",
+        run_fn!(|lua, s, _w, _args: ()| {
+            let out = lua.create_table()?;
+            for (name, c) in s.lsp_servers() {
+                let e = lua.create_table()?;
+                e.set("name", name)?;
+                e.set("languages", c.languages)?;
+                out.push(e)?;
+            }
+            Ok(out)
+        }),
+    )?;
+    neo.set(
+        "show_popup",
+        run_fn!(|_lua, s, w, lines: Vec<String>| {
+            let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
+            win.popup = (!lines.is_empty()).then(|| crate::core::popup::Popup::new(lines));
+            Ok(())
+        }),
+    )?;
+    neo.set(
         "options",
         run_fn!(|lua, s, w, _args: ()| {
             let win = s.window(w).ok_or_else(|| rt("window closed"))?;

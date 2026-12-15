@@ -37,6 +37,10 @@ use crate::core::session::Session;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClientId(pub u64);
 
+/// The owner of what neo itself provides where servers' things go: local
+/// completion items, Lua diagnostic sources. No server has id 0.
+pub const LOCAL: ClientId = ClientId(0);
+
 /// What a server process sends back to the session.
 #[derive(Debug)]
 pub enum LspIn {

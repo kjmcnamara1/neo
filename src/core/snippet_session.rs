@@ -13,10 +13,7 @@ use crate::core::ids::{BufferId, WindowId};
 use crate::core::selection::{Range, Selection};
 use crate::core::session::Session;
 use crate::core::snippet::{Active, Def};
-use crate::lsp::ClientId;
-
-/// The owner of local completion items (no server has id 0).
-pub const LOCAL: ClientId = ClientId(0);
+use crate::lsp::LOCAL;
 
 /// LSP `CompletionItemKind`s for local items.
 const KIND_TEXT: u64 = 1;

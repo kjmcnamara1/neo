@@ -624,3 +624,18 @@ function neo.breadcrumbs() end
 ---@param opts? NeoJobOpts
 ---@return NeoJobResult
 function neo.system(cmd, opts) end
+
+--- Replaces source `source`'s diagnostics in buffer `id` (0: focused);
+--- servers' diagnostics stay.
+---@param id integer
+---@param source string
+---@param list { range: integer[], severity?: "error"|"warn"|"info"|"hint", message: string }[]
+function neo.set_diagnostics(id, source, list) end
+
+--- Shows `lines` in the hover popup at the cursor.
+---@param lines string[]
+function neo.show_popup(lines) end
+
+--- The configured language servers (built-in, `config.toml`, Lua).
+---@return { name: string, languages: string[] }[]
+function neo.lsp_servers() end

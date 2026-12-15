@@ -270,3 +270,61 @@ fn external_formatter_runs_on_save_and_space_f() {
     keys(&mut f, "space F");
     assert_eq!(f.text(), "y\nz\n");
 }
+
+fn run_jobs(f: &mut Fx) {
+    for job in f.s.take_job_spawns() {
+        let id = job.id;
+        let r = crate::server::run_job(job);
+        f.s.job_done(id, r);
+    }
+}
+
+#[test]
+fn lua_linters_set_diagnostics_and_hovers_show_env() {
+    let mut f = ux("");
+    lua(
+        &mut f,
+        r#"require("neo.lint").linters.bash = {
+             cmd = { "sh", "-c", "echo \"$1:2: bad thing\"", "sh", "$FILENAME" },
+             pattern = ":(%d+): (.*)",
+           }"#,
+    );
+    let p = f.root().join("a.sh");
+    std::fs::write(&p, "echo $HOME\nls\n").unwrap();
+    f.do_(crate::core::action::Action::OpenFile {
+        path: p,
+        force: false,
+    });
+    run_jobs(&mut f);
+    let b = f.buffer_of(f.focus());
+    let d = &f.s.buffer(b).unwrap().diagnostics;
+    assert_eq!(d.len(), 1);
+    assert_eq!(
+        (d[0].range.clone(), d[0].message.as_str()),
+        (11..13, "bad thing")
+    );
+    assert_eq!(d[0].source.as_deref(), Some("lint:bash"));
+    // Hover on `$HOME` shows its value without a server.
+    f.set_sel(crate::core::selection::Range::point(7, 14));
+    keys(&mut f, "space k");
+    let popup = f.win().popup.as_ref().expect("env hover");
+    assert!(popup.lines[0].starts_with("$HOME = /"), "{:?}", popup.lines);
+}
+
+#[test]
+fn venv_selector_finds_venvs_and_configures_servers() {
+    let mut f = ux("");
+    let bin = f.root().join(".venv/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("python"), "").unwrap();
+    lua(
+        &mut f,
+        r#"local v = require("neo.venv")
+           local found = v.find()
+           assert(#found >= 1 and found[1]:match("/%.venv$"), found[1])
+           v.activate(found[1])"#,
+    );
+    let ty = &f.s.lsp_servers()["pyright"];
+    let py = ty.settings["python"]["pythonPath"].as_str().unwrap();
+    assert!(py.ends_with("/.venv/bin/python"), "{py}");
+}
