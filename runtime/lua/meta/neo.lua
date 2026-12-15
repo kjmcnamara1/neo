@@ -42,6 +42,8 @@
 ---@field rainbow_delimiters boolean
 ---@field scrollbar boolean
 ---@field winbar boolean
+---@field inlay_hints boolean
+---@field references_highlight boolean
 
 ---@class NeoBufOptions : NeoOptions
 ---@field filetype string

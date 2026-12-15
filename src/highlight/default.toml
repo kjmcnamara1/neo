@@ -101,6 +101,20 @@ fg = "cyan"
 [ScrollbarThumb]
 fg = 245
 
+[LspReferenceText]
+bg = 237
+
+[LspReferenceRead]
+bg = 237
+
+[LspReferenceWrite]
+bg = 237
+underline = true
+
+[LspInlayHint]
+fg = 243
+italic = true
+
 [WinBar]
 fg = 250
 

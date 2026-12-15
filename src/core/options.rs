@@ -191,7 +191,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 42] = [
+pub const OPTION_INFOS: [OptionInfo; 44] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -301,6 +301,11 @@ pub const OPTION_INFOS: [OptionInfo; 42] = [
         description: "spaces per indent step",
     },
     OptionInfo {
+        name: "inlay_hints",
+        kind: OptionKind::Bool,
+        description: "show LSP inlay hints (hidden while inserting)",
+    },
+    OptionInfo {
         name: "linebreak",
         kind: OptionKind::Bool,
         description: "wrap at whitespace where it fits",
@@ -329,6 +334,11 @@ pub const OPTION_INFOS: [OptionInfo; 42] = [
         name: "rainbow_delimiters",
         kind: OptionKind::Bool,
         description: "colour brackets by nesting depth",
+    },
+    OptionInfo {
+        name: "references_highlight",
+        kind: OptionKind::Bool,
+        description: "highlight LSP references of the symbol under the cursor",
     },
     OptionInfo {
         name: "relativenumber",
@@ -411,8 +421,8 @@ pub const OPTION_INFOS: [OptionInfo; 42] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 42] = {
-    let mut out = [""; 42];
+pub const OPTION_NAMES: [&str; 44] = {
+    let mut out = [""; 44];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -497,6 +507,8 @@ pub struct Options {
     pub scrollbar: bool,
     /// A breadcrumbs row atop each tiled file pane.
     pub winbar: bool,
+    pub inlay_hints: bool,
+    pub references_highlight: bool,
 }
 
 impl Default for Options {
@@ -545,6 +557,8 @@ impl Default for Options {
             rainbow_delimiters: false,
             scrollbar: false,
             winbar: false,
+            inlay_hints: false,
+            references_highlight: true,
         }
     }
 }
@@ -595,6 +609,8 @@ pub struct OptionsLayer {
     pub rainbow_delimiters: Option<bool>,
     pub scrollbar: Option<bool>,
     pub winbar: Option<bool>,
+    pub inlay_hints: Option<bool>,
+    pub references_highlight: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -651,6 +667,8 @@ impl OptionsLayer {
             "rainbow_delimiters" => Some(&mut self.rainbow_delimiters),
             "scrollbar" => Some(&mut self.scrollbar),
             "winbar" => Some(&mut self.winbar),
+            "inlay_hints" => Some(&mut self.inlay_hints),
+            "references_highlight" => Some(&mut self.references_highlight),
             _ => None,
         }
     }
@@ -708,6 +726,8 @@ impl OptionsLayer {
         ov!(rainbow_delimiters);
         ov!(scrollbar);
         ov!(winbar);
+        ov!(inlay_hints);
+        ov!(references_highlight);
         if let Some(cs) = &top.commentstring {
             self.commentstring = Some(cs.clone());
         }
@@ -855,6 +875,8 @@ impl Options {
             "rainbow_delimiters" => Some(OptionValue::Bool(self.rainbow_delimiters)),
             "scrollbar" => Some(OptionValue::Bool(self.scrollbar)),
             "winbar" => Some(OptionValue::Bool(self.winbar)),
+            "inlay_hints" => Some(OptionValue::Bool(self.inlay_hints)),
+            "references_highlight" => Some(OptionValue::Bool(self.references_highlight)),
             "foldmethod" => Some(OptionValue::Str(self.foldmethod.as_str().to_string())),
             "clipboard" => Some(OptionValue::Str(self.clipboard.as_str().to_string())),
             "signcolumn" => Some(OptionValue::Str(self.signcolumn.as_str().to_string())),
@@ -950,6 +972,8 @@ impl Options {
         self.rainbow_delimiters = l.rainbow_delimiters.unwrap_or(self.rainbow_delimiters);
         self.scrollbar = l.scrollbar.unwrap_or(self.scrollbar);
         self.winbar = l.winbar.unwrap_or(self.winbar);
+        self.inlay_hints = l.inlay_hints.unwrap_or(self.inlay_hints);
+        self.references_highlight = l.references_highlight.unwrap_or(self.references_highlight);
         self.foldmethod = l.foldmethod.unwrap_or(self.foldmethod);
         if let Some(cs) = &l.commentstring {
             self.commentstring = cs.clone();

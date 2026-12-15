@@ -133,6 +133,8 @@ pub struct Window {
     /// The ranges just yanked, drawn with `IncSearch` until `until`
     /// (nvim's `vim.hl.on_yank`).
     pub yank_flash: Option<YankFlash>,
+    /// `(buffer, version, cursor)` LSP references were last asked for.
+    pub references_at: Option<(BufferId, i32, usize)>,
     /// Toasts shown in the top-right corner, newest first.
     pub toasts: Vec<crate::core::notify::Toast>,
     /// While a search prompt is open: the pane, selection and scroll it
@@ -806,6 +808,7 @@ impl Session {
                 which_key_scroll: 0,
                 yank_flash: None,
                 toasts: Vec::new(),
+                references_at: None,
                 search_origin: None,
                 confirm: None,
                 after_save: None,

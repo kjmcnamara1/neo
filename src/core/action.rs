@@ -46,6 +46,8 @@ pub enum Action {
     /// Grows the focused pane along the axis by `count × n` cells.
     ResizePane(Axis, i32),
     EqualizePanes,
+    /// `] ]` / `[ [`: the next or previous highlighted LSP reference.
+    GotoReference(bool),
     /// Clears the window's toasts.
     DismissToasts,
     /// Pins or unpins the focused buffer's bufferline tab.
@@ -540,6 +542,9 @@ impl Session {
             }
             Action::TogglePin => self.toggle_pin(w),
             Action::DismissToasts => self.dismiss_toasts(w),
+            Action::GotoReference(fwd) => {
+                self.goto_reference(w, fwd).map_err(ActionError::Failed)?
+            }
             Action::MoveTab(n) => self.move_tab(w, n.saturating_mul(count as isize)),
             Action::EqualizePanes => {
                 self.window_mut(w).expect("window exists").layout.equalize();

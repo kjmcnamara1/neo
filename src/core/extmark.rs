@@ -94,6 +94,19 @@ impl Extmarks {
             .retain(|m| !((ns == 0 || m.ns == ns) && chars.contains(&m.start)));
     }
 
+    /// Replaces namespace `ns`'s marks with `marks` (ids assigned).
+    pub fn replace_ns(&mut self, ns: u32, marks: Vec<Extmark>) {
+        self.marks.retain(|m| m.ns != ns);
+        for mut m in marks {
+            self.next += 1;
+            m.id = self.next;
+            m.ns = ns;
+            m.end = m.end.max(m.start);
+            self.marks.push(m);
+        }
+        self.marks.sort_by_key(|m| m.start);
+    }
+
     pub fn clear_all(&mut self) {
         self.marks.clear();
     }

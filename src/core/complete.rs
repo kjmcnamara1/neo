@@ -244,8 +244,15 @@ mod tests {
         assert_eq!(cl.detail, "true");
 
         let (_, rn) = complete_command_line("set rn", root, &opts).unwrap();
-        assert_eq!(rn[0].text, "rainbow_delimiters");
-        assert_eq!(rn[1].text, "relativenumber");
+        let rn: Vec<&str> = rn.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(
+            rn[..3],
+            [
+                "rainbow_delimiters",
+                "references_highlight",
+                "relativenumber"
+            ]
+        );
 
         assert_eq!(
             texts(complete_command_line("set reln", root, &opts)),

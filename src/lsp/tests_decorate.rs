@@ -1,0 +1,114 @@
+//! Plan 12: semantic tokens, inlay hints and reference highlights.
+
+use serde_json::json;
+
+use super::decorate::{NS_INLAY, NS_REFERENCES, NS_SEMANTIC};
+use super::jsonrpc::Message;
+use super::tests::{L, caps, lfx, methods, request_id};
+
+use crate::core::action::Action;
+use crate::core::extmark::Extmark;
+use crate::core::ids::BufferId;
+use crate::core::selection::Range;
+
+const CAPS: &str = r#"{"textDocumentSync": 2,
+    "semanticTokensProvider": {"full": true, "legend": {
+        "tokenTypes": ["function", "variable"], "tokenModifiers": ["readonly"]}},
+    "inlayHintProvider": true,
+    "documentHighlightProvider": true}"#;
+
+/// `L::running` without draining: the outbox after initialization.
+fn start(l: &mut L, body: &str) -> (super::ClientId, BufferId, Vec<(super::ClientId, Message)>) {
+    let b = l.open("a.fk", body);
+    l.tick();
+    let id = l.spawns()[0].id;
+    l.initialize(id, caps(CAPS));
+    let out = l.tick();
+    (id, b, out)
+}
+
+fn marks(l: &mut L, b: BufferId, ns: &str) -> Vec<Extmark> {
+    let ns = l.f.s.namespace_id(ns);
+    l.f.s
+        .buffer(b)
+        .unwrap()
+        .extmarks
+        .all()
+        .iter()
+        .filter(|m| m.ns == ns)
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn semantic_tokens_become_styled_marks() {
+    let mut l = lfx(
+        "[highlight.\"@lsp.type.function\"]\nfg = \"red\"\n[highlight.\"@lsp.typemod.variable.readonly\"]\nbold = true\n",
+    );
+    let (id, b, out) = start(&mut l, "fn foo(x)\n");
+    assert!(methods(&out).contains(&"textDocument/semanticTokens/full".to_string()));
+    let rid = request_id(&out, "textDocument/semanticTokens/full");
+    // foo: function; x: readonly variable; nothing styles a plain variable.
+    l.input(
+        id,
+        Message::reply(rid, json!({"data": [0, 3, 3, 0, 0, 0, 4, 1, 1, 1]})),
+    );
+    let m = marks(&mut l, b, NS_SEMANTIC);
+    let got: Vec<(usize, usize, &str)> = m
+        .iter()
+        .map(|m| (m.start, m.end, m.hl.as_deref().unwrap()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (3, 6, "@lsp.type.function.fakelang"),
+            (7, 8, "@lsp.typemod.variable.readonly.fakelang")
+        ]
+    );
+    // Asked again only once the text changes.
+    assert!(!methods(&l.tick()).contains(&"textDocument/semanticTokens/full".to_string()));
+}
+
+#[test]
+fn inlay_hints_show_inline_and_hide_while_inserting() {
+    let mut l = lfx("[options]\ninlay_hints = true\n");
+    let (id, b, out) = start(&mut l, "let x = 1\n");
+    let rid = request_id(&out, "textDocument/inlayHint");
+    l.input(
+        id,
+        Message::reply(rid, json!([{"position": {"line": 0, "character": 5}, "label": ": i32", "paddingLeft": false}])),
+    );
+    let m = marks(&mut l, b, NS_INLAY);
+    assert_eq!((m[0].start, m[0].virt_text[0].0.as_str()), (5, ": i32"));
+    l.f.do_(Action::EnterInsert(crate::core::action::InsertPos::Before));
+    l.tick();
+    assert!(marks(&mut l, b, NS_INLAY).is_empty());
+}
+
+#[test]
+fn references_follow_the_cursor_and_jump() {
+    let mut l = lfx("");
+    let (id, b, out) = start(&mut l, "ab x ab ab\n");
+    let rid = request_id(&out, "textDocument/documentHighlight");
+    let r = |s: u32, kind: u32| json!({"range": {"start": {"line": 0, "character": s}, "end": {"line": 0, "character": s + 2}}, "kind": kind});
+    l.input(id, Message::reply(rid, json!([r(0, 1), r(5, 3), r(8, 2)])));
+    let m = marks(&mut l, b, NS_REFERENCES);
+    let groups: Vec<&str> = m.iter().map(|m| m.hl.as_deref().unwrap()).collect();
+    assert_eq!(
+        groups,
+        ["LspReferenceText", "LspReferenceWrite", "LspReferenceRead"]
+    );
+    // Moving within a highlighted reference asks nothing.
+    l.f.set_sel(Range::point(1, 11));
+    assert!(l.tick().is_empty());
+    l.f.do_(Action::GotoReference(true));
+    assert_eq!(l.f.sel().primary().cursor(), 5);
+    l.f.do_(Action::GotoReference(false));
+    assert_eq!(l.f.sel().primary().cursor(), 0);
+    l.f.do_(Action::GotoReference(false));
+    assert_eq!(l.f.sel().primary().cursor(), 8);
+    // Leaving them clears them and asks again.
+    l.f.set_sel(Range::point(3, 11));
+    assert!(methods(&l.tick()).contains(&"textDocument/documentHighlight".to_string()));
+    assert!(marks(&mut l, b, NS_REFERENCES).is_empty());
+}

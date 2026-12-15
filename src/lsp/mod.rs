@@ -5,6 +5,7 @@ mod actions;
 pub mod client;
 pub mod completion;
 pub mod config;
+pub mod decorate;
 mod edit;
 pub mod jsonrpc;
 pub mod pick;
@@ -12,6 +13,8 @@ pub mod position;
 mod session;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tests_decorate;
 #[cfg(test)]
 mod tests_editing;
 #[cfg(test)]
@@ -158,6 +161,22 @@ pub enum Pending {
         doc: BufferId,
         kind: pick::ItemsKind,
     },
+    /// Semantic tokens for `buf`, applied if still at `version`.
+    SemanticTokens {
+        buf: BufferId,
+        version: i32,
+    },
+    InlayHints {
+        buf: BufferId,
+        version: i32,
+    },
+    /// Highlighted if the window's cursor is still `(buf, version, cursor)`.
+    References {
+        w: WindowId,
+        buf: BufferId,
+        version: i32,
+        cursor: usize,
+    },
     /// Shown only if the window still has `buf` focused at `version` with
     /// the primary cursor at `cursor`.
     Hover {
@@ -196,6 +215,8 @@ pub struct Lsp {
     roots: HashMap<(PathBuf, String), PathBuf>,
     spawns: Vec<SpawnRequest>,
     stops: Vec<ClientId>,
+    /// Decoration request state per shown buffer.
+    pub(crate) deco: HashMap<BufferId, decorate::Deco>,
     next_id: u64,
 }
 

@@ -77,6 +77,25 @@ pub(super) fn initialize_params(c: &Client) -> Value {
                 },
                 "rename": { "dynamicRegistration": false, "prepareSupport": true },
                 "documentHighlight": { "dynamicRegistration": false },
+                "semanticTokens": {
+                    "dynamicRegistration": false,
+                    "requests": { "full": true },
+                    "tokenTypes": [
+                        "namespace", "type", "class", "enum", "interface", "struct",
+                        "typeParameter", "parameter", "variable", "property", "enumMember",
+                        "event", "function", "method", "macro", "keyword", "modifier",
+                        "comment", "string", "number", "regexp", "operator", "decorator",
+                    ],
+                    "tokenModifiers": [
+                        "declaration", "definition", "readonly", "static", "deprecated",
+                        "abstract", "async", "modification", "documentation", "defaultLibrary",
+                    ],
+                    "formats": ["relative"],
+                    "multilineTokenSupport": false,
+                    "overlappingTokenSupport": false,
+                },
+                "inlayHint": { "dynamicRegistration": false },
+                "callHierarchy": { "dynamicRegistration": false },
                 "codeAction": {
                     "dynamicRegistration": false,
                     "isPreferredSupport": true,
@@ -259,6 +278,7 @@ impl Session {
             let win = self.window_for_buffer(buf);
             self.emit_event("LspAttach", win, Some(buf), Some(cname));
         }
+        self.update_decorations();
     }
 
     /// The root of a space holding `buf`, else the file's directory.
@@ -359,6 +379,8 @@ impl Session {
     /// Forgets a client whose process is gone, and its diagnostics.
     fn client_gone(&mut self, id: ClientId) {
         self.lsp.clients.remove(&id);
+        // Its decoration requests won't be answered: ask whoever is left.
+        self.lsp.deco.clear();
         // A code action round waiting on it ends without it.
         let rounds: Vec<(WindowId, u64)> = self
             .lsp
@@ -500,6 +522,24 @@ impl Session {
                 }
             },
             Pending::Shutdown => {}
+            Pending::SemanticTokens { buf, version } => {
+                let v = result.unwrap_or(Value::Null);
+                self.semantic_tokens_reply(id, buf, version, &v);
+            }
+            Pending::InlayHints { buf, version } => {
+                let v = result.unwrap_or(Value::Null);
+                self.inlay_hints_reply(id, buf, version, &v);
+            }
+            Pending::References {
+                w,
+                buf,
+                version,
+                cursor,
+            } => {
+                if let Ok(v) = result {
+                    self.references_reply(id, w, (buf, version, cursor), &v);
+                }
+            }
             Pending::Hover {
                 w,
                 buf,
