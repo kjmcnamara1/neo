@@ -420,11 +420,17 @@ impl Session {
         })
     }
 
-    /// `pane`'s `rect` without its own statusline.
+    /// `pane`'s `rect` without its own statusline and breadcrumbs rows.
     pub fn pane_body(&self, w: WindowId, pane: PaneId, rect: Rect) -> Rect {
         let bar = u16::from(self.pane_has_statusline(w, pane) && rect.height > 1);
-        Rect {
+        let rect = Rect {
             height: rect.height - bar,
+            ..rect
+        };
+        let top = u16::from(self.winbar_rect(w, pane, rect).is_some());
+        Rect {
+            y: rect.y + top,
+            height: rect.height - top,
             ..rect
         }
     }

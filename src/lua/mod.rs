@@ -500,6 +500,26 @@ fn with_host<R>(
             })?,
         )?;
         neo.set(
+            "breadcrumbs",
+            scope.create_function(move |lua, ()| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let pane = s.window(w).ok_or_else(|| rt("window closed"))?.focus;
+                let t = &focused_buffer(s, w)?.text;
+                let out = lua.create_table()?;
+                for c in s.breadcrumbs(w, pane) {
+                    let e = lua.create_table()?;
+                    e.set("text", c.text)?;
+                    if let Some(at) = c.at {
+                        let (r, col) = text::char_to_pos(t, at);
+                        e.set("pos", lua.create_sequence_from([r, col])?)?;
+                    }
+                    out.push(e)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+        neo.set(
             "toast_history",
             scope.create_function(move |lua, ()| {
                 let mut h = borrow()?;
@@ -2805,7 +2825,7 @@ mod tests {
             &mut f,
             r#"
             local opts = neo.options()
-            assert(#opts == 41)
+            assert(#opts == 42)
             local by = {}
             for _, o in ipairs(opts) do
                 by[o.name] = o

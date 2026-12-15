@@ -1,5 +1,6 @@
 pub mod action;
 pub mod bindings;
+pub mod breadcrumbs;
 pub mod buffer;
 pub mod bufferline;
 pub mod changeset;

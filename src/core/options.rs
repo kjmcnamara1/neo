@@ -191,7 +191,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 41] = [
+pub const OPTION_INFOS: [OptionInfo; 42] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -399,6 +399,11 @@ pub const OPTION_INFOS: [OptionInfo; 41] = [
         description: "most columns in the which-key popup (0: as many as fit)",
     },
     OptionInfo {
+        name: "winbar",
+        kind: OptionKind::Bool,
+        description: "a breadcrumbs row (path ❯ symbols) atop each file pane",
+    },
+    OptionInfo {
         name: "wrap",
         kind: OptionKind::Bool,
         description: "soft-wrap long lines instead of horizontal scrolling",
@@ -406,8 +411,8 @@ pub const OPTION_INFOS: [OptionInfo; 41] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 41] = {
-    let mut out = [""; 41];
+pub const OPTION_NAMES: [&str; 42] = {
+    let mut out = [""; 42];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -490,6 +495,8 @@ pub struct Options {
     pub rainbow_delimiters: bool,
     /// Show a scrollbar with markers on the pane's right edge.
     pub scrollbar: bool,
+    /// A breadcrumbs row atop each tiled file pane.
+    pub winbar: bool,
 }
 
 impl Default for Options {
@@ -537,6 +544,7 @@ impl Default for Options {
             dim_scope: false,
             rainbow_delimiters: false,
             scrollbar: false,
+            winbar: false,
         }
     }
 }
@@ -586,6 +594,7 @@ pub struct OptionsLayer {
     pub dim_scope: Option<bool>,
     pub rainbow_delimiters: Option<bool>,
     pub scrollbar: Option<bool>,
+    pub winbar: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -641,6 +650,7 @@ impl OptionsLayer {
             "dim_scope" => Some(&mut self.dim_scope),
             "rainbow_delimiters" => Some(&mut self.rainbow_delimiters),
             "scrollbar" => Some(&mut self.scrollbar),
+            "winbar" => Some(&mut self.winbar),
             _ => None,
         }
     }
@@ -697,6 +707,7 @@ impl OptionsLayer {
         ov!(dim_scope);
         ov!(rainbow_delimiters);
         ov!(scrollbar);
+        ov!(winbar);
         if let Some(cs) = &top.commentstring {
             self.commentstring = Some(cs.clone());
         }
@@ -843,6 +854,7 @@ impl Options {
             "dim_scope" => Some(OptionValue::Bool(self.dim_scope)),
             "rainbow_delimiters" => Some(OptionValue::Bool(self.rainbow_delimiters)),
             "scrollbar" => Some(OptionValue::Bool(self.scrollbar)),
+            "winbar" => Some(OptionValue::Bool(self.winbar)),
             "foldmethod" => Some(OptionValue::Str(self.foldmethod.as_str().to_string())),
             "clipboard" => Some(OptionValue::Str(self.clipboard.as_str().to_string())),
             "signcolumn" => Some(OptionValue::Str(self.signcolumn.as_str().to_string())),
@@ -937,6 +949,7 @@ impl Options {
         self.dim_scope = l.dim_scope.unwrap_or(self.dim_scope);
         self.rainbow_delimiters = l.rainbow_delimiters.unwrap_or(self.rainbow_delimiters);
         self.scrollbar = l.scrollbar.unwrap_or(self.scrollbar);
+        self.winbar = l.winbar.unwrap_or(self.winbar);
         self.foldmethod = l.foldmethod.unwrap_or(self.foldmethod);
         if let Some(cs) = &l.commentstring {
             self.commentstring = cs.clone();

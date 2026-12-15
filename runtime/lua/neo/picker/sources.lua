@@ -416,6 +416,28 @@ M.keymaps = {
   end,
 }
 
+-- The focused pane's breadcrumbs (dropbar's pick): a directory opens the
+-- explorer there, the file its top, a symbol jumps to it.
+M.breadcrumbs = {
+  title = "Breadcrumbs",
+  layout = "select",
+  items = function(p)
+    local out, dir = {}, neo.cwd()
+    local crumbs = neo.breadcrumbs()
+    for i, c in ipairs(crumbs) do
+      local item = { segments = { { string.rep("  ", i - 1) }, { c.text, c.pos and "PickerKind" or "PickerDir" } } }
+      if c.pos then
+        item.buf, item.pos = p.origin_buf, c.pos
+      else
+        dir = dir .. "/" .. c.text
+        item.file = dir
+      end
+      out[#out + 1] = item
+    end
+    return out
+  end,
+}
+
 M.pickers = {
   title = "Pickers",
   layout = "select",

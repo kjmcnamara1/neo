@@ -18,4 +18,4 @@ tree-sitter generate --abi 15
 `tree-sitter.json` must be present: without it the CLI falls back to ABI 14.
 The ABI must stay within the range supported by neo's `tree-sitter` crate
 (`MIN_COMPATIBLE_LANGUAGE_VERSION..=LANGUAGE_VERSION`). Generated with
-tree-sitter CLI 0.26.9.
+tree-sitter CLI 0.27.3.

@@ -127,6 +127,14 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
                 session.lua.as_ref(),
             );
         }
+        let body = Rect {
+            height: rect.height
+                - u16::from(session.pane_has_statusline(w, pane_id) && rect.height > 1),
+            ..rect
+        };
+        if let Some(bar) = session.winbar_rect(w, pane_id, body) {
+            draw_winbar(grid, session, w, pane_id, bar);
+        }
         let opts = session.buffer_options(w, buffer.id);
         let folded = session.effective_closed_folds(pane_id, &opts);
         let all_folds = if opts.sticky_context > 0 || opts.dim_scope {
@@ -861,6 +869,40 @@ fn fit(s: &str, width: usize) -> String {
 /// above the message line, sorted by key.
 /// The which-key popup at the bottom right, above the message row; a
 /// scrollable one ends in a footer with its position.
+/// `pane`'s breadcrumbs in `bar`, `WinBar` with `WinBarSeparator`
+/// separators; crumbs that don't fit are dropped from the left.
+fn draw_winbar(grid: &mut Grid, session: &Session, w: WindowId, pane: PaneId, bar: Rect) {
+    use crate::core::breadcrumbs::SEPARATOR;
+    let hl = &session.highlights;
+    let (text_style, sep_style) = (hl.ui("WinBar"), hl.ui("WinBarSeparator"));
+    grid.put_line(bar.x, bar.y, bar.width, "", text_style, 1);
+    let crumbs = session.breadcrumbs(w, pane);
+    let len = |c: &str| c.chars().count() as u16;
+    let sep = len(SEPARATOR);
+    let mut skip = 0;
+    let total = |from: usize| -> u16 {
+        crumbs[from..]
+            .iter()
+            .map(|c| len(&c.text) + sep)
+            .sum::<u16>()
+            .saturating_sub(sep)
+            + 1
+    };
+    while skip + 1 < crumbs.len() && total(skip) > bar.width {
+        skip += 1;
+    }
+    let end = bar.x + bar.width;
+    let mut x = bar.x + 1;
+    for (i, c) in crumbs.iter().enumerate().skip(skip) {
+        if i > skip {
+            grid.put_line(x, bar.y, end.saturating_sub(x), SEPARATOR, sep_style, 1);
+            x = x.saturating_add(sep);
+        }
+        grid.put_line(x, bar.y, end.saturating_sub(x), &c.text, text_style, 1);
+        x = x.saturating_add(len(&c.text));
+    }
+}
+
 /// LSP `$/progress` lines (fidget style), right-aligned at the bottom of
 /// the panes' area, newest work last.
 fn render_lsp_progress(grid: &mut Grid, session: &Session, w: WindowId, area: Rect) {

@@ -41,6 +41,7 @@
 ---@field dim_scope boolean
 ---@field rainbow_delimiters boolean
 ---@field scrollbar boolean
+---@field winbar boolean
 
 ---@class NeoBufOptions : NeoOptions
 ---@field filetype string
@@ -607,3 +608,9 @@ function neo.toast(msg, opts) end
 --- Every toast shown this session, oldest first (bounded to 200).
 ---@return { msg: string, level: string, title?: string }[]
 function neo.toast_history() end
+
+--- The focused pane's breadcrumbs: path parts under the space root, then
+--- the named tree-sitter nodes around the cursor (outermost first), each
+--- symbol with its 0-based `{ row, col }`.
+---@return { text: string, pos?: integer[] }[]
+function neo.breadcrumbs() end

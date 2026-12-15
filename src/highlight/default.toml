@@ -101,6 +101,12 @@ fg = "cyan"
 [ScrollbarThumb]
 fg = 245
 
+[WinBar]
+fg = 250
+
+[WinBarSeparator]
+fg = 243
+
 [Dim]
 fg = 243
 

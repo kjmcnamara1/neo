@@ -144,3 +144,58 @@ fn toasts_history_and_debug_helpers() {
     );
     assert!(err.unwrap_err().to_string().contains("unknown level"));
 }
+
+#[test]
+fn breadcrumbs_list_named_nodes_around_the_cursor() {
+    let Some(rt) = crate::test_support::fixture_runtime() else {
+        return;
+    };
+    let fixture = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/neotest"
+    ));
+    let mut f = fx(80, 10);
+    f.s.set_system_runtime(PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/runtime"
+    )));
+    let dir = f._tmp.path().join("cfg");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "runtimepath = [{:?}, {:?}]\n[options]\nwinbar = true\n[filetype.extension]\nnt = \"neotest\"\n",
+            rt.display().to_string(),
+            fixture.display().to_string()
+        ),
+    )
+    .unwrap();
+    f.s.load_config(dir);
+    let p = f.root().join("f.nt");
+    std::fs::write(&p, "{outer (x {inner y}) z}\n").unwrap();
+    f.do_(crate::core::action::Action::OpenFile {
+        path: p,
+        force: false,
+    });
+    f.s.update_syntax();
+    f.set_sel(crate::core::selection::Range::point(17, 25));
+    let crumbs = f.s.breadcrumbs(f.w, f.focus());
+    let texts: Vec<&str> = crumbs.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(texts, ["f.nt", "outer", "inner"]);
+    assert_eq!(crumbs[2].at, Some(10));
+    let fr = crate::render::render_window(&f.s, f.w);
+    let y = f.s.window_area(f.w).y;
+    let row: String = (0..fr.grid.width)
+        .map(|x| fr.grid.get(x, y).symbol.clone())
+        .collect();
+    assert_eq!(row.trim_end(), " f.nt ❯ outer ❯ inner");
+    lua(
+        &mut f,
+        r#"local c = neo.breadcrumbs()
+           assert(#c == 3 and c[3].text == "inner" and c[3].pos[1] == 0 and c[3].pos[2] == 10)
+           assert(c[1].pos == nil)"#,
+    );
+    // `space ;` lists them; picking "outer" jumps to it.
+    keys(&mut f, "space ; o u t e r enter");
+    assert_eq!(f.sel().primary().cursor(), 0);
+}
