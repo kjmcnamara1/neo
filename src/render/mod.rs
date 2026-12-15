@@ -77,6 +77,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         cursorline: win.options.cursorline,
         number: win.options.number,
         relativenumber: win.options.relativenumber,
+        sign_width: 0,
     };
 
     let floats: Vec<_> = win
@@ -118,6 +119,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             cursorline: opts.cursorline,
             number: opts.number,
             relativenumber: opts.relativenumber,
+            sign_width: session.pane_sign_width(w, pane_id),
             ..ctx
         };
         let rect = session.pane_body(w, pane_id, rect);
@@ -1160,6 +1162,8 @@ struct PaneCtx<'a> {
     number: bool,
     /// Show distances from the cursor line instead of absolute numbers.
     relativenumber: bool,
+    /// Reserved sign-column width (0 or 2).
+    sign_width: u16,
 }
 
 /// The pattern to highlight: the open search prompt's line, else register
@@ -1207,12 +1211,15 @@ fn render_pane(
         cursorline,
         number,
         relativenumber,
+        sign_width,
     } = *ctx;
     let yanked: &[(usize, usize)] = yank_flash
         .filter(|f| f.pane == pane.id && f.buffer == buffer.id && f.version == buffer.version)
         .map_or(&[], |f| &f.ranges);
     let yank_style = hl.resolve(pane.hl_ns, "IncSearch");
     let (left, top) = (left.min(full.width), top.min(full.height));
+    let sign_w = sign_width.min(left);
+    let num_w = left - sign_w;
     // The text's area; chrome (an explorer's tree gutter) is around it.
     let rect = Rect {
         x: full.x + left,
@@ -1265,6 +1272,7 @@ fn render_pane(
         })
     });
     let line_nr = normal.overlaid(hl.resolve(pane.hl_ns, "LineNr"));
+    let sign_col = normal.overlaid(hl.resolve(pane.hl_ns, "SignColumn"));
     let separator = normal.overlaid(hl.resolve(pane.hl_ns, "MultiSeparator"));
     // Search matches, or the `:s` preview's (painted `Search` alike).
     let subst = subst.filter(|p| p.pane == pane.id && p.buffer == buffer.id);
@@ -1320,6 +1328,8 @@ fn render_pane(
         SEVERITIES.map(|s| hl.resolve(pane.hl_ns, &format!("DiagnosticUnderline{}", s.group())));
     let virtual_text: [Style; 4] =
         SEVERITIES.map(|s| hl.resolve(pane.hl_ns, &format!("DiagnosticVirtualText{}", s.group())));
+    let diag_sign: [Style; 4] =
+        SEVERITIES.map(|s| hl.resolve(pane.hl_ns, &format!("DiagnosticSign{}", s.group())));
     let selection = hl.resolve(pane.hl_ns, "Selection");
     let (_, mode_group) = statusline::mode_name(mode, pane.frozen().is_some());
     let primary_style = hl.resolve(pane.hl_ns, &format!("Cursor{mode_group}"));
@@ -1400,6 +1410,9 @@ fn render_pane(
         let y = rect.y + row;
         if idx >= shown {
             grid.put_line(full.x, y, full.width, "", normal, tab_width);
+            if sign_w > 0 {
+                grid.put_line(full.x, y, sign_w, "", sign_col, tab_width);
+            }
             continue;
         }
         let line = buffer.line(idx);
@@ -1572,6 +1585,28 @@ fn render_pane(
             }
         }
 
+        if sign_w > 0 {
+            let sign_base = if on_cursor {
+                sign_col.overlaid(cursorline_style)
+            } else {
+                sign_col
+            };
+            if let Some((text, st)) = ext.signs.get(&idx) {
+                grid.put_line(full.x, y, sign_w, text, sign_base.overlaid(*st), tab_width);
+            } else if let Some(d) = diags.eol.get(&idx) {
+                grid.put_line(
+                    full.x,
+                    y,
+                    sign_w,
+                    "●",
+                    sign_base.overlaid(diag_sign[d.severity as usize - 1]),
+                    tab_width,
+                );
+            } else {
+                grid.put_line(full.x, y, sign_w, "", sign_base, tab_width);
+            }
+        }
+
         match multi_rows.as_ref().and_then(|r| r.get(idx - first)) {
             Some(Row::Line(n)) if left > 0 => {
                 let w = left as usize - 1;
@@ -1586,7 +1621,7 @@ fn render_pane(
                 let rule = "╌".repeat(rect.width as usize);
                 grid.put_line(rect.x, y, rect.width, &rule, separator, tab_width);
             }
-            _ if left > 0
+            _ if num_w > 0
                 && buffer.multi.is_none()
                 && buffer.explorer.is_none()
                 && buffer.items.is_none() =>
@@ -1598,13 +1633,23 @@ fn render_pane(
                 } else {
                     0
                 };
-                let w = left as usize - 1;
-                let style = line_nr.overlaid(if on_cursor {
-                    cursorline_style
-                } else {
-                    Style::default()
-                });
-                grid.put_line(full.x, y, left, &format!("{n:>w$} "), style, tab_width);
+                let w = num_w as usize - 1;
+                let mut style = ext
+                    .number_hl
+                    .get(&idx)
+                    .copied()
+                    .map_or(line_nr, |nhl| line_nr.overlaid(nhl));
+                if on_cursor {
+                    style = style.overlaid(cursorline_style);
+                }
+                grid.put_line(
+                    full.x + sign_w,
+                    y,
+                    num_w,
+                    &format!("{n:>w$} "),
+                    style,
+                    tab_width,
+                );
             }
             _ => {}
         }
@@ -1701,6 +1746,8 @@ struct ExtMarks {
     hl: Vec<Style>,
     line_hl: HashMap<usize, Style>,
     virt_text: HashMap<usize, Vec<(String, Style)>>,
+    signs: HashMap<usize, (String, Style)>,
+    number_hl: HashMap<usize, Style>,
 }
 
 fn extmark_layers<'a>(
@@ -1770,6 +1817,25 @@ fn extmark_layers<'a>(
                 for (text, group) in &m.virt_text {
                     let st = group.as_deref().map_or(Style::default(), &mut resolve);
                     entry.push((text.clone(), st));
+                }
+            }
+        }
+        if let Some(sign) = &m.sign {
+            let row = buffer.text.char_to_line(m.start.min(len));
+            if lines.contains(&row) {
+                let st = m.sign_hl.as_deref().map_or(Style::default(), &mut resolve);
+                out.signs.insert(row, (sign.clone(), st));
+            }
+        }
+        if let Some(name) = m.number_hl.as_deref() {
+            let st = resolve(name);
+            if st != Style::default() {
+                let row = buffer.text.char_to_line(m.start.min(len));
+                if lines.contains(&row) {
+                    out.number_hl
+                        .entry(row)
+                        .and_modify(|e| *e = e.overlaid(st))
+                        .or_insert(st);
                 }
             }
         }
@@ -1983,6 +2049,7 @@ mod tests {
         win.options.number = false;
         win.options.relativenumber = false;
         win.options.bufferline = false;
+        win.options.signcolumn = crate::core::options::SignColumn::No;
         let p = tmp.path().join("f.txt");
         std::fs::write(&p, content).unwrap();
         s.apply(
@@ -2673,6 +2740,7 @@ mod tests {
         f.s.config.options.number = Some(false);
         f.s.config.options.relativenumber = Some(false);
         f.s.config.options.bufferline = Some(false);
+        f.s.config.options.signcolumn = Some(crate::core::options::SignColumn::No);
         f.s.config.highlight.insert(
             "Normal".into(),
             crate::highlight::HlAttrs {
@@ -2753,6 +2821,130 @@ mod tests {
         assert_eq!(row_of(&fr, 1).trim_end(), "ef end");
         assert_eq!(fr.grid.get(3, 1).style.fg, Color::Indexed(3));
         assert_eq!(fr.grid.get(3, 1).style.bg, Color::Indexed(238));
+    }
+
+    #[test]
+    fn signcolumn_renders_signs_diagnostics_and_number_hl() {
+        use crate::core::extmark::Extmark;
+        use crate::core::options::SignColumn;
+        let mut f = fx(20, 4, "aa\nbb\ncc\n");
+        f.s.config.options.bufferline = Some(false);
+        f.s.config.highlight.insert(
+            "SignCol".into(),
+            crate::highlight::HlAttrs {
+                fg: Some(Color::Indexed(6)),
+                ..Default::default()
+            },
+        );
+        f.s.config.highlight.insert(
+            "NumHl".into(),
+            crate::highlight::HlAttrs {
+                fg: Some(Color::Indexed(3)),
+                bold: Some(true),
+                ..Default::default()
+            },
+        );
+        f.s.rebuild_config_raw().unwrap();
+        let focus = f.s.window(f.w).unwrap().focus;
+        let b = f.s.pane(focus).unwrap().buffer;
+
+        // Auto without signs or diagnostics takes 0 sign width; numbers alone take 2 ("1 ").
+        assert_eq!(f.s.pane_sign_width(f.w, focus), 0);
+        assert_eq!(f.s.pane_chrome(f.w, focus), (2, 0));
+        assert_eq!(row_of(&frame(&f), 0).trim_end(), "1 aa");
+
+        // `yes` without numbers reserves 2 cells for signs.
+        set_opt(&mut f, "number", "false");
+        set_opt(&mut f, "relativenumber", "false");
+        set_opt(&mut f, "signcolumn", "yes");
+        assert_eq!(f.s.pane_sign_width(f.w, focus), 2);
+        assert_eq!(row_of(&frame(&f), 0).trim_end(), "  aa");
+
+        // `auto` opens on diagnostic, and higher-priority sign mark wins + number_hl paints line number.
+        set_opt(&mut f, "number", "true");
+        set_opt(&mut f, "signcolumn", "auto");
+        let buf = f.s.buffer_mut(b).unwrap();
+        buf.diagnostics = vec![
+            diag(0, 1, Severity::Error, "e"),
+            diag(3, 4, Severity::Warn, "w"),
+        ];
+        let low = buf.extmarks.set(Extmark {
+            ns: 1,
+            start: 0,
+            end: 0,
+            priority: 10,
+            sign: Some("L".into()),
+            ..Default::default()
+        });
+        let high = buf.extmarks.set(Extmark {
+            ns: 1,
+            start: 0,
+            end: 0,
+            priority: 20,
+            sign: Some(">>".into()),
+            sign_hl: Some("SignCol".into()),
+            number_hl: Some("NumHl".into()),
+            ..Default::default()
+        });
+        set_sel(&mut f, vec![Range::point(6, 10)], 0);
+        let fr = frame(&f);
+        assert_eq!(f.s.pane_chrome(f.w, focus), (4, 0));
+        assert_eq!(row_of(&fr, 0).trim_end(), ">>1 aa ■ e");
+        assert_eq!(fr.grid.get(0, 0).style.fg, Color::Indexed(6));
+        assert_eq!(fr.grid.get(2, 0).style.fg, Color::Indexed(3));
+        assert!(fr.grid.get(2, 0).style.bold);
+        // Row 1 falls back to diagnostic bullet in DiagnosticSignWarn (yellow = 3).
+        assert_eq!(row_of(&fr, 1).trim_end(), "● 2 bb ■ w");
+        assert_eq!(fr.grid.get(0, 1).style.fg, Color::Indexed(3));
+
+        // `no` suppresses the sign column even with signs/diagnostics, keeping number_hl.
+        set_opt(&mut f, "signcolumn", "no");
+        assert_eq!(f.s.pane_sign_width(f.w, focus), 0);
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 0).trim_end(), "1 aa ■ e");
+        assert_eq!(fr.grid.get(0, 0).style.fg, Color::Indexed(3));
+
+        // Clearing signs and diagnostics collapses `auto` back to 0.
+        set_opt(&mut f, "signcolumn", "auto");
+        let buf = f.s.buffer_mut(b).unwrap();
+        buf.diagnostics.clear();
+        buf.extmarks.del(1, low);
+        buf.extmarks.del(1, high);
+        assert_eq!(f.s.pane_sign_width(f.w, focus), 0);
+        assert_eq!(row_of(&frame(&f), 0).trim_end(), "1 aa");
+
+        // Special buffers never show the sign column even when `signcolumn=yes`.
+        set_opt(&mut f, "signcolumn", "yes");
+        let scratch = f.s.create_scratch(Some("items".into()), false);
+        f.s.buffer_mut(scratch).unwrap().items = Some(crate::core::items::ItemLayer::new());
+        let p_items = f.s.pane_mut(focus).unwrap().buffer;
+        f.s.pane_mut(focus).unwrap().buffer = scratch;
+        assert_eq!(f.s.pane_sign_width(f.w, focus), 0);
+        f.s.pane_mut(focus).unwrap().buffer = p_items;
+
+        let term_buf =
+            f.s.create_terminal(f._tmp.path().join("proj"), Some("cat".into()), None, 20, 4);
+        f.s.pane_mut(focus).unwrap().buffer = term_buf;
+        assert_eq!(f.s.pane_sign_width(f.w, focus), 0);
+        f.s.pane_mut(focus).unwrap().buffer = p_items;
+
+        f.s.open_file(f.w, &f._tmp.path().join("proj")).unwrap();
+        assert_eq!(f.s.pane_sign_width(f.w, focus), 0);
+
+        let multi_path = f._tmp.path().join("proj/m.txt");
+        std::fs::write(&multi_path, "m0\nm1\n").unwrap();
+        f.s.open_multi(
+            f.w,
+            None,
+            &[crate::core::multi_buffers::Location {
+                target: crate::core::items::Target::Path(multi_path),
+                rows: Some((0, 1)),
+            }],
+            0,
+        )
+        .unwrap();
+        assert_eq!(f.s.pane_sign_width(f.w, focus), 0);
+        assert_eq!(f.s.window(f.w).unwrap().options.signcolumn, SignColumn::Yes);
     }
 
     fn popup(f: &mut Fx, lines: &[&str]) {

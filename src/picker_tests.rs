@@ -281,7 +281,10 @@ fn options_picker_lists_toggles_edits_and_steps() {
     assert!(panel.is_float());
     assert_eq!(panel.title.as_deref(), Some("Options"));
     assert_eq!(panel.panes().len(), 1);
-    assert_eq!(f.text().lines().count(), 27);
+    assert_eq!(
+        f.text().lines().count(),
+        crate::core::options::OPTION_INFOS.len()
+    );
 
     // Filter to cursorline and toggle it twice in place (even over an earlier :set).
     f.do_(crate::core::action::Action::SetOption {

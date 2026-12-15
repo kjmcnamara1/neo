@@ -69,6 +69,10 @@ impl Extmarks {
         self.marks.clear();
     }
 
+    pub fn has_sign(&self) -> bool {
+        self.marks.iter().any(|m| m.sign.is_some())
+    }
+
     /// Marks that overlap `chars` (or start in it, for empty ones).
     pub fn overlapping(&self, chars: std::ops::Range<usize>) -> impl Iterator<Item = &Extmark> {
         self.marks
@@ -124,8 +128,15 @@ mod tests {
         assert!(!m.del(2, b));
         m.clear(1, 0..5);
         assert_eq!(starts(&m), [3, 9]);
+        assert!(!m.has_sign());
+        m.set(Extmark {
+            sign: Some("!".into()),
+            ..mark(1, 0, 0)
+        });
+        assert!(m.has_sign());
         m.clear(0, 0..usize::MAX);
         assert!(m.all().is_empty());
+        assert!(!m.has_sign());
     }
 
     #[test]

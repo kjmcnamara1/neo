@@ -208,6 +208,18 @@ link = "DiagnosticInfo"
 [DiagnosticVirtualTextHint]
 link = "DiagnosticHint"
 
+[DiagnosticSignError]
+link = "DiagnosticError"
+
+[DiagnosticSignWarn]
+link = "DiagnosticWarn"
+
+[DiagnosticSignInfo]
+link = "DiagnosticInfo"
+
+[DiagnosticSignHint]
+link = "DiagnosticHint"
+
 ["@keyword"]
 fg = "magenta"
 

@@ -31,6 +31,37 @@ impl ClipboardMode {
     }
 }
 
+/// When to reserve the 2-cell sign column in file buffers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignColumn {
+    #[default]
+    Auto,
+    Yes,
+    No,
+}
+
+impl SignColumn {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SignColumn::Auto => "auto",
+            SignColumn::Yes => "yes",
+            SignColumn::No => "no",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "auto" => Ok(SignColumn::Auto),
+            "yes" => Ok(SignColumn::Yes),
+            "no" => Ok(SignColumn::No),
+            other => Err(format!(
+                "invalid value for signcolumn: {other} (expected auto, yes, or no)"
+            )),
+        }
+    }
+}
+
 /// A typed resolved option value (used by Lua `neo.o` / `neo.bo`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OptionValue {
@@ -56,7 +87,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 27] = [
+pub const OPTION_INFOS: [OptionInfo; 28] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -163,6 +194,11 @@ pub const OPTION_INFOS: [OptionInfo; 27] = [
         description: "columns kept visible around the cursor",
     },
     OptionInfo {
+        name: "signcolumn",
+        kind: OptionKind::Str,
+        description: "show the sign column: auto, yes or no",
+    },
+    OptionInfo {
         name: "smartcase",
         kind: OptionKind::Bool,
         description: "case-sensitive search when pattern has uppercase",
@@ -198,8 +234,8 @@ pub const OPTION_INFOS: [OptionInfo; 27] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 27] = {
-    let mut out = [""; 27];
+pub const OPTION_NAMES: [&str; 28] = {
+    let mut out = [""; 28];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -249,6 +285,7 @@ pub struct Options {
     pub expandtab: bool,
     pub shiftround: bool,
     pub sidescrolloff: usize,
+    pub signcolumn: SignColumn,
     pub clipboard: ClipboardMode,
     pub commentstring: String,
     pub indent_guides: bool,
@@ -281,6 +318,7 @@ impl Default for Options {
             expandtab: true,
             shiftround: true,
             sidescrolloff: 0,
+            signcolumn: SignColumn::Auto,
             clipboard: ClipboardMode::None,
             commentstring: String::new(),
             indent_guides: true,
@@ -319,6 +357,7 @@ pub struct OptionsLayer {
     pub expandtab: Option<bool>,
     pub shiftround: Option<bool>,
     pub clipboard: Option<ClipboardMode>,
+    pub signcolumn: Option<SignColumn>,
     pub commentstring: Option<String>,
     pub indent_guides: Option<bool>,
     pub autopairs: Option<bool>,
@@ -407,6 +446,7 @@ impl OptionsLayer {
         ov!(expandtab);
         ov!(shiftround);
         ov!(clipboard);
+        ov!(signcolumn);
         ov!(indent_guides);
         ov!(autopairs);
         ov!(autoreload);
@@ -423,6 +463,10 @@ impl OptionsLayer {
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
         if name == "clipboard" {
             self.clipboard = Some(ClipboardMode::parse(value)?);
+            return Ok(());
+        }
+        if name == "signcolumn" {
+            self.signcolumn = Some(SignColumn::parse(value)?);
             return Ok(());
         }
         if name == "commentstring" {
@@ -458,6 +502,10 @@ impl OptionsLayer {
     pub fn clear(&mut self, name: &str) -> Result<(), String> {
         if name == "clipboard" {
             self.clipboard = None;
+            return Ok(());
+        }
+        if name == "signcolumn" {
+            self.signcolumn = None;
             return Ok(());
         }
         if name == "commentstring" {
@@ -518,6 +566,7 @@ impl Options {
             "confirm" => Some(OptionValue::Bool(self.confirm)),
             "undofile" => Some(OptionValue::Bool(self.undofile)),
             "clipboard" => Some(OptionValue::Str(self.clipboard.as_str().to_string())),
+            "signcolumn" => Some(OptionValue::Str(self.signcolumn.as_str().to_string())),
             "commentstring" => Some(OptionValue::Str(self.commentstring.clone())),
             _ => None,
         }
@@ -590,6 +639,7 @@ impl Options {
         self.expandtab = l.expandtab.unwrap_or(self.expandtab);
         self.shiftround = l.shiftround.unwrap_or(self.shiftround);
         self.clipboard = l.clipboard.unwrap_or(self.clipboard);
+        self.signcolumn = l.signcolumn.unwrap_or(self.signcolumn);
         self.indent_guides = l.indent_guides.unwrap_or(self.indent_guides);
         self.autopairs = l.autopairs.unwrap_or(self.autopairs);
         self.autoreload = l.autoreload.unwrap_or(self.autoreload);
@@ -740,10 +790,10 @@ mod tests {
                 }
                 OptionKind::Str => {
                     assert!(!is_bool_option(info.name));
-                    let v = if info.name == "clipboard" {
-                        "none"
-                    } else {
-                        "# %s"
+                    let v = match info.name {
+                        "clipboard" => "none",
+                        "signcolumn" => "yes",
+                        _ => "# %s",
                     };
                     layer.set(info.name, v).unwrap();
                 }
@@ -778,5 +828,30 @@ mod tests {
         let parsed: OptionsLayer = toml::from_str("clipboard = \"yank_only\"").unwrap();
         assert_eq!(parsed.clipboard, Some(ClipboardMode::YankOnly));
         assert!(toml::from_str::<OptionsLayer>("clipboard = \"bad\"").is_err());
+    }
+
+    #[test]
+    fn signcolumn_parses_and_resolves() {
+        let mut l = OptionsLayer::default();
+        assert_eq!(Options::resolve(&[&l]).signcolumn, SignColumn::Auto);
+        for (raw, want) in [
+            ("auto", SignColumn::Auto),
+            ("yes", SignColumn::Yes),
+            ("no", SignColumn::No),
+        ] {
+            l.set("signcolumn", raw).unwrap();
+            let o = Options::resolve(&[&l]);
+            assert_eq!(o.signcolumn, want);
+            assert_eq!(
+                o.get_value("signcolumn"),
+                Some(OptionValue::Str(raw.into()))
+            );
+        }
+        assert!(l.set("signcolumn", "bogus").is_err());
+        l.clear("signcolumn").unwrap();
+        assert_eq!(Options::resolve(&[&l]).signcolumn, SignColumn::Auto);
+        let parsed: OptionsLayer = toml::from_str("signcolumn = \"yes\"").unwrap();
+        assert_eq!(parsed.signcolumn, Some(SignColumn::Yes));
+        assert!(toml::from_str::<OptionsLayer>("signcolumn = \"bad\"").is_err());
     }
 }

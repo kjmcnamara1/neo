@@ -302,9 +302,38 @@ impl Session {
         }
     }
 
+    /// Width of the sign column on the left of `pane` (2 cells when shown,
+    /// 0 for explorer, multibuffer, item and terminal panes).
+    pub(crate) fn pane_sign_width(&self, w: WindowId, pane: PaneId) -> u16 {
+        let Some(buf) = self.pane(pane).map(|p| p.buffer) else {
+            return 0;
+        };
+        let Some(buffer) = self.buffer(buf) else {
+            return 0;
+        };
+        if buffer.explorer.is_some()
+            || buffer.multi.is_some()
+            || buffer.items.is_some()
+            || buffer.term.is_some()
+        {
+            return 0;
+        }
+        match self.buffer_options(w, buf).signcolumn {
+            crate::core::options::SignColumn::No => 0,
+            crate::core::options::SignColumn::Yes => 2,
+            crate::core::options::SignColumn::Auto => {
+                if !buffer.diagnostics.is_empty() || buffer.extmarks.has_sign() {
+                    2
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
     /// The cells `pane` draws around its text: (left, top). An explorer
     /// has a gutter for its tree; a multibuffer one for its source line
-    /// numbers; other panes one for line numbers when `number` or
+    /// numbers; other panes one for signs and line numbers when `number` or
     /// `relativenumber` is on (item and terminal buffers never).
     pub fn pane_chrome(&self, w: WindowId, pane: PaneId) -> (u16, u16) {
         let Some(buf) = self.pane(pane).map(|p| p.buffer) else {
@@ -327,12 +356,17 @@ impl Session {
             GUTTER
         } else if buffer.multi.is_some() {
             self.multi_gutter(buf)
-        } else if buffer.items.is_some() || buffer.term.is_some() || !numbers {
+        } else if buffer.items.is_some() || buffer.term.is_some() {
             0
         } else {
-            // The widest number shown (a line count, or a distance up
-            // to it) plus a space.
-            (buffer.text.len_lines().to_string().len() + 1) as u16
+            // Sign column (0 or 2) plus widest line number and a space.
+            let sign = self.pane_sign_width(w, pane);
+            let num = if numbers {
+                (buffer.text.len_lines().to_string().len() + 1) as u16
+            } else {
+                0
+            };
+            sign + num
         };
         (left, top)
     }
