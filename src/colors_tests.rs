@@ -54,6 +54,27 @@ fn find_matches_hex_rgb_and_hsl() {
 }
 
 #[test]
+fn find_sorts_by_row_then_col_with_descending_columns() {
+    // Regression: theme.json-shaped lines (later rows at smaller
+    // columns) used to make the sort comparator inconsistent, which
+    // LuaJIT rejects with "invalid order function for sorting".
+    let mut f = bx("x\n");
+    lua(
+        &mut f,
+        "local find = require('neo.colors').find\n\
+         local lines = {}\n\
+         for i = 1, 24 do\n\
+         lines[i] = string.format('\"k%s\": \"#81a1c1\",', string.rep('x', 25 - i))\n\
+         end\n\
+         local m = find(lines)\n\
+         assert(#m == 24, 'got ' .. #m)\n\
+         for i = 2, #m do\n\
+         assert(m[i].row > m[i-1].row, 'rows must ascend')\n\
+         end",
+    );
+}
+
+#[test]
 fn swatch_extmark_renders_tinted() {
     let mut f = bx("x = #ff0000\nplain\n");
     lua(

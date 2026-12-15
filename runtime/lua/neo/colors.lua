@@ -108,7 +108,7 @@ function M.find(lines)
     end
   end
   table.sort(out, function(a, b)
-    return a.row ~= b.row and a.row < b.row or a.col < b.col
+    return a.row < b.row or (a.row == b.row and a.col < b.col)
   end)
   return out
 end
