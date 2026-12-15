@@ -479,6 +479,43 @@ fn with_host<R>(
             })?,
         )?;
         neo.set(
+            "toast",
+            scope.create_function(move |_, (msg, opts): (String, Option<Table>)| {
+                use crate::core::notify::{Level, TOAST_TIMEOUT};
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let (mut level, mut title, mut timeout) = (Level::Info, None, TOAST_TIMEOUT);
+                if let Some(o) = opts {
+                    if let Some(l) = o.get::<Option<String>>("level")? {
+                        level =
+                            Level::parse(&l).ok_or_else(|| rt(format!("unknown level \"{l}\"")))?;
+                    }
+                    title = o.get("title")?;
+                    if let Some(ms) = o.get::<Option<u64>>("timeout")? {
+                        timeout = std::time::Duration::from_millis(ms);
+                    }
+                }
+                s.toast(w, msg, level, title, timeout);
+                Ok(())
+            })?,
+        )?;
+        neo.set(
+            "toast_history",
+            scope.create_function(move |lua, ()| {
+                let mut h = borrow()?;
+                let (s, _) = h.run()?;
+                let out = lua.create_table()?;
+                for t in &s.toast_history {
+                    let e = lua.create_table()?;
+                    e.set("msg", t.text.as_str())?;
+                    e.set("level", t.level.name())?;
+                    e.set("title", t.title.as_deref())?;
+                    out.push(e)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+        neo.set(
             "getkey",
             scope.create_function(move |lua, f: Function| {
                 let mut h = borrow()?;

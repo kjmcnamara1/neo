@@ -2336,6 +2336,10 @@ impl Session {
                 self.windows_iter()
                     .filter_map(|w| Some(w.yank_flash.as_ref()?.until)),
             )
+            .chain(
+                self.windows_iter()
+                    .flat_map(|w| w.toasts.iter().map(|t| t.until)),
+            )
             .filter(|&t| t > now)
             .min()
     }

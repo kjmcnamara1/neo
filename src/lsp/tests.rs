@@ -345,6 +345,18 @@ fn show_message_errors_reach_the_window() {
     );
     assert_eq!(l.msg(), "lsp: fake: boom");
     assert!(l.f.message().unwrap().error);
+    l.input(
+        id,
+        Message::notification(
+            "window/showMessage",
+            json!({"type": 3, "message": "indexed\n12 crates"}),
+        ),
+    );
+    let t = &l.f.win().toasts[0];
+    assert_eq!(
+        (t.text.as_str(), t.title.as_deref()),
+        ("indexed\n12 crates", Some("lsp: fake"))
+    );
 }
 
 #[test]
@@ -956,6 +968,13 @@ fn lsp_info_shows_work_in_progress() {
             json!({"token": 1, "value": {"kind": "begin", "title": "Indexing", "percentage": 40}}),
         ),
     );
+    assert_eq!(l.f.s.lsp_progress(l.f.w), ["Indexing (40%)  fake"]);
+    let fr = crate::render::render_window(&l.f.s, l.f.w);
+    let area = l.f.s.window_area(l.f.w);
+    let row: String = (0..fr.grid.width)
+        .map(|x| fr.grid.get(x, area.y + area.height - 1).symbol.clone())
+        .collect();
+    assert!(row.ends_with("Indexing (40%)  fake"), "{row}");
     l.f.do_(Action::LspInfo);
     assert!(
         l.msg().starts_with("fake: running, Indexing (40%) ("),

@@ -303,6 +303,17 @@ impl Session {
     }
 
     /// Shows `text` on the windows of client `id`.
+    /// `$/progress` work of the servers serving window `w`'s panes, one
+    /// `title: message (n%)  server` line each.
+    pub(crate) fn lsp_progress(&self, w: WindowId) -> Vec<String> {
+        self.lsp
+            .clients
+            .values()
+            .filter(|c| !c.progress.is_empty() && self.client_windows(c.id).contains(&w))
+            .flat_map(|c| c.progress.values().map(move |p| format!("{p}  {}", c.name)))
+            .collect()
+    }
+
     pub(crate) fn lsp_message(&mut self, id: ClientId, text: &str, error: bool) {
         for w in self.client_windows(id) {
             if error {
@@ -995,10 +1006,21 @@ impl Session {
                 let text = params.get("message").and_then(Value::as_str).unwrap_or("");
                 let line = text.lines().next().unwrap_or("");
                 eprintln!("lsp {name}: {text}");
-                match kind {
-                    1 => self.lsp_message(id, &format!("lsp: {name}: {line}"), true),
-                    2 => self.lsp_message(id, &format!("lsp: {name}: {line}"), false),
-                    _ => {}
+                // Errors stay on the message line (and in the error list);
+                // warnings and infos become toasts with their whole text.
+                use crate::core::notify::{Level, TOAST_TIMEOUT};
+                let level = match kind {
+                    1 => {
+                        self.lsp_message(id, &format!("lsp: {name}: {line}"), true);
+                        return;
+                    }
+                    2 => Level::Warn,
+                    3 => Level::Info,
+                    _ => return,
+                };
+                for w in self.client_windows(id) {
+                    let title = Some(format!("lsp: {name}"));
+                    self.toast(w, text, level, title, TOAST_TIMEOUT);
                 }
             }
             "textDocument/publishDiagnostics" => self.publish_diagnostics(id, &params),

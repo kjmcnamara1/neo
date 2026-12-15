@@ -386,6 +386,9 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         render_bufferline(&mut grid, session, w, tab_width);
     }
 
+    render_lsp_progress(&mut grid, session, w, area);
+    render_toasts(&mut grid, win, area, &session.highlights);
+
     if let Some(c) = &win.confirm {
         render_confirm(&mut grid, win.width, win.height, c, &session.highlights);
     }
@@ -858,6 +861,59 @@ fn fit(s: &str, width: usize) -> String {
 /// above the message line, sorted by key.
 /// The which-key popup at the bottom right, above the message row; a
 /// scrollable one ends in a footer with its position.
+/// LSP `$/progress` lines (fidget style), right-aligned at the bottom of
+/// the panes' area, newest work last.
+fn render_lsp_progress(grid: &mut Grid, session: &Session, w: WindowId, area: Rect) {
+    let lines = session.lsp_progress(w);
+    let style = session.highlights.ui("Comment");
+    let bottom = area.y + area.height;
+    for (i, l) in lines.iter().rev().take(area.height as usize).enumerate() {
+        let width = (l.chars().count() as u16).min(area.width);
+        let x = area.x + area.width - width;
+        grid.put_line(x, bottom - 1 - i as u16, width, l, style, 1);
+    }
+}
+
+/// Toasts as bordered boxes stacked down the top-right corner of the
+/// panes' area, newest first, each at most 60 cells wide.
+fn render_toasts(grid: &mut Grid, win: &Window, area: Rect, hl: &Highlights) {
+    let fill = hl.ui("NormalFloat");
+    let mut y = area.y;
+    for t in &win.toasts {
+        let lines: Vec<&str> = t.text.lines().collect();
+        let title = t.title.as_deref().unwrap_or("");
+        let inner = lines
+            .iter()
+            .map(|l| l.chars().count())
+            .chain([title.chars().count() + 2])
+            .max()
+            .unwrap_or(0)
+            .clamp(1, 60) as u16;
+        let width = (inner + 2).min(area.width);
+        let height = lines.len().max(1) as u16 + 2;
+        if width < 3 || y + height > area.y + area.height {
+            break;
+        }
+        let r = Rect {
+            x: area.x + area.width - width,
+            y,
+            width,
+            height,
+        };
+        let border = fill.overlaid(hl.ui(t.level.group()));
+        draw_box(grid, r, border, fill);
+        if !title.is_empty() {
+            let title = format!(" {title} ");
+            let n = (title.chars().count() as u16).min(width - 2);
+            grid.put_line(r.x + 1, y, n, &title, border, 1);
+        }
+        for (i, l) in lines.iter().enumerate() {
+            grid.put_line(r.x + 1, y + 1 + i as u16, width - 2, l, fill, 1);
+        }
+        y += height;
+    }
+}
+
 fn render_which_key(
     grid: &mut Grid,
     win: &Window,
@@ -3264,6 +3320,22 @@ mod tests {
         assert_ne!(fr.grid.get(4, 0).style, search);
         f.s.apply(f.w, Action::ClearSearchHighlight).unwrap();
         assert_ne!(frame(&f).grid.get(2, 0).style, search);
+    }
+
+    #[test]
+    fn toasts_stack_top_right() {
+        let mut f = fx(40, 12, "x\n");
+        use crate::core::notify::{Level, TOAST_TIMEOUT};
+        f.s.toast(f.w, "hello", Level::Warn, Some("T".into()), TOAST_TIMEOUT);
+        let fr = frame(&f);
+        let top = f.s.window_area(f.w).y;
+        assert!(
+            row_of(&fr, top).ends_with("╭ T ──╮"),
+            "{}",
+            row_of(&fr, top)
+        );
+        assert!(row_of(&fr, top + 1).ends_with("│hello│"));
+        assert!(row_of(&fr, top + 2).ends_with("╰─────╯"));
     }
 
     #[test]

@@ -598,3 +598,12 @@ function neo.buffers() end
 
 ---@return NeoFileDiagnostic[]
 function neo.diagnostics_all() end
+
+--- Shows a toast in the window's top-right corner (and the history).
+---@param msg string
+---@param opts? { level?: "info"|"warn"|"error", title?: string, timeout?: integer } timeout in ms (default 3000)
+function neo.toast(msg, opts) end
+
+--- Every toast shown this session, oldest first (bounded to 200).
+---@return { msg: string, level: string, title?: string }[]
+function neo.toast_history() end

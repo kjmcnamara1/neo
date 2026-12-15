@@ -118,3 +118,29 @@ fn which_key_shows_desc_and_group_labels() {
            assert(n == 2, n)"#,
     );
 }
+
+#[test]
+fn toasts_history_and_debug_helpers() {
+    let mut f = ux("one\ntwo\n");
+    lua(&mut f, "dd({ b = 2, a = { 1 } }, 'x')");
+    let t = &f.win().toasts[0];
+    assert_eq!(t.text, "{\n  a = {\n    [1] = 1,\n  },\n  b = 2,\n}\n\"x\"");
+    keys(&mut f, "space n");
+    assert!(f.win().toasts.is_empty());
+    lua(&mut f, "dc(42)");
+    assert_eq!(f.text(), "one\n42\ntwo\n");
+    keys(&mut f, "space N");
+    let shown = f.buffer_of(f.focus());
+    assert!(
+        f.s.buffer(shown)
+            .unwrap()
+            .text
+            .to_string()
+            .contains("[info] Debug {")
+    );
+    let err = f.s.apply(
+        f.w,
+        crate::core::action::Action::EvalLua("neo.toast('x', { level = 'nope' })".into()),
+    );
+    assert!(err.unwrap_err().to_string().contains("unknown level"));
+}

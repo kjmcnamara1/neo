@@ -28,6 +28,7 @@ pub mod motion;
 pub mod mouse;
 pub mod multi;
 pub mod multi_buffers;
+pub mod notify;
 pub mod options;
 pub mod persist;
 pub mod popup;

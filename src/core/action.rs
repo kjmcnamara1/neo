@@ -46,6 +46,8 @@ pub enum Action {
     /// Grows the focused pane along the axis by `count × n` cells.
     ResizePane(Axis, i32),
     EqualizePanes,
+    /// Clears the window's toasts.
+    DismissToasts,
     /// Pins or unpins the focused buffer's bufferline tab.
     TogglePin,
     /// Moves the focused buffer's tab by `count × n` places.
@@ -537,6 +539,7 @@ impl Session {
                 }
             }
             Action::TogglePin => self.toggle_pin(w),
+            Action::DismissToasts => self.dismiss_toasts(w),
             Action::MoveTab(n) => self.move_tab(w, n.saturating_mul(count as isize)),
             Action::EqualizePanes => {
                 self.window_mut(w).expect("window exists").layout.equalize();

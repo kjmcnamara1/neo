@@ -133,6 +133,8 @@ pub struct Window {
     /// The ranges just yanked, drawn with `IncSearch` until `until`
     /// (nvim's `vim.hl.on_yank`).
     pub yank_flash: Option<YankFlash>,
+    /// Toasts shown in the top-right corner, newest first.
+    pub toasts: Vec<crate::core::notify::Toast>,
     /// While a search prompt is open: the pane, selection and scroll it
     /// started from, restored by Esc and before each incremental search.
     pub search_origin: Option<(PaneId, Selection, usize)>,
@@ -377,6 +379,8 @@ pub struct Session {
     pub(crate) last_positions: Vec<(PathBuf, usize, usize)>,
     /// Bufferline tab order set by moving tabs (others follow, oldest first).
     pub(crate) tab_order: Vec<BufferId>,
+    /// Every toast shown, oldest first (bounded).
+    pub toast_history: std::collections::VecDeque<crate::core::notify::Toast>,
     /// Pinned buffers: their tabs come first.
     pub(crate) pinned: BTreeSet<BufferId>,
     /// Grammars being installed in the background.
@@ -459,6 +463,7 @@ impl Session {
             state_dir: None,
             last_positions: Vec::new(),
             tab_order: Vec::new(),
+            toast_history: std::collections::VecDeque::new(),
             pinned: BTreeSet::new(),
             installing: BTreeSet::new(),
             install_buffers: BTreeMap::new(),
@@ -800,6 +805,7 @@ impl Session {
                 which_key: None,
                 which_key_scroll: 0,
                 yank_flash: None,
+                toasts: Vec::new(),
                 search_origin: None,
                 confirm: None,
                 after_save: None,
