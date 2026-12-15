@@ -18,6 +18,7 @@ All notable changes to neo are documented here. The format is based on
 - Indentation detection (`detect_indent`, on by default).
 - Marks (`` ` `` to set, `'` to restore, `''` to alternate), persisted across restarts.
 - `:cd` and `:pwd`; the `:` prompt's fuzzy completion menu opens as you type.
+- `neo --list-sessions`: list the sessions with a running server.
 
 ### Changed
 

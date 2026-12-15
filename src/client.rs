@@ -28,7 +28,7 @@ use crate::core::key::{Key, KeyCode, Modifiers};
 use crate::core::mouse::{Mouse, MouseKind};
 use crate::core::options::OPTION_NAMES;
 use crate::core::session::SpaceRequest;
-use crate::paths::{log_path, normalize_path, socket_path};
+use crate::paths::{log_path, normalize_path, runtime_dir, session_name_from_socket, socket_path};
 use crate::protocol::{ClientMsg, ServerMsg, handshake, read_msg, write_msg};
 use crate::render::style::{Color, Style};
 use crate::render::{CellUpdate, CursorShape};
@@ -445,6 +445,34 @@ pub fn kill_server(session: &str, force: bool) -> anyhow::Result<()> {
     kill_server_at(&socket_path(session)?, session, force)
 }
 
+/// Names of sessions with a live server, sorted. Stale socket files (a
+/// server that died without cleaning up) are skipped by probing each
+/// socket. Never spawns a server.
+pub fn list_sessions() -> anyhow::Result<Vec<String>> {
+    list_sessions_in(&runtime_dir()?)
+}
+
+pub fn list_sessions_in(dir: &Path) -> anyhow::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => {
+            return Err(e).context(format!("cannot read {}", dir.display()));
+        }
+    };
+    let mut names = vec![];
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = session_name_from_socket(&path)
+            && UnixStream::connect(&path).is_ok()
+        {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 pub fn kill_server_at(socket: &Path, session: &str, force: bool) -> anyhow::Result<()> {
     let mut stream = UnixStream::connect(socket).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
@@ -752,6 +780,24 @@ mod tests {
         let h = mismatch_hint("work");
         assert!(h.contains("session 'work'"));
         assert!(h.contains("pkill -f 'neo --server --session work'"));
+    }
+
+    #[test]
+    fn list_sessions_probes_sockets() {
+        use std::os::unix::net::UnixListener;
+        let tmp = tempfile::tempdir().unwrap();
+        let _live = UnixListener::bind(tmp.path().join("work.sock")).unwrap();
+        let _bad_name = UnixListener::bind(tmp.path().join("a b.sock")).unwrap();
+        std::fs::write(tmp.path().join("stale.sock"), "").unwrap();
+        assert_eq!(
+            list_sessions_in(tmp.path()).unwrap(),
+            vec!["work".to_string()]
+        );
+        assert!(
+            list_sessions_in(&tmp.path().join("missing"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

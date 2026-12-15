@@ -135,6 +135,34 @@ fn second_server_exits_quietly() {
 }
 
 #[test]
+fn list_sessions_shows_running_only() {
+    let env = Env::new();
+    let list = || {
+        let out = Command::new(BIN)
+            .args(["--list-sessions"])
+            .env("XDG_RUNTIME_DIR", env.runtime.path())
+            .env("XDG_STATE_HOME", env.state.path())
+            .env("XDG_CONFIG_HOME", env.state.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(list(), "no sessions running\n");
+    let child = env.server();
+    drop(connect(&env.sock())); // wait until the server is listening
+    assert_eq!(list(), "t\n");
+    // Killed without cleanup: the socket file stays but must not list.
+    drop(child);
+    assert!(env.sock().exists());
+    assert_eq!(list(), "no sessions running\n");
+}
+
+#[test]
 fn bad_session_name_exits_2() {
     let env = Env::new();
     let st = Command::new(BIN)

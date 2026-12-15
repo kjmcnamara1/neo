@@ -20,6 +20,7 @@ neo finds its **system runtime directory** (the Lua plugins it ships) in this or
 ```
 neo [FILES]... [--session NAME] [--space NAME | --new-space] [--set NAME=VALUE]...
 neo --kill-server [--session NAME] [--force]
+neo --list-sessions
 neo --install-grammar [LANG]...
 ```
 
@@ -32,6 +33,7 @@ neo --install-grammar [LANG]...
 | `--set NAME=VALUE` | Set an [option](#options) for this terminal only. Repeatable, e.g. `--set tab_width=2 --set scrolloff=3`. A flag without `=` aborts startup. An unknown name or a bad value is shown as an error message (valid flags still apply). |
 | `--kill-server` | Stop the session's server instead of attaching. Refuses if any buffer has unsaved changes. Can't be combined with files, `--space`, `--new-space` or `--set`. |
 | `--force` | With `--kill-server`, stop even if buffers have unsaved changes. |
+| `--list-sessions` | Print the name of each session with a running server (one per line), then exit. Stale socket files from dead servers are skipped. Prints `no sessions running` when there are none. Can't be combined with files, `--space`, `--new-space`, `--set`, `--kill-server` or `--install-grammar`; `--session` is ignored. |
 | `--install-grammar [LANG]...` | Install or update tree-sitter grammars, then exit (see [Installing grammars](#installing-grammars)). It never contacts a server. Can't be combined with files, `--space`, `--new-space` or `--kill-server`. |
 
 The first `neo` starts the server in the background automatically. Quitting (`:q`, `:qa`) only detaches, like tmux: the server keeps every space, layout and running terminal, and the next `neo` in the project gets the window back. The session is also saved to `~/.local/state/neo/<session>.json` (about a second after each change), so a new server, after `neo --kill-server` or a reboot, restores the spaces, layouts, open files with unsaved edits and cursors, and restarts terminals in their last directory. Panels, undo history and terminal scrollback are not restored. Delete that file to start fresh.

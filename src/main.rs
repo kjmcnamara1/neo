@@ -30,6 +30,12 @@ struct Cli {
     /// With --kill-server, stop even if buffers have unsaved changes.
     #[arg(long, requires = "kill_server")]
     force: bool,
+    /// List sessions with a running server, then exit.
+    #[arg(
+        long,
+        conflicts_with_all = ["files", "space", "new_space", "set", "kill_server", "install_grammar"]
+    )]
+    list_sessions: bool,
     #[arg(long, hide = true)]
     server: bool,
     /// Install or update tree-sitter grammars (no LANG: reinstall every
@@ -162,6 +168,24 @@ fn main() -> ExitCode {
     }
     if let Some(langs) = cli.install_grammar {
         return install_grammar(langs, &cli.grammar_spec);
+    }
+    if cli.list_sessions {
+        return match client::list_sessions() {
+            Ok(sessions) if sessions.is_empty() => {
+                println!("no sessions running");
+                ExitCode::SUCCESS
+            }
+            Ok(sessions) => {
+                for s in &sessions {
+                    println!("{s}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("neo: {e:#}");
+                ExitCode::from(1)
+            }
+        };
     }
     if cli.kill_server {
         return match client::kill_server(&cli.session, cli.force) {
