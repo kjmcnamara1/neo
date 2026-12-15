@@ -20,6 +20,16 @@ pub fn complete_command_line(
     root: &Path,
     options: &Options,
 ) -> Option<(usize, Vec<CompletionItem>)> {
+    complete_command_line_with(before, root, options, &[])
+}
+
+/// `complete_command_line`, with `buffers` (names) for `:bd`.
+pub fn complete_command_line_with(
+    before: &str,
+    root: &Path,
+    options: &Options,
+    buffers: &[String],
+) -> Option<(usize, Vec<CompletionItem>)> {
     let lead = before.len() - before.trim_start().len();
     let rest = &before[lead..];
     let Some((raw_name, after_ws)) = rest.split_once(char::is_whitespace) else {
@@ -36,6 +46,12 @@ pub fn complete_command_line(
     let name = raw_name.strip_suffix('!').unwrap_or(raw_name);
     if name == "set" {
         return complete_set(before, after_ws, options);
+    }
+    if matches!(name, "bd" | "bdelete" | "buffer-delete") {
+        let arg = after_ws.trim_start();
+        let start = before[..before.len() - arg.len()].chars().count();
+        let names = buffers.iter().map(|b| (b.clone(), String::new()));
+        return Some((start, fuzzy_match(arg, names, true)));
     }
     if !typed::takes_path(name) {
         return None;
@@ -91,7 +107,7 @@ fn complete_set(
 /// Filters and ranks `(text, detail)` candidates with fzf-style `nucleo-matcher`
 /// syntax (`'exact`, `^prefix`, `suffix$`, `!not`). An empty query keeps input
 /// order with no highlight hits.
-fn fuzzy_match(
+pub(crate) fn fuzzy_match(
     query: &str,
     candidates: impl IntoIterator<Item = (String, String)>,
     paths: bool,

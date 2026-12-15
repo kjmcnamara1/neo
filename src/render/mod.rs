@@ -4476,6 +4476,7 @@ mod tests {
             line,
             completion: None,
             secret: false,
+            history: None,
         });
         let fr = frame(&f);
         // ":" + 25 chars + the cursor cell = 27 columns; 7 scroll away.
@@ -4518,6 +4519,7 @@ mod tests {
             cursor: 2,
             completion: None,
             secret: false,
+            history: None,
         });
         let fr = frame(&f);
         assert!(fr.grid.lines()[3].starts_with(":wq"));
@@ -4550,6 +4552,7 @@ mod tests {
                 start: 4,
             }),
             secret: false,
+            history: None,
         });
         let fr = frame(&f);
         // `:` + "set " = column 5; box width = 1 + 11 + 2 + 5 + 1 = 20.
@@ -4592,6 +4595,7 @@ mod tests {
                     start: 0,
                 }),
                 secret: false,
+                history: None,
             });
         }
         let fr = frame(&f);

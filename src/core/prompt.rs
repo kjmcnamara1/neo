@@ -60,6 +60,9 @@ pub struct Prompt {
     pub completion: Option<Completion>,
     /// Mask typed characters with `*` when rendered.
     pub secret: bool,
+    /// While browsing history with Up/Down: the entry shown (counted back
+    /// from the newest) and the line typed before browsing.
+    pub history: Option<(usize, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +108,7 @@ impl Prompt {
             cursor: 0,
             completion: None,
             secret: false,
+            history: None,
         }
     }
 
@@ -159,6 +163,31 @@ impl Prompt {
             .char_indices()
             .nth(chars)
             .map_or(self.line.len(), |(i, _)| i)
+    }
+
+    /// Up (`back`) / Down through `entries` (oldest first) starting with
+    /// the line as typed before browsing; Down past the newest restores it.
+    pub fn history_step(&mut self, entries: &[String], back: bool) {
+        let (at, typed) = self.history.clone().unwrap_or((0, self.line.clone()));
+        let matching: Vec<&String> = entries
+            .iter()
+            .rev()
+            .filter(|e| e.starts_with(&typed))
+            .collect();
+        let next = if back {
+            (at + 1).min(matching.len())
+        } else {
+            at.saturating_sub(1)
+        };
+        if next == at && self.history.is_some() {
+            return;
+        }
+        self.line = match next {
+            0 => typed.clone(),
+            n => matching[n - 1].clone(),
+        };
+        self.cursor = self.line.chars().count();
+        self.history = (next > 0).then_some((next, typed));
     }
 
     /// Text left of the prompt cursor.
@@ -271,6 +300,7 @@ impl Prompt {
 
     pub fn handle(&mut self, key: Key) -> PromptEvent {
         self.completion = None;
+        self.history = None;
         let len = self.line.chars().count();
         match key.code {
             KeyCode::Char('u') if key.mods.ctrl => {

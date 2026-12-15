@@ -383,6 +383,8 @@ pub struct Session {
     pub(crate) tab_order: Vec<BufferId>,
     /// Every toast shown, oldest first (bounded).
     pub toast_history: std::collections::VecDeque<crate::core::notify::Toast>,
+    /// `:` (`':'`) and `/`/`?` (`'/'`) lines entered, oldest first.
+    pub(crate) prompt_history: HashMap<char, Vec<String>>,
     /// Pinned buffers: their tabs come first.
     pub(crate) pinned: BTreeSet<BufferId>,
     /// Grammars being installed in the background.
@@ -467,6 +469,7 @@ impl Session {
             tab_order: Vec::new(),
             toast_history: std::collections::VecDeque::new(),
             pinned: BTreeSet::new(),
+            prompt_history: HashMap::new(),
             installing: BTreeSet::new(),
             install_buffers: BTreeMap::new(),
             install_failed: BTreeSet::new(),

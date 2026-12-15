@@ -1,6 +1,9 @@
 use crate::core::action::{Action, ActionError, Ctx};
-use crate::core::complete::complete_command_line;
-use crate::core::ids::WindowId;
+use crate::core::complete::complete_command_line_with;
+
+/// `:` and `/` lines kept for Up/Down, per kind.
+const PROMPT_HISTORY: usize = 100;
+use crate::core::ids::{BufferId, WindowId};
 use crate::core::key::{Key, KeyCode};
 use crate::core::keymap::{Binding, CharAction, KeyState};
 use crate::core::keyparse::key_name;
@@ -166,11 +169,63 @@ impl Session {
                     .flatten(),
             )
         };
+        let plain = key.mods == Default::default();
+        let history_kind = match kind {
+            PromptKind::Command => Some(':'),
+            PromptKind::Search { .. } => Some('/'),
+            _ => None,
+        };
+        if let Some(h) = history_kind
+            && !has_completion
+            && plain
+            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+        {
+            let entries = self.prompt_history.get(&h).cloned().unwrap_or_default();
+            let win = self.window_mut(w).expect("window exists");
+            let prompt = win.prompt.as_mut().expect("prompt open");
+            prompt.history_step(&entries, key.code == KeyCode::Up);
+            if h == '/' {
+                self.incsearch(w);
+                self.update_search_flash(w);
+            }
+            return Ok(());
+        }
+        if matches!(kind, PromptKind::Search { .. })
+            && plain
+            && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+        {
+            let words = self.buffer_words(self.focused_buffer(w));
+            let prompt = self
+                .window_mut(w)
+                .expect("window exists")
+                .prompt
+                .as_mut()
+                .expect("prompt open");
+            prompt.complete(key.code == KeyCode::Tab, |before| {
+                let start = before
+                    .char_indices()
+                    .rev()
+                    .take_while(|(_, c)| c.is_alphanumeric() || *c == '_')
+                    .last()
+                    .map_or(before.len(), |(i, _)| i);
+                let word = &before[start..];
+                let items = crate::core::complete::fuzzy_match(
+                    word,
+                    words
+                        .into_iter()
+                        .filter(|x| x != word)
+                        .map(|x| (x, String::new())),
+                    false,
+                );
+                Some((before[..start].chars().count(), items))
+            });
+            return Ok(());
+        }
         if kind == PromptKind::Command {
-            let plain = key.mods == Default::default();
             let ctrl = key.mods.ctrl && !key.mods.alt;
             if plain && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
                 let root = self.space(space).expect("space exists").root.clone();
+                let names = self.buffer_names(w);
                 let prompt = self
                     .window_mut(w)
                     .expect("window exists")
@@ -178,7 +233,7 @@ impl Session {
                     .as_mut()
                     .expect("prompt open");
                 prompt.complete(key.code == KeyCode::Tab, |before| {
-                    complete_command_line(before, &root, &options)
+                    complete_command_line_with(before, &root, &options, &names)
                 });
                 return Ok(());
             }
@@ -232,11 +287,12 @@ impl Session {
                     && is_edit_key
                 {
                     let root = self.space(space).expect("space exists").root.clone();
+                    let names = self.buffer_names(w);
                     let win = self.window_mut(w).expect("window exists");
                     let options = win.options.clone();
                     let prompt = win.prompt.as_mut().expect("prompt open");
                     prompt.refresh_completion(orig_start, |before| {
-                        complete_command_line(before, &root, &options)
+                        complete_command_line_with(before, &root, &options, &names)
                     });
                 }
                 if matches!(kind, PromptKind::Search { .. }) {
@@ -261,6 +317,17 @@ impl Session {
                 Ok(())
             }
             PromptEvent::Submit(s) => {
+                if let Some(h) = history_kind
+                    && !s.trim().is_empty()
+                {
+                    let list = self.prompt_history.entry(h).or_default();
+                    list.retain(|e| *e != s);
+                    list.push(s.clone());
+                    if list.len() > PROMPT_HISTORY {
+                        list.remove(0);
+                    }
+                }
+                let win = self.window_mut(w).expect("window exists");
                 win.prompt = None;
                 win.flash = None;
                 win.subst_preview = None;
@@ -488,6 +555,43 @@ impl Session {
     /// The one-key level of what `binding_for` resolves in the focused
     /// pane: the mode's keys, then the explorer/terminal scope's, then the
     /// buffer's own, later ones winning.
+    /// Names `:bd` completes: the window's tabs, as paths under the space root.
+    fn buffer_names(&self, w: WindowId) -> Vec<String> {
+        let root = self
+            .window(w)
+            .and_then(|win| self.space(win.space))
+            .map(|sp| sp.root.clone())
+            .unwrap_or_default();
+        self.tab_buffers(w)
+            .into_iter()
+            .filter_map(|b| {
+                let p = self.buffer(b)?.path.as_ref()?;
+                Some(p.strip_prefix(&root).unwrap_or(p).display().to_string())
+            })
+            .collect()
+    }
+
+    /// Distinct words (letters, digits, `_`; 3+ chars) of `buf`, for
+    /// completing search patterns. Capped for big buffers.
+    pub(crate) fn buffer_words(&self, buf: BufferId) -> Vec<String> {
+        let Some(b) = self.buffer(buf) else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut word = String::new();
+        for c in b.text.chars().take(1 << 20).chain(['\n']) {
+            if c.is_alphanumeric() || c == '_' {
+                word.push(c);
+            } else {
+                if word.chars().count() >= 3 {
+                    seen.insert(std::mem::take(&mut word));
+                }
+                word.clear();
+            }
+        }
+        seen.into_iter().collect()
+    }
+
     pub fn context_keymap(&self, w: WindowId, mode: Mode) -> crate::core::keymap::Keymap {
         let buffer = self
             .window(w)
@@ -608,6 +712,71 @@ mod tests {
     }
     fn panes(f: &Fx) -> usize {
         f.win().layout.panes().len()
+    }
+
+    fn prompt_line(f: &Fx) -> String {
+        f.win()
+            .prompt
+            .as_ref()
+            .map(|p| p.line.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn prompt_history_walks_matching_entries() {
+        let mut f = with_text("alpha beta alphabet\n");
+        for cmd in ["set number", "noh", "set wrap"] {
+            k(&mut f.s, f.w, ":");
+            k(&mut f.s, f.w, cmd);
+            press(&mut f.s, f.w, KeyCode::Enter);
+        }
+        k(&mut f.s, f.w, ":se");
+        press(&mut f.s, f.w, KeyCode::Up);
+        assert_eq!(prompt_line(&f), "set wrap");
+        press(&mut f.s, f.w, KeyCode::Up);
+        assert_eq!(prompt_line(&f), "set number");
+        press(&mut f.s, f.w, KeyCode::Up);
+        assert_eq!(prompt_line(&f), "set number");
+        press(&mut f.s, f.w, KeyCode::Down);
+        press(&mut f.s, f.w, KeyCode::Down);
+        assert_eq!(prompt_line(&f), "se");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        // Search keeps its own list; Tab completes buffer words.
+        k(&mut f.s, f.w, "/alph");
+        press(&mut f.s, f.w, KeyCode::Tab);
+        assert_eq!(
+            f.win()
+                .prompt
+                .as_ref()
+                .unwrap()
+                .completion
+                .as_ref()
+                .unwrap()
+                .items
+                .len(),
+            2
+        );
+        press(&mut f.s, f.w, KeyCode::Esc);
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "/");
+        press(&mut f.s, f.w, KeyCode::Up);
+        assert_eq!(prompt_line(&f), "");
+    }
+
+    #[test]
+    fn bd_completes_buffer_names() {
+        let mut f = fx(80, 24);
+        let root = f.root();
+        for n in ["one.rs", "two.rs"] {
+            std::fs::write(root.join(n), "x\n").unwrap();
+            f.do_(crate::core::action::Action::OpenFile {
+                path: root.join(n),
+                force: false,
+            });
+        }
+        k(&mut f.s, f.w, ":bd tw");
+        press(&mut f.s, f.w, KeyCode::Tab);
+        assert_eq!(prompt_line(&f), "bd two.rs");
     }
 
     #[test]

@@ -33,7 +33,7 @@ const PIN: &str = "\u{f0403}";
 
 impl Session {
     /// The buffers with a tab in window `w`, oldest first.
-    fn tab_buffers(&self, w: WindowId) -> Vec<BufferId> {
+    pub(crate) fn tab_buffers(&self, w: WindowId) -> Vec<BufferId> {
         let Some(win) = self.window(w) else {
             return Vec::new();
         };
