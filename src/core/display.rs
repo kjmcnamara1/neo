@@ -235,7 +235,7 @@ pub fn line_at_row(
     if shown == 0 {
         return 0;
     }
-    let rows = rows_from(get_line, cfg, from, row + 1, shown);
+    let rows = rows_from(get_line, cfg, from, row + 1, shown, shown);
     rows.get(row).map_or(shown - 1, |r| r.line())
 }
 
