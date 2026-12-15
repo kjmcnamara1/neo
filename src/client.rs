@@ -194,7 +194,9 @@ fn enter_terminal() -> io::Result<()> {
     enable_raw_mode()?;
     TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
     let mut out = io::stdout();
-    let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+    // Alternate keys: ctrl-shift-/ arrives as ctrl-? (the shifted key).
+    let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+        | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
     if let Err(e) = queue!(
         out,
         EnterAlternateScreen,

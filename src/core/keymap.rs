@@ -82,6 +82,29 @@ impl Keymap {
     pub fn entries(&self) -> impl Iterator<Item = (&Key, &Binding)> {
         self.map.iter()
     }
+
+    /// Every bound sequence (prefixes followed down), in key-name order.
+    pub fn leaves(&self) -> Vec<(Vec<Key>, &Binding)> {
+        let mut out = Vec::new();
+        for (k, b) in &self.map {
+            match b {
+                Binding::Prefix(inner) => {
+                    out.extend(inner.leaves().into_iter().map(|(mut ks, b)| {
+                        ks.insert(0, *k);
+                        (ks, b)
+                    }))
+                }
+                _ => out.push((vec![*k], b)),
+            }
+        }
+        let name = |ks: &[Key]| {
+            ks.iter()
+                .map(crate::core::keyparse::key_name)
+                .collect::<Vec<_>>()
+        };
+        out.sort_by_cached_key(|(ks, _)| name(ks));
+        out
+    }
 }
 
 #[derive(Clone, Debug, Default)]

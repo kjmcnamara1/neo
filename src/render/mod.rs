@@ -356,11 +356,29 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         render_confirm(&mut grid, win.width, win.height, c, &session.highlights);
     }
 
-    if win.prompt.is_none()
-        && win.keys.awaiting.is_none()
-        && let Some(Binding::Prefix(map)) = session.binding_for(w, mode, &win.keys.pending)
-    {
-        render_which_key(&mut grid, win.width, win.height, &map, &session.highlights);
+    let which_key = match win.which_key {
+        Some(crate::core::session::WhichKey::All) => Some(which_key_all(session)),
+        Some(crate::core::session::WhichKey::Context) => {
+            let label = statusline::mode_name(mode, false).0;
+            let rows = which_key_rows(&session.context_keymap(w, mode));
+            Some(vec![(Some(label.to_string()), rows)])
+        }
+        None if win.prompt.is_none() && win.keys.awaiting.is_none() => {
+            match session.binding_for(w, mode, &win.keys.pending) {
+                Some(Binding::Prefix(map)) => Some(vec![(None, which_key_rows(&map))]),
+                _ => None,
+            }
+        }
+        None => None,
+    };
+    if let Some(sections) = which_key {
+        render_which_key(
+            &mut grid,
+            win.width,
+            win.height,
+            &sections,
+            &session.highlights,
+        );
     }
 
     Frame {
@@ -814,33 +832,110 @@ fn fit(s: &str, width: usize) -> String {
 
 /// The keys that may follow the pending prefix, boxed at the bottom right
 /// above the message line, sorted by key.
-fn render_which_key(grid: &mut Grid, width: u16, height: u16, map: &Keymap, hl: &Highlights) {
+/// Which-key sections: an optional title, then `(keys, label)` rows.
+type KeySections = Vec<(Option<String>, Vec<(String, String)>)>;
+
+/// The keys of a prefix: one row per key, sorted.
+fn which_key_rows(map: &Keymap) -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = map
         .entries()
         .map(|(k, b)| (key_name(k), binding_label(b)))
         .collect();
     rows.sort();
-    let key_w = rows
+    rows
+}
+
+/// `ctrl-?`: every bound sequence, a section per keymap scope.
+fn which_key_all(session: &Session) -> KeySections {
+    let k = &session.keymaps;
+    [
+        ("Normal", k.mode(Mode::Normal)),
+        ("Extend", k.mode(Mode::Extend)),
+        ("Insert", k.mode(Mode::Insert)),
+        ("Explorer", k.explorer()),
+        ("Terminal", k.terminal()),
+    ]
+    .into_iter()
+    .map(|(name, map)| {
+        let rows = map
+            .leaves()
+            .into_iter()
+            .map(|(ks, b)| {
+                let keys: Vec<String> = ks.iter().map(key_name).collect();
+                (keys.join(" "), binding_label(b))
+            })
+            .collect();
+        (Some(name.to_string()), rows)
+    })
+    .collect()
+}
+
+/// Which-key rows in columns filling up from the bottom right, above the
+/// message row; each section starts with its bold title. Columns that
+/// don't fit are dropped (the first ones are kept).
+fn render_which_key(
+    grid: &mut Grid,
+    width: u16,
+    height: u16,
+    sections: &KeySections,
+    hl: &Highlights,
+) {
+    let mut lines: Vec<(String, bool)> = Vec::new();
+    for (title, rows) in sections {
+        let key_w = rows
+            .iter()
+            .map(|(k, _)| k.chars().count())
+            .max()
+            .unwrap_or(0);
+        if let Some(t) = title {
+            lines.push((format!(" {t} "), true));
+        }
+        lines.extend(
+            rows.iter()
+                .map(|(k, l)| (format!(" {k:<key_w$}  {l} "), false)),
+        );
+    }
+    let avail = height.saturating_sub(1) as usize;
+    if lines.is_empty() || avail == 0 {
+        return;
+    }
+    let col_h = lines.len().min(avail);
+    let cols: Vec<&[(String, bool)]> = lines.chunks(col_h).collect();
+    let widths: Vec<usize> = cols
         .iter()
-        .map(|(k, _)| k.chars().count())
-        .max()
-        .unwrap_or(0);
-    let lines: Vec<String> = rows
-        .iter()
-        .map(|(k, l)| format!(" {k:<key_w$}  {l} "))
+        .map(|c| c.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0))
         .collect();
-    let box_w = lines
-        .iter()
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(0)
-        .min(width as usize) as u16;
-    let avail = height.saturating_sub(1);
-    let shown = lines.len().min(avail as usize) as u16;
-    let (x, top) = (width - box_w, avail - shown);
+    let mut shown = cols.len();
+    while shown > 1 && widths[..shown].iter().sum::<usize>() > width as usize {
+        shown -= 1;
+    }
+    let total = (widths[..shown].iter().sum::<usize>()).min(width as usize) as u16;
     let style = hl.ui("Pmenu");
-    for (i, line) in lines.iter().take(shown as usize).enumerate() {
-        grid.put_line(x, top + i as u16, box_w, line, style, 1);
+    let title = Style {
+        bold: true,
+        ..style
+    };
+    let hidden: usize = cols[shown..].iter().map(|c| c.len()).sum();
+    let (mut x, top) = (width - total, (avail - col_h) as u16);
+    for (n, (col, w)) in cols.iter().zip(&widths).take(shown).enumerate() {
+        let w = (*w as u16).min(width - x);
+        for i in 0..col_h {
+            let (mut text, is_title) = col
+                .get(i)
+                .map_or((String::new(), false), |(l, t)| (l.clone(), *t));
+            if hidden > 0 && n + 1 == shown && i + 1 == col_h {
+                text = format!(" … {} more", hidden + 1);
+            }
+            grid.put_line(
+                x,
+                top + i as u16,
+                w,
+                &text,
+                if is_title { title } else { style },
+                1,
+            );
+        }
+        x += w;
     }
 }
 
@@ -2947,6 +3042,29 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("move_file_start"))
         );
+    }
+
+    #[test]
+    fn question_mark_shows_the_context_keys_until_the_next_key() {
+        use crate::core::key::Key;
+        let mut f = fx(120, 40, "abc");
+        f.s.handle_key(f.w, Key::char('?'));
+        let lines = frame(&f).grid.lines();
+        assert!(lines.iter().any(|l| l.contains(" NOR ")), "{lines:#?}");
+        let words: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
+        assert!(
+            words.windows(2).any(|w| w == ["g", "+prefix"]),
+            "{lines:#?}"
+        );
+        f.s.handle_key(f.w, Key::char('l'));
+        assert!(!frame(&f).grid.lines().iter().any(|l| l.contains("+prefix")));
+        assert_eq!(f.s.window(f.w).unwrap().which_key, None);
+        // ctrl-?: every scope, full sequences, in columns.
+        f.s.handle_key(f.w, Key::ctrl('?'));
+        let lines = frame(&f).grid.lines().join("\n");
+        for want in [" Normal ", "g g", "move_file_start"] {
+            assert!(lines.contains(want), "{want}: {lines}");
+        }
     }
 
     #[test]

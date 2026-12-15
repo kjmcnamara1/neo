@@ -120,6 +120,8 @@ pub struct Window {
     pub hlsearch: bool,
     /// Flash matches awaiting a label key (see `neo.flash.show`).
     pub flash: Option<Flash>,
+    /// The which-key popup opened by `?` / `ctrl-?`, until the next key.
+    pub which_key: Option<WhichKey>,
     /// Search prompts label their matches (flash's search mode); `alt-s`
     /// in a search prompt flips it.
     pub search_labels: bool,
@@ -178,6 +180,15 @@ pub struct FlashMatch {
     pub label: Option<char>,
     pub current: bool,
     pub rainbow: Option<u8>,
+}
+
+/// What the which-key popup lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhichKey {
+    /// The keys of the focused pane's mode and buffer, one level deep.
+    Context,
+    /// Every bound sequence of every keymap scope.
+    All,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -763,6 +774,7 @@ impl Session {
                 search_labels: true,
                 subst_preview: None,
                 flash: None,
+                which_key: None,
                 yank_flash: None,
                 search_origin: None,
                 confirm: None,

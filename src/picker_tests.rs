@@ -533,3 +533,14 @@ fn s_in_the_list_flashes_items() {
     keys(&mut f, "enter");
     assert_eq!(f.message().unwrap().text, "blue");
 }
+
+#[test]
+fn keymaps_picker_lists_and_runs_bindings() {
+    let mut f = px();
+    lua(&mut f, "require('neo.picker').pick('keymaps')").unwrap();
+    typed(&mut f, "move_file_end");
+    let text = f.text();
+    assert!(text.contains("normal") && text.contains("g e"), "{text}");
+    keys(&mut f, "enter");
+    assert!(f.win().layout.panels().is_empty());
+}

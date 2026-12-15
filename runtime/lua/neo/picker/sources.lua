@@ -380,6 +380,42 @@ M.options = {
   },
 }
 
+-- Every bound key sequence; confirm runs its action (or Lua function).
+M.keymaps = {
+  title = "Keymaps",
+  items = function()
+    local maps = neo.keymaps()
+    local key_w = 0
+    for _, k in ipairs(maps) do
+      key_w = math.max(key_w, #k.keys)
+    end
+    local out = {}
+    for _, k in ipairs(maps) do
+      out[#out + 1] = {
+        segments = {
+          { k.mode .. string.rep(" ", 10 - #k.mode), "PickerDir" },
+          { k.keys .. string.rep(" ", key_w - #k.keys + 2), "PickerKind" },
+          { k.desc },
+        },
+        keymap = k,
+      }
+    end
+    return out
+  end,
+  confirm = function(p, item)
+    p:close()
+    local k = item and item.keymap
+    if not k then
+      return
+    end
+    if k.fn then
+      k.fn()
+    elseif not pcall(neo.action, k.desc) then
+      neo.notify(k.keys .. ": " .. k.desc .. " needs a key")
+    end
+  end,
+}
+
 M.pickers = {
   title = "Pickers",
   layout = "select",

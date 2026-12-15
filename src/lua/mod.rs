@@ -395,6 +395,38 @@ fn with_host<R>(
             })?,
         )?;
         neo.set(
+            "keymaps",
+            scope.create_function(move |lua, ()| {
+                let mut h = borrow()?;
+                let (s, _w) = h.run()?;
+                let k = &s.keymaps;
+                let fns: Table = lua.named_registry_value(FNS)?;
+                let out = lua.create_table()?;
+                let scopes = [
+                    ("normal", k.mode(crate::core::mode::Mode::Normal)),
+                    ("extend", k.mode(crate::core::mode::Mode::Extend)),
+                    ("insert", k.mode(crate::core::mode::Mode::Insert)),
+                    ("explorer", k.explorer()),
+                    ("terminal", k.terminal()),
+                ];
+                for (mode, map) in scopes {
+                    for (ks, b) in map.leaves() {
+                        let e = lua.create_table()?;
+                        let keys: Vec<String> =
+                            ks.iter().map(crate::core::keyparse::key_name).collect();
+                        e.set("mode", mode)?;
+                        e.set("keys", keys.join(" "))?;
+                        e.set("desc", crate::core::bindings::binding_label(b))?;
+                        if let Binding::Action(Action::CallLua(i)) = b {
+                            e.set("fn", fns.raw_get::<Value>(*i)?)?;
+                        }
+                        out.push(e)?;
+                    }
+                }
+                Ok(out)
+            })?,
+        )?;
+        neo.set(
             "action",
             scope.create_function(move |_, name: String| {
                 let mut h = borrow()?;

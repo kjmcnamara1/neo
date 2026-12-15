@@ -146,7 +146,7 @@ Each buffer has its own undo tree. One insert session, or one normal-mode comman
 
 | Key | Action |
 |---|---|
-| `/` / `?` | search forward / backward (regex). The selection moves to the match as you type; `Esc` puts it back. An empty pattern repeats the last search |
+| `/` | search forward (regex; `search_backward` is unbound by default, `?` is which-key). The selection moves to the match as you type; `Esc` puts it back. An empty pattern repeats the last search |
 | `n` / `N` | next / previous match: moves the primary selection there and keeps the others (Extend mode adds the match as a new selection). The message `search wrapped` means the search went past the end |
 | `*` | use the current selection as the search pattern |
 | `Esc` | stop highlighting the matches (also `:noh`); when frozen, leave freeze instead |
@@ -246,7 +246,7 @@ Inside the prompt, these keys edit the line: `←`, `→`, `Home`, `End`, `Backs
 
 In the `:` prompt, `Tab` completes the word before the cursor using fzf-style fuzzy matching (`'exact`, `^prefix`, `suffix$`, `!not`, smart case): a command name, an [option](#options) name (with its current value and range) or boolean value (`true`/`false`) after `:set`, or a file path (relative to the space root) after `w`, `e`, `o`, `sp`, `vs` and their long forms. A single match is inserted immediately; several open a vertical completion popup above the prompt with matched characters highlighted (`PickerMatch`). While the popup is open, typing continues to filter live (`Backspace` widens again), `Tab` / `shift-Tab`, `ctrl-n` / `ctrl-p` or `↑` / `↓` move through matches, `Enter` or `ctrl-y` (or `Tab` once narrowed to one match) accepts the selection, and `Esc` or `ctrl-e` closes the popup without leaving the prompt. Dotfiles are offered only once you type the leading `.`.
 
-After a prefix key such as `g` or `ctrl-w`, a which-key popup at the bottom right lists the keys that can follow and the action each runs.
+After a prefix key such as `g` or `ctrl-w`, a which-key popup at the bottom right lists the keys that can follow and the action each runs. `?` shows it for the current mode and pane (the explorer's, a terminal's and the buffer's own keys included), `ctrl-?` for every bound sequence of every mode (columns that don't fit end in `… N more`); either closes on the next key, which still runs. `ctrl-?` needs the kitty keyboard protocol (neo asks for its alternate keys). The `keymaps` picker (`require("neo.picker").pick("keymaps")`) lists every binding; Enter runs it.
 
 ## Configuration
 
@@ -348,6 +348,7 @@ neo.keys.extend["x"] = "select_line"      -- normal / extend / insert, same rule
 neo.keys.normal["space t"] = function(count)
   neo.cmd("vsplit")                       -- run a : command line (the ':' is optional)
   neo.action("move_line_down")            -- run an action by name
+  neo.keymaps()                           -- every binding: { mode, keys, desc, fn? }
   neo.notify(neo.mode() .. " " .. count)  -- message line; neo.notify(msg, true) shows an error
 end
 local m = require("mine")                 -- loads lua/mine.lua from the config directory

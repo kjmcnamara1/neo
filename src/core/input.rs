@@ -67,6 +67,7 @@ impl Session {
             return;
         };
         win.message = None;
+        win.which_key = None;
         // A confirmation takes the next key: `y` applies, anything else
         // cancels.
         if let Some(c) = win.confirm.take() {
@@ -464,6 +465,32 @@ impl Session {
             return Some(b.clone());
         }
         self.keymaps.mode(mode).lookup(keys).cloned()
+    }
+
+    /// The one-key level of what `binding_for` resolves in the focused
+    /// pane: the mode's keys, then the explorer/terminal scope's, then the
+    /// buffer's own, later ones winning.
+    pub fn context_keymap(&self, w: WindowId, mode: Mode) -> crate::core::keymap::Keymap {
+        let buffer = self
+            .window(w)
+            .and_then(|win| self.pane(win.focus))
+            .and_then(|p| self.buffer(p.buffer));
+        let mut out = self.keymaps.mode(mode).clone();
+        let mut overlay = |m: &crate::core::keymap::Keymap| {
+            for (k, b) in m.entries() {
+                out.bind(&[*k], b.clone());
+            }
+        };
+        if mode != Mode::Insert && buffer.is_some_and(|b| b.explorer.is_some()) {
+            overlay(self.keymaps.explorer());
+        }
+        if mode != Mode::Insert && buffer.is_some_and(|b| b.term.is_some()) {
+            overlay(self.keymaps.terminal());
+        }
+        if let Some(b) = buffer {
+            overlay(b.keymaps.mode(mode));
+        }
+        out
     }
 
     pub(crate) fn insert_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {

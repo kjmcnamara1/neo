@@ -202,6 +202,11 @@ pub enum Action {
     SearchSelection,
     /// `:noh`: stop highlighting register `/` matches.
     ClearSearchHighlight,
+    /// `?` / `ctrl-?`: the which-key popup for the current context, or for
+    /// every mode.
+    WhichKey {
+        all: bool,
+    },
     /// `tab`: enter freeze mode (every selection frozen, the primary moves
     /// on alone), or, already frozen, add the live selections to the frozen.
     Freeze,
@@ -1323,6 +1328,14 @@ impl Session {
                 pane.frozen = Some((pane.buffer, frozen));
             }
             Action::Unfreeze => self.unfreeze(focus),
+            Action::WhichKey { all } => {
+                use crate::core::session::WhichKey;
+                self.window_mut(w).expect("window exists").which_key = Some(if all {
+                    WhichKey::All
+                } else {
+                    WhichKey::Context
+                });
+            }
             Action::NormalEscape => {
                 if self.pane(focus).is_some_and(|p| p.frozen().is_some()) {
                     self.unfreeze(focus);

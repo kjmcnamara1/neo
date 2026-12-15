@@ -472,6 +472,16 @@ function neo.cmd(line) end
 ---@param name string
 function neo.action(name) end
 
+---@class NeoKeymap
+---@field mode "normal"|"extend"|"insert"|"explorer"|"terminal"
+---@field keys string e.g. `"space f"`
+---@field desc string action name, `lua`, or `+prefix`
+---@field fn? function the bound Lua function
+
+--- Every bound key sequence of the session keymaps.
+---@return NeoKeymap[]
+function neo.keymaps() end
+
 ---@param msg string
 ---@param is_error? boolean
 function neo.notify(msg, is_error) end
