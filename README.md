@@ -237,6 +237,8 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:reload` | re-read the file from disk, as one undoable change (`:reload!` discards unsaved changes) |
 | `:reload-all` | reload every buffer that has a file, skipping modified ones (`:reload-all!` doesn't skip) |
 | `:lsp-info` | show the buffer's language servers, their state and root |
+| `:inspect` / `:inspect-tree` | show the tree-sitter highlight captures, or the node path, at the cursor in a popup (`space u i` / `space u t`) |
+| `:edit-query` | open the buffer language's `highlights.scm` from the runtime path (`space u T`) |
 | `:lsp-stop [name]` / `:lsp-restart [name]` | stop / restart the buffer's language servers, or every one called `name` |
 | `:set <option> <value>` (or `:set <option>=<value>`) | set an [option](#options) for this terminal only; an invalid value changes nothing |
 | `:reload-config` | re-read `config.toml` and `init.lua` (see [Configuration](#configuration)), and reload parsers, queries and themes |
@@ -293,6 +295,11 @@ Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the f
 | `foldmethod` | `indent`/`syntax` | `indent` | fold ranges from indentation, or from `@fold` captures in `folds.scm` |
 | `foldlevel` | 0-99 | 99 | folds deeper than this start closed (99: all open; `zM` closes all, `zR` opens all) |
 | `sticky_context` | 0-20 | 0 | pinned fold-ancestor lines above the cursor view (0: off) |
+| `indent_guides` | on/off | on | vertical guides on indent steps (`SnacksIndent1`..`8`; the cursor block's guide is `SnacksIndentScope1`..`8`); also `[filetype.options.<lang>]` / `neo.bo` |
+| `rainbow_delimiters` | on/off | off | colour `@punctuation.bracket` spans by nesting depth (`RainbowDelimiterRed`/`Yellow`/`Blue`/`Orange`/`Green`/`Violet`/`Cyan`) |
+| `scrollbar` | on/off | off | a scrollbar on the pane's right edge: the visible window (`ScrollbarThumb`) plus markers for diagnostics, sign extmarks (todo), search matches and trailing whitespace |
+| `dim_scope` | on/off | off | dim (`Dim`) lines outside the cursor's innermost fold |
+| `bigfile_threshold` | 0-100000000 | 1500000 | buffers over this many bytes get no syntax and no guides/rainbow/scrollbar/dim |
 | `autopairs` | on/off | on | insert and delete bracket and quote pairs together in Insert mode |
 | `ignorecase` | on/off | on | search (`/`, `?`, flash) ignores case |
 | `smartcase` | on/off | on | with `ignorecase`, a pattern containing an uppercase letter is case-sensitive (both on: smart-case search, the default) |
@@ -410,7 +417,7 @@ xsh = "xonsh"
 ".bashrc" = "bash"
 ```
 
-Precedence: your file names, built-in file names, your extensions, built-in extensions. A language with no parser stays unhighlighted, with no message. `:w <newpath>` re-detects the language.
+Precedence: your file names, built-in file names, your extensions, built-in extensions, then a `#!` shebang line (`/usr/bin/env` aware; `python3.11` counts as python). Template suffixes are handled specially: a trailing `.tera` means the `tera` language, and a trailing `.tmpl` is stripped and the rest re-detected (`foo.toml.tmpl` is toml). A language with no parser stays unhighlighted, with no message. `:w <newpath>` re-detects the language.
 
 ### Installing grammars
 
@@ -454,7 +461,7 @@ neo uses `highlights.scm` and `injections.scm`. For a language and kind it colle
 
 Queries are compiled once and cached until `:reload-config`. A compile error shows as `query: <lang>/<kind>: <file>:<line>: <msg>`, and only that language goes unhighlighted.
 
-**Predicates and directives** are the set nvim-treesitter uses: `eq?`, `any-of?`, `match?` / `vim-match?` (vim regex, translated to Rust regex; `\c` ignores case, `\@` is unsupported), `lua-match?` (Lua patterns, run by LuaJIT), `contains?`, `has-ancestor?`, `has-parent?` and `kind-eq?`, each with its `not-` form; `set!` (`priority`, `injection.language`, `injection.combined`, `injection.include-children`, `injection.self`, `injection.parent`), `offset!`, `gsub!` and `trim!`. A `match?` regex neo can't translate disables only its pattern, with a `query:` warning. An unknown predicate makes its matches fail, with one warning per name, so the rest of the query still works. Unknown directives and other `set!` keys are ignored.
+**Predicates and directives** are the set nvim-treesitter uses: `eq?`, `any-of?`, `match?` / `vim-match?` (vim regex, translated to Rust regex; `\c` ignores case, `\@` is unsupported), `lua-match?` (Lua patterns, run by LuaJIT), `contains?`, `has-ancestor?`, `has-parent?` and `kind-eq?`, each with its `not-` form; `set!` (`priority`, `injection.language`, `injection.combined`, `injection.include-children`, `injection.self`, `injection.parent`), `offset!`, `gsub!` and `trim!`. A `match?` regex neo can't translate disables only its pattern, with a `query:` warning. An unknown predicate makes its matches fail, with one warning per name, so the rest of the query still works. With an `indents.scm`, `Enter` indents by its `@indent` (one more level than the capture's first line), `@auto` (align to the capture's start) and `@stop` (reset) captures instead of copying the line's indent. Other `set!` keys are ignored; an unknown directive is passed to a Lua function registered with `neo.api.add_directive` (its returned table merges into the match's properties), and the built-in `set-tera-host-lang!` sets `injection.language` for the rest of the file.
 
 Define your own predicates in Lua. This one makes the user's mise queries inject only into `mise.toml` files:
 
@@ -527,6 +534,7 @@ These go in `init.lua` (rebuilt on every `:reload-config`) or run at runtime (th
 | `neo.api.add_grammar(lang, spec)` | a user grammar; `spec` takes `[grammar.<lang>]`'s keys |
 | `neo.api.set_auto_install(bool)` | turn auto-install on or off |
 | `neo.api.add_predicate(name, fn)` | a custom query predicate (see [Queries](#queries)) |
+| `neo.api.add_directive(name, fn)` | a custom query directive; `fn(ctx, args)` may return a properties table merged into the match (string values set, `false` removes) |
 | `neo.api.set_statusline(fn)` | replace the built-in statusline (`nil` restores it). `fn(s)` returns the left and right parts, each a string or a list of strings and `{ text, hl = "Group" }`. `s` has `mode` (`normal`/`insert`/`extend`), `mode_label`, `focused`, `width`, `session`, `space`, `cwd` (basename), `name` (basename), `modified`, `readonly`, `filetype`, `selections`, `primary`, `line`, `col`, `lines`, `progress`, `git` (`branch`, `ahead`, `behind`, `staged`, `modified`, `untracked`, `conflicts`) and `diff` (`added`, `removed`). It runs while drawing: keep it fast, and it can't call other `neo.*` functions |
 | `neo.api.lsp_config(name, spec)` | configure a language server; `spec` takes `[lsp.<name>]`'s keys and merges into earlier calls (see [Language servers](#language-servers)) |
 

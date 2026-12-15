@@ -62,7 +62,7 @@ Executed as Task 0 of Plan 8. No engine changes required:
 
 ### Plan 10 — Extmarks, Rendering, Folding & Syntax Visuals
 
-*(Plan 10a — `2026-12-14-neo-plan-10a-extmarks.md` — is done: `3.1` core extmarks/signs/number & line highlights/eol virtual text, `3.2`, `3.3`, `3.5` sign column, `3.11`. Plan 10b — `2026-12-14-neo-plan-10b-wrap-fold-sticky.md` — is done: `3.4` soft wrap + `gj`/`gk`, `3.6` folding (indent + `folds.scm`, no LSP `foldingRange`), `3.9` sticky context from fold ancestors, `3.1` inline/overlay virtual text and virtual lines. Remaining: 10c (`3.7`, `3.8`, `3.10`, `3.12`–`3.15`).)*
+*(Plan 10a — `2026-12-14-neo-plan-10a-extmarks.md` — is done: `3.1` core extmarks/signs/number & line highlights/eol virtual text, `3.2`, `3.3`, `3.5` sign column, `3.11`. Plan 10b — `2026-12-14-neo-plan-10b-wrap-fold-sticky.md` — is done: `3.4` soft wrap + `gj`/`gk`, `3.6` folding (indent + `folds.scm`, no LSP `foldingRange`), `3.9` sticky context from fold ancestors, `3.1` inline/overlay virtual text and virtual lines. Plan 10c — `2026-12-14-neo-plan-10c-tree-sitter-visuals.md` — is done: `3.7` indent guides + scope, `3.8` rainbow delimiters, `3.10` colour swatches, `3.12` scrollbar, `3.13` dim + bigfile, `3.14` custom directives + template filetypes, `3.15` inspection + `indents.scm`. Plan 10 is complete.)*
 
 15 items (`3.1`–`3.15`):
 

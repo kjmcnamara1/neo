@@ -65,8 +65,8 @@
 
 ### Task 8: Docs
 
-- [ ] README, AGENTS.md, roadmap note.
-- [ ] Commit `docs: plan 10c done`.
+- [x] README, AGENTS.md, roadmap note.
+- [x] Commit `docs: plan 10c done`.
 
 ---
 
