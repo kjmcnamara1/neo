@@ -1,5 +1,5 @@
-//! A pane's jumplist: positions left by long jumps, for `ctrl-o` /
-//! `ctrl-i`.
+//! A pane's jumplist: positions left by long jumps, for `ctrl-b` /
+//! `ctrl-f`.
 
 use crate::core::changeset::ChangeSet;
 use crate::core::ids::BufferId;

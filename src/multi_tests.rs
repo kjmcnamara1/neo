@@ -170,7 +170,7 @@ fn alt_enter_opens_the_excerpt_and_ctrl_o_comes_back() {
     assert_eq!(f.buffer_of(f.focus()), a);
     let text = f.s.buffer(a).unwrap().text.clone();
     assert_eq!(f.sel().primary().cursor(), text.line_to_char(6));
-    keys(&mut f, "ctrl-o");
+    keys(&mut f, "ctrl-b");
     assert_eq!(f.buffer_of(f.focus()), m);
     assert_eq!(f.text(), MULTI);
 }

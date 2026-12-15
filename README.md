@@ -70,7 +70,7 @@ Any motion can take a count prefix, e.g. `3w`.
 | `alt-.` | repeat the last find / till |
 | `mm` | go to the bracket matching the one under the cursor (`()`, `[]`, `{}`, `<>`) |
 | `ctrl-d` / `ctrl-u` | half page down / up |
-| `ctrl-f` / `ctrl-b` (`PageDown` / `PageUp`) | page down / up |
+| `PageDown` / `PageUp` | page down / up |
 | `zz` / `zt` / `zb` | scroll so the cursor's line is centred / at the top / at the bottom |
 | `zj` / `zk` | scroll down / up a line |
 | `gt` / `gc` / `gb` | go to the top / middle / bottom line of the view |
@@ -189,7 +189,7 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 | `=` | have the language server format the selection (one selection only) |
 | `]d` / `[d` | select the next / previous diagnostic (wrapping), showing its message |
 | `]D` / `[D` | select the last / first diagnostic |
-| `ctrl-o` / `ctrl-i` | jump back / forward through the pane's jumplist (`Tab` is freeze, so a terminal without the kitty keyboard protocol has no jump forward) |
+| `ctrl-b` / `ctrl-f` | jump back / forward through the pane's jumplist |
 | `alt-enter` | in a [multibuffer](#multibuffers): open the excerpt under the cursor in its file |
 
 **Windows and panes**
@@ -663,7 +663,7 @@ Layouts are the picker's (`"list"` becomes the tree; a `"preview"` is left out).
 
 A multibuffer shows excerpts of many files in one buffer, as in Zed: each file's excerpts sit under a header with its path, separated by a `╌` rule, with the line numbers of the file in a gutter. `alt-enter` in a picker makes one from its results (grep, references, diagnostics, symbols, files), `alt-enter` in the explorer from the selected files, and `neo.multibuffer.open` from Lua. Each location shows with two lines of context; nearby ones merge.
 
-It is edited like any buffer: every motion, selection and multi-cursor works across files, and each edit goes straight into the file's own buffer (its undo history, its language server, its highlighting). Edits made elsewhere show up in the multibuffer at once, and a line added right after an excerpt joins it. Headers can't be edited. `u` / `U` undo and redo the multibuffer's own edits, in every file they touched, as long as those files haven't changed since. `:w` writes every changed file in it. `alt-enter` opens the file of the excerpt under the cursor at the same place; `ctrl-o` comes back. Closing a multibuffer loses nothing: its edits are in the files' buffers.
+It is edited like any buffer: every motion, selection and multi-cursor works across files, and each edit goes straight into the file's own buffer (its undo history, its language server, its highlighting). Edits made elsewhere show up in the multibuffer at once, and a line added right after an excerpt joins it. Headers can't be edited. `u` / `U` undo and redo the multibuffer's own edits, in every file they touched, as long as those files haven't changed since. `:w` writes every changed file in it. `alt-enter` opens the file of the excerpt under the cursor at the same place; `ctrl-b` comes back. Closing a multibuffer loses nothing: its edits are in the files' buffers.
 
 ## Language servers
 
@@ -707,7 +707,7 @@ neo.api.lsp_config("rust-analyzer", { settings = { ["rust-analyzer"] = { cargo =
 
 **Diagnostics** underline the text they cover and show the most severe message starting on a line after its end (`■ message`). They follow your edits until the server sends new ones. `]d` / `[d` select them one by one and show the full message; `m a d` selects the one around the cursor.
 
-**Goto** (`gd`, `gD`, `gy`, `gi`) opens the first location the server returns, in the focused pane, and selects the symbol. When there are several, a picker lists them instead. Each goto records where you were in the pane's **jumplist**: `ctrl-o` goes back and `ctrl-i` forward. The jumplist holds 50 positions per pane, and they follow edits.
+**Goto** (`gd`, `gD`, `gy`, `gi`) opens the first location the server returns, in the focused pane, and selects the symbol. When there are several, a picker lists them instead. Each goto records where you were in the pane's **jumplist**: `ctrl-b` goes back and `ctrl-f` forward. The jumplist holds 50 positions per pane, and they follow edits.
 
 **Hover** (`space k`) shows the server's documentation for the symbol under the cursor in a popup next to it, as plain text. Any key closes it.
 

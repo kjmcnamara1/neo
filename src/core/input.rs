@@ -727,7 +727,7 @@ mod tests {
         k(&mut f.s, f.w, "gb");
         assert_eq!(cursor_line(&f), f.scroll() + 12 - 1 - 5);
         let before = f.scroll();
-        press_key(&mut f.s, f.w, Key::ctrl('f'));
+        press(&mut f.s, f.w, KeyCode::PageDown);
         assert_eq!(f.scroll(), before + 12);
         k(&mut f.s, f.w, "zk");
         assert_eq!(f.scroll(), before + 11);
@@ -888,7 +888,7 @@ mod tests {
         assert_eq!(f.text(), "a.txt");
         k(&mut f.s, f.w, "gp");
         assert_eq!(f.text(), "b.txt");
-        press_key(&mut f.s, f.w, Key::ctrl('o'));
+        press_key(&mut f.s, f.w, Key::ctrl('b'));
         assert_eq!(f.text(), "a.txt");
         // Three cursors; ")" moves the primary on, "(" back.
         k(&mut f.s, f.w, "%s\\w");

@@ -232,9 +232,9 @@ pub enum Action {
     /// The explorer's preview off, or back on.
     ExplorerTogglePreview,
     OpenPrompt(PromptKind),
-    /// `ctrl-o`: back to where the last long jump left.
+    /// `ctrl-b`: back to where the last long jump left.
     JumpBackward,
-    /// `ctrl-i`: forward again after `JumpBackward`.
+    /// `ctrl-f`: forward again after `JumpBackward`.
     JumpForward,
     /// Asks a language server where the symbol at the cursor is defined
     /// (declared, typed, implemented) and goes there.
