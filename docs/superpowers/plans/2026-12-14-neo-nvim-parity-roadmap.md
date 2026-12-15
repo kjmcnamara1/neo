@@ -84,6 +84,8 @@ Executed as Task 0 of Plan 8. No engine changes required:
 
 ### Plan 11 — Splits, Zoom/Zen, Bufferline, Breadcrumbs, Toasts & Which-Key
 
+*Done: `2026-12-15-neo-plan-11-ui.md`. The middle/right-click close bumped `PROTOCOL_VERSION` 10 → 11 (so 7.5 would take 11 → 12).*
+
 6 items (`4.1`, `4.2`, `4.4`, `4.6`, `4.7`, `4.8`):
 
 - **4.1** Weighted splits (`Layout` split ratios/weights replacing equal-only splits): pane resize actions, `<c-w>=` equalize, per-pane picker layout sizes, swap panes (`<a-s-h/j/k/l>`), and `neo.submode` (`<c-w>r` resize submode).
@@ -94,6 +96,8 @@ Executed as Task 0 of Plan 8. No engine changes required:
 - **4.8** Which-key upgrades: scrollable popup above window height, custom `desc` & group labels for Lua bindings, `<f1>`/`<s-f1>` local/global keymap help.
 
 ### Plan 12 — LSP Extensions, External Formatters, Completion & Snippets
+
+*Done except 5.9: `2026-12-15-neo-plan-12-lsp-extensions.md` (see its Known Omissions).*
 
 13 items (`5.1`–`5.12`, `5.14`):
 

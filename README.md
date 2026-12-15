@@ -202,6 +202,12 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 |---|---|
 | `ctrl-w v` / `ctrl-w s` | split vertically / horizontally |
 | `ctrl-w h/j/k/l` | move focus between panes |
+| `ctrl-w H/J/K/L` | swap the pane with its neighbor |
+| `ctrl-w >` / `<` / `+` / `-` | grow / shrink the pane (a count multiplies) |
+| `ctrl-w =` | give every pane an equal share |
+| `ctrl-w r` | resize submode: `h/j/k/l` (`H/J/K/L` by 5), `=`, `z`; any other key leaves |
+| `ctrl-w z` / `alt-m` | zoom the pane (show it alone); again to restore |
+| `alt-z` | zen mode: the buffer in a centred float, bufferline and statusline hidden |
 | `ctrl-w q` | close the pane (the last one detaches) |
 | `ctrl-w Q` | close the window |
 | `ctrl-w X` | close the space |
@@ -209,7 +215,7 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 
 ### Insert mode
 
-Type to insert. `Enter` inserts a newline, `Tab` a tab, and `Backspace` / `Delete` delete. With `autopairs` (on by default), typing `(`, `[`, `{`, `"`, `'` or `` ` `` also inserts its closer (not before a word char, and a quote not after one or inside a string or comment), typing a closer over the same char steps over it, `Backspace` between an empty pair deletes both and `Enter` between brackets opens an indented line. `ctrl-w` deletes the word before the cursor, `ctrl-u` back to the line start and `ctrl-k` to the line end. The arrows, `Home` and `End` move. `Esc` returns to Normal mode.
+Type to insert. `Enter` inserts a newline, `Tab` a tab, and `Backspace` / `Delete` delete. With `autopairs` (on by default), typing `(`, `[`, `{`, `"`, `'` or `` ` `` also inserts its closer (not before a word char, and a quote not after one or inside a string or comment), typing a closer over the same char steps over it, `Backspace` between an empty pair deletes both and `Enter` between brackets opens an indented line. `ctrl-w` deletes the word before the cursor, `ctrl-u` back to the line start and `ctrl-k` to the line end. After a snippet expands (a completion item or one from the runtime path's `snippets/`), `Tab` / `Shift-Tab` jump between its stops (mirrored stops change together, typing on a placeholder replaces it). `alt-k` shows or hides signature help. The arrows, `Home` and `End` move. `Esc` returns to Normal mode.
 
 With a language server, completions pop up as you type (see [Language servers](#language-servers)); `ctrl-x` asks for them at once. While the menu is open, `Tab` / `shift-Tab`, `ctrl-n` / `ctrl-p` or the arrows pick an item, `Enter` or `ctrl-y` inserts it, and `ctrl-e` closes the menu. Nothing is picked at first, so `Enter` still inserts a newline until you pick one.
 
@@ -231,6 +237,7 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:earlier [n]` / `:later [n]` | step through history by time |
 | `:format` / `:fmt` | have the language server format the buffer |
 | `:rename <name>` | rename the symbol under the cursor everywhere |
+| `:move <path>` | move the file (language servers are told) |
 | `:wa` / `:write-all` | save every modified buffer that has a file |
 | `:bn` / `:bnext`, `:bp` / `:bprev` | show the space's next / previous buffer |
 | `:bd [buf]` / `:bdelete` / `:buffer-delete` | delete any buffer (current, or by id, path, or name; `:bd!` discards unsaved changes) |
@@ -253,6 +260,20 @@ Inside the prompt, these keys edit the line: `←`, `→`, `Home`, `End`, `Backs
 In the `:` prompt, `Tab` completes the word before the cursor using fzf-style fuzzy matching (`'exact`, `^prefix`, `suffix$`, `!not`, smart case): a command name, an [option](#options) name (with its current value and range) or boolean value (`true`/`false`) after `:set`, or a file path (relative to the space root) after `w`, `e`, `o`, `sp`, `vs` and their long forms. A single match is inserted immediately; several open a vertical completion popup above the prompt with matched characters highlighted (`PickerMatch`). While the popup is open, typing continues to filter live (`Backspace` widens again), `Tab` / `shift-Tab`, `ctrl-n` / `ctrl-p` or `↑` / `↓` move through matches, `Enter` or `ctrl-y` (or `Tab` once narrowed to one match) accepts the selection, and `Esc` or `ctrl-e` closes the popup without leaving the prompt. Dotfiles are offered only once you type the leading `.`.
 
 After a prefix key such as `g` or `ctrl-w`, a which-key popup at the bottom right lists the keys that can follow and the action each runs. `?` shows it for the current mode and pane (the explorer's, a terminal's and the buffer's own keys included), `ctrl-?` for every bound sequence of every mode ; either closes on the next key, which still runs. The popup is at most two thirds of the screen wide and half its height; when there is more, its last row shows the position and `ctrl-d` / `ctrl-u` scroll it half a page (also after a prefix, unless the prefix binds them). `ctrl-?` needs the kitty keyboard protocol (neo asks for its alternate keys). The `keymaps` picker (`require("neo.picker").pick("keymaps")`) lists every binding; Enter runs it.
+
+### UI and LSP extras
+
+- **Bufferline:** tabs show a devicon, `E3 W1` diagnostic counts and a pin. `alt-p` pins the buffer (pinned tabs come first), `ctrl-H` / `ctrl-L` move the tab, and a middle or right click closes it.
+- **Breadcrumbs:** `:set winbar` puts `path ❯ symbol ❯ symbol` atop each file pane (tree-sitter nodes with a `name` field); `space ;` picks one to jump to. Lua: `neo.breadcrumbs()`.
+- **Toasts:** `neo.toast(msg, { level, title, timeout })` shows a box top-right; LSP info/warning messages arrive as toasts and `$/progress` shows bottom-right. `space n` dismisses, `space N` lists the history. `dd(...)` toasts inspected values, `bt()` a traceback, `dc(...)` pastes them below the cursor line, `ds(...)` shows them in a float.
+- **Which-key:** `f1` lists this context's keys, `shift-f1` every binding. Lua bindings take labels: `neo.keys.normal["space x"] = { group = "extras" }`, `neo.keys.normal["space x a"] = { fn, desc = "do it" }`.
+- **LSP decorations:** semantic tokens style text (`@lsp.type.<type>`, `@lsp.mod.<mod>`, `@lsp.typemod.<type>.<mod>`, each with a `.<lang>` variant); references of the symbol under the cursor highlight (`LspReference{Text,Read,Write}`, option `references_highlight`) and `] ]` / `[ [` jump between them; `:set inlay_hints` (or `space u h`) shows inlay hints, hidden while inserting; `:set diagnostic_lines` shows the cursor line's diagnostics in full below it.
+- **LSP pickers and files:** `g I` / `g O` list incoming / outgoing calls. `:move <path>` (and `space R`) moves the file, telling servers (`willRenameFiles` edits are applied); explorer moves tell them too. The rename prompt previews the new name at each reference; the code action menu shows the selected action's edit as a diff.
+- **Server capabilities:** `[lsp.ty] capabilities = { allow = ["hoverProvider"] }` (or `deny = [...]`) limits what neo uses from a server.
+- **Completion:** words of open buffers, paths after a `/`, and snippets (`snippets/<lang>.json` in VSCode format, or a friendly-snippets checkout with its `package.json`, under any runtime dir) join the servers' items, which come first. Rows show kind icons.
+- **Command line:** `Up` / `Down` walk the `:` (or `/`) history, matching what's typed; `Tab` after `:bd` completes buffer names and in `/` completes buffer words.
+- **Formatters:** `space F` formats with the filetype's external formatters (`require("neo.format").setup { formatters_by_ft = …, formatters = … }`; defaults for shfmt, prettierd, nixfmt, ruff, fish_indent, rustfmt, mojo, taplo), else the language server; they also run before each write (`format_on_save = false` turns that off). `space u F` shows what would run. `neo.system(cmd, opts)` runs a command to completion.
+- **Lua sources:** `require("neo.lint").linters.<ft> = { cmd, pattern }` lints on open and save (`fish -n` built in) via `neo.set_diagnostics`; `space k` tries Lua hover providers (`$VAR` shows its value) before LSP hover. `space v` picks a Python virtualenv and points the Python servers at it.
 
 ## Configuration
 
@@ -346,7 +367,7 @@ Action names:
 
 **Search and prompt:** `search_forward` `search_backward` `search_next` `search_prev` `search_selection` `command_prompt`
 
-**Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `close_pane` `delete_buffer` `delete_buffer_force` `close_window` `close_space` `rename_space` `write` `write_quit` `write_all` `detach`
+**Panes, windows, files:** `split_vertical` `split_horizontal` `focus_left` `focus_down` `focus_up` `focus_right` `swap_left` `swap_down` `swap_up` `swap_right` `resize_wider` `resize_narrower` `resize_taller` `resize_shorter` `equalize_panes` `zoom_pane` `pin_buffer` `move_tab_left` `move_tab_right` `dismiss_toasts` `goto_next_reference` `goto_prev_reference` `toggle_signature` `close_pane` `delete_buffer` `delete_buffer_force` `close_window` `close_space` `rename_space` `write` `write_quit` `write_all` `detach`
 
 **Language servers and jumps:** `goto_definition` `goto_declaration` `goto_type_definition` `goto_implementation` `hover` `format` `format_selections` `completion` `rename_symbol` `code_action` `select_references` `goto_next_diagnostic` `goto_prev_diagnostic` `goto_first_diagnostic` `goto_last_diagnostic` `jump_backward` `jump_forward`
 
