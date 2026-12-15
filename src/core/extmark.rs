@@ -22,6 +22,35 @@ pub struct Extmark {
     pub line_hl: Option<String>,
     /// `(text, group)` chunks drawn after the line's end.
     pub virt_text: Vec<(String, Option<String>)>,
+    /// Where `virt_text` goes: `Eol` (default), `Inline` (at `start`,
+    /// pushing following text right) or `Overlay` (replacing the text
+    /// at `start`).
+    pub virt_text_pos: VirtTextPos,
+    /// Whole virtual lines drawn below the line holding `start`: each
+    /// inner vec is one row of `(text, group)` chunks.
+    pub virt_lines: Vec<Vec<(String, Option<String>)>>,
+}
+
+/// Where an extmark's virtual text is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VirtTextPos {
+    #[default]
+    Eol,
+    Inline,
+    Overlay,
+}
+
+impl VirtTextPos {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "eol" => Ok(VirtTextPos::Eol),
+            "inline" => Ok(VirtTextPos::Inline),
+            "overlay" => Ok(VirtTextPos::Overlay),
+            other => Err(format!(
+                "virt_text_pos must be eol, inline or overlay, got {other:?}"
+            )),
+        }
+    }
 }
 
 /// A buffer's marks, sorted by `start`, with the next free id.

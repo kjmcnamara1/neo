@@ -6,6 +6,7 @@ pub mod changeset;
 pub mod complete;
 pub mod devicons;
 pub mod diagnostic;
+pub mod display;
 pub mod edit;
 pub mod explorer;
 pub mod explorer_buffers;

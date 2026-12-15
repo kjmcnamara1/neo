@@ -198,6 +198,8 @@ pub(super) fn install<'s>(
                     number_hl: opts.get("number_hl_group")?,
                     line_hl: opts.get("line_hl_group")?,
                     virt_text,
+                    virt_text_pos: Default::default(),
+                    virt_lines: Vec::new(),
                 };
                 Ok(s.buffer_mut(b).expect("resolved").extmarks.set(mark))
             }
