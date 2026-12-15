@@ -1220,7 +1220,12 @@ fn render_pane(
         width: full.width - left,
         height: full.height - top,
     };
-    let normal = hl.resolve(pane.hl_ns, "Normal");
+    let normal = match focused {
+        true => hl.resolve(pane.hl_ns, "Normal"),
+        false => hl
+            .resolve(pane.hl_ns, "Normal")
+            .overlaid(hl.resolve(pane.hl_ns, "NormalNC")),
+    };
     let lines = buffer.line_count();
     let first = pane.scroll.min(lines);
     let last = pane.scroll.saturating_add(rect.height as usize).min(lines);
@@ -1351,8 +1356,28 @@ fn render_pane(
         };
         buffer.text.char_to_line(pos.min(buffer.text.len_chars()))
     };
-    let cursor_row =
-        (!suppress_cursorline && (cursorline || buffer.explorer.is_some())).then_some(num_cursor);
+    // An explorer's cursorline is its cursor; elsewhere it follows focus
+    // and hides in Insert mode.
+    let cursor_row = (!suppress_cursorline
+        && (buffer.explorer.is_some() || (cursorline && focused && mode != Mode::Insert)))
+        .then_some(num_cursor);
+    let paren_style = hl.resolve(pane.hl_ns, "MatchParen");
+    let parens: Vec<usize> = match ranges[primary].cursor() {
+        c if focused
+            && mode != Mode::Insert
+            && buffer.items.is_none()
+            && buffer.explorer.is_none()
+            && buffer.term.is_none()
+            && matches!(
+                buffer.text.get_char(c),
+                Some('(' | ')' | '[' | ']' | '{' | '}')
+            ) =>
+        {
+            crate::core::motion::matching_bracket_in(&buffer.text, c, visible.clone())
+                .map_or(vec![], |m| vec![c, m])
+        }
+        _ => vec![],
+    };
     let cursorline_style = hl.resolve(pane.hl_ns, "CursorLine");
     let match_style = hl.resolve(pane.hl_ns, "PickerMatch");
     let decors = buffer
@@ -1435,6 +1460,9 @@ fn render_pane(
                 base = base.overlaid(flash_match_style);
             } else if backdrop {
                 base = base.overlaid(backdrop_style);
+            }
+            if parens.contains(&abs_start) {
+                base = base.overlaid(paren_style);
             }
             let label = flash_labels.get(&abs_start).copied();
             let style = if selected {
@@ -2389,6 +2417,53 @@ mod tests {
             assert_eq!(fr.grid.get(x, 1).style.bg, bg, "col {x}");
         }
         assert_ne!(fr.grid.get(0, 0).style.bg, bg);
+        f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
+            .unwrap();
+        assert_ne!(frame(&f).grid.get(9, 1).style.bg, bg, "hidden in Insert");
+        f.s.apply(f.w, Action::ExitInsert).unwrap();
+        // Only the focused pane shows it.
+        f.s.apply(f.w, Action::SplitPane(Axis::Row)).unwrap();
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(9, 1).style.bg, bg, "focused (right)");
+        assert_ne!(fr.grid.get(1, 1).style.bg, bg, "unfocused (left)");
+    }
+
+    #[test]
+    fn normal_nc_paints_unfocused_panes() {
+        let mut f = fx(20, 3, "ab\n");
+        f.s.config.highlight.insert(
+            "NormalNC".into(),
+            crate::highlight::HlAttrs {
+                bg: Some(Color::Indexed(4)),
+                ..Default::default()
+            },
+        );
+        f.s.rebuild_config_raw().unwrap();
+        assert_ne!(frame(&f).grid.get(1, 0).style.bg, Color::Indexed(4));
+        f.s.apply(f.w, Action::SplitPane(Axis::Row)).unwrap();
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(1, 0).style.bg, Color::Indexed(4));
+        assert_eq!(fr.grid.get(5, 2).style.bg, Color::Indexed(4));
+        assert_ne!(fr.grid.get(15, 0).style.bg, Color::Indexed(4));
+    }
+
+    #[test]
+    fn match_paren_marks_the_pair_under_the_cursor() {
+        let mut f = fx(20, 3, "f(a[1]) x\n");
+        let paren = f.s.highlights.ui("MatchParen").fg;
+        assert_ne!(paren, Color::Reset);
+        let bg = |f: &Fx, x| frame(f).grid.get(x, 0).style.fg;
+        set_sel(&mut f, vec![Range::point(1, 10)], 0);
+        assert_eq!(bg(&f, 6), paren, "the match");
+        set_sel(&mut f, vec![Range::point(5, 10)], 0);
+        assert_eq!(bg(&f, 3), paren, "backwards");
+        assert_ne!(bg(&f, 6), paren);
+        set_sel(&mut f, vec![Range::point(8, 10)], 0);
+        assert!((0..8).all(|x| bg(&f, x) != paren), "not on a bracket");
+        set_sel(&mut f, vec![Range::point(1, 10)], 0);
+        f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
+            .unwrap();
+        assert_ne!(bg(&f, 6), paren, "not in Insert");
     }
 
     #[test]
@@ -2401,7 +2476,10 @@ mod tests {
         ];
         let fr = frame(&f);
         assert!(fr.grid.get(4, 0).style.undercurl);
-        assert_eq!(fr.grid.get(4, 0).style.sp, crate::render::style::Color::Indexed(1));
+        assert_eq!(
+            fr.grid.get(4, 0).style.sp,
+            crate::render::style::Color::Indexed(1)
+        );
         assert!(!fr.grid.get(3, 0).style.undercurl);
         // "let x" is 5 cells; one blank, then the most severe one, clipped.
         assert_eq!(fr.grid.lines()[0], "let x ■ bad th");

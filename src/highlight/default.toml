@@ -6,6 +6,10 @@ bg = "bright_black"
 [CursorLine]
 bg = "black"
 
+[MatchParen]
+fg = "bright_yellow"
+bold = true
+
 [Search]
 bg = "yellow"
 fg = "black"

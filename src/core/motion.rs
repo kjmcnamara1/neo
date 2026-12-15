@@ -81,11 +81,23 @@ pub fn apply_motion(
 /// The bracket matching the one at `pos` (`()`, `[]`, `{}`, `<>`),
 /// counting nesting of that kind only.
 pub fn matching_bracket(text: &Rope, pos: usize) -> Option<usize> {
+    matching_bracket_in(text, pos, 0..text.len_chars())
+}
+
+/// `matching_bracket`, searching only within `bound`.
+pub fn matching_bracket_in(
+    text: &Rope,
+    pos: usize,
+    bound: std::ops::Range<usize>,
+) -> Option<usize> {
     const PAIRS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
+    if !bound.contains(&pos) {
+        return None;
+    }
     let c = text.get_char(pos)?;
     if let Some(&(open, close)) = PAIRS.iter().find(|(o, _)| *o == c) {
         let mut depth = 0usize;
-        for (i, ch) in text.chars_at(pos).enumerate() {
+        for (i, ch) in text.chars_at(pos).take(bound.end - pos).enumerate() {
             if ch == open {
                 depth += 1;
             } else if ch == close {
@@ -101,7 +113,9 @@ pub fn matching_bracket(text: &Rope, pos: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut chars = text.chars_at(pos + 1);
     let mut i = pos + 1;
-    while let Some(ch) = chars.prev() {
+    while i > bound.start
+        && let Some(ch) = chars.prev()
+    {
         i -= 1;
         if ch == close {
             depth += 1;
@@ -562,5 +576,8 @@ mod tests {
         assert_eq!(matching_bracket(&t, 13), Some(15));
         assert_eq!(matching_bracket(&t, 0), None);
         assert_eq!(matching_bracket(&Rope::from("(("), 0), None);
+        assert_eq!(matching_bracket_in(&t, 1, 0..11), None);
+        assert_eq!(matching_bracket_in(&t, 11, 2..12), None);
+        assert_eq!(matching_bracket_in(&t, 8, 2..12), Some(10));
     }
 }
