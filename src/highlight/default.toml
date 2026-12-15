@@ -26,6 +26,9 @@ link = "IncSearch"
 [Folded]
 link = "Comment"
 
+[Context]
+link = "Comment"
+
 [FlashMatch]
 link = "Search"
 

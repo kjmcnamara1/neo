@@ -2977,8 +2977,16 @@ impl Session {
             .iter()
             .position(|s| rel < s.char_end)
             .unwrap_or(segs.len() - 1);
-        // Sticky context rows (Task 6) will shrink this height.
-        let h_eff = h.max(1);
+        // Sticky context rows shrink the usable height.
+        let sticky_n = if options.sticky_context > 0 {
+            let all = self.all_fold_ranges(buf_id, options);
+            crate::core::fold::ancestors(&all, line)
+                .len()
+                .min(options.sticky_context)
+        } else {
+            0
+        };
+        let h_eff = h.saturating_sub(sticky_n).max(1);
         let so = options.scrolloff.min((h_eff - 1) / 2);
         let cur_rel = crate::core::display::rows_between(get, &cfg, scroll_now, line, shown) + sidx;
         let mut scroll = scroll_now;

@@ -83,6 +83,8 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         linebreak: win.options.linebreak,
         breakindent: win.options.breakindent,
         closed_folds: &[],
+        fold_ranges: &[],
+        sticky_context: win.options.sticky_context,
     };
 
     let floats: Vec<_> = win
@@ -120,6 +122,11 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         }
         let opts = session.buffer_options(w, buffer.id);
         let folded = session.effective_closed_folds(pane_id, &opts);
+        let all_folds = if opts.sticky_context > 0 {
+            session.all_fold_ranges(buffer.id, &opts)
+        } else {
+            Vec::new()
+        };
         let pane_ctx = PaneCtx {
             tab_width: opts.tab_width,
             cursorline: opts.cursorline,
@@ -133,6 +140,8 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             linebreak: opts.linebreak,
             breakindent: opts.breakindent,
             closed_folds: &folded,
+            fold_ranges: &all_folds,
+            sticky_context: opts.sticky_context,
             ..ctx
         };
         let rect = session.pane_body(w, pane_id, rect);
@@ -1187,6 +1196,10 @@ struct PaneCtx<'a> {
     breakindent: bool,
     /// The pane's closed fold ranges (inclusive line pairs).
     closed_folds: &'a [(usize, usize)],
+    /// All fold ranges (for sticky-context ancestors).
+    fold_ranges: &'a [(usize, usize)],
+    /// Pinned ancestor rows at the pane top (0: off).
+    sticky_context: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -1246,6 +1259,8 @@ fn render_pane(
         linebreak,
         breakindent,
         closed_folds,
+        fold_ranges,
+        sticky_context,
     } = *ctx;
     let yanked: &[(usize, usize)] = yank_flash
         .filter(|f| f.pane == pane.id && f.buffer == buffer.id && f.version == buffer.version)
@@ -1302,6 +1317,17 @@ fn render_pane(
     } else {
         crate::core::display::virt_line_counts(buffer)
     };
+    // Sticky context: fold ancestors of the cursor line that scrolled
+    // off the top, pinned above the pane's rows.
+    let sticky_lines: Vec<usize> = if sticky_context > 0 && !special {
+        let anc = crate::core::fold::ancestors(fold_ranges, num_cursor);
+        let pinned: Vec<usize> = anc.into_iter().filter(|&l| l < first).collect();
+        let take = pinned.len().min(sticky_context);
+        pinned[pinned.len() - take..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let sticky_rows = sticky_lines.len().min(rect.height as usize);
     let dcfg = crate::core::display::Cfg {
         width: rect.width as usize,
         tab_width,
@@ -1316,12 +1342,15 @@ fn render_pane(
         |i| buffer.line(i),
         &dcfg,
         first,
-        rect.height as usize,
+        rect.height as usize - sticky_rows,
         shown_lines,
         shown_lines,
     );
     let last = drows.last().map_or(first, |r| r.line() + 1).max(first);
-    let visible = buffer.text.line_to_char(first)..buffer.text.line_to_char(last);
+    // Sticky lines sit above `first`; widen the styled range to cover
+    // them so their syntax paints too.
+    let vis_first = sticky_lines.first().copied().unwrap_or(first);
+    let visible = buffer.text.line_to_char(vis_first)..buffer.text.line_to_char(last);
     let base_zero = Style::default();
     let syntax = match (&buffer.items, &buffer.multi, &buffer.term) {
         (Some(layer), _, _) => item_styles(buffer, layer, first..last, pane.hl_ns, base_zero, hl),
@@ -1476,8 +1505,39 @@ fn render_pane(
         .map(|ex| crate::core::explorer::decor_rows(&buffer.text, ex, first..last));
 
     let folded_style = hl.resolve(pane.hl_ns, "Folded");
-    for row in 0..rect.height {
-        let y = rect.y + row;
+    let context_style = hl.resolve(pane.hl_ns, "Context");
+    for (i, &sline) in sticky_lines.iter().enumerate() {
+        let y = rect.y + i as u16;
+        let sbase = normal.overlaid(context_style);
+        grid.put_line(full.x, y, full.width, "", sbase, tab_width);
+        let sline_text = buffer.line(sline);
+        let sls = buffer.text.line_to_char(sline);
+        for g in layout_line(&sline_text, tab_width) {
+            if g.col + g.width <= hscroll {
+                continue;
+            }
+            let off = g.col - hscroll;
+            if off + g.width > width {
+                break;
+            }
+            let rel = (sls + g.char_start).checked_sub(visible.start);
+            let st = sbase.overlaid(rel.and_then(|i| syntax.get(i)).copied().unwrap_or_default());
+            let blank = g.symbol.chars().all(|c| c == ' ');
+            for c in 0..g.width {
+                let sym = if blank {
+                    " "
+                } else if c == 0 {
+                    g.symbol.as_str()
+                } else {
+                    ""
+                };
+                grid.put(rect.x + (off + c) as u16, y, sym, st);
+            }
+        }
+    }
+    let main_h = rect.height.saturating_sub(sticky_rows as u16);
+    for row in 0..main_h {
+        let y = rect.y + sticky_rows as u16 + row;
         let Some(drow) = drows.get(row as usize).copied() else {
             grid.put_line(full.x, y, full.width, "", normal, tab_width);
             if sign_w > 0 {
@@ -3109,6 +3169,21 @@ mod tests {
                 .text
                 .char_to_line(cur);
         assert_eq!(line, 6, "j lands past the closed fold");
+    }
+
+    #[test]
+    fn sticky_context_pins_fold_ancestors_above_the_view() {
+        let mut f = fx(24, 4, FOLD_SRC);
+        f.s.window_mut(f.w).unwrap().options.sticky_context = 2;
+        // Cursor on line 3 (`z();`), view scrolled to line 3: both
+        // fold ancestors (lines 0 and 2) pin above it.
+        set_sel(&mut f, vec![Range::point(38, 39)], 0);
+        let win = f.s.window(f.w).unwrap();
+        f.s.pane_mut(win.focus).unwrap().scroll = 3;
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 0).trim_end(), "fn a() {");
+        assert_eq!(row_of(&fr, 1).trim_end(), "    if y {");
+        assert_eq!(row_of(&fr, 2).trim_end(), "        z();");
     }
 
     fn add_mark(f: &mut Fx, mark: crate::core::extmark::Extmark) {
