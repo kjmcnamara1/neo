@@ -87,13 +87,14 @@ pub fn takes_path(name: &str) -> bool {
 
 /// Parses a `:` command line into the actions it runs, in order.
 pub fn parse(line: &str) -> Result<Vec<Action>, String> {
-    let line = line.trim();
+    let line_start = line.trim_start();
+    let line = line_start.trim_end();
     if let Some(sub) = crate::core::substitute::parse(line) {
         return Ok(vec![Action::Substitute(sub?)]);
     }
-    let (name, args) = match line.split_once(char::is_whitespace) {
-        Some((n, a)) => (n, a.trim()),
-        None => (line, ""),
+    let (name, args, raw_args) = match line_start.split_once(char::is_whitespace) {
+        Some((n, a)) => (n, a.trim(), a.trim_start()),
+        None => (line, "", ""),
     };
     let (name, force) = match name.strip_suffix('!') {
         Some(n) => (n, true),
@@ -147,14 +148,30 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "detach" => Ok(vec![Action::Detach]),
         "set" => {
             let usage = || "usage: :set <option> <value>".to_string();
-            let (n, v) = match args.split_once('=') {
-                Some((n, v)) => (n.trim(), v.trim()),
+            let (n, v) = match raw_args.split_once('=') {
+                Some((n, v)) => {
+                    let n = n.trim();
+                    let v = if n == "listchars" {
+                        v.trim_start()
+                    } else {
+                        v.trim()
+                    };
+                    (n, v)
+                }
                 // `:set cursorline` turns an on/off option on.
                 None if crate::core::options::is_bool_option(args) => (args, "true"),
-                None => args.split_once(char::is_whitespace).ok_or_else(usage)?,
+                None => {
+                    let (n, v) = raw_args.split_once(char::is_whitespace).ok_or_else(usage)?;
+                    let n = n.trim();
+                    let v = if n == "listchars" {
+                        v.trim_start()
+                    } else {
+                        v.trim()
+                    };
+                    (n, v)
+                }
             };
-            let v = v.trim();
-            let allow_spaces = n == "commentstring";
+            let allow_spaces = matches!(n, "commentstring" | "listchars");
             if n.is_empty()
                 || (v.is_empty() && !allow_spaces)
                 || (!allow_spaces && v.contains(char::is_whitespace))
@@ -262,6 +279,20 @@ mod tests {
             parse("set commentstring=").unwrap(),
             set("commentstring", "")
         );
+        assert_eq!(parse("set list").unwrap(), set("list", "true"));
+        assert_eq!(
+            parse("set listchars=tab:> ,trail:-,nbsp:+").unwrap(),
+            set("listchars", "tab:> ,trail:-,nbsp:+")
+        );
+        assert_eq!(
+            parse("set listchars=tab:> ").unwrap(),
+            set("listchars", "tab:> ")
+        );
+        assert_eq!(
+            parse("set listchars tab:> ").unwrap(),
+            set("listchars", "tab:> ")
+        );
+        assert_eq!(parse("set listchars=").unwrap(), set("listchars", ""));
         for bad in ["set", "set tab_width", "set a b c", "set =2", "set a="] {
             assert_eq!(
                 parse(bad).unwrap_err(),

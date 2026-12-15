@@ -78,6 +78,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         number: win.options.number,
         relativenumber: win.options.relativenumber,
         sign_width: 0,
+        list: None,
     };
 
     let floats: Vec<_> = win
@@ -120,6 +121,9 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             number: opts.number,
             relativenumber: opts.relativenumber,
             sign_width: session.pane_sign_width(w, pane_id),
+            list: opts.list.then(|| {
+                crate::core::options::ListChars::parse(&opts.listchars).unwrap_or_default()
+            }),
             ..ctx
         };
         let rect = session.pane_body(w, pane_id, rect);
@@ -1164,6 +1168,14 @@ struct PaneCtx<'a> {
     relativenumber: bool,
     /// Reserved sign-column width (0 or 2).
     sign_width: u16,
+    /// Invisible character markers (`list` / `listchars`), when enabled.
+    list: Option<crate::core::options::ListChars>,
+}
+
+#[derive(Clone, Copy)]
+enum ListGlyph {
+    Tab((char, char, Option<char>)),
+    One(char),
 }
 
 /// The pattern to highlight: the open search prompt's line, else register
@@ -1212,6 +1224,7 @@ fn render_pane(
         number,
         relativenumber,
         sign_width,
+        list,
     } = *ctx;
     let yanked: &[(usize, usize)] = yank_flash
         .filter(|f| f.pane == pane.id && f.buffer == buffer.id && f.version == buffer.version)
@@ -1392,7 +1405,11 @@ fn render_pane(
         _ => vec![],
     };
     let cursorline_style = hl.resolve(pane.hl_ns, "CursorLine");
+    let whitespace_style = hl.resolve(pane.hl_ns, "Whitespace");
+    let nontext_style = hl.resolve(pane.hl_ns, "NonText");
     let match_style = hl.resolve(pane.hl_ns, "PickerMatch");
+    let pane_list = list
+        .filter(|_| buffer.explorer.is_none() && buffer.items.is_none() && buffer.term.is_none());
     let decors = buffer
         .explorer
         .as_ref()
@@ -1421,6 +1438,21 @@ fn render_pane(
         let glyphs = layout_line(&line, tab_width);
         let decor = decors.as_ref().and_then(|d| d.get(idx - first));
         let on_cursor = cursor_row == Some(idx);
+        let is_multi_header = matches!(
+            multi_rows.as_ref().and_then(|r| r.get(idx - first)),
+            Some(Row::Header { .. })
+        );
+        let row_list = pane_list.filter(|_| !is_multi_header);
+        let trail_from = if row_list.is_some_and(|lc| lc.trail.is_some()) {
+            line.chars().count()
+                - line
+                    .chars()
+                    .rev()
+                    .take_while(|&c| c == ' ' || c == '\t')
+                    .count()
+        } else {
+            usize::MAX
+        };
         let row_base = ext
             .line_hl
             .get(&idx)
@@ -1457,6 +1489,23 @@ fn render_pane(
                 row_base.overlaid(rel.and_then(|i| syntax.get(i)).copied().unwrap_or_default());
             if let Some(&st) = rel.and_then(|i| ext.hl.get(i)) {
                 base = base.overlaid(st);
+            }
+            let list_glyph = row_list.and_then(|lc| {
+                if g.char_end - g.char_start == 1
+                    && (g.symbol.starts_with(' ') || g.symbol == "\u{00a0}")
+                {
+                    match buffer.text.char(abs_start) {
+                        '\t' => lc.tab.map(ListGlyph::Tab),
+                        ' ' if g.char_start >= trail_from => lc.trail.map(ListGlyph::One),
+                        '\u{00a0}' => lc.nbsp.map(ListGlyph::One),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            if list_glyph.is_some() {
+                base = base.overlaid(whitespace_style);
             }
             if let Some(sev) = rel.and_then(|i| diags.under.get(i)).copied().flatten() {
                 base = base.overlaid(underline[sev as usize - 1]);
@@ -1505,6 +1554,30 @@ fn render_pane(
                 Some((_, rainbow)) => style.overlaid(flash_label_style(rainbow)),
                 None => style,
             };
+            if let Some(ListGlyph::Tab((a, b, c_opt))) = list_glyph {
+                let end_col = (g.col + g.width).min(hscroll + width);
+                for col in g.col.max(hscroll)..end_col {
+                    let k = col - g.col;
+                    let ch = if k == 0 {
+                        label.map_or(a, |(l, _)| l)
+                    } else if let Some(c) = c_opt.filter(|_| k + 1 == g.width) {
+                        c
+                    } else {
+                        b
+                    };
+                    let mut buf = [0u8; 4];
+                    grid.put(
+                        rect.x + (col - hscroll) as u16,
+                        y,
+                        ch.encode_utf8(&mut buf),
+                        style,
+                    );
+                }
+                if g.col + g.width > hscroll + width {
+                    break;
+                }
+                continue;
+            }
             if g.col < hscroll {
                 // Cut by the left edge: the visible part is blank.
                 for c in hscroll..(g.col + g.width).min(hscroll + width) {
@@ -1516,13 +1589,18 @@ fn render_pane(
             if off + g.width > width {
                 break;
             }
+            let list_text;
             let label_text;
-            let symbol = match label {
-                Some((l, _)) => {
+            let symbol = match (label, list_glyph) {
+                (Some((l, _)), _) => {
                     label_text = l.to_string();
                     label_text.as_str()
                 }
-                None => g.symbol.as_str(),
+                (None, Some(ListGlyph::One(ch))) => {
+                    list_text = ch.to_string();
+                    list_text.as_str()
+                }
+                (None, _) => g.symbol.as_str(),
             };
             let blank = label.is_none() && symbol.chars().all(|c| c == ' ');
             for c in 0..g.width {
@@ -1680,6 +1758,33 @@ fn render_pane(
                     row_normal.overlaid(*st),
                     tab_width,
                 );
+            }
+        }
+        if let Some(lc) = row_list
+            && width > 0
+        {
+            let line_cols = glyphs.last().map_or(0, |g| g.col + g.width);
+            let nt = row_normal.overlaid(nontext_style);
+            let mut buf = [0u8; 4];
+            if hscroll > 0
+                && line_cols > 0
+                && let Some(pc) = lc.precedes
+            {
+                if rect.width > 1 && grid.get(rect.x + 1, y).symbol.is_empty() {
+                    let st = grid.get(rect.x + 1, y).style;
+                    grid.put(rect.x + 1, y, " ", st);
+                }
+                grid.put(rect.x, y, pc.encode_utf8(&mut buf), nt);
+            }
+            if line_cols > hscroll + width
+                && let Some(ec) = lc.extends
+            {
+                let ex = rect.x + rect.width - 1;
+                if rect.width > 1 && grid.get(ex, y).symbol.is_empty() {
+                    let st = grid.get(ex - 1, y).style;
+                    grid.put(ex - 1, y, " ", st);
+                }
+                grid.put(ex, y, ec.encode_utf8(&mut buf), nt);
             }
         }
 
@@ -2945,6 +3050,81 @@ mod tests {
         .unwrap();
         assert_eq!(f.s.pane_sign_width(f.w, focus), 0);
         assert_eq!(f.s.window(f.w).unwrap().options.signcolumn, SignColumn::Yes);
+    }
+
+    #[test]
+    fn list_and_listchars_paint_tabs_trail_nbsp_and_overflow() {
+        let bare = |w, h, text| {
+            let mut f = fx(w, h, text);
+            set_opt(&mut f, "number", "false");
+            set_opt(&mut f, "relativenumber", "false");
+            set_opt(&mut f, "bufferline", "false");
+            set_opt(&mut f, "signcolumn", "no");
+            f
+        };
+        let mut f = bare(14, 4, "\ta b  \t \nx\u{00a0}y  \n");
+        let ws = f.s.highlights.ui("Whitespace").fg;
+        let nt = f.s.highlights.ui("NonText").fg;
+        assert_eq!(ws, Color::Indexed(8));
+        assert_eq!(nt, Color::Indexed(8));
+
+        // Off by default: tabs expand to spaces and nbsp shows raw without Whitespace fg.
+        assert_eq!(row_of(&frame(&f), 0), "    a b       ");
+        assert_eq!(row_of(&frame(&f), 1).trim_end(), "x\u{00a0}y");
+        assert_ne!(frame(&f).grid.get(0, 0).style.fg, ws);
+
+        // Default listchars (`tab:> ,trail:-,nbsp:+`).
+        set_opt(&mut f, "list", "true");
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 0), ">   a b-->  - ");
+        assert_eq!(fr.grid.get(0, 0).style.fg, ws);
+        assert_eq!(fr.grid.get(5, 0).style.fg, Color::Reset);
+        assert_eq!(fr.grid.get(7, 0).style.fg, ws);
+        assert_eq!(fr.grid.get(9, 0).style.fg, ws);
+        assert_eq!(row_of(&fr, 1).trim_end(), "x+y--");
+        assert_eq!(fr.grid.get(1, 1).style.fg, ws);
+        assert_eq!(fr.grid.get(3, 1).style.fg, ws);
+
+        // 3-char tab across widths 4, 2, 1 + trail + extends.
+        let mut f2 = bare(10, 4, "\ta b  \t \nab\tc\nabc\td\n");
+        set_opt(&mut f2, "list", "true");
+        set_opt(
+            &mut f2,
+            "listchars",
+            "tab:<->,trail:·,nbsp:+,extends:»,precedes:«",
+        );
+        let fr2 = frame(&f2);
+        assert_eq!(row_of(&fr2, 0), "<-->a b··»");
+        assert_eq!(fr2.grid.get(0, 0).style.fg, ws);
+        assert_eq!(fr2.grid.get(3, 0).style.fg, ws);
+        assert_eq!(fr2.grid.get(5, 0).style.fg, Color::Reset);
+        assert_eq!(fr2.grid.get(7, 0).style.fg, ws);
+        assert_eq!(fr2.grid.get(9, 0).style.fg, nt);
+        assert_eq!(row_of(&fr2, 1).trim_end(), "ab<>c");
+        assert_eq!(row_of(&fr2, 2).trim_end(), "abc<d");
+
+        // Horizontal scroll clips leading tab and draws precedes + extends.
+        let focus2 = f2.s.window(f2.w).unwrap().focus;
+        f2.s.pane_mut(focus2).unwrap().hscroll = 2;
+        let fr2s = frame(&f2);
+        assert_eq!(row_of(&fr2s, 0), "«>a b··<-»");
+        assert_eq!(fr2s.grid.get(0, 0).style.fg, nt);
+        assert_eq!(row_of(&fr2s, 1).trim_end(), "«>c");
+        // Without precedes, a left-clipped 3-char tab keeps its visible "->" cells.
+        set_opt(&mut f2, "listchars", "tab:<->");
+        f2.s.pane_mut(focus2).unwrap().hscroll = 2;
+        assert_eq!(row_of(&frame(&f2), 0), "->a b  <->");
+
+        // Wide-char left/right clipping with precedes/extends blanks the orphaned cell.
+        let mut f3 = bare(6, 2, "ab界cd界x\n");
+        set_opt(&mut f3, "list", "true");
+        set_opt(&mut f3, "listchars", "precedes:«,extends:»");
+        let focus3 = f3.s.window(f3.w).unwrap().focus;
+        f3.s.pane_mut(focus3).unwrap().hscroll = 2;
+        let fr3 = frame(&f3);
+        assert_eq!(row_of(&fr3, 0), "« cd »");
+        assert_eq!(fr3.grid.get(0, 0).style.fg, nt);
+        assert_eq!(fr3.grid.get(5, 0).style.fg, nt);
     }
 
     fn popup(f: &mut Fx, lines: &[&str]) {

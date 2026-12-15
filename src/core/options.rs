@@ -62,6 +62,82 @@ impl SignColumn {
     }
 }
 
+/// Default value for the `listchars` option (matches Neovim).
+pub const DEFAULT_LISTCHARS: &str = "tab:> ,trail:-,nbsp:+";
+
+/// Parsed `listchars` characters drawn when `list` is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListChars {
+    pub tab: Option<(char, char, Option<char>)>,
+    pub trail: Option<char>,
+    pub nbsp: Option<char>,
+    pub extends: Option<char>,
+    pub precedes: Option<char>,
+}
+
+impl Default for ListChars {
+    fn default() -> Self {
+        Self::parse(DEFAULT_LISTCHARS).expect("default listchars is valid")
+    }
+}
+
+impl ListChars {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let mut out = ListChars {
+            tab: None,
+            trail: None,
+            nbsp: None,
+            extends: None,
+            precedes: None,
+        };
+        if s.is_empty() {
+            return Ok(out);
+        }
+        let check_char = |key: &str, c: char| -> Result<char, String> {
+            if c.is_control() || unicode_width::UnicodeWidthChar::width(c) != Some(1) {
+                return Err(format!("listchars: {key}: invalid character"));
+            }
+            Ok(c)
+        };
+        for item in s.split(',') {
+            if item.is_empty() {
+                return Err("listchars: empty entry".into());
+            }
+            let Some((key, val)) = item.split_once(':') else {
+                return Err(format!("listchars: missing ':' in {item:?}"));
+            };
+            let chars: Vec<char> = val.chars().collect();
+            match key {
+                "tab" => {
+                    if !(2..=3).contains(&chars.len()) {
+                        return Err("listchars: tab takes 2 or 3 characters".into());
+                    }
+                    out.tab = Some((
+                        check_char(key, chars[0])?,
+                        check_char(key, chars[1])?,
+                        chars.get(2).map(|&c| check_char(key, c)).transpose()?,
+                    ));
+                }
+                "trail" | "nbsp" | "extends" | "precedes" => {
+                    if chars.len() != 1 {
+                        return Err(format!("listchars: {key} takes 1 character"));
+                    }
+                    let c = check_char(key, chars[0])?;
+                    match key {
+                        "trail" => out.trail = Some(c),
+                        "nbsp" => out.nbsp = Some(c),
+                        "extends" => out.extends = Some(c),
+                        "precedes" => out.precedes = Some(c),
+                        _ => unreachable!(),
+                    }
+                }
+                other => return Err(format!("listchars: unknown key {other:?}")),
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// A typed resolved option value (used by Lua `neo.o` / `neo.bo`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OptionValue {
@@ -87,7 +163,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 28] = [
+pub const OPTION_INFOS: [OptionInfo; 30] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -164,6 +240,16 @@ pub const OPTION_INFOS: [OptionInfo; 28] = [
         description: "spaces per indent step",
     },
     OptionInfo {
+        name: "list",
+        kind: OptionKind::Bool,
+        description: "show invisible whitespace characters",
+    },
+    OptionInfo {
+        name: "listchars",
+        kind: OptionKind::Str,
+        description: "characters used by list (tab, trail, nbsp, extends, precedes)",
+    },
+    OptionInfo {
         name: "number",
         kind: OptionKind::Bool,
         description: "show line numbers in the gutter",
@@ -234,8 +320,8 @@ pub const OPTION_INFOS: [OptionInfo; 28] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 28] = {
-    let mut out = [""; 28];
+pub const OPTION_NAMES: [&str; 30] = {
+    let mut out = [""; 30];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -289,6 +375,8 @@ pub struct Options {
     pub clipboard: ClipboardMode,
     pub commentstring: String,
     pub indent_guides: bool,
+    pub list: bool,
+    pub listchars: String,
     pub autopairs: bool,
     pub autoreload: bool,
     pub autowrite: bool,
@@ -322,6 +410,8 @@ impl Default for Options {
             clipboard: ClipboardMode::None,
             commentstring: String::new(),
             indent_guides: true,
+            list: false,
+            listchars: DEFAULT_LISTCHARS.into(),
             autopairs: true,
             autoreload: true,
             autowrite: false,
@@ -360,6 +450,8 @@ pub struct OptionsLayer {
     pub signcolumn: Option<SignColumn>,
     pub commentstring: Option<String>,
     pub indent_guides: Option<bool>,
+    pub list: Option<bool>,
+    pub listchars: Option<String>,
     pub autopairs: Option<bool>,
     pub autoreload: Option<bool>,
     pub autowrite: Option<bool>,
@@ -404,6 +496,7 @@ impl OptionsLayer {
             "expandtab" => Some(&mut self.expandtab),
             "shiftround" => Some(&mut self.shiftround),
             "indent_guides" => Some(&mut self.indent_guides),
+            "list" => Some(&mut self.list),
             "autopairs" => Some(&mut self.autopairs),
             "autoreload" => Some(&mut self.autoreload),
             "autowrite" => Some(&mut self.autowrite),
@@ -448,6 +541,7 @@ impl OptionsLayer {
         ov!(clipboard);
         ov!(signcolumn);
         ov!(indent_guides);
+        ov!(list);
         ov!(autopairs);
         ov!(autoreload);
         ov!(autowrite);
@@ -455,6 +549,9 @@ impl OptionsLayer {
         ov!(undofile);
         if let Some(cs) = &top.commentstring {
             self.commentstring = Some(cs.clone());
+        }
+        if let Some(lc) = &top.listchars {
+            self.listchars = Some(lc.clone());
         }
     }
 
@@ -471,6 +568,11 @@ impl OptionsLayer {
         }
         if name == "commentstring" {
             self.commentstring = Some(value.to_string());
+            return Ok(());
+        }
+        if name == "listchars" {
+            ListChars::parse(value)?;
+            self.listchars = Some(value.to_string());
             return Ok(());
         }
         if let Some(slot) = self.bool_slot(name) {
@@ -512,6 +614,10 @@ impl OptionsLayer {
             self.commentstring = None;
             return Ok(());
         }
+        if name == "listchars" {
+            self.listchars = None;
+            return Ok(());
+        }
         if let Some(slot) = self.bool_slot(name) {
             *slot = None;
             return Ok(());
@@ -531,6 +637,9 @@ impl OptionsLayer {
             {
                 check(info.name, n, min, max)?;
             }
+        }
+        if let Some(lc) = &self.listchars {
+            ListChars::parse(lc)?;
         }
         Ok(())
     }
@@ -560,6 +669,7 @@ impl Options {
             "expandtab" => Some(OptionValue::Bool(self.expandtab)),
             "shiftround" => Some(OptionValue::Bool(self.shiftround)),
             "indent_guides" => Some(OptionValue::Bool(self.indent_guides)),
+            "list" => Some(OptionValue::Bool(self.list)),
             "autopairs" => Some(OptionValue::Bool(self.autopairs)),
             "autoreload" => Some(OptionValue::Bool(self.autoreload)),
             "autowrite" => Some(OptionValue::Bool(self.autowrite)),
@@ -568,6 +678,7 @@ impl Options {
             "clipboard" => Some(OptionValue::Str(self.clipboard.as_str().to_string())),
             "signcolumn" => Some(OptionValue::Str(self.signcolumn.as_str().to_string())),
             "commentstring" => Some(OptionValue::Str(self.commentstring.clone())),
+            "listchars" => Some(OptionValue::Str(self.listchars.clone())),
             _ => None,
         }
     }
@@ -641,6 +752,7 @@ impl Options {
         self.clipboard = l.clipboard.unwrap_or(self.clipboard);
         self.signcolumn = l.signcolumn.unwrap_or(self.signcolumn);
         self.indent_guides = l.indent_guides.unwrap_or(self.indent_guides);
+        self.list = l.list.unwrap_or(self.list);
         self.autopairs = l.autopairs.unwrap_or(self.autopairs);
         self.autoreload = l.autoreload.unwrap_or(self.autoreload);
         self.autowrite = l.autowrite.unwrap_or(self.autowrite);
@@ -648,6 +760,9 @@ impl Options {
         self.undofile = l.undofile.unwrap_or(self.undofile);
         if let Some(cs) = &l.commentstring {
             self.commentstring = cs.clone();
+        }
+        if let Some(lc) = &l.listchars {
+            self.listchars = lc.clone();
         }
     }
 
@@ -793,6 +908,7 @@ mod tests {
                     let v = match info.name {
                         "clipboard" => "none",
                         "signcolumn" => "yes",
+                        "listchars" => DEFAULT_LISTCHARS,
                         _ => "# %s",
                     };
                     layer.set(info.name, v).unwrap();
@@ -853,5 +969,56 @@ mod tests {
         let parsed: OptionsLayer = toml::from_str("signcolumn = \"yes\"").unwrap();
         assert_eq!(parsed.signcolumn, Some(SignColumn::Yes));
         assert!(toml::from_str::<OptionsLayer>("signcolumn = \"bad\"").is_err());
+    }
+
+    #[test]
+    fn listchars_parses_and_validates() {
+        let def = ListChars::default();
+        assert_eq!(def.tab, Some(('>', ' ', None)));
+        assert_eq!(def.trail, Some('-'));
+        assert_eq!(def.nbsp, Some('+'));
+        assert_eq!(def.extends, None);
+        assert_eq!(def.precedes, None);
+
+        let three = ListChars::parse("tab:<->,extends:>,precedes:<,trail::").unwrap();
+        assert_eq!(three.tab, Some(('<', '-', Some('>'))));
+        assert_eq!(three.extends, Some('>'));
+        assert_eq!(three.precedes, Some('<'));
+        assert_eq!(three.trail, Some(':'));
+        assert_eq!(three.nbsp, None);
+
+        assert_eq!(
+            ListChars::parse("").unwrap(),
+            ListChars {
+                tab: None,
+                trail: None,
+                nbsp: None,
+                extends: None,
+                precedes: None,
+            }
+        );
+
+        for bad in [
+            "bogus:x",
+            "tab:x",
+            "tab:abcd",
+            "trail:ab",
+            "trail:",
+            "tab:a\tb",
+            "trail:界",
+            "tab:> ,",
+            "trail",
+        ] {
+            assert!(ListChars::parse(bad).is_err(), "{bad}");
+        }
+
+        let mut l = OptionsLayer::default();
+        l.set("listchars", "tab:> ").unwrap();
+        assert_eq!(l.listchars.as_deref(), Some("tab:> "));
+        assert!(l.set("listchars", "space:.").is_err());
+        assert_eq!(l.listchars.as_deref(), Some("tab:> "));
+
+        let bad_toml: OptionsLayer = toml::from_str("listchars = \"bad:x\"").unwrap();
+        assert!(bad_toml.validate().is_err());
     }
 }

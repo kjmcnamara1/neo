@@ -162,6 +162,12 @@ fg = "bright_black"
 [LineNr]
 fg = "bright_black"
 
+[Whitespace]
+fg = "bright_black"
+
+[NonText]
+fg = "bright_black"
+
 [PickerKind]
 fg = "magenta"
 
