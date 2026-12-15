@@ -1106,6 +1106,19 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_question_in_insert_shows_all_keymaps() {
+        let mut f = with_text("ab");
+        k(&mut f.s, f.w, "i");
+        press_key(&mut f.s, f.w, Key::ctrl('?'));
+        assert!(f.s.which_key_popup(f.w).is_some());
+        assert_eq!(f.mode(), Mode::Insert);
+        // The next key closes the popup and still runs.
+        k(&mut f.s, f.w, "x");
+        assert!(f.s.which_key_popup(f.w).is_none());
+        assert_eq!(f.text(), "xab");
+    }
+
+    #[test]
     fn buffer_keymap_in_insert_mode() {
         use crate::core::bindings::Scope;
         let mut f = with_text("ab");

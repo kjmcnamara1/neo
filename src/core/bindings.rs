@@ -598,6 +598,7 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Insert, "ctrl-u", "delete_to_line_start"),
     (Scope::Insert, "ctrl-k", "delete_to_line_end"),
     (Scope::Insert, "ctrl-v", "paste_clipboard"),
+    (Scope::Insert, "ctrl-?", "which_key_all"),
 ];
 
 #[derive(Clone, Debug, Default)]
