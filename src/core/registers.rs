@@ -18,6 +18,11 @@ impl Registers {
         }
     }
 
+    /// Every register with a value, by name.
+    pub fn iter(&self) -> impl Iterator<Item = (char, &[String])> {
+        self.map.iter().map(|(c, v)| (*c, v.as_slice()))
+    }
+
     pub fn get(&self, name: char) -> Option<&[String]> {
         self.map.get(&name).map(Vec::as_slice)
     }

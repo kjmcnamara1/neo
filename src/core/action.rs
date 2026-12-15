@@ -259,6 +259,12 @@ pub enum Action {
     OpenPrompt(PromptKind),
     /// `ctrl-b`: back to where the last long jump left.
     JumpBackward,
+    /// `` ` `` + name: saves the selections as a mark (and a jump).
+    SetMark(char),
+    /// `'` + name: restores a mark's selections, recording a jump.
+    GotoMark(char),
+    /// `' '`: swaps the current position with the last jump.
+    JumpAlternate,
     /// `ctrl-f`: forward again after `JumpBackward`.
     JumpForward,
     /// Asks a language server where the symbol at the cursor is defined
@@ -280,7 +286,7 @@ pub enum Action {
     SplitLines,
     /// `J`: join the lines of each selection.
     JoinLines,
-    /// `~`, `` ` ``, `` alt-` ``.
+    /// `~`, `g u`, `g U` / `` alt-` ``.
     ChangeCase(Case),
     /// `_`: selections without surrounding whitespace.
     TrimSelections,
@@ -1472,6 +1478,9 @@ impl Session {
             }
             Action::GotoDiagnostic(j) => self.goto_diagnostic(w, j)?,
             Action::JumpBackward => self.jump(w, true)?,
+            Action::SetMark(c) => self.set_mark(w, c).map_err(failed)?,
+            Action::GotoMark(c) => self.goto_mark(w, c).map_err(failed)?,
+            Action::JumpAlternate => self.jump_alternate(w).map_err(failed)?,
             Action::JumpForward => self.jump(w, false)?,
             Action::LspGoto(kind) => self.lsp_goto(w, kind).map_err(failed)?,
             Action::Hover => self.lsp_hover(w).map_err(failed)?,
@@ -1863,7 +1872,7 @@ impl Session {
         }
     }
 
-    fn set_selection(&mut self, w: WindowId, sel: Selection) {
+    pub(crate) fn set_selection(&mut self, w: WindowId, sel: Selection) {
         let mut sel = sel;
         if self.window(w).is_some_and(|win| win.mode != Mode::Extend)
             && let Some(cs) = self.term_cmd_start(w).filter(|&cs| cs > 0)

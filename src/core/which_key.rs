@@ -4,7 +4,7 @@
 
 use crate::core::bindings::binding_label;
 use crate::core::ids::WindowId;
-use crate::core::keymap::{Binding, Keymap};
+use crate::core::keymap::{Binding, CharAction, Keymap};
 use crate::core::keyparse::key_name;
 use crate::core::mode::Mode;
 use crate::core::session::{Session, WhichKey};
@@ -58,31 +58,57 @@ fn rows_of(map: &Keymap) -> Vec<(String, String)> {
     rows
 }
 
-fn all(session: &Session) -> Sections {
+/// The `:` / `/` prompt's built-in keys.
+const PROMPT_KEYS: &[(&str, &str)] = &[
+    ("enter", "run (or accept the picked match)"),
+    ("esc", "cancel (or close the match menu)"),
+    ("tab / shift-tab", "pick the next / previous match"),
+    ("ctrl-n / ctrl-p", "pick the next / previous match"),
+    ("ctrl-y", "accept the picked or first match"),
+    ("ctrl-e", "close the match menu"),
+    ("up / down", "history (matching what's typed)"),
+    ("ctrl-u", "clear the line"),
+    ("left / right / home / end", "move"),
+    ("alt-s", "flash labels (in /)"),
+];
+
+fn all(session: &Session, w: WindowId) -> Sections {
     let k = &session.keymaps;
-    [
-        ("Normal", k.mode(Mode::Normal)),
-        ("Extend", k.mode(Mode::Extend)),
-        ("Insert", k.mode(Mode::Insert)),
-        ("Explorer", k.explorer()),
-        ("Terminal", k.terminal()),
-    ]
-    .into_iter()
-    .map(|(name, map)| {
-        let rows = map
-            .leaves()
-            .into_iter()
-            .map(|(ks, b)| {
-                let keys: Vec<String> = ks.iter().map(key_name).collect();
-                let label = map
-                    .label_at(&ks)
-                    .map_or_else(|| binding_label(b), str::to_string);
-                (keys.join(" "), label)
-            })
+    let prompt = session.window(w).is_some_and(|win| win.prompt.is_some());
+    let prompt = prompt.then(|| {
+        let rows = PROMPT_KEYS
+            .iter()
+            .map(|(k, l)| (k.to_string(), l.to_string()))
             .collect();
-        (Some(name.to_string()), rows)
-    })
-    .collect()
+        (Some("Prompt".to_string()), rows)
+    });
+    prompt
+        .into_iter()
+        .chain(
+            [
+                ("Normal", k.mode(Mode::Normal)),
+                ("Extend", k.mode(Mode::Extend)),
+                ("Insert", k.mode(Mode::Insert)),
+                ("Explorer", k.explorer()),
+                ("Terminal", k.terminal()),
+            ]
+            .into_iter()
+            .map(|(name, map)| {
+                let rows = map
+                    .leaves()
+                    .into_iter()
+                    .map(|(ks, b)| {
+                        let keys: Vec<String> = ks.iter().map(key_name).collect();
+                        let label = map
+                            .label_at(&ks)
+                            .map_or_else(|| binding_label(b), str::to_string);
+                        (keys.join(" "), label)
+                    })
+                    .collect();
+                (Some(name.to_string()), rows)
+            }),
+        )
+        .collect()
 }
 
 /// `sections` as lines of `cells` columns, each cell `cell_w` wide; titles
@@ -139,12 +165,25 @@ impl Session {
         let win = self.window(w)?;
         let mode = win.mode;
         let sections = match win.which_key {
-            Some(WhichKey::All) => all(self),
+            Some(WhichKey::All) => all(self, w),
             Some(WhichKey::Context) => {
                 vec![(
                     Some(format!("{mode:?}")),
                     rows_of(&self.context_keymap(w, mode)),
                 )]
+            }
+            None if win.prompt.is_none()
+                && matches!(
+                    win.keys.awaiting,
+                    Some(CharAction::SetMark | CharAction::GotoMark)
+                ) =>
+            {
+                vec![(Some("Marks".into()), self.mark_rows())]
+            }
+            None if win.prompt.is_none()
+                && win.keys.awaiting == Some(CharAction::SelectRegister) =>
+            {
+                vec![(Some("Registers".into()), self.register_rows())]
             }
             None if win.prompt.is_none() && win.keys.awaiting.is_none() => {
                 match self.binding_for(w, mode, &win.keys.pending) {
@@ -182,6 +221,27 @@ impl Session {
             height,
             scroll,
         })
+    }
+
+    /// Which-key rows for the registers: name, then the first value's
+    /// first line (`+N` more values).
+    fn register_rows(&self) -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = self
+            .registers
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(c, v)| {
+                let first: String = v[0].lines().next().unwrap_or("").chars().take(40).collect();
+                let more = if v.len() > 1 {
+                    format!(" +{}", v.len() - 1)
+                } else {
+                    String::new()
+                };
+                (c.to_string(), format!("{first}{more}"))
+            })
+            .collect();
+        rows.sort();
+        rows
     }
 
     /// `ctrl-d` / `ctrl-u` while the popup shows: half a page down or up.

@@ -359,7 +359,9 @@ pub struct Session {
     windows: BTreeMap<WindowId, Window>,
     panes: BTreeMap<PaneId, Pane>,
     buffers: BTreeMap<BufferId, Buffer>,
-    registers: Registers,
+    pub(crate) registers: Registers,
+    /// `` ` ``/`'` marks: saved selections, mapped through edits.
+    pub marks: std::collections::BTreeMap<char, crate::core::jumplist::Jump>,
     pub(crate) keymaps: Keymaps,
     /// Base options layer and keys from `config.toml`.
     pub config: Config,
@@ -455,6 +457,7 @@ impl Session {
             panes: BTreeMap::new(),
             buffers: BTreeMap::new(),
             registers: Registers::default(),
+            marks: Default::default(),
             keymaps: Keymaps::defaults(),
             config: Config::default(),
             lua_layer: LuaLayer::default(),
@@ -2004,6 +2007,7 @@ impl Session {
         };
         self.tab_order.retain(|x| *x != b);
         self.pinned.remove(&b);
+        self.marks.retain(|_, (mb, _)| *mb != b);
         if removed.term.is_some() {
             self.term_outbox.push(crate::term::TermOut::Stop(b));
         }
@@ -2862,6 +2866,9 @@ impl Session {
         let (len, last) = (b.text.len_chars(), last_line(&b.text));
         for pane in self.panes.values_mut() {
             pane.jumps.map(buf, changes);
+        }
+        for (_, sel) in self.marks.values_mut().filter(|(mb, _)| *mb == buf) {
+            *sel = changes.map_selection(sel);
         }
         for pane in self.panes.values_mut().filter(|p| p.buffer == buf) {
             if let Some((_, f)) = pane.frozen.as_mut().filter(|(fb, _)| *fb == buf) {

@@ -137,6 +137,10 @@ impl Session {
     }
 
     fn prompt_key(&mut self, w: WindowId, key: Key) -> Result<(), ActionError> {
+        // `ctrl-?` / `f1` / `shift-f1`: the prompt's keys and every binding.
+        if key == Key::ctrl('?') || matches!(key.code, KeyCode::F(1)) {
+            return self.apply(w, Action::WhichKey { all: true });
+        }
         // Flash search mode: a label key jumps instead of editing the line.
         let kind0 = self
             .window(w)
@@ -463,6 +467,15 @@ impl Session {
             return self.run_lua(w, LuaCall::Key(id, key_name(&key)));
         }
         let ch = plain_char(&key);
+        if let (CharAction::SetMark | CharAction::GotoMark, Some(c)) = (ca, ch) {
+            win.keys = KeyState::default();
+            let action = match (ca, c) {
+                (CharAction::GotoMark, '\'') => Action::JumpAlternate,
+                (CharAction::GotoMark, c) => Action::GotoMark(c),
+                (_, c) => Action::SetMark(c),
+            };
+            return self.apply_with(w, action, ctx(count, register));
+        }
         if ca == CharAction::SelectRegister {
             win.keys.pending.clear();
             win.keys.count = None;
@@ -480,6 +493,7 @@ impl Session {
                 Action::Move(m)
             }
             CharAction::Replace => Action::Replace(ch),
+            CharAction::SetMark | CharAction::GotoMark => return Ok(()),
             CharAction::SelectRegister | CharAction::Lua(_) => unreachable!("handled above"),
         };
         self.apply_with(w, action, ctx(count, register))
@@ -928,7 +942,7 @@ mod tests {
         assert_eq!(f.text(), "one\n  two\n  three\n");
         k(&mut f.s, f.w, "%~");
         assert_eq!(f.text(), "ONE\n  TWO\n  THREE\n");
-        k(&mut f.s, f.w, "%`");
+        k(&mut f.s, f.w, "%gu");
         assert_eq!(f.text(), "one\n  two\n  three\n");
         k(&mut f.s, f.w, "%");
         f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-s").unwrap()[0]);
@@ -1324,6 +1338,19 @@ mod tests {
         k(&mut f.s, f.w, "x");
         assert!(f.s.which_key_popup(f.w).is_none());
         assert_eq!(f.text(), "xab");
+    }
+
+    #[test]
+    fn ctrl_question_in_command_prompt_shows_prompt_keys() {
+        let mut f = with_text("ab");
+        k(&mut f.s, f.w, ":se");
+        press_key(&mut f.s, f.w, Key::ctrl('?'));
+        let p = f.s.which_key_popup(f.w).unwrap();
+        assert!(p.rows.iter().any(|(r, t)| *t && r.contains("Prompt")));
+        assert_eq!(f.win().prompt.as_ref().unwrap().line, "se");
+        k(&mut f.s, f.w, "t");
+        assert!(f.s.which_key_popup(f.w).is_none());
+        assert_eq!(f.win().prompt.as_ref().unwrap().line, "set");
     }
 
     #[test]

@@ -4633,7 +4633,9 @@ mod tests {
         f.s.handle_key(f.w, crate::core::key::Key::char('g'));
         let lines = frame(&f).grid.lines();
         assert!(
-            lines.iter().any(|l| l.contains("g  move_file_start")),
+            lines
+                .iter()
+                .any(|l| l.contains("a  goto_last_accessed_file")),
             "{lines:#?}"
         );
         f.s.handle_key(f.w, crate::core::key::Key::char('g'));

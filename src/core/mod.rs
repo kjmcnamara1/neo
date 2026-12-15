@@ -23,6 +23,7 @@ pub mod key;
 pub mod keymap;
 pub mod keyparse;
 pub mod layout;
+pub mod marks;
 pub mod menu;
 pub mod mode;
 pub mod motion;

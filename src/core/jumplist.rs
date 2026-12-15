@@ -43,6 +43,11 @@ impl Jumplist {
         Some(self.entries[self.idx].clone())
     }
 
+    /// The newest position behind the current one.
+    pub fn previous(&self) -> Option<&Jump> {
+        self.idx.checked_sub(1).and_then(|i| self.entries.get(i))
+    }
+
     pub fn forward(&mut self) -> Option<Jump> {
         if self.idx + 1 >= self.entries.len() {
             return None;

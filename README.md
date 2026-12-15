@@ -79,6 +79,8 @@ Any motion can take a count prefix, e.g. `3w`.
 | `zM` / `zR` | close all folds / open all folds |
 | `gt` / `gc` / `gb` | go to the top / middle / bottom line of the view |
 | `ctrl-s` | save the position in the jumplist |
+| `` ` ``*x* | save the selections as mark *x* (also a jump; *x* shows in the sign column on the primary cursor's line) |
+| `'`*x* / `' '` | restore mark *x*'s selections (recording a jump) / swap with the last jump; `'`, `` ` `` and `"` list the marks or registers in which-key |
 | `gn` / `gp` | show the space's next / previous buffer in this pane |
 | `ga` | show the buffer this pane showed before |
 | `ctrl-z` | suspend neo to the shell (`fg` resumes; the window stays in the server) |
@@ -122,7 +124,7 @@ neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.ne
 | `r<c>` | replace every selected char with `<c>` |
 | `R` | replace the selections with the register's contents (one value per selection, the last one reused) |
 | `J` | join the selected lines (at least the cursor's and the next) with single spaces |
-| `~` / `` ` `` / `` alt-` `` | switch case / lowercase / uppercase |
+| `~` / `g u` / `g U` (`` alt-` ``) | switch case / lowercase / uppercase |
 | `ctrl-a` / `ctrl-x` | [dial](#editing-plugins): increment / decrement (count times) the number, date, word, … at or after the cursor |
 | `g ctrl-a` / `g ctrl-x` | dial progressively: the nth selection changes n times |
 | `ctrl-c` / `space c` | toggle line comments on the selected lines |
@@ -260,7 +262,7 @@ Inside the prompt, these keys edit the line: `←`, `→`, `Home`, `End`, `Backs
 
 In the `:` prompt, a popup of fuzzy matches (fzf-style: `'exact`, `^prefix`, `suffix$`, `!not`, smart case) for the word before the cursor opens as you type: a command name, an [option](#options) name (with its current value and range) or boolean value (`true`/`false`) after `:set`, a buffer name after `:bd`, or a file path (relative to the space root) after `w`, `e`, `o`, `sp`, `vs` and their long forms. Matched characters are highlighted (`PickerMatch`). Nothing is picked at first, so `Enter` runs the line as typed and `↑` / `↓` still walk history. `Tab` / `shift-Tab` or `ctrl-n` / `ctrl-p` pick a match (then `↑` / `↓` move too), `Enter` accepts the pick, `ctrl-y` accepts the pick or the first match, `Tab` on a single match inserts it, and `Esc` or `ctrl-e` closes the popup without leaving the prompt. Dotfiles are offered only once you type the leading `.`.
 
-After a prefix key such as `g` or `ctrl-w`, a which-key popup at the bottom right lists the keys that can follow and the action each runs. `?` shows it for the current mode and pane (the explorer's, a terminal's and the buffer's own keys included), `ctrl-?` for every bound sequence of every mode ; either closes on the next key, which still runs. The popup is at most two thirds of the screen wide and half its height; when there is more, its last row shows the position and `ctrl-d` / `ctrl-u` scroll it half a page (also after a prefix, unless the prefix binds them). `ctrl-?` needs the kitty keyboard protocol (neo asks for its alternate keys). The `keymaps` picker (`require("neo.picker").pick("keymaps")`) lists every binding; Enter runs it.
+After a prefix key such as `g` or `ctrl-w`, a which-key popup at the bottom right lists the keys that can follow and the action each runs. `?` shows it for the current mode and pane (the explorer's, a terminal's and the buffer's own keys included), `ctrl-?` (or `f1` in the `:` / `/` prompt) for every bound sequence of every mode, plus the prompt's own keys when a prompt is open; either closes on the next key, which still runs. The popup is at most two thirds of the screen wide and half its height; when there is more, its last row shows the position and `ctrl-d` / `ctrl-u` scroll it half a page (also after a prefix, unless the prefix binds them). `ctrl-?` needs the kitty keyboard protocol (neo asks for its alternate keys). The `keymaps` picker (`require("neo.picker").pick("keymaps")`) lists every binding; Enter runs it.
 
 ### UI and LSP extras
 
@@ -928,7 +930,7 @@ To stop the server, run `neo --kill-server` (add `--session <name>` for a non-de
 These are known gaps; they are planned for later:
 
 - Configuration covers only three options, key bindings and highlighting.
-- No marks or surround. Only language server gotos, buffer cycling and `ctrl-s` record jumps.
+- Marks are not saved across server restarts.
 - Textobject patterns and pairs search only the `n_lines` window around each selection.
 - Language servers: completion flattens snippets (no tab stops). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. A server that never answers a request isn't timed out.
 - Highlighting uses only `highlights.scm` and `injections.scm`: no folds, indents, locals or conceal. There is no 256-color fallback for RGB colors (truecolor is assumed), no in-editor install command and no `ensure_installed` list. Parsers stay loaded until the server exits.

@@ -12,6 +12,10 @@ pub enum CharAction {
     },
     Replace,
     SelectRegister,
+    /// `` ` ``: saves the selections as the mark named by the next key.
+    SetMark,
+    /// `'`: restores the mark named by the next key (`'` alternates).
+    GotoMark,
     /// A Lua function (id in `neo.pending`) waiting for the next key.
     Lua(u32),
 }
