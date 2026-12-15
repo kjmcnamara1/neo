@@ -496,9 +496,23 @@ fn delete_ranges(text: &Rope, sel: &Selection) -> (ChangeSet, Vec<(usize, usize)
 pub fn delete_selection(text: &Rope, sel: &Selection) -> (ChangeSet, Selection) {
     let (cs, placed) = delete_ranges(text, sel);
     let new_len = cs.len_after();
+    // Deleting the last line(s) leaves a cursor past the final line break:
+    // put it on the start of the new last line instead.
+    let last_line = (placed.iter().any(|&(s, _)| s >= new_len) && new_len > 0)
+        .then(|| {
+            let mut after = text.clone();
+            cs.apply(&mut after);
+            let last = after.char(new_len - 1);
+            (last == '\n' || last == '\r')
+                .then(|| line_start(&after, after.char_to_line(new_len - 1)))
+        })
+        .flatten();
     let ranges = placed
         .iter()
-        .map(|&(s, _)| Range::point(s, new_len))
+        .map(|&(s, _)| match last_line {
+            Some(start) if s >= new_len => Range::point(start, new_len),
+            _ => Range::point(s, new_len),
+        })
         .collect();
     (cs, selection_from(ranges, sel))
 }
@@ -1294,5 +1308,23 @@ mod tests {
         assert_eq!(apply(&t_tab, &cs_ut), "  x");
         let (cs_it, _) = indent_opts(&Rope::from("x"), &sel(&[(0, 1)]), 4, 4, false, true);
         assert_eq!(apply(&Rope::from("x"), &cs_it), "\tx");
+    }
+
+    #[test]
+    fn deleting_the_last_line_moves_to_the_new_last_line() {
+        let text = Rope::from_str("one\ntwo\nthree\n");
+        let (cs, sel) = delete_selection(&text, &Selection::single(Range::new(8, 14)));
+        let mut after = text.clone();
+        cs.apply(&mut after);
+        assert_eq!(after, "one\ntwo\n");
+        assert_eq!(sel.primary(), Range::new(4, 5));
+        // CRLF.
+        let text = Rope::from_str("a\r\nb\r\n");
+        let (_, sel) = delete_selection(&text, &Selection::single(Range::new(3, 6)));
+        assert_eq!(sel.primary(), Range::new(0, 1));
+        // Deleting inside a line keeps the cursor there.
+        let text = Rope::from_str("abc\n");
+        let (_, sel) = delete_selection(&text, &Selection::single(Range::new(1, 2)));
+        assert_eq!(sel.primary(), Range::new(1, 2));
     }
 }
