@@ -82,6 +82,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         wrap: win.options.wrap,
         linebreak: win.options.linebreak,
         breakindent: win.options.breakindent,
+        closed_folds: &[],
     };
 
     let floats: Vec<_> = win
@@ -118,6 +119,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             );
         }
         let opts = session.buffer_options(w, buffer.id);
+        let folded = session.effective_closed_folds(pane_id, &opts);
         let pane_ctx = PaneCtx {
             tab_width: opts.tab_width,
             cursorline: opts.cursorline,
@@ -130,6 +132,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             wrap: opts.wrap,
             linebreak: opts.linebreak,
             breakindent: opts.breakindent,
+            closed_folds: &folded,
             ..ctx
         };
         let rect = session.pane_body(w, pane_id, rect);
@@ -1182,6 +1185,8 @@ struct PaneCtx<'a> {
     linebreak: bool,
     /// Shift wrapped continuations by the line's indent.
     breakindent: bool,
+    /// The pane's closed fold ranges (inclusive line pairs).
+    closed_folds: &'a [(usize, usize)],
 }
 
 #[derive(Clone, Copy)]
@@ -1240,6 +1245,7 @@ fn render_pane(
         wrap,
         linebreak,
         breakindent,
+        closed_folds,
     } = *ctx;
     let yanked: &[(usize, usize)] = yank_flash
         .filter(|f| f.pane == pane.id && f.buffer == buffer.id && f.version == buffer.version)
@@ -1302,7 +1308,7 @@ fn render_pane(
         wrap: wrap && !special,
         linebreak: linebreak && !special,
         breakindent: breakindent && !special,
-        closed_folds: if special { &[][..] } else { &pane.folded[..] },
+        closed_folds: if special { &[][..] } else { closed_folds },
         virt_lines: &virt_counts,
     };
     let wrap_active = dcfg.wrap;
@@ -3058,6 +3064,51 @@ mod tests {
             shown.iter().any(|r| r.trim_end() == "dd"),
             "last wrapped row visible: {shown:?}"
         );
+    }
+
+    const FOLD_SRC: &str = "fn a() {\n    x();\n    if y {\n        z();\n    }\n}\nlet b = 1;\n";
+
+    #[test]
+    fn zc_closes_fold_and_za_reopens() {
+        use crate::core::action::FoldOp;
+        let mut f = fx(24, 8, FOLD_SRC);
+        set_sel(&mut f, vec![Range::point(0, 1)], 0);
+        f.s.apply(f.w, Action::Fold(FoldOp::Close)).unwrap();
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 0).trim_end(), "fn a() { ⋯ +5");
+        assert_eq!(row_of(&fr, 1).trim_end(), "let b = 1;");
+        f.s.apply(f.w, Action::Fold(FoldOp::Toggle)).unwrap();
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 1).trim_end(), "    x();");
+    }
+
+    #[test]
+    fn foldlevel_starts_deep_folds_closed() {
+        let mut f = fx(24, 8, FOLD_SRC);
+        f.s.window_mut(f.w).unwrap().options.foldlevel = 1;
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 0).trim_end(), "fn a() {");
+        assert_eq!(row_of(&fr, 2).trim_end(), "    if y { ⋯ +2");
+        assert_eq!(row_of(&fr, 3).trim_end(), "}");
+        assert_eq!(row_of(&fr, 4).trim_end(), "let b = 1;");
+    }
+
+    #[test]
+    fn vertical_moves_skip_closed_folds() {
+        use crate::core::action::FoldOp;
+        let mut f = fx(24, 8, FOLD_SRC);
+        set_sel(&mut f, vec![Range::point(0, 1)], 0);
+        f.s.apply(f.w, Action::Fold(FoldOp::CloseAll)).unwrap();
+        f.s.apply(f.w, Action::Move(crate::core::motion::Motion::LineDown))
+            .unwrap();
+        let win = f.s.window(f.w).unwrap();
+        let cur = f.s.pane(win.focus).unwrap().selection.primary().cursor();
+        let line =
+            f.s.buffer(f.s.pane(win.focus).unwrap().buffer)
+                .unwrap()
+                .text
+                .char_to_line(cur);
+        assert_eq!(line, 6, "j lands past the closed fold");
     }
 
     fn add_mark(f: &mut Fx, mark: crate::core::extmark::Extmark) {

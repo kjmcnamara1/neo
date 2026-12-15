@@ -11,6 +11,7 @@ pub mod edit;
 pub mod explorer;
 pub mod explorer_buffers;
 pub mod extmark;
+pub mod fold;
 pub mod history;
 pub mod ids;
 pub mod input;

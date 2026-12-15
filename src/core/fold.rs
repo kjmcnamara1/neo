@@ -1,0 +1,202 @@
+//! Folding: pure line-range computation and navigation over closed
+//! folds. Ranges are `(start, end)` inclusive buffer-line pairs with
+//! `start < end`, sorted by start.
+
+use ropey::Rope;
+
+/// The display width of `line`'s leading whitespace (tabs to the next
+/// multiple of `tab_width`).
+fn indent_of(line: &str, tab_width: usize) -> usize {
+    let mut col = 0usize;
+    for c in line.chars() {
+        match c {
+            ' ' => col += 1,
+            '\t' => col += tab_width - col % tab_width,
+            _ => break,
+        }
+    }
+    col
+}
+
+fn is_blank(line: &str) -> bool {
+    line.chars().all(|c| c == ' ' || c == '\t')
+}
+
+/// Indent-based fold ranges: a non-blank line starts a fold when the
+/// next non-blank line is more indented; the fold runs to the last
+/// non-blank line before the first line indented no deeper, plus that
+/// line itself when it only closes the block (`}`/`]`/`)` at the same
+/// indent). Blank lines inside are hidden with it; trailing blanks
+/// stay visible.
+pub fn indent_folds(text: &Rope, tab_width: usize) -> Vec<(usize, usize)> {
+    let n = text.len_lines();
+    let mut indents: Vec<Option<usize>> = Vec::with_capacity(n);
+    let mut closer: Vec<bool> = Vec::with_capacity(n);
+    for i in 0..n {
+        let raw = text.line(i).to_string();
+        let s = raw
+            .strip_suffix('\n')
+            .unwrap_or(raw.as_str())
+            .strip_suffix('\r')
+            .unwrap_or(raw.strip_suffix('\n').unwrap_or(raw.as_str()));
+        closer.push(matches!(
+            s.trim_start_matches([' ', '\t']).chars().next(),
+            Some('}' | ']' | ')')
+        ));
+        indents.push(if is_blank(s) {
+            None
+        } else {
+            Some(indent_of(s, tab_width.max(1)))
+        });
+    }
+    let mut out = Vec::new();
+    for i in 0..n {
+        let Some(d) = indents[i] else { continue };
+        // First non-blank line after `i` deeper than `d` starts it;
+        // the first at or above `d` ends it.
+        let mut j = i + 1;
+        let mut deeper = false;
+        let mut end = i;
+        while j < n {
+            match indents[j] {
+                None => {}
+                Some(k) if k > d => {
+                    deeper = true;
+                    end = j;
+                }
+                Some(_) => break,
+            }
+            j += 1;
+        }
+        if deeper && j < n && indents[j] == Some(d) && closer[j] {
+            end = j;
+        }
+        if deeper && end > i {
+            out.push((i, end));
+        }
+    }
+    out
+}
+
+/// Sorts by start (then wider first) and drops duplicates.
+pub fn normalize(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|&(s, e)| e > s);
+    ranges.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    ranges.dedup();
+    ranges
+}
+
+/// Each range with its nesting level (1 = outermost).
+pub fn with_levels(ranges: &[(usize, usize)]) -> Vec<((usize, usize), usize)> {
+    ranges
+        .iter()
+        .map(|&r| {
+            let level = 1 + ranges
+                .iter()
+                .filter(|&&(s, e)| (s, e) != r && s <= r.0 && r.1 <= e)
+                .count();
+            (r, level)
+        })
+        .collect()
+}
+
+/// The closed fold hiding `line`, if any (the widest such fold).
+pub fn containing_closed(closed: &[(usize, usize)], line: usize) -> Option<(usize, usize)> {
+    closed
+        .iter()
+        .filter(|&&(s, e)| s < line && line <= e)
+        .max_by_key(|&&(s, e)| e - s)
+        .copied()
+}
+
+/// The fold a cursor on `line` acts on: the innermost range covering
+/// it (its start line included).
+pub fn innermost_at(ranges: &[(usize, usize)], line: usize) -> Option<(usize, usize)> {
+    ranges
+        .iter()
+        .filter(|&&(s, e)| s <= line && line <= e)
+        .min_by_key(|&&(s, e)| e - s)
+        .copied()
+}
+
+/// One visible-line step from `line` over closed folds: down skips to
+/// just past a hidden stretch, up lands on its fold's start line.
+pub fn step_visible(closed: &[(usize, usize)], line: usize, down: bool) -> usize {
+    if down {
+        let mut l = line + 1;
+        while let Some((_, e)) = containing_closed(closed, l) {
+            l = e + 1;
+        }
+        l
+    } else {
+        let mut l = line.saturating_sub(1);
+        while let Some((s, _)) = containing_closed(closed, l) {
+            l = s;
+        }
+        l
+    }
+}
+
+/// Fold-start lines enclosing `line` (strictly above it), outermost
+/// first, for sticky context.
+pub fn ancestors(ranges: &[(usize, usize)], line: usize) -> Vec<usize> {
+    let mut starts: Vec<usize> = ranges
+        .iter()
+        .filter(|&&(s, e)| s < line && line <= e)
+        .map(|&(s, _)| s)
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    starts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folds(src: &str) -> Vec<(usize, usize)> {
+        indent_folds(&Rope::from_str(src), 4)
+    }
+
+    #[test]
+    fn indent_folds_nested_blocks() {
+        let src = "fn a() {\n    x();\n    if y {\n        z();\n    }\n}\nlet b = 1;\n";
+        assert_eq!(folds(src), vec![(0, 5), (2, 4)]);
+    }
+
+    #[test]
+    fn indent_folds_skip_blank_and_shallow() {
+        let src = "a\n\n  b\n\nc\n";
+        assert_eq!(folds(src), vec![(0, 2)]);
+        assert_eq!(folds("a\nb\nc\n"), Vec::<(usize, usize)>::new());
+        assert_eq!(folds(""), Vec::<(usize, usize)>::new());
+        // One deeper line is a one-line fold.
+        assert_eq!(folds("a\n  b\nc\n"), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn levels_count_containers() {
+        let r = vec![(0, 5), (2, 4), (6, 7)];
+        assert_eq!(with_levels(&r), vec![((0, 5), 1), ((2, 4), 2), ((6, 7), 1)]);
+    }
+
+    #[test]
+    fn visible_steps_skip_closed() {
+        let closed = vec![(1, 4), (6, 8)];
+        assert_eq!(step_visible(&closed, 0, true), 1);
+        assert_eq!(step_visible(&closed, 1, true), 5);
+        assert_eq!(step_visible(&closed, 5, true), 6);
+        assert_eq!(step_visible(&closed, 6, true), 9);
+        assert_eq!(step_visible(&closed, 5, false), 1);
+        assert_eq!(step_visible(&closed, 9, false), 6);
+        assert_eq!(step_visible(&closed, 6, false), 5);
+    }
+
+    #[test]
+    fn ancestors_outermost_first() {
+        let r = vec![(0, 9), (2, 7), (4, 5)];
+        assert_eq!(ancestors(&r, 5), vec![0, 2, 4]);
+        assert_eq!(ancestors(&r, 4), vec![0, 2]);
+        assert_eq!(ancestors(&r, 0), Vec::<usize>::new());
+    }
+}

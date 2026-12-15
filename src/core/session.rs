@@ -1343,6 +1343,18 @@ impl Session {
             ) {
                 ft_events.push((b.id, lang));
             }
+            // Fold caches ride along: foldmethod ranges for render and
+            // scroll math, computed at the configured tab width.
+            if b.fold_cache_version != b.version {
+                let tab = Options::resolve(&[&self.config.options]).tab_width;
+                b.indent_folds = crate::core::fold::indent_folds(&b.text, tab);
+                b.fold_tab_width = tab;
+                b.syntax_folds = match &b.syntax {
+                    Some(s) => s.fold_ranges(&b.text, &self.syntax),
+                    None => Vec::new(),
+                };
+                b.fold_cache_version = b.version;
+            }
         }
         if !wants.is_empty() {
             self.queue_installs(wants);
@@ -2709,44 +2721,68 @@ impl Session {
             return;
         };
         let (h, width) = (rect.height as usize, rect.width as usize);
-        let Some(pane) = self.panes.get(&focus) else {
+        let Some(pane_buf) = self.panes.get(&focus).map(|p| p.buffer) else {
             return;
         };
-        let options = self.buffer_options(w, pane.buffer);
-        let Some(buf) = self.buffers.get(&pane.buffer) else {
+        let options = self.buffer_options(w, pane_buf);
+        let Some(buf_len) = self.buffers.get(&pane_buf).map(|b| b.text.len_chars()) else {
             return;
         };
         if h == 0 {
             return;
         }
-        if buf.term.as_ref().is_some_and(|t| t.in_alt_screen()) && mode == Mode::Insert {
+        let term_alt = self
+            .buffers
+            .get(&pane_buf)
+            .is_some_and(|b| b.term.as_ref().is_some_and(|t| t.in_alt_screen()));
+        if term_alt && mode == Mode::Insert {
             let pane = self.panes.get_mut(&focus).expect("focused pane exists");
             pane.scroll = 0;
             pane.hscroll = 0;
             return;
         }
-        let term_live_or_alt = buf.term.as_ref().is_some_and(|t| {
-            t.in_alt_screen() || (mode == Mode::Insert && !t.local_insert && !t.draft_dirty)
-        });
-        let primary = pane.selection.primary();
-        // Display rows (wrap, closed folds, virtual lines, sticky
-        // context) need scroll math in rows, not buffer lines.
-        if self.ensure_display_applies(focus, &options) {
-            let cursor = match mode {
-                Mode::Insert => primary.head,
-                _ => primary.cursor(),
-            }
-            .min(buf.text.len_chars());
-            let line = buf.text.char_to_line(cursor);
-            self.ensure_cursor_visible_display(focus, cursor, line, &options, h, width);
-            return;
-        }
+        let primary = self
+            .panes
+            .get(&focus)
+            .expect("focused pane exists")
+            .selection
+            .primary();
         let cursor = match mode {
             Mode::Insert => primary.head,
             _ => primary.cursor(),
         }
-        .min(buf.text.len_chars());
-        let line = buf.text.char_to_line(cursor);
+        .min(buf_len);
+        let cursor_line = self
+            .buffers
+            .get(&pane_buf)
+            .map_or(0, |b| b.text.char_to_line(cursor));
+        // A cursor inside a closed fold opens the folds around it.
+        if options.foldenable {
+            let closed = self.effective_closed_folds(focus, &options);
+            if crate::core::fold::containing_closed(&closed, cursor_line).is_some() {
+                self.materialize_folds(focus, &options);
+                if let Some(pane) = self.panes.get_mut(&focus) {
+                    pane.folded
+                        .retain(|&(s, e)| !(s < cursor_line && cursor_line <= e));
+                }
+            }
+        }
+        // Display rows (wrap, closed folds, virtual lines, sticky
+        // context) need scroll math in rows, not buffer lines.
+        if self.ensure_display_applies(focus, &options) {
+            self.ensure_cursor_visible_display(focus, cursor, cursor_line, &options, h, width);
+            return;
+        }
+        let Some(pane) = self.panes.get(&focus) else {
+            return;
+        };
+        let Some(buf) = self.buffers.get(&pane.buffer) else {
+            return;
+        };
+        let term_live_or_alt = buf.term.as_ref().is_some_and(|t| {
+            t.in_alt_screen() || (mode == Mode::Insert && !t.local_insert && !t.draft_dirty)
+        });
+        let line = cursor_line;
         let so = if term_live_or_alt {
             0
         } else {
@@ -2816,6 +2852,7 @@ impl Session {
     pub(crate) fn pane_display_inputs(
         &self,
         pane_id: PaneId,
+        options: &Options,
     ) -> (Vec<(usize, usize)>, std::collections::HashMap<usize, usize>) {
         match self.panes.get(&pane_id) {
             Some(pane) => {
@@ -2823,9 +2860,68 @@ impl Session {
                     std::collections::HashMap::new,
                     crate::core::display::virt_line_counts,
                 );
-                (pane.folded.clone(), virt)
+                (self.effective_closed_folds(pane_id, options), virt)
             }
             None => (Vec::new(), std::collections::HashMap::new()),
+        }
+    }
+
+    /// All fold ranges of a buffer under `options`: the cached
+    /// `folds.scm` ranges, or indent folds (recomputed when the tab
+    /// width differs from the cache's).
+    pub(crate) fn all_fold_ranges(
+        &self,
+        buffer: BufferId,
+        options: &Options,
+    ) -> Vec<(usize, usize)> {
+        let Some(buf) = self.buffers.get(&buffer) else {
+            return Vec::new();
+        };
+        match options.foldmethod {
+            crate::core::options::FoldMethod::Syntax => buf.syntax_folds.clone(),
+            crate::core::options::FoldMethod::Indent => {
+                if buf.fold_cache_version == buf.version && buf.fold_tab_width == options.tab_width
+                {
+                    buf.indent_folds.clone()
+                } else {
+                    crate::core::fold::indent_folds(&buf.text, options.tab_width)
+                }
+            }
+        }
+    }
+
+    /// The closed folds a pane shows: its materialised set once a
+    /// fold command touched it for the shown buffer, else every fold
+    /// deeper than `foldlevel`.
+    pub(crate) fn effective_closed_folds(
+        &self,
+        pane_id: PaneId,
+        options: &Options,
+    ) -> Vec<(usize, usize)> {
+        if !options.foldenable {
+            return Vec::new();
+        }
+        let Some(pane) = self.panes.get(&pane_id) else {
+            return Vec::new();
+        };
+        if pane.fold_init_for == Some(pane.buffer) {
+            return pane.folded.clone();
+        }
+        let ranges = self.all_fold_ranges(pane.buffer, options);
+        crate::core::fold::with_levels(&ranges)
+            .into_iter()
+            .filter(|(_, level)| *level > options.foldlevel)
+            .map(|(r, _)| r)
+            .collect()
+    }
+
+    /// Freezes a pane's derived folds into its own set (fold commands
+    /// and cursor-driven opening start here).
+    pub(crate) fn materialize_folds(&mut self, pane_id: PaneId, options: &Options) {
+        let folded = self.effective_closed_folds(pane_id, options);
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.folded = folded;
+            pane.fold_init_for = Some(pane.buffer);
         }
     }
 
@@ -2842,7 +2938,7 @@ impl Session {
         h: usize,
         width: usize,
     ) {
-        let (folded, virt) = self.pane_display_inputs(focus);
+        let (folded, virt) = self.pane_display_inputs(focus, options);
         let cfg = crate::core::display::Cfg {
             width: width.max(1),
             tab_width: options.tab_width,

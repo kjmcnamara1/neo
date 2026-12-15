@@ -1,4 +1,4 @@
-use crate::core::action::{Action, Align, Case, InsertPos};
+use crate::core::action::{Action, Align, Case, FoldOp, InsertPos};
 use crate::core::diagnostic::DiagJump;
 use crate::core::key::{Key, KeyCode};
 use crate::core::keymap::{Binding, CharAction, Keymap};
@@ -162,6 +162,13 @@ pub const ACTION_NAMES: &[&str] = &[
     "align_view_bottom",
     "scroll_down",
     "scroll_up",
+    "fold_toggle",
+    "fold_close",
+    "fold_open",
+    "fold_close_subtree",
+    "fold_open_subtree",
+    "fold_close_all",
+    "fold_open_all",
     "goto_window_top",
     "goto_window_center",
     "goto_window_bottom",
@@ -362,6 +369,13 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "align_view_bottom" => act(Action::AlignView(Align::Bottom)),
         "scroll_down" => act(Action::ScrollLines(1)),
         "scroll_up" => act(Action::ScrollLines(-1)),
+        "fold_toggle" => act(Action::Fold(FoldOp::Toggle)),
+        "fold_close" => act(Action::Fold(FoldOp::Close)),
+        "fold_open" => act(Action::Fold(FoldOp::Open)),
+        "fold_close_subtree" => act(Action::Fold(FoldOp::CloseSubtree)),
+        "fold_open_subtree" => act(Action::Fold(FoldOp::OpenSubtree)),
+        "fold_close_all" => act(Action::Fold(FoldOp::CloseAll)),
+        "fold_open_all" => act(Action::Fold(FoldOp::OpenAll)),
         "goto_window_top" => act(Action::GotoWindow(Align::Top)),
         "goto_window_center" => act(Action::GotoWindow(Align::Center)),
         "goto_window_bottom" => act(Action::GotoWindow(Align::Bottom)),
@@ -527,6 +541,13 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Normal, "z b", "align_view_bottom"),
     (Scope::Normal, "z j", "scroll_down"),
     (Scope::Normal, "z k", "scroll_up"),
+    (Scope::Normal, "z a", "fold_toggle"),
+    (Scope::Normal, "z c", "fold_close"),
+    (Scope::Normal, "z o", "fold_open"),
+    (Scope::Normal, "z C", "fold_close_subtree"),
+    (Scope::Normal, "z O", "fold_open_subtree"),
+    (Scope::Normal, "z M", "fold_close_all"),
+    (Scope::Normal, "z R", "fold_open_all"),
     (Scope::Normal, "g t", "goto_window_top"),
     (Scope::Normal, "g c", "goto_window_center"),
     (Scope::Normal, "g b", "goto_window_bottom"),

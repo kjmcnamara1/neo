@@ -152,9 +152,10 @@ pub fn cursor_cols(text: &Rope, sel: &Selection, tab_width: usize) -> Vec<usize>
         .collect()
 }
 
-/// Moves every range `count` lines up or down, onto the char under
-/// display column `cols[i]` (the line's end when it is shorter), so a
-/// column survives short lines in between.
+/// Moves every range `count` visible lines up or down, onto the char
+/// under display column `cols[i]` (the line's end when it is shorter),
+/// so a column survives short lines in between. Lines hidden inside
+/// `closed` folds are skipped, one visible step at a time.
 pub fn apply_vertical(
     text: &Rope,
     sel: &Selection,
@@ -163,6 +164,7 @@ pub fn apply_vertical(
     extend: bool,
     cols: &[usize],
     tab_width: usize,
+    closed: &[(usize, usize)],
 ) -> Selection {
     if text.len_chars() == 0 {
         return sel.clone();
@@ -179,11 +181,11 @@ pub fn apply_vertical(
                 c -= 1;
             }
             let line = text.char_to_line(c);
-            let target = if up {
-                line.saturating_sub(count)
-            } else {
-                (line + count).min(last_line(text))
-            };
+            let mut target = line;
+            for _ in 0..count {
+                target = crate::core::fold::step_visible(closed, target, !up);
+            }
+            let target = target.min(last_line(text));
             let (ts, te) = (line_start(text, target), line_end(text, target));
             let col = cols.get(i).copied().unwrap_or(0);
             let pos = layout_line(&text.slice(ts..te).to_string(), tab_width)

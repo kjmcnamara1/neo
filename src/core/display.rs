@@ -293,6 +293,15 @@ pub fn step_display(text: &ropey::Rope, cfg: &Cfg, pos: usize, down: bool) -> us
     let line = text.char_to_line(pos).min(last);
     let ls = line_start(text, line);
     let rel = pos - ls;
+    // A cursor hidden inside a closed fold steps out of it.
+    if let Some((s, e)) = crate::core::fold::containing_closed(cfg.closed_folds, line) {
+        return if down {
+            line_start(text, (e + 1).min(last))
+        } else {
+            let sls = line_start(text, s);
+            sls + rel.min(line_end(text, s) - sls)
+        };
+    }
     let line_text = text.slice(ls..line_end(text, line)).to_string();
     let segs = line_segments(&line_text, cfg.width, cfg.tab_width, true, cfg.linebreak);
     let si = segs
@@ -335,6 +344,30 @@ pub fn step_display(text: &ropey::Rope, cfg: &Cfg, pos: usize, down: bool) -> us
     } else {
         return pos;
     };
+    // Crossing into a closed fold lands on its far side's row.
+    let (tline, tsegs, tsi) =
+        if let Some((s, e)) = crate::core::fold::containing_closed(cfg.closed_folds, tline) {
+            if down {
+                let nl = (e + 1).min(last);
+                let t = text
+                    .slice(line_start(text, nl)..line_end(text, nl))
+                    .to_string();
+                (
+                    nl,
+                    line_segments(&t, cfg.width, cfg.tab_width, true, cfg.linebreak),
+                    0,
+                )
+            } else {
+                let t = text
+                    .slice(line_start(text, s)..line_end(text, s))
+                    .to_string();
+                let ts = line_segments(&t, cfg.width, cfg.tab_width, true, cfg.linebreak);
+                let top = ts.len() - 1;
+                (s, ts, top)
+            }
+        } else {
+            (tline, tsegs, tsi)
+        };
     let tls = line_start(text, tline);
     let ttext = text.slice(tls..line_end(text, tline)).to_string();
     let tseg = tsegs[tsi];

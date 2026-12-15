@@ -52,6 +52,8 @@ pub enum Action {
     /// `zz`/`zt`/`zb`: scroll so the cursor's line is centred, at the top
     /// or at the bottom.
     AlignView(Align),
+    /// `za`/`zc`/`zo`/`zC`/`zO`/`zM`/`zR`: fold operations.
+    Fold(FoldOp),
     /// `gt`/`gc`/`gb`: the cursor to the top, middle or bottom visible line.
     GotoWindow(Align),
     /// `X`: selections grown to whole lines.
@@ -316,6 +318,19 @@ pub enum Align {
     Bottom,
 }
 
+/// A `z*` fold operation (`za` toggle … `zR` open all).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoldOp {
+    Toggle,
+    Close,
+    Open,
+    CloseSubtree,
+    OpenSubtree,
+    CloseAll,
+    OpenAll,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Case {
@@ -526,6 +541,9 @@ impl Session {
                 };
                 let last = last_line(&v.text);
                 self.pane_mut(focus).expect("focused pane exists").scroll = scroll.min(last);
+            }
+            Action::Fold(op) => {
+                self.fold_op(w, op);
             }
             Action::GotoWindow(align) => {
                 let h = self.focused_height(w).max(1);
@@ -1811,6 +1829,10 @@ impl Session {
                 _ => None,
             });
             let c = sticky.unwrap_or_else(|| cursor_cols(&v.text, &base, tab_width));
+            let closed_folds = self.pane(focus).map_or_else(Vec::new, |p| {
+                let o = self.buffer_options(w, p.buffer);
+                self.effective_closed_folds(focus, &o)
+            });
             let moved = apply_vertical(
                 &v.text,
                 &base,
@@ -1819,6 +1841,7 @@ impl Session {
                 extend,
                 &c,
                 tab_width,
+                &closed_folds,
             );
             cols = Some(c);
             moved
@@ -1843,6 +1866,103 @@ impl Session {
         }
     }
 
+    /// A `z*` fold operation on the focused pane. Materialises the
+    /// pane's derived folds first; closing a fold the cursor sits
+    /// inside moves the cursor to the fold's start line.
+    fn fold_op(&mut self, w: WindowId, op: FoldOp) {
+        let focus = self.focused_pane_id(w);
+        let Some(pane_buf) = self.pane(focus).map(|p| p.buffer) else {
+            return;
+        };
+        let options = self.buffer_options(w, pane_buf);
+        let ranges = self.all_fold_ranges(pane_buf, &options);
+        if ranges.is_empty() {
+            return;
+        }
+        self.materialize_folds(focus, &options);
+        let v = self.view(w);
+        let len = v.text.len_chars();
+        let primary = v.sel.primary();
+        let cpos = if v.mode == Mode::Insert {
+            primary.head
+        } else {
+            primary.cursor()
+        }
+        .min(len);
+        let line = v.text.char_to_line(cpos);
+        {
+            let pane = self.pane_mut(focus).expect("focused pane exists");
+            match op {
+                FoldOp::CloseAll => pane.folded = ranges.clone(),
+                FoldOp::OpenAll => pane.folded.clear(),
+                FoldOp::Toggle | FoldOp::Close | FoldOp::Open => {
+                    if let Some(target) = crate::core::fold::innermost_at(&ranges, line) {
+                        let closed = pane.folded.contains(&target);
+                        let close = match op {
+                            FoldOp::Toggle => !closed,
+                            FoldOp::Close => true,
+                            _ => false,
+                        };
+                        if close {
+                            if !closed {
+                                pane.folded.push(target);
+                            }
+                        } else {
+                            pane.folded.retain(|&r| r != target);
+                        }
+                    }
+                }
+                FoldOp::CloseSubtree | FoldOp::OpenSubtree => {
+                    if let Some(target) = crate::core::fold::innermost_at(&ranges, line) {
+                        let subtree = |r: &(usize, usize)| r.0 >= target.0 && r.1 <= target.1;
+                        if op == FoldOp::CloseSubtree {
+                            for r in ranges.iter().filter(|r| subtree(r)) {
+                                if !pane.folded.contains(r) {
+                                    pane.folded.push(*r);
+                                }
+                            }
+                        } else {
+                            pane.folded.retain(|r| !subtree(r));
+                        }
+                    }
+                }
+            }
+            pane.folded = crate::core::fold::normalize(pane.folded.clone());
+        }
+        // Cursors a freshly closed fold hides move to its start line.
+        let folded = self.effective_closed_folds(focus, &options);
+        if folded.is_empty() {
+            return;
+        }
+        let pane = self.pane_mut(focus).expect("focused pane exists");
+        let sel = pane.selection.clone();
+        let primary_idx = sel.primary_index();
+        let mut ranges_out = Vec::with_capacity(sel.ranges().len());
+        let mut moved = false;
+        for r in sel.ranges() {
+            let pos = if v.mode == Mode::Insert {
+                r.head
+            } else {
+                r.cursor()
+            }
+            .min(len);
+            let l = v.text.char_to_line(pos);
+            match crate::core::fold::containing_closed(&folded, l) {
+                Some((s, _)) => {
+                    let ls = crate::core::text::line_start(&v.text, s);
+                    let rel = pos - crate::core::text::line_start(&v.text, l);
+                    let le = crate::core::text::line_end(&v.text, s);
+                    moved = true;
+                    ranges_out.push(r.put_cursor(ls + rel.min(le - ls), len, true));
+                }
+                None => ranges_out.push(*r),
+            }
+        }
+        if moved {
+            pane.selection = Selection::new(ranges_out, primary_idx);
+        }
+    }
+
     /// `gj`/`gk` with wrap on: each range steps `count` display rows
     /// through the same expansion rendering uses.
     fn display_line_move(
@@ -1857,7 +1977,7 @@ impl Session {
         let focus = self.focused_pane_id(w);
         let pane_buf = self.pane(focus).map_or_else(|| BufferId(0), |p| p.buffer);
         let options = self.buffer_options(w, pane_buf);
-        let (folded, virt) = self.pane_display_inputs(focus);
+        let (folded, virt) = self.pane_display_inputs(focus, &options);
         let width = self
             .text_rect(w, focus)
             .map_or(1, |r| (r.width as usize).max(1));

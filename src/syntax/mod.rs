@@ -449,6 +449,51 @@ impl Syntax {
         }
         out
     }
+
+    /// The `folds.scm` `@fold` captures of every layer as inclusive
+    /// line ranges, for `foldmethod=syntax`. Uses only cached
+    /// queries; patterns run without predicate evaluation (a
+    /// `folds.scm` that predicates on text may over- or under-match).
+    pub fn fold_ranges(&self, text: &Rope, loader: &SyntaxLoader) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for layer in &self.layers {
+            let Some(q) = loader.cached_query(&layer.lang, "folds") else {
+                continue;
+            };
+            let Some(fold_idx) = q.query.capture_names().iter().position(|n| *n == "fold") else {
+                continue;
+            };
+            let mut cursor = QueryCursor::new();
+            cursor.set_match_limit(QUERY_MATCH_LIMIT);
+            let provider = |node: Node| bytes_of(text, node.byte_range());
+            let mut matches = cursor.matches_with_options(
+                &q.query,
+                layer.tree.root_node(),
+                provider,
+                QueryCursorOptions::default(),
+            );
+            while let Some(m) = matches.next() {
+                for cap in m.captures() {
+                    if cap.index as usize != fold_idx {
+                        continue;
+                    }
+                    let r = cap.node.byte_range();
+                    let end = r.end.min(text.len_bytes());
+                    let start_line = text.byte_to_line(r.start.min(text.len_bytes()));
+                    let mut end_line = text.byte_to_line(end);
+                    // A node ending at column 0 of the next line folds
+                    // up to the line before.
+                    if end_line > start_line && text.line_to_byte(end_line) == end {
+                        end_line -= 1;
+                    }
+                    if end_line > start_line {
+                        out.push((start_line, end_line));
+                    }
+                }
+            }
+        }
+        crate::core::fold::normalize(out)
+    }
 }
 
 /// One query match: the layer's language and its captures by name (no
@@ -799,6 +844,7 @@ impl Run<'_> {
 fn warm(loader: &mut SyntaxLoader, lang: &str) {
     loader.query(lang, "highlights");
     loader.query(lang, "injections");
+    loader.query(lang, "folds");
 }
 
 /// `Some(value)` when the match `set!` `key`.
