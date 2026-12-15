@@ -1323,17 +1323,17 @@ mod tests {
         let text = Rope::from_str("é 12\n(neo \"if\")\n7");
         let s = parsed(&text, &mut l);
         let all = span_list(&s, &text, 0..text.len_chars(), &l);
-        let num = |a, b| (a, b, "@number.neotest".to_string(), 100, 0, 1);
+        let num = |a, b| (a, b, "@number.neotest".to_string(), 100, 0, 3);
         assert!(all.contains(&num(2, 4)), "{all:?}");
         assert!(all.contains(&num(16, 17)), "{all:?}");
         // The injected `if` is a keyword at depth 1 (pattern 4).
         assert!(
-            all.contains(&(11, 13, "@keyword.neotest".to_string(), 100, 1, 4)),
+            all.contains(&(11, 13, "@keyword.neotest".to_string(), 100, 1, 6)),
             "{all:?}"
         );
         // The parent's string covers it at depth 0.
         assert!(
-            all.contains(&(10, 14, "@string.neotest".to_string(), 100, 0, 2)),
+            all.contains(&(10, 14, "@string.neotest".to_string(), 100, 0, 4)),
             "{all:?}"
         );
         // Only line 0: nothing from later lines.

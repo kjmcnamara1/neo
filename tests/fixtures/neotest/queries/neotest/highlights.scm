@@ -1,3 +1,5 @@
+("(") @punctuation.bracket
+(")") @punctuation.bracket
 (comment) @comment
 (number) @number
 (string) @string

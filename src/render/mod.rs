@@ -20,8 +20,8 @@ use crate::core::session::{Flash, Pane, Session, Window};
 use crate::core::text::{inside_crlf, last_line};
 use crate::core::visual::{char_col, layout_line};
 use crate::highlight::Highlights;
-use crate::syntax::SyntaxLoader;
 use crate::syntax::predicates::MatchEnv;
+use crate::syntax::{HlSpan, SyntaxLoader};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1283,7 +1283,7 @@ fn render_pane(
         indent_width,
         indent_guides,
         dim_scope,
-        rainbow_delimiters: _rainbow_delimiters,
+        rainbow_delimiters,
         scrollbar: _scrollbar,
         bigfile,
     } = *ctx;
@@ -1379,9 +1379,15 @@ fn render_pane(
     let base_zero = Style::default();
     let syntax = match (&buffer.items, &buffer.multi, &buffer.term) {
         (Some(layer), _, _) => item_styles(buffer, layer, first..last, pane.hl_ns, base_zero, hl),
-        (None, Some(multi), _) => {
-            multi_styles(session, multi, visible.clone(), pane.hl_ns, base_zero, hl)
-        }
+        (None, Some(multi), _) => multi_styles(
+            session,
+            multi,
+            visible.clone(),
+            pane.hl_ns,
+            base_zero,
+            hl,
+            rainbow_delimiters,
+        ),
         (None, None, Some(term)) => {
             term_styles(buffer, term, first..last, visible.clone(), base_zero)
         }
@@ -1394,6 +1400,7 @@ fn render_pane(
             hl,
             loader,
             user_lua,
+            rainbow_delimiters,
         ),
     };
     let ext = extmark_layers(buffer, first..last, visible.clone(), pane.hl_ns, hl);
@@ -2454,6 +2461,7 @@ fn multi_styles(
     ns: u32,
     normal: Style,
     hl: &Highlights,
+    rainbow: bool,
 ) -> Vec<Style> {
     let mut styles = vec![normal; visible.len()];
     let header = normal.overlaid(hl.resolve(ns, "MultiHeader"));
@@ -2478,6 +2486,7 @@ fn multi_styles(
             hl,
             &session.syntax,
             session.lua.as_ref(),
+            rainbow,
         );
         styles[a - visible.start..a - visible.start + st.len()].copy_from_slice(&st);
     }
@@ -2493,6 +2502,7 @@ fn multi_styles(
 /// Rendering holds `&Session`, so this only uses queries the loader has
 /// already compiled; `Session::update_syntax` (run before every render)
 /// warms them. A layer whose query isn't compiled draws unhighlighted.
+#[allow(clippy::too_many_arguments)]
 fn syntax_styles(
     buffer: &Buffer,
     visible: std::ops::Range<usize>,
@@ -2501,6 +2511,7 @@ fn syntax_styles(
     hl: &Highlights,
     loader: &SyntaxLoader,
     user_lua: Option<&mlua::Lua>,
+    rainbow: bool,
 ) -> Vec<Style> {
     let mut styles = vec![normal; visible.len()];
     let Some(syntax) = &buffer.syntax else {
@@ -2528,6 +2539,56 @@ fn syntax_styles(
         if from < to {
             for st in &mut styles[from..to] {
                 *st = st.overlaid(group);
+            }
+        }
+    }
+    if rainbow {
+        // Rainbow delimiters: recolour `@punctuation.bracket` spans by
+        // nesting depth. Depth counts from the visible range's start.
+        const COLORS: [&str; 7] = ["Red", "Yellow", "Blue", "Orange", "Green", "Violet", "Cyan"];
+        let mut brackets: Vec<&HlSpan> = spans
+            .iter()
+            .filter(|s| s.group.starts_with("@punctuation.bracket"))
+            .collect();
+        brackets.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+        let mut stack: Vec<char> = Vec::new();
+        let mut seen_start: Option<usize> = None;
+        for s in brackets {
+            if seen_start == Some(s.start) {
+                continue;
+            }
+            seen_start = Some(s.start);
+            let Some(ch) = buffer.text.get_char(s.start) else {
+                continue;
+            };
+            let depth = match ch {
+                '(' | '[' | '{' => {
+                    stack.push(ch);
+                    stack.len()
+                }
+                ')' | ']' | '}' => {
+                    let open = match ch {
+                        ')' => '(',
+                        ']' => '[',
+                        _ => '{',
+                    };
+                    if stack.last() == Some(&open) {
+                        stack.pop();
+                    }
+                    stack.len() + 1
+                }
+                _ => continue,
+            };
+            let style = hl.resolve(
+                ns,
+                &format!("RainbowDelimiter{}", COLORS[(depth - 1) % COLORS.len()]),
+            );
+            let from = s.start.max(visible.start) - visible.start;
+            let to = s.end.min(visible.end).saturating_sub(visible.start);
+            if from < to {
+                for st in &mut styles[from..to] {
+                    *st = st.overlaid(style);
+                }
             }
         }
     }
@@ -3331,6 +3392,61 @@ mod tests {
         set_opt(&mut f, "bigfile_threshold", "10");
         let fr = frame(&f);
         assert_eq!(fr.grid.get(3, 1).symbol, " ", "no guides in a big buffer");
+    }
+
+    #[test]
+    fn rainbow_delimiters_colour_by_depth() {
+        let Some(rt) = crate::test_support::fixture_runtime() else {
+            return;
+        };
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/neotest");
+        let mut f = fx(24, 4, "");
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            format!(
+                "runtimepath = [{:?}, {:?}]\n[filetype.extension]\nnt = \"neotest\"\n",
+                rt.display().to_string(),
+                fixture.display().to_string()
+            ),
+        )
+        .unwrap();
+        f.s.load_config(dir);
+        // load_config recomputed the window options; re-apply the
+        // screen-exact ones fx() set.
+        let win = f.s.window_mut(f.w).unwrap();
+        win.options.number = false;
+        win.options.relativenumber = false;
+        win.options.bufferline = false;
+        win.options.signcolumn = crate::core::options::SignColumn::No;
+        let p = f._tmp.path().join("f.nt");
+        std::fs::write(&p, "((a) b)\n").unwrap();
+        f.s.apply(
+            f.w,
+            Action::OpenFile {
+                path: p,
+                force: false,
+            },
+        )
+        .unwrap();
+        f.s.window_mut(f.w).unwrap().options.rainbow_delimiters = true;
+        set_sel(&mut f, vec![Range::point(2, 3)], 0);
+        f.s.update_syntax();
+        let fr = frame(&f);
+        // `((a) b)`: depths 1, 2, 2, 1 -> Red, Yellow, Yellow, Red.
+        assert_eq!(fr.grid.get(0, 0).style.fg, Color::Indexed(1));
+        assert_eq!(fr.grid.get(1, 0).style.fg, Color::Indexed(3));
+        assert_eq!(fr.grid.get(3, 0).style.fg, Color::Indexed(3));
+        assert_eq!(fr.grid.get(6, 0).style.fg, Color::Indexed(1));
+        f.s.window_mut(f.w).unwrap().options.rainbow_delimiters = false;
+        let fr = frame(&f);
+        assert_ne!(
+            fr.grid.get(1, 0).style.fg,
+            Color::Indexed(3),
+            "off keeps @punctuation"
+        );
     }
 
     fn add_mark(f: &mut Fx, mark: crate::core::extmark::Extmark) {

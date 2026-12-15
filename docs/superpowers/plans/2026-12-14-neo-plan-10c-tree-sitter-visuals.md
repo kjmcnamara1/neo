@@ -37,8 +37,8 @@
 
 ### Task 3: Rainbow delimiters (`3.8`)
 
-- [ ] Depth recolour of `@punctuation.bracket` spans in `syntax_styles`, gated by the option; tests (fixture grammar or unit-level span test).
-- [ ] Commit `feat: rainbow delimiters`.
+- [x] Depth recolour of `@punctuation.bracket` spans in `syntax_styles`, gated by the option; tests (fixture grammar or unit-level span test).
+- [x] Commit `feat: rainbow delimiters`.
 
 ### Task 4: Scrollbar (`3.12`)
 
