@@ -92,6 +92,8 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         rainbow_delimiters: win.options.rainbow_delimiters,
         scrollbar: win.options.scrollbar,
         bigfile: false,
+        diagnostics: win.options.diagnostics,
+        treesitter: win.options.treesitter,
     };
 
     let floats: Vec<_> = win
@@ -163,6 +165,8 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             rainbow_delimiters: opts.rainbow_delimiters,
             scrollbar: opts.scrollbar,
             bigfile: buffer.text.len_bytes() > opts.bigfile_threshold,
+            diagnostics: opts.diagnostics,
+            treesitter: opts.treesitter,
             ..ctx
         };
         let rect = session.pane_body(w, pane_id, rect);
@@ -217,6 +221,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             (cx, cy),
             popup,
             (float, float.overlaid(session.highlights.ui("PmenuSel"))),
+            |g| float.overlaid(session.highlights.ui(g)),
         );
     }
     if let (Some(menu), Some((cx, cy))) = (&win.menu, cursor) {
@@ -275,10 +280,12 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         Mode::Insert => CursorShape::Bar,
         Mode::Extend => CursorShape::Underline,
     };
-    let focus_frozen = session
-        .pane(win.focus)
-        .is_some_and(|p| p.frozen().is_some());
-    let (_, mode_group) = statusline::mode_name(mode, focus_frozen);
+    let focus_pane = session.pane(win.focus);
+    let focus_frozen = focus_pane.is_some_and(|p| p.frozen().is_some());
+    let focus_term = focus_pane
+        .and_then(|p| session.buffer(p.buffer))
+        .is_some_and(|b| b.term.is_some());
+    let (_, mode_group) = statusline::mode_name(mode, focus_frozen, focus_term);
     let mut cursor_color = session.highlights.ui(&format!("Mode{mode_group}")).bg;
     if mode == Mode::Insert
         && let Some(term) = session
@@ -669,6 +676,7 @@ fn render_popup(
     (cx, cy): (u16, u16),
     popup: &Popup,
     (style, emphasis_style): (Style, Style),
+    group_style: impl Fn(&str) -> Style,
 ) {
     let rows_avail = height.saturating_sub(1) as usize;
     if rows_avail == 0 || width < 3 {
@@ -720,6 +728,13 @@ fn render_popup(
     for (i, r) in rows.iter().enumerate() {
         let y = (top + i) as u16;
         grid.put_line(x as u16, y, box_w as u16, &format!(" {r} "), style, 1);
+        if popup.groups && origin[i].1 == 0 {
+            let name = r.split(' ').next().unwrap_or("");
+            let gs = group_style(name);
+            for c in 0..name.chars().count().min(content_w) {
+                grid.set_style((x + 1 + c) as u16, y, gs);
+            }
+        }
         let Some((eline, span)) = &popup.emphasis else {
             continue;
         };
@@ -1330,6 +1345,10 @@ struct PaneCtx<'a> {
     scrollbar: bool,
     /// The buffer is over `bigfile_threshold`: no syntax or heavy visuals.
     bigfile: bool,
+    /// Show diagnostic underlines/signs/markers.
+    diagnostics: bool,
+    /// Apply tree-sitter highlighting.
+    treesitter: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1397,6 +1416,8 @@ fn render_pane(
         rainbow_delimiters,
         scrollbar,
         bigfile,
+        diagnostics,
+        treesitter,
     } = *ctx;
     let yanked: &[(usize, usize)] = yank_flash
         .filter(|f| f.pane == pane.id && f.buffer == buffer.id && f.version == buffer.version)
@@ -1490,6 +1511,7 @@ fn render_pane(
     let base_zero = Style::default();
     let syntax = match (&buffer.items, &buffer.multi, &buffer.term) {
         (Some(layer), _, _) => item_styles(buffer, layer, first..last, pane.hl_ns, base_zero, hl),
+        (None, Some(_), None) if !treesitter => vec![Style::default(); visible.len()],
         (None, Some(multi), _) => multi_styles(
             session,
             multi,
@@ -1502,7 +1524,9 @@ fn render_pane(
         (None, None, Some(term)) => {
             term_styles(buffer, term, first..last, visible.clone(), base_zero)
         }
-        (None, None, None) if bigfile => vec![Style::default(); visible.len()],
+        (None, None, None) if bigfile || !treesitter => {
+            vec![Style::default(); visible.len()]
+        }
         (None, None, None) => syntax_styles(
             buffer,
             visible.clone(),
@@ -1523,12 +1547,16 @@ fn render_pane(
         }
     }
     let multi_diags;
-    let diagnostics = match &buffer.multi {
-        Some(_) => {
-            multi_diags = session.multi_diagnostics(buffer.id, visible.clone());
-            &multi_diags[..]
+    let diagnostics: &[Diagnostic] = if !diagnostics {
+        &[]
+    } else {
+        match &buffer.multi {
+            Some(_) => {
+                multi_diags = session.multi_diagnostics(buffer.id, visible.clone());
+                &multi_diags[..]
+            }
+            None => &buffer.diagnostics[..],
         }
-        None => &buffer.diagnostics[..],
     };
     let diags = diagnostic_marks(&buffer.text, diagnostics, first..last, visible.clone());
     let multi_rows = buffer.multi.as_ref().map(|m| {
@@ -1596,7 +1624,8 @@ fn render_pane(
     let diag_sign: [Style; 4] =
         SEVERITIES.map(|s| hl.resolve(pane.hl_ns, &format!("DiagnosticSign{}", s.group())));
     let selection = hl.resolve(pane.hl_ns, "Selection");
-    let (_, mode_group) = statusline::mode_name(mode, pane.frozen().is_some());
+    let (_, mode_group) =
+        statusline::mode_name(mode, pane.frozen().is_some(), buffer.term.is_some());
     let primary_style = hl.resolve(pane.hl_ns, &format!("Cursor{mode_group}"));
     let (secondary_style, inactive_style) = (
         hl.resolve(pane.hl_ns, "CursorSecondary"),
@@ -1693,66 +1722,8 @@ fn render_pane(
         None
     };
 
-    // Scrollbar markers per buffer line, by priority (diagnostics win
-    // over extmark signs over search over trailing whitespace). Screen
-    // rows are derived from these after the glyph loop.
     let scrollbar_ok = scrollbar && !special && !bigfile && rect.width >= 2 && rect.height > 0;
     let thumb_style = hl.resolve(pane.hl_ns, "ScrollbarThumb");
-    let sb_by_line: HashMap<usize, (u8, Style)> = if scrollbar_ok {
-        let mut map: HashMap<usize, (u8, Style)> = HashMap::new();
-        let put = |line: usize, prio: u8, st: Style, map: &mut HashMap<usize, (u8, Style)>| {
-            let e = map.entry(line).or_insert((0, st));
-            if prio > e.0 {
-                *e = (prio, st);
-            }
-        };
-        for d in diagnostics {
-            let l = buffer
-                .text
-                .char_to_line(d.range.start.min(buffer.text.len_chars()));
-            put(
-                l,
-                100 - d.severity as u8 * 10,
-                diag_sign[d.severity as usize - 1],
-                &mut map,
-            );
-        }
-        let mut sign_styles: HashMap<&str, Style> = HashMap::new();
-        for m in buffer.extmarks.all() {
-            if m.sign.is_some() {
-                let st = match m.sign_hl.as_deref() {
-                    Some(g) => *sign_styles
-                        .entry(g)
-                        .or_insert_with(|| hl.resolve(pane.hl_ns, g)),
-                    None => sign_col,
-                };
-                let l = buffer
-                    .text
-                    .char_to_line(m.start.min(buffer.text.len_chars()));
-                put(l, 50, st, &mut map);
-            }
-        }
-        if let Some(re) = search {
-            for r in crate::core::search::matches_in(&buffer.text, re, 0..buffer.text.len_chars()) {
-                let l = buffer.text.char_to_line(r.from());
-                put(l, 40, search_style, &mut map);
-            }
-        }
-        for (i, l) in buffer.text.lines().enumerate() {
-            let mut last = None;
-            for c in l.chars() {
-                if c != '\n' && c != '\r' {
-                    last = Some(c);
-                }
-            }
-            if matches!(last, Some(' ') | Some('\t')) {
-                put(i, 10, nontext_style, &mut map);
-            }
-        }
-        map
-    } else {
-        HashMap::new()
-    };
 
     let folded_style = hl.resolve(pane.hl_ns, "Folded");
     let context_style = hl.resolve(pane.hl_ns, "Context");
@@ -1978,17 +1949,17 @@ fn render_pane(
             if dimmed {
                 base = base.overlaid(dim_style);
             }
-            // Indent guide: a space in the leading whitespace on an
-            // indent-step boundary.
+            // Indent guide: a space in the leading whitespace at the
+            // left edge of an indent step (left-aligned in its block).
             let guide_glyph = guide_row
                 && g.char_start < leading_chars
                 && buffer.text.char(abs_start) == ' '
-                && gcol % indent_w == indent_w - 1;
+                && gcol.is_multiple_of(indent_w);
             if guide_glyph {
                 let st = if scope_level > 0
                     && scope_lo <= idx
                     && idx < scope_hi
-                    && gcol == scope_level * indent_w - 1
+                    && gcol == (scope_level - 1) * indent_w
                 {
                     indent_scope_styles[(scope_level - 1) % 8]
                 } else {
@@ -2405,34 +2376,21 @@ fn render_pane(
             }
         }
     }
-    // Scrollbar: thumb over the visible window, markers over it, on the
-    // pane's last text column.
-    if scrollbar_ok && main_h > 0 {
+    // Scrollbar: a thumb over the visible window on the pane's last text
+    // column, hidden while the whole buffer fits.
+    if scrollbar_ok && main_h > 0 && (first > 0 || last < shown_lines) {
         let total = shown_lines.max(1);
         let h = main_h as usize;
         let row_of_line = |l: usize| (l * h / total).min(h - 1);
-        let mut sb_rows: HashMap<usize, (u8, Style)> = HashMap::new();
-        for (&line, &(prio, st)) in &sb_by_line {
-            let r = row_of_line(line);
-            let e = sb_rows.entry(r).or_insert((0, st));
-            if prio > e.0 {
-                *e = (prio, st);
-            }
-        }
         let (t0, t1) = (
             row_of_line(first),
             row_of_line(last.saturating_sub(1).max(first)),
         );
         let x = rect.x + rect.width - 1;
-        for r in 0..h {
-            let (sym, st) = match sb_rows.get(&r) {
-                Some(&(_, st)) => ("●", st),
-                None if (t0..=t1).contains(&r) => ("█", thumb_style),
-                None => continue,
-            };
+        for r in t0..=t1 {
             let y = rect.y + sticky_rows as u16 + r as u16;
-            let style = grid.get(x, y).style.overlaid(st);
-            grid.put(x, y, sym, style);
+            let style = grid.get(x, y).style.overlaid(thumb_style);
+            grid.put(x, y, "█", style);
         }
     }
     terminal_cursor
@@ -3460,7 +3418,7 @@ mod tests {
         win.options.wrap = true;
         win.options.breakindent = true;
         let fr = frame(&f);
-        assert_eq!(row_of(&fr, 0).trim_end(), "  abcdef");
+        assert_eq!(row_of(&fr, 0).trim_end(), "│ abcdef");
         assert_eq!(row_of(&fr, 1).trim_end(), "  ghij");
     }
 
@@ -3514,7 +3472,7 @@ mod tests {
         assert_eq!(row_of(&fr, 1).trim_end(), "let b = 1;");
         f.s.apply(f.w, Action::Fold(FoldOp::Toggle)).unwrap();
         let fr = frame(&f);
-        assert_eq!(row_of(&fr, 1).trim_end(), "   │x();");
+        assert_eq!(row_of(&fr, 1).trim_end(), "│   x();");
     }
 
     #[test]
@@ -3550,6 +3508,7 @@ mod tests {
     fn sticky_context_pins_fold_ancestors_above_the_view() {
         let mut f = fx(24, 4, FOLD_SRC);
         f.s.window_mut(f.w).unwrap().options.sticky_context = 2;
+        f.s.window_mut(f.w).unwrap().options.scrollbar = false;
         // Cursor on line 3 (`z();`), view scrolled to line 3: both
         // fold ancestors (lines 0 and 2) pin above it.
         set_sel(&mut f, vec![Range::point(38, 39)], 0);
@@ -3558,21 +3517,21 @@ mod tests {
         let fr = frame(&f);
         assert_eq!(row_of(&fr, 0).trim_end(), "fn a() {");
         assert_eq!(row_of(&fr, 1).trim_end(), "    if y {");
-        assert_eq!(row_of(&fr, 2).trim_end(), "   │   │z();");
+        assert_eq!(row_of(&fr, 2).trim_end(), "│   │   z();");
     }
 
     #[test]
     fn indent_guides_paint_step_boundaries() {
         let mut f = fx(24, 8, FOLD_SRC);
         let fr = frame(&f);
-        assert_eq!(fr.grid.get(3, 1).symbol, "│");
-        assert_eq!(fr.grid.get(3, 1).style.fg, Color::Indexed(238));
-        assert_eq!(fr.grid.get(7, 3).symbol, "│");
-        assert_eq!(fr.grid.get(7, 3).style.fg, Color::Indexed(239));
+        assert_eq!(fr.grid.get(0, 1).symbol, "│");
+        assert_eq!(fr.grid.get(0, 1).style.fg, Color::Indexed(238));
+        assert_eq!(fr.grid.get(4, 3).symbol, "│");
+        assert_eq!(fr.grid.get(4, 3).style.fg, Color::Indexed(239));
         // Off entirely with the option.
         f.s.window_mut(f.w).unwrap().options.indent_guides = false;
         let fr = frame(&f);
-        assert_eq!(fr.grid.get(3, 1).symbol, " ");
+        assert_eq!(fr.grid.get(0, 1).symbol, " ");
     }
 
     #[test]
@@ -3582,9 +3541,9 @@ mod tests {
         // boundary guide is the scope colour, line 1's is not.
         set_sel(&mut f, vec![Range::point(37, 38)], 0);
         let fr = frame(&f);
-        assert_eq!(fr.grid.get(7, 3).symbol, "│");
-        assert_eq!(fr.grid.get(7, 3).style.fg, Color::Indexed(245));
-        assert_eq!(fr.grid.get(3, 1).style.fg, Color::Indexed(238));
+        assert_eq!(fr.grid.get(4, 3).symbol, "│");
+        assert_eq!(fr.grid.get(4, 3).style.fg, Color::Indexed(245));
+        assert_eq!(fr.grid.get(0, 1).style.fg, Color::Indexed(238));
     }
 
     #[test]
@@ -3675,22 +3634,20 @@ mod tests {
     }
 
     #[test]
-    fn scrollbar_thumb_and_markers_on_last_column() {
+    fn scrollbar_thumb_on_last_column() {
         let mut f = fx(20, 4, "l0\nl1 \nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n");
         f.s.window_mut(f.w).unwrap().options.scrollbar = true;
-        let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
-        // Error on line 9 (char 28); line 1 has trailing whitespace.
-        f.s.buffer_mut(b).unwrap().diagnostics = vec![diag(28, 29, Severity::Error, "e")];
         let fr = frame(&f);
-        assert_eq!(fr.grid.get(19, 3).symbol, "●", "diagnostic marker");
-        assert_eq!(fr.grid.get(19, 3).style.fg, Color::Indexed(1));
-        assert_eq!(fr.grid.get(19, 0).symbol, "●", "trailing-whitespace marker");
+        assert_eq!(fr.grid.get(19, 0).symbol, "█", "thumb");
+        assert_eq!(fr.grid.get(19, 0).style.fg, Color::Indexed(245));
         assert_eq!(fr.grid.get(19, 1).symbol, "█", "thumb");
-        assert_eq!(fr.grid.get(19, 1).style.fg, Color::Indexed(245));
-        assert_eq!(fr.grid.get(19, 2).symbol, " ", "no marker, no thumb");
+        assert_eq!(fr.grid.get(19, 3).symbol, " ", "below the thumb");
         f.s.window_mut(f.w).unwrap().options.scrollbar = false;
         let fr = frame(&f);
-        assert_eq!(fr.grid.get(19, 1).symbol, " ");
+        assert_eq!(fr.grid.get(19, 0).symbol, " ");
+        let mut f = fx(20, 4, "short\n");
+        f.s.window_mut(f.w).unwrap().options.scrollbar = true;
+        assert_eq!(frame(&f).grid.get(19, 0).symbol, " ", "fits: no thumb");
     }
 
     fn add_mark(f: &mut Fx, mark: crate::core::extmark::Extmark) {
@@ -3814,6 +3771,18 @@ mod tests {
         assert_eq!(fr.grid.lines()[0], "let x ■ bad th");
         assert_eq!(fr.grid.get(6, 0).style.fg, Color::Indexed(1));
         assert_eq!(fr.grid.lines()[1].trim_end(), "ok");
+    }
+
+    #[test]
+    fn diagnostics_option_hides_underlines_and_signs() {
+        let mut f = fx(14, 3, "let x\nok\n");
+        let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        f.s.buffer_mut(b).unwrap().diagnostics = vec![diag(4, 5, Severity::Warn, "unused")];
+        assert!(frame(&f).grid.get(4, 0).style.undercurl);
+        f.s.window_mut(f.w).unwrap().options.diagnostics = false;
+        let fr = frame(&f);
+        assert!(!fr.grid.get(4, 0).style.undercurl);
+        assert_eq!(fr.grid.lines()[0].trim_end(), "let x");
     }
 
     #[test]
@@ -4245,12 +4214,38 @@ mod tests {
     }
 
     #[test]
+    fn inspect_popup_paints_each_group_name_in_its_group() {
+        let mut f = fx(30, 8, "a\nb\nc\n");
+        set_sel(&mut f, vec![Range::new(4, 5)], 0);
+        use crate::highlight::{Groups, HlAttrs};
+        let mut g = Groups::new();
+        g.insert(
+            "@keyword".into(),
+            HlAttrs {
+                fg: Some(Color::Indexed(5)),
+                ..HlAttrs::default()
+            },
+        );
+        f.s.lua_layer.highlights.insert(0, g);
+        f.s.rebuild_config_raw().unwrap();
+        f.s.window_mut(f.w).unwrap().popup = Some(crate::core::popup::Popup {
+            groups: true,
+            ..crate::core::popup::Popup::new(vec!["@keyword.rs 0:0-0:2".into()])
+        });
+        let fr = frame(&f);
+        assert!(fr.grid.lines()[1].starts_with("1  @keyword.rs 0:0-0:2 "));
+        assert_eq!(fr.grid.get(3, 1).style.fg, Color::Indexed(5));
+        assert_ne!(fr.grid.get(15, 1).style.fg, Color::Indexed(5), "position");
+    }
+
+    #[test]
     fn signature_popup_emphasizes_the_parameter() {
         let mut f = fx(20, 8, "a\nb\nc\n");
         set_sel(&mut f, vec![Range::new(4, 5)], 0);
         f.s.window_mut(f.w).unwrap().signature = Some(crate::core::popup::Popup {
             lines: vec!["f(a, b)".into()],
             emphasis: Some((0, 5..6)),
+            groups: false,
         });
         let fr = frame(&f);
         assert!(fr.grid.lines()[1].starts_with(" f(a, b) "));
@@ -4409,15 +4404,7 @@ mod tests {
     #[test]
     fn crlf_line_end_cursor_is_drawn() {
         let mut f = fx(20, 3, "abc\r\ndef\r\n");
-        f.s.apply_with(
-            f.w,
-            Action::Move(crate::core::motion::Motion::CharRight),
-            crate::core::action::Ctx {
-                count: 5,
-                register: '"',
-            },
-        )
-        .unwrap();
+        set_sel(&mut f, vec![Range::new(3, 5)], 0);
         assert_eq!(frame(&f).cursor, Some((3, 0)));
     }
 
@@ -4747,6 +4734,7 @@ mod tests {
     #[test]
     fn renders_buffer_lines_from_scroll() {
         let mut f = fx(10, 3, "a\nb\nc\nd");
+        f.s.window_mut(f.w).unwrap().options.scrollbar = false;
         f.s.apply(f.w, Action::ScrollLines(1)).unwrap();
         let frame = render_window(&f.s, f.w);
         assert_eq!(
@@ -5011,47 +4999,32 @@ mod tests {
     }
 
     #[test]
-    fn bufferline_tabs_files_and_named_terminals() {
+    fn bufferline_tabs_files_not_terminals() {
         let mut f = fx(60, 4, "hi");
         f.s.window_mut(f.w).unwrap().options.bufferline = true;
+        f.s.window_mut(f.w).unwrap().options.bufferline_auto_hide = false;
         let file = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
-        // One tab: hidden by `bufferline_auto_hide`.
-        assert_eq!(frame(&f).grid.lines()[0].trim_end(), "hi");
+        // A terminal (even named by its process) gets no tab.
         let term =
             f.s.create_terminal(f._tmp.path().to_path_buf(), Some("sh".into()), None, 20, 4);
-        let proj = f._tmp.path().join("proj");
         f.s.term_input(
             term,
             crate::term::TermIn::Process {
                 name: "htop".into(),
-                cwd: proj,
+                cwd: f._tmp.path().join("proj"),
             },
         );
         let lines = frame(&f).grid.lines();
+        assert!(lines[0].contains("f.txt"), "{lines:?}");
         assert!(
-            lines[0].contains(" f.txt  \u{e795} proj: htop "),
+            !lines[0].contains("\u{e795}") && !lines[0].contains("htop"),
             "{lines:?}"
         );
         assert_eq!(lines[1].trim_end(), "hi");
         assert!(frame(&f).grid.get(1, 0).style.bold);
 
-        f.s.show_buffer(f.w, term);
-        f.s.apply(f.w, Action::RenameTerminal(Some("logs".into())))
-            .unwrap();
-        assert!(frame(&f).grid.lines()[0].contains(" f.txt  \u{e795} logs "));
-        f.s.apply(f.w, Action::RenameTerminal(None)).unwrap();
-        assert!(frame(&f).grid.lines()[0].contains("proj: htop"));
-        // A title the program sets wins over `<cwd>: <process>`.
-        f.s.term_input(
-            term,
-            crate::term::TermIn::Output(b"\x1b]2;vim x\x07".to_vec()),
-        );
-        assert!(frame(&f).grid.lines()[0].contains(" vim x "));
-        f.s.apply(f.w, Action::RenameTerminal(Some("logs".into())))
-            .unwrap();
-        assert!(frame(&f).grid.lines()[0].contains(" logs "));
-
         // Clicking the file's tab shows it.
+        f.s.show_buffer(f.w, term);
         let click = |x| crate::core::mouse::Mouse {
             kind: crate::core::mouse::MouseKind::Down,
             x,
@@ -5062,7 +5035,6 @@ mod tests {
             f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer,
             file
         );
-        assert!(f.s.apply(f.w, Action::RenameTerminal(None)).is_err());
     }
 
     #[test]

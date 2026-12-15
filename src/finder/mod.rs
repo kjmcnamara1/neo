@@ -21,6 +21,11 @@ pub struct WalkOpts {
     pub hidden: bool,
     /// List files `.gitignore`, `.ignore` and git's excludes would hide.
     pub ignored: bool,
+    /// Glob patterns (`*` within a component, `**` across, patterns without
+    /// `/` match any component): matching files and directories are skipped.
+    pub exclude: Vec<String>,
+    /// Show `icon filename  dir` instead of the relative path (files only).
+    pub filename_first: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +110,68 @@ pub fn run(
     result
 }
 
+/// Matches `pat` against `text`: `?` one non-`/` char, `*` any run
+/// within a component, `**` any run including `/`.
+fn glob_match(pat: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star, mut star_cross, mut retry) = (usize::MAX, false, 0);
+    while ti < t.len() {
+        match p.get(pi) {
+            Some('?') if t[ti] != '/' => {
+                pi += 1;
+                ti += 1;
+            }
+            Some('*') => {
+                star = pi;
+                star_cross = p.get(pi + 1) == Some(&'*');
+                retry = ti;
+                pi += if star_cross { 2 } else { 1 };
+            }
+            Some(c) if *c == t[ti] => {
+                pi += 1;
+                ti += 1;
+            }
+            _ if star != usize::MAX && (star_cross || t[retry] != '/') => {
+                pi = star + usize::from(star_cross) + 1;
+                retry += 1;
+                ti = retry;
+            }
+            _ => return false,
+        }
+    }
+    while p.get(pi) == Some(&'*') {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Whether `path` (any spelling) is excluded by one of `patterns`.
+pub fn excluded(path: &Path, patterns: &[String]) -> bool {
+    let text = path.to_string_lossy();
+    for pat in patterns {
+        let pat = pat.trim_end_matches('/');
+        if pat.is_empty() {
+            continue;
+        }
+        if !pat.contains('/') {
+            let hit = path
+                .components()
+                .any(|c| glob_match(pat, &c.as_os_str().to_string_lossy()));
+            if hit {
+                return true;
+            }
+        } else if glob_match(pat, &text)
+            || text
+                .match_indices('/')
+                .any(|(i, _)| glob_match(pat, &text[i + 1..]))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// A walker over `dir` honouring the hidden/ignored toggles.
 fn builder(dir: &Path, hidden: bool, ignored: bool) -> ignore::WalkBuilder {
     let ignore = !ignored;
@@ -133,7 +200,12 @@ pub struct Listed {
 }
 
 /// The entries directly inside `dir`, unsorted.
-pub fn list_dir(dir: &Path, hidden: bool, ignored: bool) -> std::io::Result<Vec<Listed>> {
+pub fn list_dir(
+    dir: &Path,
+    hidden: bool,
+    ignored: bool,
+    exclude: &[String],
+) -> std::io::Result<Vec<Listed>> {
     std::fs::read_dir(dir)?;
     let names = |ignored: bool| {
         builder(dir, hidden, ignored)
@@ -152,6 +224,7 @@ pub fn list_dir(dir: &Path, hidden: bool, ignored: bool) -> std::io::Result<Vec<
             ignored: ignored && !kept.contains(entry.file_name()),
             ..list_entry(entry.path())
         })
+        .filter(|l| !excluded(Path::new(&l.name), exclude))
         .collect())
 }
 
@@ -190,8 +263,14 @@ fn walk<V: FnMut(PathBuf) + Send>(
     cancel: &AtomicBool,
     visitor: impl Fn() -> V + Sync,
 ) {
+    let exclude = opts.exclude.clone();
+    let cwd = opts.cwd.clone();
     builder(&opts.cwd, opts.hidden, opts.ignored)
-        .filter_entry(|e| e.file_name() != ".git")
+        .filter_entry(move |e| {
+            e.depth() == 0
+                || (e.file_name() != ".git"
+                    && !excluded(e.path().strip_prefix(&cwd).unwrap_or(e.path()), &exclude))
+        })
         .build_parallel()
         .run(|| {
             let mut visit = visitor();
@@ -253,6 +332,8 @@ mod tests {
             cwd: t.path().to_path_buf(),
             hidden,
             ignored,
+            exclude: Vec::new(),
+            filename_first: false,
         }
     }
 
@@ -337,7 +418,7 @@ mod tests {
             v.sort();
             v
         };
-        let got = sorted(list_dir(t.path(), false, false).unwrap());
+        let got = sorted(list_dir(t.path(), false, false, &[]).unwrap());
         assert_eq!(
             got,
             [
@@ -346,7 +427,7 @@ mod tests {
                 ("src".to_string(), true)
             ]
         );
-        let got = sorted(list_dir(t.path(), true, true).unwrap());
+        let got = sorted(list_dir(t.path(), true, true, &[]).unwrap());
         let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(
             names,
@@ -363,9 +444,9 @@ mod tests {
         // A subdirectory still honours the parent's `.gitignore`.
         std::fs::write(t.path().join("src/.gitignore"), "gen.rs\n").unwrap();
         std::fs::write(t.path().join("src/gen.rs"), "").unwrap();
-        let got = sorted(list_dir(&t.path().join("src"), false, false).unwrap());
+        let got = sorted(list_dir(&t.path().join("src"), false, false, &[]).unwrap());
         assert_eq!(got, [("a.rs".to_string(), false)]);
-        assert!(list_dir(&t.path().join("nope"), false, false).is_err());
+        assert!(list_dir(&t.path().join("nope"), false, false, &[]).is_err());
     }
 
     #[cfg(unix)]
@@ -377,7 +458,7 @@ mod tests {
         std::fs::set_permissions(r.join("bin"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(r.join("src"), r.join("ln")).unwrap();
         let get = |ignored: bool| {
-            let mut v = list_dir(r, false, ignored).unwrap();
+            let mut v = list_dir(r, false, ignored, &[]).unwrap();
             v.sort();
             v
         };
@@ -389,6 +470,40 @@ mod tests {
         assert!(ln.link && ln.dir);
         assert!(find("target").ignored && !find("src").ignored);
         assert!(get(false).iter().all(|l| !l.ignored && l.name != "target"));
+    }
+
+    #[test]
+    fn exclude_globs_skip_components_and_paths() {
+        let pats = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(excluded(Path::new("a/.jj"), &pats(&[".jj"])));
+        assert!(excluded(
+            Path::new(".pytest_cache/x"),
+            &pats(&[".pytest_cache"])
+        ));
+        assert!(excluded(Path::new("a/b.log"), &pats(&["*.log"])));
+        assert!(!excluded(Path::new("a/b.logx"), &pats(&["*.log"])));
+        assert!(excluded(Path::new("src/gen.rs"), &pats(&["src/gen*"])));
+        assert!(excluded(Path::new("x/src/gen.rs"), &pats(&["src/*.rs"])));
+        assert!(!excluded(Path::new("src/sub/gen.rs"), &pats(&["src/*.rs"])));
+        assert!(excluded(Path::new("deep/a/b/c.txt"), &pats(&["a/**c.txt"])));
+        assert!(!excluded(Path::new("a/b"), &pats(&[])));
+        let t = tree();
+        std::fs::create_dir_all(t.path().join(".jj")).unwrap();
+        std::fs::write(t.path().join(".jj/HEAD"), "x").unwrap();
+        let (items, r) = collect(&FinderSpec::Files(WalkOpts {
+            hidden: true,
+            ignored: true,
+            exclude: pats(&[".jj"]),
+            ..opts(&t, true, true)
+        }));
+        r.unwrap();
+        assert!(texts(&items).iter().all(|i| !i.starts_with(".jj")));
+        let names: Vec<String> = list_dir(t.path(), true, true, &pats(&[".jj", "b.txt"]))
+            .unwrap()
+            .into_iter()
+            .map(|l| l.name)
+            .collect();
+        assert!(!names.contains(&".jj".to_string()) && !names.contains(&"b.txt".to_string()));
     }
 
     #[test]

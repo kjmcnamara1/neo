@@ -11,6 +11,14 @@
 -- prompt for the list, where Normal-mode keys work and `F` or `i` filter
 -- again. Keys in the list are in `config.keys` (key → action name or
 -- function(picker)).
+--
+-- Picker options worth knowing: `preview = "main"` shows the item under
+-- the cursor in the pane the picker opened from (restored on close)
+-- instead of a preview pane, `auto_close = false` keeps the picker open
+-- after a confirm, `focus = "list"` opens on the list without the filter
+-- prompt, and `filename_first = true` (the files source) shows each
+-- file's devicon and name before its directory. The last picker opened
+-- is kept for `picker.resume()`.
 
 local layouts = require("neo.picker.layouts")
 local sources = require("neo.picker.sources")
@@ -157,17 +165,61 @@ function M.open_item(item)
 end
 
 function M.default_confirm(p, item)
+  if p.opts.auto_close == false then
+    -- Stay open: open the item in the origin pane, then come back.
+    if item then
+      neo.win.focus(p.origin)
+      M.open_item(item)
+      if p.panes.list and neo.win.valid(p.panel) then
+        neo.win.focus(p.panes.list)
+      end
+    end
+    return
+  end
   p:close()
   if item then
     M.open_item(item)
   end
 end
 
+-- Reopens the last picker closed or still open (its source and options,
+-- with a fresh list buffer).
+function M.resume()
+  local last = M.last
+  if not last then
+    neo.notify("no picker to resume")
+    return
+  end
+  return M.pick(last.source, copy(last.opts))
+end
+
 function Picker:close()
+  -- Remember the applied filter text for `resume`.
+  if self.saved_opts and self.buf and neo.buf.valid(self.buf) then
+    local ok, q = pcall(neo.items.query, self.buf)
+    if ok and q then
+      self.saved_opts.query = q
+    end
+  end
   if self.panel and neo.win.valid(self.panel) then
     neo.win.close(self.panel)
   end
   self.panel = nil
+  -- A `preview = "main"` picker showed items in the origin pane: put
+  -- its buffer, selections and scroll back.
+  if self.restore then
+    local r = self.restore
+    self.restore = nil
+    if neo.buf.valid(r.buf) then
+      neo.open(r.buf)
+      if r.sel then
+        pcall(neo.set_selections, r.sel, r.sel.primary)
+      end
+      if r.scroll and self.origin then
+        pcall(neo.win.set_scroll, self.origin, r.scroll)
+      end
+    end
+  end
 end
 
 function Picker:current()
@@ -219,6 +271,33 @@ local function build(layout, list, preview, hidden)
   return spec
 end
 
+-- The layout with every "preview" placeholder gone (for `preview =
+-- "main"`, which previews in the origin pane instead).
+local function strip_preview(layout)
+  local out = {}
+  for k, v in pairs(layout) do
+    if type(k) ~= "number" then
+      out[k] = v
+    end
+  end
+  for _, child in ipairs(layout) do
+    local name = type(child) == "table" and child.pane or child
+    if name == "preview" then
+      -- dropped
+    elseif name == "list" then
+      out[#out + 1] = child
+    elseif type(child) == "table" then
+      local sub = strip_preview(child)
+      if #sub > 0 then
+        out[#out + 1] = sub
+      end
+    else
+      out[#out + 1] = child
+    end
+  end
+  return out
+end
+
 local function has_preview(layout)
   for _, child in ipairs(layout) do
     if child == "preview" or (type(child) == "table" and (child.pane == "preview" or has_preview(child))) then
@@ -251,6 +330,10 @@ function M.pick(source, opts)
   local p = setmetatable({ opts = src, source = src }, Picker)
   p.origin = neo.win.current()
   p.origin_buf = neo.win.buf(p.origin)
+  local saved = copy(src)
+  saved.buf = nil
+  p.saved_opts = saved
+  M.last = { source = source, opts = saved }
   p.buf = src.buf or neo.buf.create { readonly = true, name = src.title }
   -- Sources run before the panel opens: LSP lists ask about the
   -- focused pane.
@@ -262,6 +345,18 @@ function M.pick(source, opts)
   else
     neo.items.query(p.buf)
   end
+  if src.query then
+    -- A resumed picker's last filter text (also seeds the prompt line).
+    neo.items.query(p.buf, src.query)
+  end
+  if src.preview == "main" then
+    layout = strip_preview(layout)
+    p.restore = {
+      buf = p.origin_buf,
+      sel = neo.selections(),
+      scroll = (neo.win.visible_rows(p.origin)[1] or 0),
+    }
+  end
   local preview
   if has_preview(layout) then
     preview = neo.buf.create { readonly = true }
@@ -271,6 +366,8 @@ function M.pick(source, opts)
   p.panel, p.panes = r.id, r.panes
   if p.panes.preview then
     neo.items.preview(p.buf, p.panes.preview)
+  elseif p.restore then
+    neo.items.preview(p.buf, p.origin)
   end
   for key, action in pairs(merge(merge({}, M.config.keys), src.keys)) do
     local f = action
@@ -283,7 +380,9 @@ function M.pick(source, opts)
       end)
     end
   end
-  neo.action("filter_items")
+  if src.focus ~= "list" then
+    neo.action("filter_items")
+  end
   return p
 end
 

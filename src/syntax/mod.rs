@@ -1198,6 +1198,24 @@ mod tests {
             lines.iter().any(|l| l.contains("@variable.neotest")),
             "{lines:?}"
         );
+        // A forward selection covering `a` (head past it, Normal mode)
+        // still inspects `a`, not the char after it.
+        let focus = f.s.window(f.w).unwrap().focus;
+        f.s.pane_mut(focus).unwrap().selection = Selection::new(vec![Range::new(1, 2)], 0);
+        f.s.apply(f.w, crate::core::action::Action::Inspect { tree: false })
+            .unwrap();
+        let lines =
+            f.s.window(f.w)
+                .unwrap()
+                .popup
+                .as_ref()
+                .unwrap()
+                .lines
+                .clone();
+        assert!(
+            lines.iter().any(|l| l.contains("@variable.neotest")),
+            "{lines:?}"
+        );
         // :inspect-tree: the node path ends at the word node.
         f.s.apply(f.w, crate::core::action::Action::Inspect { tree: true })
             .unwrap();

@@ -156,9 +156,49 @@ impl Highlights {
                 namespaces.insert(*ns, g.clone());
             }
         }
-        let h = Highlights { global, namespaces };
+        let mut h = Highlights { global, namespaces };
         h.check_cycles()?;
+        h.derive_staged();
         Ok(h)
+    }
+
+    /// Like gitsigns, each unset `GitSignsStaged*` group is its unstaged
+    /// group with the colours halved. Palette colours have no RGB here, so
+    /// red/green/yellow map to dark 256-colour cube entries instead.
+    fn derive_staged(&mut self) {
+        fn dim(c: Color) -> Option<Color> {
+            match c {
+                Color::Rgb(r, g, b) => Some(Color::Rgb(r / 2, g / 2, b / 2)),
+                Color::Indexed(1 | 9) => Some(Color::Indexed(88)),
+                Color::Indexed(2 | 10) => Some(Color::Indexed(22)),
+                Color::Indexed(3 | 11) => Some(Color::Indexed(94)),
+                Color::Reset => None,
+                c => Some(c),
+            }
+        }
+        for kind in ["Add", "Change", "Delete", "Topdelete", "Changedelete"] {
+            let name = format!("GitSignsStaged{kind}");
+            if self.global.contains_key(&name) {
+                continue;
+            }
+            let base = self.resolve(0, &format!("GitSigns{kind}"));
+            let attrs = HlAttrs {
+                fg: dim(base.fg),
+                bg: dim(base.bg),
+                ..HlAttrs::default()
+            };
+            self.global.insert(name, attrs);
+        }
+    }
+
+    /// The merged global group names, sorted (the `highlights` picker).
+    pub fn group_names(&self) -> Vec<String> {
+        self.global.keys().cloned().collect()
+    }
+
+    /// One global group's own attributes, if defined.
+    pub fn group_attrs(&self, name: &str) -> Option<&HlAttrs> {
+        self.global.get(name)
     }
 
     fn exact(&self, ns: u32, name: &str) -> Option<&HlAttrs> {
@@ -245,6 +285,17 @@ mod tests {
     }
     fn idx(n: u8) -> Color {
         Color::Indexed(n)
+    }
+
+    #[test]
+    fn staged_git_signs_halve_their_base_colour() {
+        let h = hl(
+            Some(theme(&[("GitSignsAdd", r##"fg = "#A0B0C0""##)])),
+            g(&[("GitSignsStagedDelete", "fg = 5")]),
+        );
+        assert_eq!(h.ui("GitSignsStagedAdd").fg, Color::Rgb(0x50, 0x58, 0x60));
+        assert_eq!(h.ui("GitSignsStagedChange").fg, idx(94), "default yellow");
+        assert_eq!(h.ui("GitSignsStagedDelete").fg, idx(5), "set by config");
     }
 
     #[test]

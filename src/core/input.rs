@@ -37,6 +37,8 @@ impl Session {
         self.handle_key_inner(w, key);
         let active = self.window_after(w, sw);
         self.clamp_explorer_cursors(active);
+        self.sync_scrolled_panes();
+        self.fire_cursor_moved();
         if active != w || self.replaying > 0 {
             return;
         }

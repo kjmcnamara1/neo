@@ -156,7 +156,8 @@ fn complete_path(arg: &str, root: &Path) -> Vec<CompletionItem> {
         Some(i) => (&arg[..=i], &arg[i + 1..]),
         None => ("", arg),
     };
-    let Ok(entries) = std::fs::read_dir(root.join(if dir.is_empty() { "." } else { dir })) else {
+    let read = crate::paths::expand_tilde(Path::new(if dir.is_empty() { "." } else { dir }));
+    let Ok(entries) = std::fs::read_dir(root.join(read)) else {
         return Vec::new();
     };
     let mut names: Vec<(String, String)> = entries

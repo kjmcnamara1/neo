@@ -576,6 +576,8 @@ mod tests {
             cwd: f._tmp.path().join("proj"),
             hidden: false,
             ignored: false,
+            exclude: Vec::new(),
+            filename_first: false,
         }
     }
 

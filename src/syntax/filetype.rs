@@ -51,6 +51,7 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("volume", "ini"),
     ("pod", "ini"),
     ("kube", "ini"),
+    ("gitconfig", "git_config"),
 ];
 
 const FILENAMES: &[(&str, &str)] = &[
@@ -58,6 +59,8 @@ const FILENAMES: &[(&str, &str)] = &[
     ("makefile", "make"),
     ("GNUmakefile", "make"),
     ("Dockerfile", "dockerfile"),
+    (".gitconfig", "git_config"),
+    (".gitmodules", "git_config"),
     (".bashrc", "bash"),
     (".bash_profile", "bash"),
     (".zshrc", "bash"),
@@ -147,6 +150,14 @@ impl Filetypes {
         if let Some(l) = lookup(FILENAMES, name) {
             return Some(l);
         }
+        // `.git/config` and `~/.config/git/config`.
+        let parent = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|p| p.to_str());
+        if name == "config" && matches!(parent, Some(".git" | "git")) {
+            return Some("git_config".into());
+        }
         if let Some(stripped) = name.strip_suffix(".tmpl") {
             // chezmoi templates: `foo.toml.tmpl` is toml.
             if let Some(l) = self.by_name(stripped) {
@@ -213,6 +224,33 @@ impl Filetypes {
     }
 }
 
+impl Filetypes {
+    /// Every language these tables (user and built-in) can name, sorted:
+    /// the `filetypes` picker's rows.
+    pub fn languages(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut add = |l: &str| {
+            if !out.iter().any(|x| x == l) {
+                out.push(l.to_string());
+            }
+        };
+        for (_, l) in EXTENSIONS {
+            add(l);
+        }
+        for (_, l) in FILENAMES {
+            add(l);
+        }
+        for (_, l) in SHEBANGS {
+            add(l);
+        }
+        for l in self.extension.values().chain(self.filename.values()) {
+            add(l);
+        }
+        out.sort();
+        out
+    }
+}
+
 /// The language for an injection's name (`` ```sh ``), lowercased first:
 /// a user extension, then the built-in aliases, else the name itself.
 /// `None` when the result isn't a valid language name (the name comes from
@@ -256,6 +294,20 @@ mod tests {
         ] {
             assert_eq!(u.detect(Path::new(p), None).as_deref(), Some("ini"), "{p}");
         }
+        for p in [
+            ".gitconfig",
+            "/r/.git/config",
+            "/h/.config/git/config",
+            ".gitmodules",
+            "work.gitconfig",
+        ] {
+            assert_eq!(
+                u.detect(Path::new(p), None).as_deref(),
+                Some("git_config"),
+                "{p}"
+            );
+        }
+        assert_eq!(u.detect(Path::new("/x/config"), None), None);
     }
 
     #[test]

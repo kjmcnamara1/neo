@@ -230,6 +230,36 @@ impl History {
         self.current = idx;
     }
 
+    /// Revision ids from the root down the current chain, then on along
+    /// `last_child` (the redoable future): the undo picker's rows.
+    pub fn chain(&self) -> Vec<usize> {
+        let mut chain = Vec::new();
+        let mut idx = self.current;
+        loop {
+            chain.push(idx);
+            if idx == 0 {
+                break;
+            }
+            idx = self.revisions[idx].parent;
+        }
+        chain.reverse();
+        let mut idx = self.current;
+        while let Some(c) = self.revisions[idx].last_child {
+            chain.push(c);
+            idx = c;
+        }
+        chain
+    }
+
+    pub fn parent(&self, idx: usize) -> Option<usize> {
+        self.revisions.get(idx).map(|r| r.parent)
+    }
+
+    /// The changeset revision `idx` committed (root: empty).
+    pub fn changes_of(&self, idx: usize) -> Option<&ChangeSet> {
+        self.revisions.get(idx).map(|r| &r.changes)
+    }
+
     pub fn undo(&mut self) -> Option<(ChangeSet, Selection)> {
         if self.current == 0 {
             return None;

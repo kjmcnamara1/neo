@@ -7,6 +7,9 @@ pub struct Popup {
     pub lines: Vec<String>,
     /// Chars of one line drawn emphasized (the active parameter).
     pub emphasis: Option<(usize, std::ops::Range<usize>)>,
+    /// Each line starts with a highlight group name, drawn in that group
+    /// (`:inspect`).
+    pub groups: bool,
 }
 
 impl Popup {
@@ -14,6 +17,7 @@ impl Popup {
         Popup {
             lines,
             emphasis: None,
+            groups: false,
         }
     }
 }
