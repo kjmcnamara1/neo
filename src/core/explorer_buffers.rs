@@ -2347,6 +2347,12 @@ impl Session {
                 self.windows_iter()
                     .flat_map(|w| w.toasts.iter().map(|t| t.until)),
             )
+            .chain(
+                // shortcut: polls nucleo every 15 ms while it matches; use its
+                // notify callback to post a server event if that shows up in profiles.
+                self.matching_items()
+                    .then(|| now + std::time::Duration::from_millis(15)),
+            )
             .filter(|&t| t > now)
             .min()
     }

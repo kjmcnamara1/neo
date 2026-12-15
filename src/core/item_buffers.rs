@@ -123,6 +123,45 @@ impl Session {
         self.set_item_query(w, buf, query)
     }
 
+    /// Shows what nucleo matched since the last look, for every item
+    /// buffer and explorer filter still matching.
+    fn tick_matches(&mut self) {
+        let busy: Vec<BufferId> = self
+            .buffers_iter()
+            .filter(|b| self.match_layer(b).is_some_and(ItemLayer::busy))
+            .map(|b| b.id)
+            .collect();
+        for buf in busy {
+            let Some(layer) = self.finder_layer(buf) else {
+                continue;
+            };
+            if !layer.tick(0) {
+                continue;
+            }
+            let b = self.buffer(buf).expect("buffer exists");
+            if b.explorer.is_none() {
+                self.refresh_items(buf, false);
+            } else if !b.modified() {
+                self.explorer_render(buf);
+            }
+        }
+    }
+
+    /// The layer whose query filters `b`: its items or an explorer's walk.
+    fn match_layer<'a>(&self, b: &'a crate::core::buffer::Buffer) -> Option<&'a ItemLayer> {
+        match &b.explorer {
+            Some(ex) => ex.walk.as_ref(),
+            None => b.items.as_ref(),
+        }
+    }
+
+    /// Whether any fuzzy match is still running (the server loop wakes
+    /// soon to show more).
+    pub(crate) fn matching_items(&self) -> bool {
+        self.buffers_iter()
+            .any(|b| self.match_layer(b).is_some_and(ItemLayer::busy))
+    }
+
     /// Finders for the server to run.
     pub fn take_finder_spawns(&mut self) -> Vec<FinderJob> {
         std::mem::take(&mut self.finder_spawns)
@@ -248,6 +287,7 @@ impl Session {
     /// Points every item buffer's preview pane at the item under its list
     /// pane's cursor. Run before rendering.
     pub fn update_items(&mut self) {
+        self.tick_matches();
         let mut jobs = Vec::new();
         for win in self.windows_iter() {
             let panes = win.layout.panes();

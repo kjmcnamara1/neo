@@ -78,18 +78,6 @@ pub fn one_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
 }
 
-/// A shown item: its index and its score for the current query.
-#[derive(Clone, Copy, Debug)]
-struct Shown {
-    idx: u32,
-    score: u32,
-}
-
-/// Display order: best score first, then source order.
-fn before(a: &Shown, b: &Shown) -> bool {
-    (std::cmp::Reverse(a.score), a.idx) < (std::cmp::Reverse(b.score), b.idx)
-}
-
 fn matcher() -> Matcher {
     Matcher::new(Config::DEFAULT.match_paths())
 }
@@ -102,10 +90,21 @@ pub enum Live {
     WorkspaceSymbols(crate::lsp::ClientId),
 }
 
+/// How long a query change or new items wait for nucleo before showing
+/// what is matched so far (the rest comes from `tick`). Tests wait longer,
+/// so results there are complete.
+const MATCH_WAIT_MS: u64 = if cfg!(test) { 2000 } else { 10 };
+
 #[derive(Default)]
 pub struct ItemLayer {
     items: Vec<Item>,
-    shown: Vec<Shown>,
+    /// The indices of the shown items, in display order.
+    shown: Vec<u32>,
+    /// Fuzzy matching on worker threads (item indices, matched on their
+    /// text); made on the first fuzzy query, then fed every item.
+    nucleo: Option<nucleo::Nucleo<u32>>,
+    /// nucleo is still matching: `tick` has more to show.
+    matching: bool,
     query: String,
     pattern: Option<Pattern>,
     /// The query is a regex (smart case) instead of fuzzy.
@@ -140,46 +139,111 @@ impl ItemLayer {
 
     /// The item shown on `row`.
     pub fn item_at_row(&self, row: usize) -> Option<&Item> {
-        self.shown.get(row).map(|s| &self.items[s.idx as usize])
+        self.shown.get(row).map(|&i| &self.items[i as usize])
     }
 
     pub fn set_items(&mut self, items: Vec<Item>) {
         self.items = items;
         self.shown.clear();
+        if let Some(n) = self.nucleo.as_mut() {
+            n.restart(true);
+            self.inject(0);
+        }
+        if self.fuzzy() {
+            self.tick(MATCH_WAIT_MS);
+            return;
+        }
         let all: Vec<u32> = (0..self.items.len() as u32).collect();
         self.shown = self.matching(&all);
+    }
+
+    /// Whether the query is a fuzzy pattern (matched by nucleo).
+    fn fuzzy(&self) -> bool {
+        self.pattern.is_some() && !self.regex_mode
+    }
+
+    /// Hands nucleo the items from `first` on.
+    fn inject(&self, first: usize) {
+        let Some(n) = &self.nucleo else { return };
+        let inj = n.injector();
+        for (i, item) in self.items.iter().enumerate().skip(first) {
+            inj.push(i as u32, |_, cols| cols[0] = item.text.as_str().into());
+        }
+    }
+
+    /// Takes nucleo's latest results, waiting up to `wait_ms` for it to
+    /// finish. Whether the shown items changed.
+    pub fn tick(&mut self, wait_ms: u64) -> bool {
+        let Some(n) = self
+            .nucleo
+            .as_mut()
+            .filter(|_| self.pattern.is_some() && !self.regex_mode)
+        else {
+            self.matching = false;
+            return false;
+        };
+        // A tick collects the last run and starts the next, so tick until
+        // nothing runs or the wait is up.
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        let mut changed = false;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            let status = n.tick(left.as_millis() as u64);
+            changed |= status.changed;
+            self.matching = status.running;
+            if !status.running || left.is_zero() {
+                break;
+            }
+        }
+        if changed {
+            let snap = n.snapshot();
+            self.shown = snap.matched_items(..).map(|it| *it.data).collect();
+        }
+        changed
+    }
+
+    /// nucleo is still matching (call `tick` again soon).
+    pub fn busy(&self) -> bool {
+        self.matching
     }
 
     /// Adds items after the others, merging the matching ones in by score.
     pub fn push_items(&mut self, items: Vec<Item>) {
         let first = self.items.len() as u32;
         self.items.extend(items);
-        let new: Vec<u32> = (first..self.items.len() as u32).collect();
-        let new = self.matching(&new);
-        if self.pattern.is_none() {
-            self.shown.extend(new);
+        self.inject(first as usize);
+        if self.fuzzy() {
+            self.tick(MATCH_WAIT_MS);
             return;
         }
-        let old = std::mem::take(&mut self.shown);
-        let mut out = Vec::with_capacity(old.len() + new.len());
-        let (mut a, mut b) = (old.into_iter().peekable(), new.into_iter().peekable());
-        while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
-            if before(y, x) {
-                out.push(b.next().expect("peeked"));
-            } else {
-                out.push(a.next().expect("peeked"));
-            }
-        }
-        out.extend(a);
-        out.extend(b);
-        self.shown = out;
+        let new: Vec<u32> = (first..self.items.len() as u32).collect();
+        let new = self.matching(&new);
+        self.shown.extend(new);
     }
 
     pub fn set_query(&mut self, query: &str) {
-        self.query = query.to_string();
+        let old = std::mem::replace(&mut self.query, query.to_string());
         let active = !query.trim().is_empty();
         self.pattern = (active && !self.regex_mode)
             .then(|| Pattern::parse(query, CaseMatching::Smart, Normalization::Smart));
+        if self.fuzzy() {
+            if self.nucleo.is_none() {
+                self.nucleo = Some(nucleo::Nucleo::new(
+                    Config::DEFAULT.match_paths(),
+                    std::sync::Arc::new(|| {}),
+                    None,
+                    1,
+                ));
+                self.inject(0);
+            }
+            let append = query.starts_with(&old) && !old.ends_with('\\');
+            let n = self.nucleo.as_mut().expect("made above");
+            n.pattern
+                .reparse(0, query, CaseMatching::Smart, Normalization::Smart, append);
+            self.regex = None;
+            self.tick(MATCH_WAIT_MS);
+            return;
+        }
         self.regex = (active && self.regex_mode)
             .then(|| {
                 regex::RegexBuilder::new(query)
@@ -209,34 +273,20 @@ impl ItemLayer {
         self.pattern = None;
     }
 
-    /// The items of `idxs` (ascending) that match, in display order.
-    fn matching(&self, idxs: &[u32]) -> Vec<Shown> {
-        if self.regex_mode && !self.query.trim().is_empty() {
-            // Source order; a query that doesn't compile matches nothing.
-            let Some(re) = &self.regex else {
-                return Vec::new();
-            };
-            return idxs
-                .iter()
-                .filter(|&&idx| re.is_match(&self.items[idx as usize].text))
-                .map(|&idx| Shown { idx, score: 0 })
-                .collect();
+    /// The items of `idxs` (ascending) that match without a fuzzy query
+    /// (all, or the regex's), in source order.
+    fn matching(&self, idxs: &[u32]) -> Vec<u32> {
+        if !self.regex_mode || self.query.trim().is_empty() {
+            return idxs.to_vec();
         }
-        let Some(pattern) = &self.pattern else {
-            return idxs.iter().map(|&idx| Shown { idx, score: 0 }).collect();
+        // A query that doesn't compile matches nothing.
+        let Some(re) = &self.regex else {
+            return Vec::new();
         };
-        let mut m = matcher();
-        let mut buf = Vec::new();
-        let mut out: Vec<Shown> = idxs
-            .iter()
-            .filter_map(|&idx| {
-                let text = &self.items[idx as usize].text;
-                let score = pattern.score(Utf32Str::new(text, &mut buf), &mut m)?;
-                Some(Shown { idx, score })
-            })
-            .collect();
-        out.sort_by_key(|s| (std::cmp::Reverse(s.score), s.idx));
-        out
+        idxs.iter()
+            .copied()
+            .filter(|&idx| re.is_match(&self.items[idx as usize].text))
+            .collect()
     }
 
     /// The char indices of `row`'s text that the query matched, sorted.
@@ -279,7 +329,7 @@ impl ItemLayer {
             if i > 0 {
                 out.push('\n');
             }
-            out.push_str(&self.items[s.idx as usize].text);
+            out.push_str(&self.items[*s as usize].text);
         }
         out
     }

@@ -14,50 +14,54 @@ pub(super) fn run(
     opts: &WalkOpts,
     pattern: &str,
     cancel: &AtomicBool,
-    out: &mut dyn FnMut(Item),
+    out: &(dyn Fn(Vec<Item>) + Sync),
 ) -> Result<(), String> {
     let matcher = RegexMatcherBuilder::new()
         .case_smart(true)
         .build(pattern)
         .map_err(|e| format!("grep: {}", last_line(&e.to_string())))?;
-    let mut searcher = SearcherBuilder::new()
-        .binary_detection(BinaryDetection::quit(0))
-        .line_number(true)
-        .build();
-    for path in walk(opts) {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let rel = one_line(&relative(&path, &opts.cwd));
-        let sink = Lossy(|lnum, line: &str| {
-            if cancel.load(Ordering::Relaxed) {
-                return Ok(false);
-            }
-            let line = line.trim_end_matches(['\n', '\r']);
-            let col = matcher
-                .find(line.as_bytes())
-                .ok()
-                .flatten()
-                .map_or(0, |m| m.start());
-            let row = lnum.saturating_sub(1) as usize;
-            let pos = format!("{}:{}", row + 1, col + 1);
-            let text = one_line(&format!("{rel}:{pos}: {line}"));
-            let mut item = Item::plain(&text);
-            item.spans.extend(dir_span(&rel));
-            let start = rel.len() as u32 + 1;
-            item.spans.push(Span {
-                start,
-                end: start + pos.len() as u32,
-                group: "PickerPos".to_string(),
+    walk(opts, cancel, || {
+        let mut searcher = SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(0))
+            .line_number(true)
+            .build();
+        let matcher = matcher.clone();
+        move |path: std::path::PathBuf| {
+            let mut found = Vec::new();
+            let rel = one_line(&relative(&path, &opts.cwd));
+            let sink = Lossy(|lnum, line: &str| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                let line = line.trim_end_matches(['\n', '\r']);
+                let col = matcher
+                    .find(line.as_bytes())
+                    .ok()
+                    .flatten()
+                    .map_or(0, |m| m.start());
+                let row = lnum.saturating_sub(1) as usize;
+                let pos = format!("{}:{}", row + 1, col + 1);
+                let text = one_line(&format!("{rel}:{pos}: {line}"));
+                let mut item = Item::plain(&text);
+                item.spans.extend(dir_span(&rel));
+                let start = rel.len() as u32 + 1;
+                item.spans.push(Span {
+                    start,
+                    end: start + pos.len() as u32,
+                    group: "PickerPos".to_string(),
+                });
+                item.target = Some(Target::Path(path.clone()));
+                item.pos = Some(ItemPos { row, col });
+                found.push(item);
+                Ok(true)
             });
-            item.target = Some(Target::Path(path.clone()));
-            item.pos = Some(ItemPos { row, col });
-            out(item);
-            Ok(true)
-        });
-        // An unreadable file is skipped.
-        let _ = searcher.search_path(&matcher, &path, sink);
-    }
+            // An unreadable file is skipped.
+            let _ = searcher.search_path(&matcher, &path, sink);
+            if !found.is_empty() {
+                out(found);
+            }
+        }
+    });
     Ok(())
 }
 

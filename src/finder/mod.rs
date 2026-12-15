@@ -53,7 +53,7 @@ const BATCH_TIME: Duration = Duration::from_millis(50);
 struct Batcher<'a> {
     items: Vec<Item>,
     since: Instant,
-    sink: &'a mut dyn FnMut(Vec<Item>),
+    sink: &'a mut (dyn FnMut(Vec<Item>) + Send),
 }
 
 impl Batcher<'_> {
@@ -77,17 +77,26 @@ impl Batcher<'_> {
 pub fn run(
     spec: &FinderSpec,
     cancel: &AtomicBool,
-    sink: &mut dyn FnMut(Vec<Item>),
+    sink: &mut (dyn FnMut(Vec<Item>) + Send),
 ) -> Result<(), String> {
     let mut out = Batcher {
         items: Vec::new(),
         since: Instant::now(),
         sink,
     };
-    let result = match spec {
-        FinderSpec::Files(walk) => files::run(walk, cancel, &mut |i| out.push(i)),
-        FinderSpec::Grep { walk, pattern } => {
-            grep::run(walk, pattern, cancel, &mut |i| out.push(i))
+    let result = {
+        // Walker threads hand over whole groups of items (a file's matches
+        // stay together); the batcher stays on this thread's side of the lock.
+        let out = std::sync::Mutex::new(&mut out);
+        let emit = |items: Vec<Item>| {
+            let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+            for i in items {
+                out.push(i);
+            }
+        };
+        match spec {
+            FinderSpec::Files(walk) => files::run(walk, cancel, &emit),
+            FinderSpec::Grep { walk, pattern } => grep::run(walk, pattern, cancel, &emit),
         }
     };
     if !cancel.load(Ordering::Relaxed) {
@@ -173,14 +182,31 @@ fn executable(_: &std::fs::Metadata) -> bool {
     false
 }
 
-/// The files of a walk: every non-directory entry, `.git/` excluded.
-fn walk(opts: &WalkOpts) -> impl Iterator<Item = PathBuf> {
+/// Visits every file of a walk (non-directory entries, `.git/` excluded)
+/// on the walker's threads, one per core, until `cancel` is set: `visitor`
+/// makes each thread's visitor. Order is not stable.
+fn walk<V: FnMut(PathBuf) + Send>(
+    opts: &WalkOpts,
+    cancel: &AtomicBool,
+    visitor: impl Fn() -> V + Sync,
+) {
     builder(&opts.cwd, opts.hidden, opts.ignored)
         .filter_entry(|e| e.file_name() != ".git")
-        .build()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_some_and(|t| !t.is_dir()))
-        .map(|e| e.into_path())
+        .build_parallel()
+        .run(|| {
+            let mut visit = visitor();
+            Box::new(move |entry| {
+                if cancel.load(Ordering::Relaxed) {
+                    return ignore::WalkState::Quit;
+                }
+                if let Ok(e) = entry
+                    && e.file_type().is_some_and(|t| !t.is_dir())
+                {
+                    visit(e.into_path());
+                }
+                ignore::WalkState::Continue
+            })
+        });
 }
 
 /// `path` relative to `cwd` when inside it, as text.

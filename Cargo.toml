@@ -14,6 +14,7 @@ grep-searcher = "0.1"
 ignore = "0.4"
 libloading = "0.9.1"
 mlua = { version = "0.12.2", features = ["luajit", "vendored", "send"] }
+nucleo = "0.5"
 nucleo-matcher = "0.3"
 postcard = { version = "1.1.3", features = ["use-std"] }
 regex = "1.13.2"
