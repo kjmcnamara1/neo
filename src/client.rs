@@ -147,13 +147,14 @@ pub(crate) fn key_from_crossterm(ev: KeyEvent) -> Option<Key> {
     })
 }
 
-/// The left button and the wheel; other buttons and releases are dropped.
+/// The left button, the wheel and middle/right presses; releases are dropped.
 fn mouse_from_crossterm(ev: MouseEvent) -> Option<Mouse> {
     let kind = match ev.kind {
         MouseEventKind::Down(MouseButton::Left) => MouseKind::Down,
         MouseEventKind::Drag(MouseButton::Left) => MouseKind::Drag,
         MouseEventKind::ScrollUp => MouseKind::ScrollUp,
         MouseEventKind::ScrollDown => MouseKind::ScrollDown,
+        MouseEventKind::Down(MouseButton::Middle | MouseButton::Right) => MouseKind::Close,
         _ => return None,
     };
     Some(Mouse {

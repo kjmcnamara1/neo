@@ -1,12 +1,24 @@
 //! The bufferline: one tab per file buffer of a window's space and per
-//! terminal buffer, on the window's top row.
+//! terminal buffer, on the window's top row. Pinned tabs come first, then
+//! the order tabs were moved into (`tab_order`), then the rest oldest first.
 
+use crate::core::diagnostic::Severity;
 use crate::core::ids::{BufferId, WindowId};
 use crate::core::layout::Rect;
 use crate::core::session::Session;
 use crate::core::visual::char_col;
 
-/// One tab as drawn: its buffer, text, first column and width.
+/// How a span of a tab is coloured over the tab's own style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabPaint {
+    /// A devicon's colour.
+    Rgb(u32),
+    /// A highlight group's foreground (`DiagnosticSignError`, …).
+    Group(&'static str),
+}
+
+/// One tab as drawn: its buffer, text, first column and width, plus
+/// `(column offset, width, paint)` spans.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab {
     pub buf: BufferId,
@@ -14,7 +26,10 @@ pub struct Tab {
     pub x: u16,
     pub width: u16,
     pub current: bool,
+    pub paints: Vec<(u16, u16, TabPaint)>,
 }
+
+const PIN: &str = "\u{f0403}";
 
 impl Session {
     /// The buffers with a tab in window `w`, oldest first.
@@ -32,7 +47,52 @@ impl Session {
                         && b.explorer.is_none())
             })
             .map(|b| b.id)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let pos = self.tab_order.iter().position(|x| *x == id);
+                (
+                    !self.pinned.contains(&id),
+                    pos.is_none(),
+                    pos.unwrap_or(i),
+                    id,
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|(_, _, _, id)| id)
             .collect()
+    }
+
+    /// Toggles whether the focused buffer is pinned.
+    pub(crate) fn toggle_pin(&mut self, w: WindowId) {
+        let b = self.focused_buffer(w);
+        if !self.pinned.remove(&b) {
+            self.pinned.insert(b);
+        }
+    }
+
+    /// Moves the focused buffer's tab `by` places (staying among pinned
+    /// tabs if pinned, among the others if not).
+    pub(crate) fn move_tab(&mut self, w: WindowId, by: isize) {
+        let b = self.focused_buffer(w);
+        let mut tabs = self.tab_buffers(w);
+        let Some(i) = tabs.iter().position(|x| *x == b) else {
+            return;
+        };
+        let pinned = self.pinned.contains(&b);
+        let group: Vec<usize> = (0..tabs.len())
+            .filter(|j| self.pinned.contains(&tabs[*j]) == pinned)
+            .collect();
+        let at = group.iter().position(|j| *j == i).expect("own group");
+        let to = at.saturating_add_signed(by).min(group.len() - 1);
+        let item = tabs.remove(i);
+        tabs.insert(group[to], item);
+        // Tabs not in this window's list keep their relative place after.
+        self.tab_order.retain(|x| !tabs.contains(x));
+        tabs.append(&mut self.tab_order);
+        self.tab_order = tabs;
     }
 
     /// Whether window `w` draws its bufferline (on row 0).
@@ -86,15 +146,47 @@ impl Session {
                         .map_or_else(|| b.display_name(), |n| n.to_string_lossy().into_owned()),
                     _ => b.display_name(),
                 };
-                let dirty = if b.modified() { "[+] " } else { "" };
-                let text = format!(" {name} {dirty}");
-                let width = char_col(&text, usize::MAX, tw).min(u16::MAX as usize) as u16;
+                let mut text = String::from(" ");
+                let mut paints = Vec::new();
+                let col = |t: &str| char_col(t, usize::MAX, tw).min(u16::MAX as usize) as u16;
+                let mut paint = |text: &mut String, s: &str, p: TabPaint| {
+                    let x = col(text);
+                    text.push_str(s);
+                    paints.push((x, col(text) - x, p));
+                };
+                if let (Some(p), None) = (&b.path, &b.term) {
+                    let file = p.file_name().map(|n| n.to_string_lossy());
+                    let (icon, rgb) = crate::core::explorer::devicon(file.as_deref().unwrap_or(""));
+                    paint(&mut text, icon, TabPaint::Rgb(rgb));
+                    text.push(' ');
+                }
+                if self.pinned.contains(&b.id) {
+                    text.push_str(PIN);
+                    text.push(' ');
+                }
+                text.push_str(&name);
+                text.push(' ');
+                for (sev, sign, group) in [
+                    (Severity::Error, "E", "DiagnosticSignError"),
+                    (Severity::Warn, "W", "DiagnosticSignWarn"),
+                ] {
+                    let n = b.diagnostics.iter().filter(|d| d.severity == sev).count();
+                    if n > 0 {
+                        paint(&mut text, &format!("{sign}{n}"), TabPaint::Group(group));
+                        text.push(' ');
+                    }
+                }
+                if b.modified() {
+                    text.push_str("[+] ");
+                }
+                let width = col(&text);
                 Tab {
                     buf: b.id,
                     text,
                     x: 0,
                     width,
                     current: focused == Some(b.id),
+                    paints,
                 }
             })
             .collect();
@@ -120,5 +212,57 @@ impl Session {
             out.push(t);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::action::Action;
+    use crate::core::action::tests::fx;
+    use crate::core::mouse::{Mouse, MouseKind};
+
+    #[test]
+    fn pin_reorder_icons_and_middle_click_close() {
+        let mut f = fx(120, 10);
+        let root = f.root();
+        for n in ["a.rs", "b.rs", "c.txt"] {
+            std::fs::write(root.join(n), "x\n").unwrap();
+            f.do_(Action::OpenFile {
+                path: root.join(n),
+                force: false,
+            });
+        }
+        let names = |f: &crate::core::action::tests::Fx| -> Vec<String> {
+            f.s.bufferline(f.w)
+                .iter()
+                .map(|t| t.text.split_whitespace().last().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(names(&f), ["a.rs", "b.rs", "c.txt"]);
+        // An icon with its colour leads each file tab.
+        let tab = &f.s.bufferline(f.w)[0];
+        assert!(matches!(tab.paints[0], (1, 1, super::TabPaint::Rgb(_))));
+        f.do_(Action::MoveTab(-1));
+        assert_eq!(names(&f), ["a.rs", "c.txt", "b.rs"]);
+        f.do_(Action::MoveTab(-5));
+        assert_eq!(names(&f), ["c.txt", "a.rs", "b.rs"]);
+        // Pinning b.rs puts it first.
+        f.do_(Action::OpenFile {
+            path: root.join("b.rs"),
+            force: false,
+        });
+        f.do_(Action::TogglePin);
+        assert_eq!(names(&f), ["b.rs", "c.txt", "a.rs"]);
+        assert!(f.s.bufferline(f.w)[0].text.contains(super::PIN));
+        let a = f.s.bufferline(f.w)[2].clone();
+        f.s.handle_mouse(
+            f.w,
+            Mouse {
+                kind: MouseKind::Close,
+                x: a.x + 1,
+                y: 0,
+            },
+        );
+        assert_eq!(names(&f), ["b.rs", "c.txt"]);
     }
 }

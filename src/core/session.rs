@@ -375,6 +375,10 @@ pub struct Session {
     site_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     pub(crate) last_positions: Vec<(PathBuf, usize, usize)>,
+    /// Bufferline tab order set by moving tabs (others follow, oldest first).
+    pub(crate) tab_order: Vec<BufferId>,
+    /// Pinned buffers: their tabs come first.
+    pub(crate) pinned: BTreeSet<BufferId>,
     /// Grammars being installed in the background.
     installing: BTreeSet<String>,
     /// Buffers waiting on each install (beyond those of that language),
@@ -454,6 +458,8 @@ impl Session {
             site_dir: None,
             state_dir: None,
             last_positions: Vec::new(),
+            tab_order: Vec::new(),
+            pinned: BTreeSet::new(),
             installing: BTreeSet::new(),
             install_buffers: BTreeMap::new(),
             install_failed: BTreeSet::new(),
@@ -1980,6 +1986,8 @@ impl Session {
         let Some(removed) = self.buffers.remove(&b) else {
             return;
         };
+        self.tab_order.retain(|x| *x != b);
+        self.pinned.remove(&b);
         if removed.term.is_some() {
             self.term_outbox.push(crate::term::TermOut::Stop(b));
         }

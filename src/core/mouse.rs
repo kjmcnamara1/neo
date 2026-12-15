@@ -12,13 +12,15 @@ use crate::core::session::Session;
 use crate::core::text::{crlf_safe, last_line, line_end};
 use crate::core::visual::layout_line;
 
-/// Left-button events and the wheel, in window cells.
+/// Left-button events, the wheel, and middle/right presses, in window cells.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseKind {
     Down,
     Drag,
     ScrollUp,
     ScrollDown,
+    /// A middle- or right-button press: closes a bufferline tab.
+    Close,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,9 +43,14 @@ impl Session {
         let focus = win.focus;
         let insert = win.mode == Mode::Insert;
         if m.y == 0 && self.bufferline_shown(w) {
-            if m.kind == MouseKind::Down {
-                self.click_tab(w, m.x);
+            match m.kind {
+                MouseKind::Down => self.click_tab(w, m.x),
+                MouseKind::Close => self.close_tab(w, m.x),
+                _ => {}
             }
+            return;
+        }
+        if m.kind == MouseKind::Close {
             return;
         }
         let target = match m.kind {
@@ -81,6 +88,7 @@ impl Session {
                 self.click_cursor(w, pane, m.x, m.y, false);
             }
             MouseKind::Drag => self.click_cursor(w, pane, m.x, m.y, true),
+            MouseKind::Close => {}
         }
         self.clamp_explorer_cursors(w);
         self.ensure_cursor_visible(w);
@@ -93,6 +101,24 @@ impl Session {
         rects.into_iter().rev().find_map(|(p, r)| {
             (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).then_some(p)
         })
+    }
+
+    /// `:bd` on the tab at column `x` (refused, with a message, if modified).
+    fn close_tab(&mut self, w: WindowId, x: u16) {
+        let Some(tab) = self
+            .bufferline(w)
+            .into_iter()
+            .find(|t| x >= t.x && x < t.x + t.width)
+        else {
+            return;
+        };
+        let close = Action::DeleteBuffer {
+            target: Some(tab.buf.0.to_string()),
+            force: false,
+        };
+        if let Err(e) = self.apply(w, close) {
+            self.set_message(w, e.to_string(), true);
+        }
     }
 
     fn click_tab(&mut self, w: WindowId, x: u16) {

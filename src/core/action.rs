@@ -46,6 +46,10 @@ pub enum Action {
     /// Grows the focused pane along the axis by `count × n` cells.
     ResizePane(Axis, i32),
     EqualizePanes,
+    /// Pins or unpins the focused buffer's bufferline tab.
+    TogglePin,
+    /// Moves the focused buffer's tab by `count × n` places.
+    MoveTab(isize),
     /// Toggles showing the focused tiled pane alone.
     ZoomPane,
     ScrollLines(isize),
@@ -532,6 +536,8 @@ impl Session {
                     self.set_message(w, "no split to resize", false);
                 }
             }
+            Action::TogglePin => self.toggle_pin(w),
+            Action::MoveTab(n) => self.move_tab(w, n.saturating_mul(count as isize)),
             Action::EqualizePanes => {
                 self.window_mut(w).expect("window exists").layout.equalize();
             }
