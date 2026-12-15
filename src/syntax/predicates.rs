@@ -27,6 +27,10 @@ use crate::config::one_line;
 /// keyed by name with its trailing `?` and without `#`.
 pub const PREDICATES: &str = "neo.predicates";
 
+/// Registry table (in the user's Lua state) of custom directive functions,
+/// keyed by name with its trailing `!` and without `#`.
+pub const DIRECTIVES: &str = "neo.directives";
+
 /// Priority of a match without `(#set! priority N)`.
 pub const DEFAULT_PRIORITY: u32 = 100;
 
@@ -92,13 +96,20 @@ pub enum Pred {
     },
     /// `trim!`: start linewise, start charwise, end linewise, end charwise.
     Trim { capture: u32, flags: [bool; 4] },
+    /// Any other `name!`: looked up in [`DIRECTIVES`] at match time (the
+    /// built-in `set-tera-host-lang!` is handled by neo). Without a
+    /// function there, the directive is a no-op.
+    CustomDirective { name: String, args: Vec<Arg> },
 }
 
 impl Pred {
     fn is_directive(&self) -> bool {
         matches!(
             self,
-            Pred::Offset { .. } | Pred::Gsub { .. } | Pred::Trim { .. }
+            Pred::Offset { .. }
+                | Pred::Gsub { .. }
+                | Pred::Trim { .. }
+                | Pred::CustomDirective { .. }
         )
     }
 }
@@ -262,6 +273,10 @@ pub fn is_builtin(name: &str) -> bool {
             | "has-parent?"
             | "kind-eq?"
             | "any-of?"
+            | "offset!"
+            | "gsub!"
+            | "trim!"
+            | "set-tera-host-lang!"
             | "is?"
     ) || name == "is-not?"
 }
@@ -377,7 +392,16 @@ fn parse_pred(p: &QueryPredicate) -> Result<Option<Pred>, String> {
                     flags: [f(0), f(1), f(2) || n.is_empty(), f(3)],
                 }
             }
-            _ if op.ends_with('!') => return Ok(None),
+            _ if op.ends_with('!') => Pred::CustomDirective {
+                name: op.to_string(),
+                args: args
+                    .iter()
+                    .map(|a| match a {
+                        QueryPredicateArg::Capture(c) => Arg::Capture(*c),
+                        QueryPredicateArg::String(s) => Arg::Str(s.to_string()),
+                    })
+                    .collect(),
+            },
             _ => Pred::Custom {
                 name: op.to_string(),
                 args: args
@@ -754,21 +778,30 @@ fn check(p: &Pred, m: &QueryMatch, q: &Query, env: &MatchEnv) -> bool {
             neg,
         } => check_nodes(m, *capture, *neg, false, |n| kind_in(Some(n), kinds)),
         Pred::Custom { name, args } => custom(name, args, m, q, env),
-        Pred::Offset { .. } | Pred::Gsub { .. } | Pred::Trim { .. } => true,
+        Pred::Offset { .. }
+        | Pred::Gsub { .. }
+        | Pred::Trim { .. }
+        | Pred::CustomDirective { .. } => true,
     }
 }
 
-/// Calls the Lua predicate `name` as `fn(ctx, args)`. Errors fail the match
-/// and are logged once per name.
-fn custom(name: &str, args: &[Arg], m: &QueryMatch, q: &Query, env: &MatchEnv) -> bool {
-    let Some(lua) = env.user_lua else {
-        return false;
-    };
+/// Calls the Lua function `name` from registry table `registry` as
+/// `fn(ctx, args)`. `None` when no such function is registered (or there
+/// is no user state).
+fn call_user_fn(
+    registry: &str,
+    name: &str,
+    args: &[Arg],
+    m: &QueryMatch,
+    q: &Query,
+    env: &MatchEnv,
+) -> Option<mlua::Result<Value>> {
+    let lua = env.user_lua?;
     let f = lua
-        .named_registry_value::<Table>(PREDICATES)
+        .named_registry_value::<Table>(registry)
         .and_then(|t| t.get::<Option<Function>>(name));
     let Ok(Some(f)) = f else {
-        return false;
+        return None;
     };
     let names = q.capture_names();
     let node = move |capture: String| {
@@ -776,7 +809,7 @@ fn custom(name: &str, args: &[Arg], m: &QueryMatch, q: &Query, env: &MatchEnv) -
         q.capture_index_for_name(capture)
             .and_then(|i| m.nodes_for_capture_index(i).next())
     };
-    let result = lua.scope(|scope| {
+    Some(lua.scope(|scope| {
         let ctx = lua.create_table()?;
         ctx.set("path", env.path.map(|p| p.to_string_lossy().into_owned()))?;
         ctx.set(
@@ -805,15 +838,61 @@ fn custom(name: &str, args: &[Arg], m: &QueryMatch, q: &Query, env: &MatchEnv) -
             Arg::Str(s) => s.clone(),
         }))?;
         f.call::<Value>((ctx, args))
-    });
-    match result {
-        Ok(v) => !matches!(v, Value::Nil | Value::Boolean(false)),
-        Err(e) => {
+    }))
+}
+
+/// Calls the Lua predicate `name` as `fn(ctx, args)`. Errors fail the match
+/// and are logged once per name.
+fn custom(name: &str, args: &[Arg], m: &QueryMatch, q: &Query, env: &MatchEnv) -> bool {
+    match call_user_fn(PREDICATES, name, args, m, q, env) {
+        Some(Ok(v)) => !matches!(v, Value::Nil | Value::Boolean(false)),
+        Some(Err(e)) => {
             log_once(
                 name,
                 &format!("predicate #{name}: {}", one_line(&e.to_string())),
             );
             false
+        }
+        None => false,
+    }
+}
+
+/// Calls the Lua directive `name` as `fn(ctx, args)`: a returned table
+/// merges into the match's props (`key = "value"` sets, `key = false`
+/// removes). Errors are logged once per name and otherwise ignored.
+fn custom_directive(
+    name: &str,
+    args: &[Arg],
+    m: &QueryMatch,
+    q: &Query,
+    env: &MatchEnv,
+    props: &mut Vec<(String, Option<String>)>,
+) {
+    let Value::Table(t) = (match call_user_fn(DIRECTIVES, name, args, m, q, env) {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => {
+            log_once(
+                &format!("directive {name}"),
+                &format!("directive #{name}: {}", one_line(&e.to_string())),
+            );
+            return;
+        }
+        None => return,
+    }) else {
+        return;
+    };
+    for kv in t.pairs::<String, Value>() {
+        let Ok((k, v)) = kv else { continue };
+        match v {
+            Value::String(s) => {
+                if let Ok(s) = s.to_str() {
+                    props.retain(|(ek, _)| ek != &k);
+                    props.push((k, Some(s.to_string())));
+                }
+            }
+            Value::Boolean(false) => props.retain(|(ek, _)| ek != &k),
+            Value::Boolean(true) => props.push((k, None)),
+            _ => {}
         }
     }
 }
@@ -954,6 +1033,25 @@ pub fn eval(info: &PatternInfo, m: &QueryMatch, q: &Query, env: &MatchEnv) -> Op
                         &format!("gsub! {pat} {repl}"),
                         &format!("query: gsub! {pat:?}: {}", one_line(&e.to_string())),
                     ),
+                }
+            }
+            Pred::CustomDirective { name, args } => {
+                if name == "set-tera-host-lang!" {
+                    // (#set-tera-host-lang! @content "html"): the rest of
+                    // the file is the host language.
+                    let host = match args.get(1) {
+                        Some(Arg::Str(s)) => Some(s.clone()),
+                        Some(Arg::Capture(c)) => m
+                            .nodes_for_capture_index(*c)
+                            .next()
+                            .map(|n| text_of(env.text, n.byte_range())),
+                        None => None,
+                    };
+                    if let Some(host) = host.filter(|h| !h.is_empty()) {
+                        meta.props.push(("injection.language".into(), Some(host)));
+                    }
+                } else {
+                    custom_directive(name, args, m, q, env, &mut meta.props);
                 }
             }
             _ => {}
@@ -1358,6 +1456,63 @@ pub(crate) mod tests {
         let re = regex::Regex::new(&ok(r"^\cset\(_property\)\=$")).unwrap();
         assert!(re.is_match("SET_Property") && re.is_match("set"));
         assert!(!regex::Regex::new(&ok(r"\Cset")).unwrap().is_match("SET"));
+    }
+
+    #[test]
+    fn tera_host_lang_and_custom_directives_merge_props() {
+        let Some(rt) = fixture_runtime() else { return };
+        let lang = neotest(&rt);
+        let (q, w) = compiled(&lang, r#"((word) @w (#set-tera-host-lang! @w "html"))"#);
+        assert!(w.is_empty(), "{w:?}");
+        let ms = metas(&lang, &q, "ab cd", None, None);
+        assert_eq!(ms.len(), 2);
+        assert!(ms.iter().all(|m| {
+            m.props
+                .contains(&("injection.language".to_string(), Some("html".to_string())))
+        }));
+
+        // A capture as the host names it by its text.
+        let (q, _) = compiled(&lang, r#"((word) @w (#set-tera-host-lang! @w @w))"#);
+        let ms = metas(&lang, &q, "ab", None, None);
+        assert!(
+            ms[0]
+                .props
+                .contains(&("injection.language".to_string(), Some("ab".to_string())))
+        );
+
+        // An unregistered custom directive is a no-op (match survives).
+        let (q, w) = compiled(&lang, r#"((word) @w (#wat! @w "x"))"#);
+        assert!(w.is_empty(), "{w:?}");
+        let ms = metas(&lang, &q, "ab", None, None);
+        assert_eq!(ms.len(), 1);
+        assert!(ms[0].props.is_empty());
+
+        // Registered in Lua: its returned table merges into the props.
+        let user = mlua::Lua::new();
+        let table = user.create_table().unwrap();
+        let f = user
+            .create_function(|lua, (_ctx, _args): (Table, Table)| {
+                let t = lua.create_table()?;
+                t.set("injection.language", "hostlang")?;
+                t.set("custom.flag", true)?;
+                Ok(Value::Table(t))
+            })
+            .unwrap();
+        table.set("lang!", f).unwrap();
+        user.set_named_registry_value(DIRECTIVES, table).unwrap();
+        let ms = metas(&lang, &q, "ab", None, Some(&user));
+        assert!(
+            ms[0].props.is_empty(),
+            "wat! is not lang!, got {:?}",
+            ms[0].props
+        );
+        let (q, _) = compiled(&lang, r#"((word) @w (#lang! @w))"#);
+        let ms = metas(&lang, &q, "ab", None, Some(&user));
+        assert!(ms[0].props.contains(&(
+            "injection.language".to_string(),
+            Some("hostlang".to_string())
+        )));
+        assert!(ms[0].props.contains(&("custom.flag".to_string(), None)));
     }
 
     #[test]

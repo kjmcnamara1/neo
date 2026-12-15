@@ -185,6 +185,10 @@ function neo_api.pane_set_hl_ns(ns) end
 ---@param fn fun(ctx: table, ...): boolean
 function neo_api.add_predicate(name, fn) end
 
+---@param name string Directive name without `#`, ending in `!`
+---@param fn fun(ctx: table, ...): table<string, string|boolean>?
+function neo_api.add_directive(name, fn) end
+
 ---@param fn? fun(info: table): string | table[]
 function neo_api.set_statusline(fn) end
 

@@ -925,7 +925,9 @@ impl Session {
             return Some(s.lang.clone());
         }
         let ft = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
-        b.path.as_deref().and_then(|p| ft.detect(p))
+        b.path
+            .as_deref()
+            .and_then(|p| ft.detect(p, Some(&b.line(0))))
     }
 
     /// Effective options for `buf` viewed from `w`:
@@ -1406,10 +1408,11 @@ impl Session {
         wants: &mut Vec<(BufferId, String)>,
         big: bool,
     ) -> Option<String> {
-        let lang = b
-            .filetype_override
-            .clone()
-            .or_else(|| b.path.as_deref().and_then(|p| filetypes.detect(p)));
+        let lang = b.filetype_override.clone().or_else(|| {
+            b.path
+                .as_deref()
+                .and_then(|p| filetypes.detect(p, Some(&b.line(0))))
+        });
         let changed_ft = if b.last_filetype != lang {
             b.last_filetype = lang.clone();
             lang.clone()
@@ -1715,13 +1718,18 @@ impl Session {
                 let id = BufferId(self.next_id);
                 let mut buffer = Buffer::open(id, path)?;
                 if let Some(dir) = &self.state_dir {
-                    let lang = self.config.filetype.detect(path).or_else(|| {
-                        crate::syntax::filetype::Filetypes::merged(
-                            &self.config.filetype,
-                            &self.lua_layer.filetype,
-                        )
-                        .detect(path)
-                    });
+                    let first_line = buffer.line(0);
+                    let lang = self
+                        .config
+                        .filetype
+                        .detect(path, Some(&first_line))
+                        .or_else(|| {
+                            crate::syntax::filetype::Filetypes::merged(
+                                &self.config.filetype,
+                                &self.lua_layer.filetype,
+                            )
+                            .detect(path, Some(&first_line))
+                        });
                     let mut opts =
                         Options::resolve(&[&self.config.options, &self.lua_layer.options]);
                     if let Some(l) = lang.as_deref() {

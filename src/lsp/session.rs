@@ -186,7 +186,7 @@ impl Session {
                 continue;
             }
             let Some(path) = b.path.clone() else { continue };
-            let Some(lang) = filetypes.detect(&path) else {
+            let Some(lang) = filetypes.detect(&path, Some(&b.line(0))) else {
                 continue;
             };
             snaps.push(Snap {
@@ -1021,7 +1021,8 @@ impl Session {
             return Vec::new();
         };
         let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
-        let Some(lang) = filetypes.detect(&path) else {
+        let first_line = self.buffer(buf).map(|b| b.line(0));
+        let Some(lang) = filetypes.detect(&path, first_line.as_deref()) else {
             return Vec::new();
         };
         let fallback = self.fallback_root(buf, &path);

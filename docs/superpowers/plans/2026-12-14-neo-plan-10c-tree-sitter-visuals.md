@@ -52,9 +52,9 @@
 
 ### Task 6: Custom directives and template filetypes (`3.14`)
 
-- [ ] `Pred::CustomDirective`, built-in `set-tera-host-lang!`, `neo.api.add_directive`, meta stub.
-- [ ] `Filetypes::detect(path, first_line)`: `.tera`/`.tmpl` compound rules + shebang fallback; thread `first_line` through callers.
-- [ ] Tests; commit `feat: custom query directives and template filetypes`.
+- [x] `Pred::CustomDirective`, built-in `set-tera-host-lang!`, `neo.api.add_directive`, meta stub.
+- [x] `Filetypes::detect(path, first_line)`: `.tera`/`.tmpl` compound rules + shebang fallback; thread `first_line` through callers.
+- [x] Tests; commit `feat: custom query directives and template filetypes`.
 
 ### Task 7: Inspection and `indents.scm` (`3.15`)
 

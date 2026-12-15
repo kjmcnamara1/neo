@@ -31,7 +31,7 @@ use crate::core::session::{Flash, FlashMatch, Session};
 use crate::core::text;
 use crate::core::typed;
 use crate::highlight::{HlAttrs, find_theme};
-use crate::syntax::predicates::{PREDICATES, is_builtin};
+use crate::syntax::predicates::{DIRECTIVES, PREDICATES, is_builtin};
 
 /// Options and keys set from Lua. Sits between `config.toml` and env.
 #[derive(Clone, Debug, Default)]
@@ -238,6 +238,7 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     // Needs no host: it works in init.lua, at runtime, and is kept with the
     // state (a failed init.lua keeps the previous state's predicates).
     api.set("add_predicate", lua.create_function(add_predicate)?)?;
+    api.set("add_directive", lua.create_function(add_directive)?)?;
     // Called while rendering, outside any host: it gets a table of facts.
     api.set(
         "set_statusline",
@@ -257,6 +258,7 @@ fn new_state(dirs: &[PathBuf]) -> mlua::Result<Lua> {
     lua.set_named_registry_value(AUTOCMDS, lua.create_table()?)?;
     lua.set_named_registry_value(ICONS_REG, lua.create_table()?)?;
     lua.set_named_registry_value(PREDICATES, lua.create_table()?)?;
+    lua.set_named_registry_value(DIRECTIVES, lua.create_table()?)?;
     lua.set_named_registry_value(ui::ITEMS, lua.create_table()?)?;
     ui::install_stateless(&lua)?;
     // The server's stdout is /dev/null; stderr is the session log.
@@ -295,6 +297,27 @@ fn add_predicate(lua: &Lua, (name, f): (String, Value)) -> mlua::Result<()> {
         return Err(rt("add_predicate: expected a function"));
     };
     lua.named_registry_value::<Table>(PREDICATES)?.set(name, f)
+}
+
+/// `neo.api.add_directive(name, fn)`: `name` without `#`, with its `!`.
+/// `fn(ctx, args)` may return a props table merged into the match.
+fn add_directive(lua: &Lua, (name, f): (String, Value)) -> mlua::Result<()> {
+    let valid = name.len() > 1
+        && name.ends_with('!')
+        && !name.starts_with('#')
+        && !name.contains(|c: char| c.is_whitespace() || "()\"@;".contains(c));
+    if !valid {
+        return Err(rt(format!(
+            "add_directive: invalid name \"{name}\" (no #, ending in !)"
+        )));
+    }
+    if is_builtin(&name) {
+        return Err(rt(format!("add_directive: #{name} is built in")));
+    }
+    let Value::Function(f) = f else {
+        return Err(rt("add_directive: expected a function"));
+    };
+    lua.named_registry_value::<Table>(DIRECTIVES)?.set(name, f)
 }
 
 /// Names of the predicates defined with `neo.api.add_predicate`.
@@ -2430,6 +2453,27 @@ mod tests {
         );
         let names = super::predicate_names(f.s.lua.as_ref().unwrap());
         assert!(names.contains("is-x?") && !names.contains("other?"));
+    }
+
+    #[test]
+    fn add_directive_validation() {
+        let mut f = fx(80, 24);
+        f.open_text("a\n");
+        init(&mut f, "");
+        lua(
+            &mut f,
+            "neo.api.add_directive('my-lang!', function(ctx, args) return {} end)",
+        )
+        .unwrap();
+        for bad in [
+            "neo.api.add_directive('set-tera-host-lang!', function() end)",
+            "neo.api.add_directive('offset!', function() end)",
+            "neo.api.add_directive('nope?', function() end)",
+            "neo.api.add_directive('#x!', function() end)",
+            "neo.api.add_directive('x!', 1)",
+        ] {
+            assert!(lua(&mut f, bad).is_err(), "{bad}");
+        }
     }
 
     /// A system runtime under the fixture's temp dir with the given files.

@@ -45,6 +45,26 @@ const FILENAMES: &[(&str, &str)] = &[
     (".zshrc", "bash"),
 ];
 
+/// Interpreter basenames from a `#!` line to languages.
+const SHEBANGS: &[(&str, &str)] = &[
+    ("sh", "bash"),
+    ("bash", "bash"),
+    ("zsh", "bash"),
+    ("fish", "fish"),
+    ("python", "python"),
+    ("node", "javascript"),
+    ("deno", "javascript"),
+    ("bun", "javascript"),
+    ("ruby", "ruby"),
+    ("perl", "perl"),
+    ("lua", "lua"),
+    ("php", "php"),
+    ("awk", "awk"),
+    ("gawk", "awk"),
+    ("make", "make"),
+    ("Rscript", "r"),
+];
+
 /// Injection names that aren't a language name or a user extension.
 const ALIASES: &[(&str, &str)] = &[
     ("sh", "bash"),
@@ -97,9 +117,11 @@ impl Filetypes {
         Ok(())
     }
 
-    /// The language for `path`. Precedence: user file name, built-in file
-    /// name, user extension, built-in extension.
-    pub fn detect(&self, path: &Path) -> Option<String> {
+    /// The language for `path` (with its first line, for shebangs).
+    /// Precedence: user file name, built-in file name, template compound
+    /// suffixes (`.tera`, `.tmpl`), user extension, built-in extension,
+    /// then the `#!` line.
+    pub fn detect(&self, path: &Path, first_line: Option<&str>) -> Option<String> {
         let name = path.file_name()?.to_str()?;
         if let Some(l) = self.filename.get(name) {
             return Some(l.clone());
@@ -107,11 +129,69 @@ impl Filetypes {
         if let Some(l) = lookup(FILENAMES, name) {
             return Some(l);
         }
-        let ext = path.extension()?.to_str()?;
+        if let Some(stripped) = name.strip_suffix(".tmpl") {
+            // chezmoi templates: `foo.toml.tmpl` is toml.
+            if let Some(l) = self.by_name(stripped) {
+                return Some(l);
+            }
+        } else if name.ends_with(".tera") {
+            return Some(
+                self.extension
+                    .get("tera")
+                    .cloned()
+                    .unwrap_or_else(|| "tera".to_string()),
+            );
+        }
+        self.by_name(name)
+            .or_else(|| first_line.and_then(|l| self.shebang(l)))
+    }
+
+    /// Filename maps and extensions for a bare file name.
+    fn by_name(&self, name: &str) -> Option<String> {
+        if let Some(l) = self.filename.get(name) {
+            return Some(l.clone());
+        }
+        if let Some(l) = lookup(FILENAMES, name) {
+            return Some(l);
+        }
+        let ext = Path::new(name).extension()?.to_str()?;
         self.extension
             .get(ext)
             .cloned()
             .or_else(|| lookup(EXTENSIONS, ext))
+    }
+
+    /// The language of a `#!` first line: `/usr/bin/env` aware, with a
+    /// trailing version (`python3.11`) stripped.
+    fn shebang(&self, line: &str) -> Option<String> {
+        let mut tokens = line.strip_prefix("#!")?.split_whitespace();
+        let interp = tokens.next()?;
+        fn base(t: &str) -> &str {
+            t.rsplit('/').next().unwrap_or(t)
+        }
+        let cmd = if base(interp) == "env" {
+            tokens
+                .find(|t| !t.starts_with('-') && !t.contains('='))
+                .unwrap_or_default()
+        } else {
+            interp
+        };
+        let name = base(cmd);
+        self.extension
+            .get(name)
+            .cloned()
+            .or_else(|| lookup(SHEBANGS, name))
+            .or_else(|| {
+                let stripped = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+                if stripped == name || stripped.is_empty() {
+                    None
+                } else {
+                    self.extension
+                        .get(stripped)
+                        .cloned()
+                        .or_else(|| lookup(SHEBANGS, stripped))
+                }
+            })
     }
 }
 
@@ -151,18 +231,35 @@ mod tests {
     #[test]
     fn detect_precedence() {
         let u = user(&[("xsh", "xonsh"), ("rs", "notrust")], &[]);
-        assert_eq!(u.detect(Path::new("foo.xsh")).as_deref(), Some("xonsh"));
-        assert_eq!(u.detect(Path::new("a/Makefile")).as_deref(), Some("make"));
-        assert_eq!(u.detect(Path::new("x.rs")).as_deref(), Some("notrust"));
         assert_eq!(
-            Filetypes::default().detect(Path::new("x.rs")).as_deref(),
+            u.detect(Path::new("foo.xsh"), None).as_deref(),
+            Some("xonsh")
+        );
+        assert_eq!(
+            u.detect(Path::new("a/Makefile"), None).as_deref(),
+            Some("make")
+        );
+        assert_eq!(
+            u.detect(Path::new("x.rs"), None).as_deref(),
+            Some("notrust")
+        );
+        assert_eq!(
+            Filetypes::default()
+                .detect(Path::new("x.rs"), None)
+                .as_deref(),
             Some("rust")
         );
         let u = user(&[], &[("Makefile", "mk"), ("x.rs", "special")]);
-        assert_eq!(u.detect(Path::new("Makefile")).as_deref(), Some("mk"));
-        assert_eq!(u.detect(Path::new("x.rs")).as_deref(), Some("special"));
-        assert_eq!(u.detect(Path::new(".bashrc")).as_deref(), Some("bash"));
-        assert_eq!(u.detect(Path::new("noext")), None);
+        assert_eq!(u.detect(Path::new("Makefile"), None).as_deref(), Some("mk"));
+        assert_eq!(
+            u.detect(Path::new("x.rs"), None).as_deref(),
+            Some("special")
+        );
+        assert_eq!(
+            u.detect(Path::new(".bashrc"), None).as_deref(),
+            Some("bash")
+        );
+        assert_eq!(u.detect(Path::new("noext"), None), None);
     }
 
     #[test]
@@ -202,6 +299,54 @@ mod tests {
             lang_for_injection("SH", &Filetypes::default()).as_deref(),
             Some("bash")
         );
+    }
+
+    #[test]
+    fn compound_and_shebang_detection() {
+        let d = Filetypes::default();
+        assert_eq!(
+            d.detect(Path::new("a.html.tera"), None).as_deref(),
+            Some("tera")
+        );
+        assert_eq!(d.detect(Path::new("a.tera"), None).as_deref(), Some("tera"));
+        assert_eq!(
+            d.detect(Path::new("a.toml.tmpl"), None).as_deref(),
+            Some("toml")
+        );
+        assert_eq!(
+            d.detect(Path::new("a.sh.tmpl"), None).as_deref(),
+            Some("bash")
+        );
+        assert_eq!(
+            d.detect(Path::new("script"), Some("#!/usr/bin/env python3\n"))
+                .as_deref(),
+            Some("python")
+        );
+        assert_eq!(
+            d.detect(Path::new("script"), Some("#!/bin/bash\n"))
+                .as_deref(),
+            Some("bash")
+        );
+        assert_eq!(
+            d.detect(
+                Path::new("script"),
+                Some("#!/usr/bin/env -S node --trace\n")
+            )
+            .as_deref(),
+            Some("javascript")
+        );
+        assert_eq!(
+            d.detect(Path::new("script"), Some("#!/usr/bin/env python3.11"))
+                .as_deref(),
+            Some("python")
+        );
+        // Extension wins over the shebang.
+        assert_eq!(
+            d.detect(Path::new("x.rs"), Some("#!/usr/bin/env python"))
+                .as_deref(),
+            Some("rust")
+        );
+        assert_eq!(d.detect(Path::new("script"), Some("no shebang")), None);
     }
 
     #[test]
