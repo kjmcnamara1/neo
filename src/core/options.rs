@@ -56,7 +56,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 26] = [
+pub const OPTION_INFOS: [OptionInfo; 27] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -190,11 +190,16 @@ pub const OPTION_INFOS: [OptionInfo; 26] = [
         },
         description: "undo revisions kept per buffer",
     },
+    OptionInfo {
+        name: "which_key_columns",
+        kind: OptionKind::Int { min: 0, max: 20 },
+        description: "most columns in the which-key popup (0: as many as fit)",
+    },
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 26] = {
-    let mut out = [""; 26];
+pub const OPTION_NAMES: [&str; 27] = {
+    let mut out = [""; 27];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -253,6 +258,7 @@ pub struct Options {
     pub confirm: bool,
     pub undofile: bool,
     pub undolevels: usize,
+    pub which_key_columns: usize,
 }
 
 impl Default for Options {
@@ -284,6 +290,7 @@ impl Default for Options {
             confirm: false,
             undofile: true,
             undolevels: 10_000,
+            which_key_columns: 1,
         }
     }
 }
@@ -297,6 +304,7 @@ pub struct OptionsLayer {
     pub scrolloff: Option<usize>,
     pub sidescrolloff: Option<usize>,
     pub undolevels: Option<usize>,
+    pub which_key_columns: Option<usize>,
     pub cursorline: Option<bool>,
     pub ignorecase: Option<bool>,
     pub smartcase: Option<bool>,
@@ -336,6 +344,7 @@ impl OptionsLayer {
             "scrolloff" => Some(&mut self.scrolloff),
             "sidescrolloff" => Some(&mut self.sidescrolloff),
             "undolevels" => Some(&mut self.undolevels),
+            "which_key_columns" => Some(&mut self.which_key_columns),
             _ => None,
         }
     }
@@ -383,6 +392,7 @@ impl OptionsLayer {
         ov!(scrolloff);
         ov!(sidescrolloff);
         ov!(undolevels);
+        ov!(which_key_columns);
         ov!(cursorline);
         ov!(ignorecase);
         ov!(smartcase);
@@ -487,6 +497,7 @@ impl Options {
             "scrolloff" => Some(OptionValue::Int(self.scrolloff)),
             "sidescrolloff" => Some(OptionValue::Int(self.sidescrolloff)),
             "undolevels" => Some(OptionValue::Int(self.undolevels)),
+            "which_key_columns" => Some(OptionValue::Int(self.which_key_columns)),
             "cursorline" => Some(OptionValue::Bool(self.cursorline)),
             "ignorecase" => Some(OptionValue::Bool(self.ignorecase)),
             "smartcase" => Some(OptionValue::Bool(self.smartcase)),
@@ -564,6 +575,7 @@ impl Options {
         self.scrolloff = l.scrolloff.unwrap_or(self.scrolloff);
         self.sidescrolloff = l.sidescrolloff.unwrap_or(self.sidescrolloff);
         self.undolevels = l.undolevels.unwrap_or(self.undolevels);
+        self.which_key_columns = l.which_key_columns.unwrap_or(self.which_key_columns);
         self.cursorline = l.cursorline.unwrap_or(self.cursorline);
         self.ignorecase = l.ignorecase.unwrap_or(self.ignorecase);
         self.smartcase = l.smartcase.unwrap_or(self.smartcase);

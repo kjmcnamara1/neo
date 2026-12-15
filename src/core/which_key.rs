@@ -78,8 +78,8 @@ fn all(session: &Session) -> Sections {
 }
 
 /// `sections` as lines of `cells` columns, each cell `cell_w` wide; titles
-/// take a line of their own.
-fn layout(sections: &Sections, max_w: usize) -> (Vec<(String, bool)>, usize) {
+/// take a line of their own. At most `max_cols` columns (0: no limit).
+fn layout(sections: &Sections, max_w: usize, max_cols: usize) -> (Vec<(String, bool)>, usize) {
     let cells: Vec<Vec<String>> = sections
         .iter()
         .map(|(_, rows)| {
@@ -100,7 +100,12 @@ fn layout(sections: &Sections, max_w: usize) -> (Vec<(String, bool)>, usize) {
         .max()
         .unwrap_or(0)
         .clamp(1, max_w);
-    let cols = (max_w / cell_w).max(1);
+    let fit = (max_w / cell_w).max(1);
+    let cols = if max_cols == 0 {
+        fit
+    } else {
+        fit.min(max_cols)
+    };
     let mut lines = Vec::new();
     for ((title, _), cells) in sections.iter().zip(&cells) {
         if let Some(t) = title {
@@ -142,7 +147,7 @@ impl Session {
             None => return None,
         };
         let (max_w, max_h) = max_size(win.width, win.height);
-        let (rows, width) = layout(&sections, max_w as usize);
+        let (rows, width) = layout(&sections, max_w as usize, win.options.which_key_columns);
         if rows.is_empty() || max_h == 0 {
             return None;
         }

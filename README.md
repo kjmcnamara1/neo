@@ -290,6 +290,7 @@ Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the f
 | `statusline` | on/off | on | show a statusline: mode, `session:` space (cwd when it differs), branch, git status, file | filetype, selections, progress, position |
 | `pane_statusline` | on/off | off | one statusline per tiled pane (Helix style) instead of one above the message row |
 | `cursorblink` | on/off | off | blink the cursor |
+| `which_key_columns` | 0-20 | 1 | most columns of entries in the which-key popup; `0` fits as many as the popup's width allows |
 
 All values are integers except the on/off ones, which take `true`/`false`/`on`/`off`/`1`/`0` (`:set <name>` alone turns them on). Each source can set any subset. From lowest to highest precedence:
 

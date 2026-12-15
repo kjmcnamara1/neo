@@ -3000,6 +3000,28 @@ mod tests {
     }
 
     #[test]
+    fn which_key_columns_limits_the_popup() {
+        use crate::core::key::Key;
+        let mut f = fx(200, 30, "abc");
+        let rows = |f: &Fx| f.s.which_key_popup(f.w).unwrap().total();
+        // Default 1: one entry per row, plus the title.
+        f.s.handle_key(f.w, Key::char('g'));
+        let n =
+            f.s.keymaps
+                .mode(crate::core::mode::Mode::Normal)
+                .lookup(&[Key::char('g')]);
+        let Some(crate::core::keymap::Binding::Prefix(g)) = n else {
+            panic!()
+        };
+        let entries = g.entries().count();
+        assert_eq!(rows(&f), entries);
+        set_opt(&mut f, "which_key_columns", "0");
+        assert!(rows(&f) < entries / 2);
+        set_opt(&mut f, "which_key_columns", "2");
+        assert_eq!(rows(&f), entries.div_ceil(2));
+    }
+
+    #[test]
     fn prefix_popup_scrolls_unless_the_prefix_binds_the_key() {
         use crate::core::key::Key;
         let mut f = fx(40, 12, "abc");
