@@ -2811,6 +2811,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn file_indentation_beats_global_but_not_set() {
+        let mut f = fx(40, 10);
+        f.open_text("a\n  b\n    c\n  d\n");
+        let opts = |f: &Fx| f.s.buffer_options(f.w, f.s.focused_buffer(f.w));
+        assert_eq!((opts(&f).indent_width, opts(&f).tab_width), (2, 2));
+        for a in crate::core::typed::parse("set indent_width=8").unwrap() {
+            f.do_(a);
+        }
+        assert_eq!(opts(&f).indent_width, 8);
+        for a in crate::core::typed::parse("set detect_indent=false").unwrap() {
+            f.do_(a);
+        }
+        assert_eq!(opts(&f).tab_width, 4);
+    }
+
+    #[test]
     fn cd_and_pwd() {
         let mut f = fx(40, 10);
         let root = f.root();

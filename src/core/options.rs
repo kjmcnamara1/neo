@@ -191,7 +191,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 45] = [
+pub const OPTION_INFOS: [OptionInfo; 46] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -259,6 +259,11 @@ pub const OPTION_INFOS: [OptionInfo; 45] = [
         name: "cursorline",
         kind: OptionKind::Bool,
         description: "highlight the cursor line",
+    },
+    OptionInfo {
+        name: "detect_indent",
+        kind: OptionKind::Bool,
+        description: "take expandtab/indent_width/tab_width from the file's indentation",
     },
     OptionInfo {
         name: "diagnostic_lines",
@@ -426,8 +431,8 @@ pub const OPTION_INFOS: [OptionInfo; 45] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 45] = {
-    let mut out = [""; 45];
+pub const OPTION_NAMES: [&str; 46] = {
+    let mut out = [""; 46];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -475,6 +480,7 @@ pub struct Options {
     pub pane_statusline: bool,
     pub cursorblink: bool,
     pub expandtab: bool,
+    pub detect_indent: bool,
     pub shiftround: bool,
     pub sidescrolloff: usize,
     pub signcolumn: SignColumn,
@@ -535,6 +541,7 @@ impl Default for Options {
             pane_statusline: false,
             cursorblink: false,
             expandtab: true,
+            detect_indent: true,
             shiftround: true,
             sidescrolloff: 0,
             signcolumn: SignColumn::Auto,
@@ -595,6 +602,7 @@ pub struct OptionsLayer {
     pub pane_statusline: Option<bool>,
     pub cursorblink: Option<bool>,
     pub expandtab: Option<bool>,
+    pub detect_indent: Option<bool>,
     pub shiftround: Option<bool>,
     pub clipboard: Option<ClipboardMode>,
     pub signcolumn: Option<SignColumn>,
@@ -659,6 +667,7 @@ impl OptionsLayer {
             "pane_statusline" => Some(&mut self.pane_statusline),
             "cursorblink" => Some(&mut self.cursorblink),
             "expandtab" => Some(&mut self.expandtab),
+            "detect_indent" => Some(&mut self.detect_indent),
             "shiftround" => Some(&mut self.shiftround),
             "indent_guides" => Some(&mut self.indent_guides),
             "list" => Some(&mut self.list),
@@ -715,6 +724,7 @@ impl OptionsLayer {
         ov!(pane_statusline);
         ov!(cursorblink);
         ov!(expandtab);
+        ov!(detect_indent);
         ov!(shiftround);
         ov!(clipboard);
         ov!(signcolumn);
@@ -869,6 +879,7 @@ impl Options {
             "pane_statusline" => Some(OptionValue::Bool(self.pane_statusline)),
             "cursorblink" => Some(OptionValue::Bool(self.cursorblink)),
             "expandtab" => Some(OptionValue::Bool(self.expandtab)),
+            "detect_indent" => Some(OptionValue::Bool(self.detect_indent)),
             "shiftround" => Some(OptionValue::Bool(self.shiftround)),
             "indent_guides" => Some(OptionValue::Bool(self.indent_guides)),
             "list" => Some(OptionValue::Bool(self.list)),
@@ -965,6 +976,7 @@ impl Options {
         self.pane_statusline = l.pane_statusline.unwrap_or(self.pane_statusline);
         self.cursorblink = l.cursorblink.unwrap_or(self.cursorblink);
         self.expandtab = l.expandtab.unwrap_or(self.expandtab);
+        self.detect_indent = l.detect_indent.unwrap_or(self.detect_indent);
         self.shiftround = l.shiftround.unwrap_or(self.shiftround);
         self.clipboard = l.clipboard.unwrap_or(self.clipboard);
         self.signcolumn = l.signcolumn.unwrap_or(self.signcolumn);

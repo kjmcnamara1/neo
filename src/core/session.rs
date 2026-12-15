@@ -1093,13 +1093,24 @@ impl Session {
             .as_deref()
             .and_then(|l| self.lua_layer.filetype_options.get(l));
         let buf_opts = self.buffers.get(&buf).map(|b| &b.options);
-        let has_local =
-            cfg_ft.is_some() || lua_ft.is_some() || buf_opts.is_some_and(|o| !o.is_empty());
+        let detected = self
+            .buffers
+            .get(&buf)
+            .map(|b| &b.detected)
+            .filter(|_| opts.detect_indent);
+        let has_local = cfg_ft.is_some()
+            || lua_ft.is_some()
+            || buf_opts.is_some_and(|o| !o.is_empty())
+            || detected.is_some_and(|o| !o.is_empty());
         if has_local {
             if let Some(l) = cfg_ft {
                 opts.apply(l);
             }
             if let Some(l) = lua_ft {
+                opts.apply(l);
+            }
+            // The file's own indentation beats the language's defaults.
+            if let Some(l) = detected {
                 opts.apply(l);
             }
             if let Some(l) = buf_opts {

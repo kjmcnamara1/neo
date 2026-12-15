@@ -307,6 +307,7 @@ Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the f
 |---|---|---|---|
 | `tab_width` | 1-16 | 4 | display width of a tab character |
 | `indent_width` | 1-16 | 4 | spaces per `>` / `<` step |
+| `detect_indent` | on/off | on | take `expandtab`, `indent_width` and `tab_width` from each file's own indentation when it's read (tabs vs spaces, and the most common space step: 2, 3, 4 or 8). Beats `config.toml`, Lua and filetype settings; `:set` and buffer-local options still win |
 | `scrolloff` | 0-50 | 5 | lines kept visible around the cursor (still clamped to `(pane height - 1) / 2`) |
 | `cursorline` | on/off | off | highlight the cursor's line (`CursorLine`) in the focused pane outside Insert mode; explorer panes always do |
 | `list` | on/off | off | show invisible whitespace characters (`listchars`, `Whitespace` / `NonText`) |

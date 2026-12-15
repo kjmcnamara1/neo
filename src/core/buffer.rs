@@ -119,6 +119,10 @@ pub struct Buffer {
     pub keymaps: Keymaps,
     /// Buffer-local option overrides (`neo.bo` / `neo.buf.set_option`).
     pub options: OptionsLayer,
+    /// Indentation detected from the file when it was read
+    /// (`detect_indent`): beats the global and filetype options, loses to
+    /// buffer-local and `:set` ones.
+    pub detected: OptionsLayer,
     /// Explicit filetype override (`neo.bo.filetype`), overriding path detection.
     pub filetype_override: Option<String>,
     /// Last language reported via `FileType` autocmd.
@@ -182,6 +186,7 @@ impl Buffer {
             transient: false,
             keymaps: Keymaps::default(),
             options: OptionsLayer::default(),
+            detected: OptionsLayer::default(),
             filetype_override: None,
             last_filetype: None,
             disk_meta: None,
@@ -209,6 +214,7 @@ impl Buffer {
         let text = text.map(|s| ropey::Rope::from_str(&s)).unwrap_or_default();
         let line_ending = detect_line_ending(&text);
         let disk_meta = file_meta(path);
+        let detected = detect_indent(&text);
         Buffer {
             id,
             path: Some(path.to_path_buf()),
@@ -236,6 +242,7 @@ impl Buffer {
             transient: false,
             keymaps: Keymaps::default(),
             options: OptionsLayer::default(),
+            detected,
             filetype_override: None,
             last_filetype: None,
             disk_meta,
@@ -516,6 +523,7 @@ impl Buffer {
         self.saved_version = self.version;
         self.saved_in_pending = false;
         self.line_ending = detect_line_ending(&self.text);
+        self.detected = detect_indent(&self.text);
         if let Some(m) = self.path.as_deref().and_then(file_meta) {
             self.disk_meta = Some(m);
         }
@@ -670,6 +678,62 @@ fn keep_owner_and_xattrs(f: &std::fs::File, original: &Path, meta: &std::fs::Met
             let _ = rustix::fs::fsetxattr(f, name.as_c_str(), &value[..len], XattrFlags::empty());
         }
     }
+}
+
+/// The file's indentation, like vim-sleuth: tabs or spaces by which starts
+/// more indented lines, and for spaces the most common step between a line
+/// and a deeper next one (2, 3, 4 or 8), used for `indent_width` and
+/// `tab_width`. Empty when the file has too little indentation to tell.
+pub fn detect_indent(text: &ropey::Rope) -> OptionsLayer {
+    const MAX_LINES: usize = 1000;
+    let (mut tabs, mut spaces) = (0usize, 0usize);
+    let mut steps = [0usize; 9];
+    let mut prev: Option<usize> = None;
+    for line in text.lines().take(MAX_LINES) {
+        let mut chars = line.chars().peekable();
+        let first = chars.peek().copied();
+        let width = line.chars().take_while(|&c| c == ' ').count();
+        let blank = line.chars().all(char::is_whitespace);
+        if blank {
+            continue;
+        }
+        match first {
+            Some('\t') => {
+                tabs += 1;
+                prev = None;
+                continue;
+            }
+            Some(' ') => spaces += 1,
+            _ => {}
+        }
+        if let Some(p) = prev
+            && width > p
+            && let Some(n) = steps.get_mut(width - p)
+        {
+            *n += 1;
+        }
+        prev = Some(width);
+    }
+    let mut layer = OptionsLayer::default();
+    if tabs + spaces < 3 {
+        return layer;
+    }
+    if tabs > spaces {
+        layer.expandtab = Some(false);
+        return layer;
+    }
+    layer.expandtab = Some(true);
+    // Prefer the larger of near-tied steps (a 4-space file has some 2-space
+    // continuation lines, not the other way round).
+    let best = [2, 3, 4, 8]
+        .into_iter()
+        .filter(|&w| steps[w] > 0)
+        .max_by_key(|&w| (steps[w] * 10 / steps[2..].iter().sum::<usize>().max(1), w));
+    if let Some(w) = best {
+        layer.indent_width = Some(w);
+        layer.tab_width = Some(w);
+    }
+    layer
 }
 
 fn detect_line_ending(text: &ropey::Rope) -> LineEnding {
@@ -1013,5 +1077,20 @@ mod tests {
         assert!(b.write(None).is_err());
         assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "stale");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "a");
+    }
+
+    #[test]
+    fn detects_indentation() {
+        let d = |t: &str| detect_indent(&ropey::Rope::from_str(t));
+        let two = d("a {\n  b {\n    c\n  }\n  d\n}\n");
+        assert_eq!(
+            (two.expandtab, two.indent_width, two.tab_width),
+            (Some(true), Some(2), Some(2))
+        );
+        let four = d("def f():\n    if x:\n        y(1,\n          2)\n    z\n    w\n");
+        assert_eq!(four.indent_width, Some(4));
+        let tabs = d("a\n\tb\n\t\tc\n\td\n");
+        assert_eq!((tabs.expandtab, tabs.indent_width), (Some(false), None));
+        assert!(d("no\nindent\nhere\n").is_empty());
     }
 }
