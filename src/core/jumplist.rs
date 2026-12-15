@@ -54,6 +54,11 @@ impl Jumplist {
         self.alternate = Some(jump);
     }
 
+    /// All entries, oldest first (after a jump back, the ahead ones follow).
+    pub fn entries(&self) -> &[Jump] {
+        &self.entries
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

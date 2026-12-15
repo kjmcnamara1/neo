@@ -34,7 +34,13 @@ end
 M.files = {
   title = "Files",
   finder = function(p)
-    neo.items.files(p.buf, { cwd = p.opts.cwd, hidden = p.opts.hidden, ignored = p.opts.ignored })
+    neo.items.files(p.buf, {
+      cwd = p.opts.cwd,
+      hidden = p.opts.hidden,
+      ignored = p.opts.ignored,
+      exclude = p.opts.exclude,
+      filename_first = p.opts.filename_first,
+    })
   end,
 }
 
@@ -88,6 +94,7 @@ M.buffers = {
   items = function()
     local out = {}
     for _, b in ipairs(neo.buffers()) do
+      if b.listed then
       local segs = { { b.name } }
       if b.modified then
         segs[#segs + 1] = { " [+]", "PickerKind" }
@@ -97,6 +104,7 @@ M.buffers = {
         segs[#segs + 1] = { "  " .. dir, "PickerDir" }
       end
       out[#out + 1] = { segments = segs, buf = b.id, current = b.current }
+      end
     end
     return out
   end,
@@ -461,6 +469,341 @@ M.pickers = {
     p:close()
     if item then
       require("neo.picker").pick(item.source)
+    end
+  end,
+}
+
+-- Spaces under their other name.
+M.projects = M.workspaces
+
+M.recent = {
+  title = "Recent files",
+  items = function()
+    local out = {}
+    for _, path in ipairs(neo.recent_files()) do
+      out[#out + 1] = { segments = { { rel(path) } }, file = path }
+    end
+    return out
+  end,
+}
+
+M.command_history = {
+  title = "Command history",
+  layout = "select",
+  items = function()
+    local out = {}
+    local h = neo.prompt_history()
+    for i = #h, 1, -1 do
+      out[#out + 1] = { text = h[i], cmd = h[i] }
+    end
+    return out
+  end,
+  confirm = function(p, item)
+    p:close()
+    if item then
+      local ok, err = pcall(neo.cmd, item.cmd)
+      if not ok then
+        neo.notify(tostring(err):gsub("^lua: ", ""):gsub("^runtime error: ", ""), true)
+      end
+    end
+  end,
+}
+
+M.jumps = {
+  title = "Jumps",
+  layout = "select",
+  items = function()
+    local out = {}
+    for _, j in ipairs(neo.jumps()) do
+      local segs = { { rel(j.path or "?") } }
+      segs[#segs + 1] = { ":" .. (j.pos[1] + 1) .. ":" .. (j.pos[2] + 1), "PickerPos" }
+      out[#out + 1] = { segments = segs, buf = j.buf, pos = j.pos }
+    end
+    return out
+  end,
+}
+
+M.marks = {
+  title = "Marks",
+  layout = "select",
+  items = function()
+    local out = {}
+    for _, m in ipairs(neo.marks()) do
+      out[#out + 1] = {
+        segments = {
+          { m.name, "PickerKind" },
+          { "  " .. rel(m.path) .. ":" .. (m.pos[1] + 1), "PickerDir" },
+        },
+        file = m.path,
+        pos = m.pos,
+      }
+    end
+    return out
+  end,
+}
+
+-- The focused buffer's undo chain (root to the redoable future). Confirm
+-- steps `earlier`/`later` along it; the row is a one-line diff stat.
+M.undo = {
+  title = "Undo history",
+  layout = "select",
+  items = function(p)
+    local out = {}
+    for _, r in ipairs(neo.undo_history()) do
+      local add, del, first = 0, 0, nil
+      for _, c in ipairs(r.changes) do
+        del = del + (c.end_pos[1] - c.pos[1])
+        if c.text ~= "" then
+          add = add + select(2, c.text:gsub("\n", "")) + 1
+          first = first or c.text:match("[^\n]*")
+        end
+      end
+      local pos = r.changes[1] and r.changes[1].pos or { 0, 0 }
+      local segs = { { ("rev %-3d"):format(r.idx), "PickerKind" } }
+      if r.current then
+        segs[#segs + 1] = { " current", "PickerKind" }
+      end
+      segs[#segs + 1] = { ("  +%d -%d"):format(add, del), "PickerDir" }
+      if first and first ~= "" then
+        segs[#segs + 1] = { "  +" .. first:sub(1, 40), "DiffAdd" }
+      end
+      out[#out + 1] = { segments = segs, rev = r.idx, buf = p.origin_buf, pos = pos }
+    end
+    return out
+  end,
+  confirm = function(p, item)
+    p:close()
+    if not item then
+      return
+    end
+    local hist, cur, target = neo.undo_history(), nil, nil
+    for i, r in ipairs(hist) do
+      if r.current then
+        cur = i
+      end
+      if r.idx == item.rev then
+        target = i
+      end
+    end
+    if cur and target and cur ~= target then
+      local cmd = target < cur and ("earlier " .. (cur - target)) or ("later " .. (target - cur))
+      local ok, err = pcall(neo.cmd, cmd)
+      if not ok then
+        neo.notify(tostring(err):gsub("^lua: ", ""), true)
+      end
+    end
+  end,
+}
+
+M.filetypes = {
+  title = "Filetypes",
+  layout = "select",
+  items = function(p)
+    local cur = neo.bo.filetype
+    local out = {}
+    for _, ft in ipairs(neo.filetypes()) do
+      local segs = { { ft } }
+      if ft == cur then
+        segs[#segs + 1] = { " *", "PickerKind" }
+      end
+      out[#out + 1] = { segments = segs, ft = ft }
+    end
+    return out
+  end,
+  confirm = function(p, item)
+    p:close()
+    if item then
+      neo.bo.filetype = item.ft
+    end
+  end,
+}
+
+M.highlights = {
+  title = "Highlights",
+  items = function()
+    local out = {}
+    for _, h in ipairs(neo.highlights()) do
+      local detail = {}
+      if h.link then
+        detail[#detail + 1] = "-> " .. h.link
+      end
+      if h.fg then
+        detail[#detail + 1] = "fg=" .. h.fg
+      end
+      if h.bg then
+        detail[#detail + 1] = "bg=" .. h.bg
+      end
+      if h.sp then
+        detail[#detail + 1] = "sp=" .. h.sp
+      end
+      if h.attrs then
+        detail[#detail + 1] = h.attrs
+      end
+      out[#out + 1] = {
+        segments = {
+          { h.name .. "  " },
+          { h.name, h.name },
+          { "  " .. table.concat(detail, " "), "PickerDir" },
+        },
+        hl_name = h.name,
+        hl_detail = detail,
+      }
+    end
+    return out
+  end,
+  confirm = function(p, item)
+    p:close()
+    if item then
+      neo.show_popup({ item.hl_name, unpack(item.hl_detail) })
+    end
+  end,
+}
+
+-- Applying a theme is the preview: the picker stays open on the new
+-- colours, `esc` closes it.
+M.themes = {
+  title = "Themes",
+  layout = "select",
+  items = function()
+    local names, cur = neo.themes()
+    local out = {}
+    for _, n in ipairs(names) do
+      local segs = { { n } }
+      if n == cur then
+        segs[#segs + 1] = { " *", "PickerKind" }
+      end
+      out[#out + 1] = { segments = segs, theme = n }
+    end
+    return out
+  end,
+  confirm = function(p, item)
+    if not item then
+      return
+    end
+    local ok, err = pcall(neo.api.set_theme, item.theme)
+    if not ok then
+      neo.notify(tostring(err):gsub("^lua: ", ""), true)
+      return
+    end
+    p:refresh()
+  end,
+}
+
+local SEV_GROUP = { error = "DiagnosticError", warn = "DiagnosticWarn", info = "DiagnosticInfo" }
+
+M.notifications = {
+  title = "Notifications",
+  items = function()
+    local out = {}
+    local h = neo.toast_history()
+    for i = #h, 1, -1 do
+      local t = h[i]
+      local segs = {
+        { "[" .. t.level .. "] ", SEV_GROUP[t.level] },
+        { (t.msg:gsub("%s+", " ")):sub(1, 80) },
+      }
+      if t.title then
+        segs[#segs + 1] = { "  " .. t.title, "PickerDir" }
+      end
+      out[#out + 1] = { segments = segs, note = t }
+    end
+    return out
+  end,
+  confirm = function(p, item)
+    p:close()
+    if item then
+      local lines = { ("[%s]%s"):format(item.note.level, item.note.title and (" " .. item.note.title) or "") }
+      for line in (item.note.msg .. "\n"):gmatch("(.-)\n") do
+        lines[#lines + 1] = line
+      end
+      neo.show_popup(lines)
+    end
+  end,
+}
+
+M.icons = {
+  title = "Icons",
+  items = function()
+    local out = {}
+    for _, ic in ipairs(neo.icons.list()) do
+      out[#out + 1] = {
+        segments = {
+          { ic.glyph .. " " },
+          { ic.name },
+          { "  " .. ic.color, "PickerDir" },
+        },
+        icon = ic,
+      }
+    end
+    return out
+  end,
+  confirm = function(p, item)
+    p:close()
+    if item then
+      neo.notify(item.icon.glyph .. " " .. item.icon.name .. " " .. item.icon.color)
+    end
+  end,
+}
+
+local function have(cmd)
+  return neo.system({ "sh", "-c", 'command -v "$1"', "sh", cmd }).code == 0
+end
+
+local function system_lines(cmd)
+  local res = neo.system(cmd)
+  if res.error or res.code ~= 0 then
+    return nil, res.error or (res.stderr:match("[^\n]+") or ("exit " .. res.code))
+  end
+  return res.stdout
+end
+
+local function open_terminal_cmd(cmd)
+  local term = require("neo.terminal")
+  term.close()
+  term.open({ cmd = cmd, layout = { float = { width = 0.8, height = 0.8 } } })
+end
+
+local man_cache
+M.man = {
+  title = "Manual pages",
+  items = function()
+    if man_cache then
+      return man_cache
+    end
+    if not have("man") then
+      neo.notify("man: not found", true)
+      return {}
+    end
+    local text, err = system_lines({ "man", "-k", "." })
+    if not text then
+      neo.notify("man: " .. tostring(err), true)
+      return {}
+    end
+    local out = {}
+    for line in (text .. "\n"):gmatch("(.-)\n") do
+      local rest, desc = line:match("^%s*(.-)%s+-%s+(.*)$")
+      if rest then
+        local name = rest:match("^([^%s]+)")
+        local sec = rest:match("%(([%w]+)%)") or ""
+        if name then
+          out[#out + 1] = {
+            segments = {
+              { name .. " (" .. sec .. ")", "PickerKind" },
+              { "  " .. desc },
+            },
+            man = name,
+            section = sec,
+          }
+        end
+      end
+    end
+    man_cache = out
+    return out
+  end,
+  confirm = function(p, item)
+    p:close()
+    if item then
+      open_terminal_cmd("man " .. item.section .. " " .. item.man)
     end
   end,
 }

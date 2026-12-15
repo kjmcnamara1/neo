@@ -183,7 +183,7 @@ impl Session {
             None if win.prompt.is_none()
                 && win.keys.awaiting == Some(CharAction::SelectRegister) =>
             {
-                vec![(Some("Registers".into()), self.register_rows())]
+                vec![(Some("Registers".into()), self.register_rows(w))]
             }
             None if win.prompt.is_none() && win.keys.awaiting.is_none() => {
                 match self.binding_for(w, mode, &win.keys.pending) {
@@ -223,23 +223,56 @@ impl Session {
         })
     }
 
-    /// Which-key rows for the registers: name, then the first value's
-    /// first line (`+N` more values).
-    fn register_rows(&self) -> Vec<(String, String)> {
+    /// Which-key rows for the registers: name, description, then the
+    /// first value's first line (`+N` more values). `%` (the focused
+    /// buffer's absolute path) and `_` (the black hole) always list.
+    fn register_rows(&self, w: WindowId) -> Vec<(String, String)> {
+        fn describe(c: char) -> &'static str {
+            match c {
+                '"' => "unnamed (last yank/delete)",
+                '_' => "black hole (discarded)",
+                '%' => "current file",
+                '/' => "last search",
+                '@' => "last macro",
+                '+' => "system clipboard",
+                '*' => "primary selection",
+                'a'..='z' => "named register",
+                _ => "register",
+            }
+        }
+        let contents = |_c: char, v: &[String]| {
+            let first: String = v
+                .first()
+                .and_then(|s| s.lines().next())
+                .unwrap_or("")
+                .chars()
+                .take(40)
+                .collect();
+            let more = if v.len() > 1 {
+                format!(" +{}", v.len() - 1)
+            } else {
+                String::new()
+            };
+            format!("{first}{more}")
+        };
         let mut rows: Vec<(String, String)> = self
             .registers
             .iter()
             .filter(|(_, v)| !v.is_empty())
             .map(|(c, v)| {
-                let first: String = v[0].lines().next().unwrap_or("").chars().take(40).collect();
-                let more = if v.len() > 1 {
-                    format!(" +{}", v.len() - 1)
-                } else {
-                    String::new()
-                };
-                (c.to_string(), format!("{first}{more}"))
+                (
+                    c.to_string(),
+                    format!("{}: {}", describe(c), contents(c, v)),
+                )
             })
             .collect();
+        let here = self
+            .buffer(self.focused_buffer(w))
+            .and_then(|b| b.path.as_ref())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        rows.push(("%".into(), format!("current file: {here}")));
+        rows.push(("_".into(), "black hole (discarded): (nothing)".into()));
         rows.sort();
         rows
     }

@@ -94,7 +94,11 @@ pub fn signature_popup(v: &Value) -> Option<Popup> {
         lines.push(String::new());
         lines.extend(docs);
     }
-    Some(Popup { lines, emphasis })
+    Some(Popup {
+        lines,
+        emphasis,
+        groups: false,
+    })
 }
 
 impl Session {

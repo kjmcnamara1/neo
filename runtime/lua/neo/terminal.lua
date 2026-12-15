@@ -7,8 +7,11 @@
 --   terminal.toggle()
 --
 -- Each window keeps its running terminal buffer when closed, so toggling
--- reopens the same shell session. Pass `{ new = true }` or `{ cmd = ... }`
--- to `open` to start a fresh terminal buffer.
+-- reopens the same shell session (and its scroll position). Pass
+-- `{ new = true }` or `{ cmd = ... }` to `open` to start a fresh terminal
+-- buffer. The toggle keys are `space t` and `ctrl-'` (all modes) in
+-- `runtime/plugin/terminal.lua`; this module is the whole feature --
+-- there is no Rust side to it beyond the buffers it drives.
 
 local M = {}
 
@@ -55,9 +58,6 @@ local function build_spec(layout, buf)
       has_list = has_list or found
     end
   end
-  if not has_list and #spec == 0 then
-    spec[1] = { buf = buf, name = "term" }
-  end
   return spec, has_list
 end
 
@@ -95,19 +95,64 @@ function M.open(opts)
   if not has_list then
     spec[#spec + 1] = { buf = buf, name = "term" }
   end
+  -- Opening a new/cmd panel replaces any panel already open (never two).
+  if s and s.panel and neo.win.valid(s.panel) then
+    neo.win.close(s.panel)
+  end
   spec.enter = "term"
+  local origin_mode = neo.mode()
   local r = neo.win.open(spec)
-  M.state[wid] = { panel = r.id, pane = r.panes.term, buf = buf }
-  neo.terminal.enter_insert()
+  if not opts.new and not opts.cmd then
+    neo.bo.listed = false -- the toggle terminal has no tab; other terminals do
+  end
+  local saved = s
+  M.state[wid] = { panel = r.id, pane = r.panes.term, buf = buf, origin_mode = origin_mode }
+  if saved and saved.preserve and not opts.new and not opts.cmd then
+    -- Closed from Normal mode, scrolled away from the prompt: reopen
+    -- there, at the same scroll and selections, instead of jumping to
+    -- the prompt. (Closed at the bottom, reopening inserts as before.)
+    if saved.scroll then
+      pcall(neo.win.set_scroll, r.panes.term, saved.scroll)
+    end
+    if saved.sel then
+      pcall(neo.set_selections, saved.sel, saved.sel.primary)
+    end
+  else
+    neo.terminal.enter_insert()
+    if saved and saved.scroll then
+      pcall(neo.win.set_scroll, r.panes.term, saved.scroll)
+    end
+  end
   return r
 end
 
 function M.close()
   local s = current_panel()
   if s then
+    local rows = neo.win.visible_rows(s.pane)
+    local saved = { buf = s.buf, scroll = rows[1], mode = neo.mode() }
+    saved.preserve = saved.mode == "normal" and rows[2] < #neo.buf.lines(s.buf)
+    if saved.preserve and neo.win.current() == s.pane then
+      saved.sel = neo.selections()
+    end
+    -- Return in the mode the panel was opened from.
+    local want = s.origin_mode or saved.mode
+    if saved.mode == "insert" and want ~= "insert" then
+      neo.action("exit_insert")
+    end
     neo.win.close(s.panel)
-    M.state[neo.window()] = { buf = s.buf }
+    if neo.mode() ~= want then
+      neo.action(want == "insert" and "insert_before" or want == "extend" and "toggle_extend" or "exit_insert")
+    end
+    M.state[neo.window()] = saved
   end
+end
+
+-- A fresh terminal panel (the old shell keeps running, hidden).
+function M.new(opts)
+  opts = opts or {}
+  M.close()
+  return M.open({ new = true, cmd = opts.cmd, cwd = opts.cwd, layout = opts.layout, name = opts.name })
 end
 
 function M.toggle(opts)

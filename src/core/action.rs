@@ -686,9 +686,10 @@ impl Session {
                     .space(space)
                     .map(|sp| sp.buffers.clone())
                     .unwrap_or_default();
+                // Unlisted buffers (the toggle terminal) are skipped.
                 let list: Vec<BufferId> = list
                     .into_iter()
-                    .filter(|b| self.buffer(*b).is_some())
+                    .filter(|b| self.buffer(*b).is_some_and(|x| x.listed || *b == buf))
                     .collect();
                 if list.len() < 2 {
                     return Err(failed("no other buffer"));
@@ -1960,6 +1961,8 @@ impl Session {
                 let c = r.cursor();
                 Range::new(c, c)
             })
+        } else if vertical || display || m == Motion::CharRight {
+            sel.transform(|r| crate::core::motion::off_line_end(&v.text, r, extend))
         } else {
             sel
         };
@@ -3223,14 +3226,14 @@ pub(crate) mod tests {
         f.open_text("abcdef\nab\nabcdef\n");
         f.set_sel(Range::new(4, 5));
         f.do_(Move(Motion::LineDown));
-        assert_eq!(f.sel().primary().cursor(), 9); // the end of "ab"
+        assert_eq!(f.sel().primary().cursor(), 8); // the last char of "ab", not its EOL
         f.do_(Move(Motion::LineDown));
         assert_eq!(f.sel().primary().cursor(), 14); // column 4 again
         // Any other selection change forgets the column.
         f.do_(Move(Motion::LineUp));
         f.do_(Move(Motion::CharLeft));
         f.do_(Move(Motion::LineDown));
-        assert_eq!(f.sel().primary().cursor(), 11); // "b" of line 1 is column 1
+        assert_eq!(f.sel().primary().cursor(), 10); // "a" of line 1 is column 0
     }
 
     #[test]
@@ -3809,10 +3812,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn cycle_buffer_skips_unlisted_buffers() {
+        let mut f = fx(80, 24);
+        let mut ids = Vec::new();
+        for n in ["a", "b", "c"] {
+            let p = f._tmp.path().join(format!("proj/{n}.txt"));
+            std::fs::write(&p, n).unwrap();
+            f.s.open_file(f.w, &p).unwrap();
+            ids.push(f.s.focused_buffer(f.w));
+        }
+        let [a, b, c] = ids[..] else { unreachable!() };
+        f.s.show_buffer(f.w, a);
+        f.s.buffer_mut(b).unwrap().listed = false;
+        f.do_(CycleBuffer { forward: true });
+        assert_eq!(f.s.focused_buffer(f.w), c, "skips b");
+        f.do_(CycleBuffer { forward: true });
+        assert_eq!(f.s.focused_buffer(f.w), a);
+    }
+
+    #[test]
+    fn normal_moves_never_land_on_the_line_end() {
+        let mut f = fx(80, 24);
+        f.open_text("ab\n\nabcd\n");
+        f.set_sel(Range::new(0, 1));
+        f.with(Move(Motion::CharRight), 5, '"').unwrap();
+        assert_eq!(f.sel().primary().cursor(), 1, "`l` stops on `b`");
+        f.do_(Move(Motion::LineDown));
+        assert_eq!(f.sel().primary().cursor(), 3, "an empty line's only char");
+        f.set_sel(Range::new(0, 1));
+        f.do_(EnterInsert(InsertPos::Before));
+        f.with(Move(Motion::CharRight), 5, '"').unwrap();
+        assert_eq!(f.sel().primary().cursor(), 2, "Insert reaches the end");
+    }
+
+    #[test]
     fn crlf_line_end_cursor_then_append() {
         let mut f = fx(80, 24);
         f.open_text("abc\r\ndef\r\n");
-        f.with(Move(Motion::CharRight), 5, '"').unwrap();
+        f.set_sel(Range::new(3, 5)); // on the line end (`l` stops before it)
         f.do_(EnterInsert(InsertPos::After));
         f.do_(InsertChar('X'));
         f.do_(ExitInsert);
@@ -3823,7 +3860,7 @@ pub(crate) mod tests {
     fn crlf_delete_on_line_end_joins_lines() {
         let mut f = fx(80, 24);
         f.open_text("abc\r\ndef\r\n");
-        f.with(Move(Motion::CharRight), 5, '"').unwrap();
+        f.set_sel(Range::new(3, 5)); // on the line end (`l` stops before it)
         f.do_(Delete);
         assert_eq!(f.text(), "abcdef\r\n");
     }
@@ -3832,7 +3869,7 @@ pub(crate) mod tests {
     fn crlf_change_on_line_end() {
         let mut f = fx(80, 24);
         f.open_text("abc\r\ndef\r\n");
-        f.with(Move(Motion::CharRight), 5, '"').unwrap();
+        f.set_sel(Range::new(3, 5)); // on the line end (`l` stops before it)
         f.do_(Change);
         f.do_(InsertChar('X'));
         f.do_(ExitInsert);
@@ -3843,7 +3880,7 @@ pub(crate) mod tests {
     fn crlf_cursor_can_move_back_off_line_end() {
         let mut f = fx(80, 24);
         f.open_text("abc\r\ndef\r\n");
-        f.with(Move(Motion::CharRight), 5, '"').unwrap();
+        f.set_sel(Range::new(3, 5)); // on the line end (`l` stops before it)
         f.do_(Move(Motion::CharLeft));
         assert_eq!(f.sel().primary().cursor(), 2);
     }

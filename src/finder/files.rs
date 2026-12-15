@@ -1,19 +1,50 @@
 use std::sync::atomic::AtomicBool;
 
 use super::{WalkOpts, dir_span, relative, walk};
-use crate::core::items::{Item, Target, one_line};
+use crate::core::explorer::devicon;
+use crate::core::items::{Item, Span, Target, one_line};
 
-/// One item per file: the path relative to `cwd`, its directory dimmed.
+/// One item per file: the path relative to `cwd`, its directory dimmed. With
+/// `filename_first`: its devicon, its file name, then its directory dimmed.
 pub(super) fn run(
     opts: &WalkOpts,
     cancel: &AtomicBool,
     out: &(dyn Fn(Vec<Item>) + Sync),
 ) -> Result<(), String> {
+    let first = opts.filename_first;
+    let cwd = opts.cwd.clone();
     walk(opts, cancel, || {
-        |path: std::path::PathBuf| {
-            let rel = one_line(&relative(&path, &opts.cwd));
-            let mut item = Item::plain(&rel);
-            item.spans.extend(dir_span(&rel));
+        let cwd = cwd.clone();
+        move |path: std::path::PathBuf| {
+            let rel = one_line(&relative(&path, &cwd));
+            let mut item = if first {
+                let (icon, _) = devicon(path.file_name().map_or("", |n| n.to_str().unwrap_or("")));
+                let name = path.file_name().map_or("", |n| n.to_str().unwrap_or(""));
+                let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+                let mut text = format!("{icon} {name}");
+                let mut spans = vec![Span {
+                    start: 0,
+                    end: icon.len() as u32,
+                    group: "DevIcon".to_string(),
+                }];
+                if !dir.is_empty() {
+                    let start = text.len() as u32 + 2;
+                    text.push_str("  ");
+                    text.push_str(dir);
+                    spans.push(Span {
+                        start,
+                        end: text.len() as u32,
+                        group: "PickerDir".to_string(),
+                    });
+                }
+                let mut item = Item::plain(&text);
+                item.spans = spans;
+                item
+            } else {
+                let mut item = Item::plain(&rel);
+                item.spans.extend(dir_span(&rel));
+                item
+            };
             item.target = Some(Target::Path(path));
             out(vec![item]);
         }

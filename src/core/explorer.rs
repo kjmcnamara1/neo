@@ -33,7 +33,7 @@ pub enum Preview {
 }
 
 /// An explorer's options: which entries listings show and how.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExplorerOpts {
     /// Dotfiles.
     pub hidden: bool,
@@ -45,6 +45,8 @@ pub struct ExplorerOpts {
     /// line (`lua/neo/`).
     pub collapse: bool,
     pub preview: Preview,
+    /// Glob patterns (see `finder::excluded`) never listed or walked.
+    pub exclude: Vec<String>,
 }
 
 impl Default for ExplorerOpts {
@@ -55,6 +57,7 @@ impl Default for ExplorerOpts {
             classify: true,
             collapse: true,
             preview: Preview::Main,
+            exclude: vec![".jj".into(), ".pytest_cache".into(), ".ruff_cache".into()],
         }
     }
 }

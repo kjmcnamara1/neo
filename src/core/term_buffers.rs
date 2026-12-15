@@ -743,6 +743,14 @@ impl Session {
         };
         let buf = pane.buffer;
 
+        // A Lua binding in Insert scope (e.g. the terminal toggle) wins
+        // over the PTY; built-in insert actions still go to the program.
+        if let Some(crate::core::keymap::Binding::Action(Action::CallLua(i))) =
+            self.binding_for(w, Mode::Insert, &[key])
+        {
+            return self.apply(w, Action::CallLua(i));
+        }
+
         if escape_pending {
             if let Some(win) = self.window_mut(w) {
                 win.term_escape_pending = false;
