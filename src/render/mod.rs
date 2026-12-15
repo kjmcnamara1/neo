@@ -5018,14 +5018,17 @@ mod tests {
             },
         );
         let lines = frame(&f).grid.lines();
-        assert!(lines[0].contains(" f.txt  proj: htop "), "{lines:?}");
+        assert!(
+            lines[0].contains(" f.txt  \u{e795} proj: htop "),
+            "{lines:?}"
+        );
         assert_eq!(lines[1].trim_end(), "hi");
         assert!(frame(&f).grid.get(1, 0).style.bold);
 
         f.s.show_buffer(f.w, term);
         f.s.apply(f.w, Action::RenameTerminal(Some("logs".into())))
             .unwrap();
-        assert!(frame(&f).grid.lines()[0].contains(" f.txt  logs "));
+        assert!(frame(&f).grid.lines()[0].contains(" f.txt  \u{e795} logs "));
         f.s.apply(f.w, Action::RenameTerminal(None)).unwrap();
         assert!(frame(&f).grid.lines()[0].contains("proj: htop"));
         // A title the program sets wins over `<cwd>: <process>`.

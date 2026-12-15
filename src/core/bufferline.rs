@@ -159,6 +159,10 @@ impl Session {
                     let (icon, rgb) = crate::core::explorer::devicon(file.as_deref().unwrap_or(""));
                     paint(&mut text, icon, TabPaint::Rgb(rgb));
                     text.push(' ');
+                } else if b.term.is_some() {
+                    // nf-dev-terminal in nvim-web-devicons' terminal green.
+                    paint(&mut text, "\u{e795}", TabPaint::Rgb(0x31b53e));
+                    text.push(' ');
                 }
                 if self.pinned.contains(&b.id) {
                     text.push_str(PIN);
@@ -220,6 +224,24 @@ mod tests {
     use crate::core::action::Action;
     use crate::core::action::tests::fx;
     use crate::core::mouse::{Mouse, MouseKind};
+
+    #[test]
+    fn terminal_tab_has_terminal_icon() {
+        let mut f = fx(120, 10);
+        f.s.window_mut(f.w).unwrap().options.bufferline = true;
+        f.s.window_mut(f.w).unwrap().options.bufferline_auto_hide = false;
+        let t = f.s.open_terminal(f.w, None).unwrap();
+        let tab =
+            f.s.bufferline(f.w)
+                .into_iter()
+                .find(|tab| tab.buf == t)
+                .unwrap();
+        assert!(tab.text.starts_with(" \u{e795} "));
+        assert!(matches!(
+            tab.paints[0],
+            (1, 1, super::TabPaint::Rgb(0x31b53e))
+        ));
+    }
 
     #[test]
     fn pin_reorder_icons_and_middle_click_close() {
