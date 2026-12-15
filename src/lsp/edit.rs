@@ -23,7 +23,7 @@ pub struct Applied {
 }
 
 /// `(uri, version, edits)` per document, in order.
-fn documents(edit: &Value) -> Result<Vec<(String, Option<i64>, Value)>, String> {
+pub(super) fn documents(edit: &Value) -> Result<Vec<(String, Option<i64>, Value)>, String> {
     if let Some(changes) = edit.get("documentChanges").and_then(Value::as_array) {
         return changes
             .iter()

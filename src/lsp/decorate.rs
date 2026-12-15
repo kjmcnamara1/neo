@@ -172,6 +172,7 @@ impl Session {
         }
         for &w in &attached {
             self.update_references(w);
+            self.update_rename_preview(w);
         }
         self.update_diagnostic_lines(&attached);
     }

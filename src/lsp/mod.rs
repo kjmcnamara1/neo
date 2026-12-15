@@ -11,6 +11,7 @@ mod files;
 pub mod jsonrpc;
 pub mod pick;
 pub mod position;
+mod preview;
 mod session;
 #[cfg(test)]
 pub(crate) mod tests;

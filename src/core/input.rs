@@ -491,6 +491,7 @@ impl Session {
                     menu.prev();
                 }
                 self.completion_selected(w);
+                self.code_action_selected(w);
             }
             MenuKey::Accept => {
                 let Some(row) = menu.selected else {

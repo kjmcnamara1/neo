@@ -111,6 +111,13 @@ bg = 237
 bg = 237
 underline = true
 
+[LspRenameOld]
+strikethrough = true
+fg = 243
+
+[LspRenameNew]
+link = "IncSearch"
+
 [LspInlayHint]
 fg = 243
 italic = true

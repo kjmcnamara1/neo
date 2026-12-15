@@ -467,6 +467,7 @@ impl Session {
                     source: MenuSource::CodeActions(items),
                     doc: None,
                 });
+                self.code_action_selected(w);
             }
         }
         if done {

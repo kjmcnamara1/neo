@@ -325,8 +325,14 @@ fn rename_prompts_and_edits_every_file() {
     assert_eq!((p.line.as_str(), p.cursor), ("foo", 3));
     key(&mut l, code(KeyCode::Backspace));
     typed(&mut l, "x");
+    // Live preview: the new name inline before the struck-out old one.
+    l.tick();
+    let lines = crate::render::render_window(&l.f.s, l.f.w).grid.lines();
+    assert!(lines[0].contains("foxfoo bar"), "{lines:?}");
     key(&mut l, code(KeyCode::Enter));
-    let o = out(&mut l);
+    let o = l.tick();
+    let lines = crate::render::render_window(&l.f.s, l.f.w).grid.lines();
+    assert!(lines[0].contains(" foo bar"), "{lines:?}");
     assert_eq!(params(&o, "textDocument/rename")["newName"], "fox");
     let (ua, ub) = (uri_of(&l, "a.fk"), uri_of(&l, "b.fk"));
     reply(
@@ -390,6 +396,11 @@ fn code_actions_from_two_servers_share_a_menu() {
     assert!(matches!(menu.source, MenuSource::CodeActions(_)));
     assert_eq!(menu.selected, Some(0));
     assert_eq!(menu.items[1].detail, "refactor");
+    // The preferred action's edit shows as a diff beside the menu.
+    assert_eq!(
+        menu.doc.as_ref().unwrap().lines,
+        ["a.fk:", "- let x = 1;", "+ let y = 1;"]
+    );
     key(&mut l, code(KeyCode::Enter));
     assert_eq!(l.f.text(), "let y = 1;\n");
 }
