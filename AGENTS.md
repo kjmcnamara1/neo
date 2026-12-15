@@ -18,6 +18,14 @@ cargo fmt --check
 
 Run it with `cargo run -- file.txt`. `cargo run -- --install-grammar python` installs a tree-sitter grammar (needs `git` and the `tree-sitter` CLI). The first client spawns `neo --server --session <name>` in the background (a hidden flag). Server logs go to `~/.local/state/neo/<session>.log`. If a stale server is running old code, run `neo --kill-server` (or kill that process). Otherwise you get a protocol mismatch or old behavior.
 
+## Releases and commits
+
+Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `perf:`, `docs:`, `chore(release):` …) for every commit, and keep `CHANGELOG.md` in [Keep a Changelog](https://keepachangelog.com/) format: finished work goes under `[Unreleased]`, planned work in `TODO.md`.
+
+`mise run check` is fmt + clippy + tests (what the release workflow's test job runs). `mise run bump major|minor|patch|X.Y.Z` sets the new version everywhere — `Cargo.toml`/`Cargo.lock`, the `CHANGELOG.md` heading (it refuses when `[Unreleased]` is empty), and `pkgver` in the three AUR PKGBUILDs under `packaging/aur/` — and never commits or tags: commit as `chore(release): vX.Y.Z`, tag `vX.Y.Z`, push the tag. A `vX.Y.Z-rc.N` tag is a pre-release.
+
+Pushing the tag runs `.github/workflows/release.yml` (modeled on cecilia's; its build steps are the `release:*` mise tasks, scripts in `packaging/release/`, runnable locally), which checks the tag matches `Cargo.toml`, gates on `mise run check`, builds x86_64 + aarch64 Linux archives (`neo-vX.Y.Z-<target>.tar.gz` with `bin/neo`, `share/neo/runtime/`, README and CHANGELOG), publishes the GitHub release with `SHA256SUMS` and notes from the CHANGELOG section, then — final tags only — updates the AUR packages `neo`, `neo-bin` and `neo-git` (`updpkgsums` fills the checksums because `mise run bump` leaves `SKIP`). Secrets: `AUR_SSH_PRIVATE_KEY` (a key registered on the AUR account maintaining the packages). The aarch64 job needs an ARM runner (`ubuntu-22.04-arm`).
+
 ## Architecture
 
 Everything goes through one pipeline:

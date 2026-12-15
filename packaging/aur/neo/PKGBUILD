@@ -1,0 +1,42 @@
+# Maintainer: Kevin McNamara (github.com/kjmcnamara1)
+pkgname=neo
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Helix-style modal terminal editor built like tmux'
+arch=('x86_64' 'aarch64')
+url='https://github.com/kjmcnamara1/neo'
+license=('unknown')
+depends=('gcc-libs' 'glibc')
+makedepends=('cargo')
+optdepends=('git: install tree-sitter grammars'
+            'tree-sitter-cli: build tree-sitter grammars'
+            'sudo: open and save root-owned files')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --release --frozen
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/neo "$pkgdir/usr/bin/neo"
+  # neo finds its runtime at <exe dir>/../share/neo/runtime.
+  install -d "$pkgdir/usr/share/neo"
+  cp -R runtime "$pkgdir/usr/share/neo/runtime"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/neo/README.md"
+}

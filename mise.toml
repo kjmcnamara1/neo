@@ -8,3 +8,63 @@ run = [
   "rm -rf \"$PREFIX/share/neo/runtime.new\" && mkdir -p \"$PREFIX/share/neo\" && cp -R runtime \"$PREFIX/share/neo/runtime.new\"",
   "rm -rf \"$PREFIX/share/neo/runtime\" && mv \"$PREFIX/share/neo/runtime.new\" \"$PREFIX/share/neo/runtime\"",
 ]
+
+[tools]
+rust = { version = "stable", components = "clippy,rustfmt" }
+
+# What CI must pass before a release (and every commit): formatting, clippy, tests.
+[tasks.check]
+description = "cargo fmt --check, clippy -D warnings and the test suite"
+run = [
+  "cargo fmt --check",
+  "cargo clippy --all-targets --locked -- -D warnings",
+  "cargo test --locked",
+]
+
+# Sets the release version in Cargo.toml (and Cargo.lock), the PKGBUILDs and CHANGELOG.md, whose
+# [Unreleased] section becomes the release's. Committing and tagging are left to the caller:
+#   mise run bump minor && git commit -am "chore(release): vX.Y.Z" && git tag vX.Y.Z && git push --follow-tags
+[tasks.bump]
+description = "Set the release version everywhere: major, minor, patch or X.Y.Z"
+usage = 'arg "<version>" help="major, minor, patch or X.Y.Z"'
+shell = "bash -euo pipefail -c"
+run = '''
+version=$usage_version
+cur=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+IFS=. read -r major minor patch <<< "$cur"
+case "$version" in
+  major) new=$((major + 1)).0.0 ;;
+  minor) new=$major.$((minor + 1)).0 ;;
+  patch) new=$major.$minor.$((patch + 1)) ;;
+  *) new=$version ;;
+esac
+[[ $new =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+  || { echo "not major, minor, patch or X.Y.Z: $version" >&2; exit 1; }
+[ "$new" != "$cur" ] || { echo "already at $cur" >&2; exit 1; }
+awk '/^## \[Unreleased\]/ { on = 1; next } /^## \[/ { on = 0 } on' CHANGELOG.md \
+  | grep -q '[^[:space:]]' || { echo "CHANGELOG.md has nothing under [Unreleased]" >&2; exit 1; }
+for f in packaging/aur/neo{,-bin,-git}/PKGBUILD; do
+  grep -qF "$cur" "$f" || { echo "$f is not at $cur" >&2; exit 1; }
+done
+old=${cur//./\\.}
+sed -i "0,/^version = \"$old\"/s//version = \"$new\"/" Cargo.toml
+cargo update --workspace --offline >/dev/null
+sed -i -e "s/^pkgver=$old$/pkgver=$new/" -e 's/^pkgrel=.*/pkgrel=1/' packaging/aur/neo{,-bin}/PKGBUILD
+sed -i "s/^pkgver=$old\./pkgver=$new./" packaging/aur/neo-git/PKGBUILD
+today=$(date +%F)
+sed -i "s/^## \[Unreleased\]$/## [Unreleased]\n\n## [$new] - $today/" CHANGELOG.md
+echo "neo $cur -> $new: commit, then tag v$new and push the tag"
+'''
+
+# The release workflow's steps (.github/workflows/release.yml), scripts in packaging/release/.
+[tasks."release:meta"]
+description = "Check a tag matches Cargo.toml's version: `mise run release:meta vX.Y.Z`"
+run = "bash packaging/release/meta.sh"
+
+[tasks."release:build"]
+description = "Build, smoke-test and archive neo for a target into dist/: `mise run release:build TARGET`"
+run = "bash packaging/release/build.sh"
+
+[tasks."release:assets"]
+description = "Add SHA256SUMS to dist/ and write the release notes to notes.md"
+run = "bash packaging/release/assets.sh"

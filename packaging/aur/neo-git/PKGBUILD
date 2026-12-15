@@ -1,0 +1,50 @@
+# Maintainer: Kevin McNamara (github.com/kjmcnamara1)
+pkgname=neo-git
+_name=neo
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc='Helix-style modal terminal editor built like tmux (git version)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/kjmcnamara1/neo'
+license=('unknown')
+depends=('gcc-libs' 'glibc')
+makedepends=('cargo' 'git')
+optdepends=('git: install tree-sitter grammars'
+            'tree-sitter-cli: build tree-sitter grammars'
+            'sudo: open and save root-owned files')
+provides=("$_name=${pkgver%%.r*}")
+conflicts=("$_name")
+source=("$_name::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_name"
+  # v0.1.0-12-gabc1234 -> 0.1.0.r12.gabc1234
+  git describe --long --tags --match 'v*' | sed 's/^v//; s/\([^-]*\)-\([0-9]*\)-\(g[0-9a-f]*\)$/\1.r\2.\3/'
+}
+
+prepare() {
+  cd "$_name"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_name"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$_name"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --release --frozen
+}
+
+package() {
+  cd "$_name"
+  install -Dm755 target/release/neo "$pkgdir/usr/bin/neo"
+  install -d "$pkgdir/usr/share/neo"
+  cp -R runtime "$pkgdir/usr/share/neo/runtime"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/neo/README.md"
+}
