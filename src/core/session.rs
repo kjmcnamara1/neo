@@ -122,6 +122,9 @@ pub struct Window {
     pub flash: Option<Flash>,
     /// The which-key popup opened by `?` / `ctrl-?`, until the next key.
     pub which_key: Option<WhichKey>,
+    /// The which-key popup's first shown row (`ctrl-d`/`ctrl-u`); reset by
+    /// any other key.
+    pub which_key_scroll: usize,
     /// Search prompts label their matches (flash's search mode); `alt-s`
     /// in a search prompt flips it.
     pub search_labels: bool,
@@ -775,6 +778,7 @@ impl Session {
                 subst_preview: None,
                 flash: None,
                 which_key: None,
+                which_key_scroll: 0,
                 yank_flash: None,
                 search_origin: None,
                 confirm: None,

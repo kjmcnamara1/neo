@@ -63,6 +63,24 @@ impl Session {
 
     fn handle_key_inner(&mut self, w: WindowId, key: Key) {
         let sw = self.window_switches.len();
+        // `ctrl-d`/`ctrl-u` scroll an open which-key popup, unless the
+        // pending prefix binds them.
+        if let Some(down) = [(Key::ctrl('d'), true), (Key::ctrl('u'), false)]
+            .into_iter()
+            .find_map(|(k, d)| (k == key).then_some(d))
+            && self.which_key_popup(w).is_some()
+            && let Some(win) = self.window(w)
+            && (win.keys.pending.is_empty()
+                || self
+                    .binding_for(w, win.mode, &[win.keys.pending.as_slice(), &[key]].concat())
+                    .is_none())
+        {
+            self.which_key_scroll(w, down);
+            return;
+        }
+        if let Some(win) = self.window_mut(w) {
+            win.which_key_scroll = 0;
+        }
         let Some(win) = self.window_mut(w) else {
             return;
         };

@@ -5,14 +5,11 @@ pub mod style;
 pub use grid::{Cell, CellUpdate, Grid};
 pub use style::{Color, Style};
 
-use crate::core::bindings::binding_label;
 use crate::core::buffer::Buffer;
 use crate::core::diagnostic::{Diagnostic, Severity};
 use crate::core::explorer::Paint;
 use crate::core::ids::PaneId;
 use crate::core::ids::WindowId;
-use crate::core::keymap::{Binding, Keymap};
-use crate::core::keyparse::key_name;
 use crate::core::layout::{Axis, PanelFrame, Rect};
 use crate::core::menu::{MENU_ROWS, Menu, MenuSource};
 use crate::core::mode::Mode;
@@ -356,29 +353,8 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         render_confirm(&mut grid, win.width, win.height, c, &session.highlights);
     }
 
-    let which_key = match win.which_key {
-        Some(crate::core::session::WhichKey::All) => Some(which_key_all(session)),
-        Some(crate::core::session::WhichKey::Context) => {
-            let label = statusline::mode_name(mode, false).0;
-            let rows = which_key_rows(&session.context_keymap(w, mode));
-            Some(vec![(Some(label.to_string()), rows)])
-        }
-        None if win.prompt.is_none() && win.keys.awaiting.is_none() => {
-            match session.binding_for(w, mode, &win.keys.pending) {
-                Some(Binding::Prefix(map)) => Some(vec![(None, which_key_rows(&map))]),
-                _ => None,
-            }
-        }
-        None => None,
-    };
-    if let Some(sections) = which_key {
-        render_which_key(
-            &mut grid,
-            win.width,
-            win.height,
-            &sections,
-            &session.highlights,
-        );
+    if let Some(p) = session.which_key_popup(w) {
+        render_which_key(&mut grid, win, &p, &session.highlights);
     }
 
     Frame {
@@ -832,110 +808,42 @@ fn fit(s: &str, width: usize) -> String {
 
 /// The keys that may follow the pending prefix, boxed at the bottom right
 /// above the message line, sorted by key.
-/// Which-key sections: an optional title, then `(keys, label)` rows.
-type KeySections = Vec<(Option<String>, Vec<(String, String)>)>;
-
-/// The keys of a prefix: one row per key, sorted.
-fn which_key_rows(map: &Keymap) -> Vec<(String, String)> {
-    let mut rows: Vec<(String, String)> = map
-        .entries()
-        .map(|(k, b)| (key_name(k), binding_label(b)))
-        .collect();
-    rows.sort();
-    rows
-}
-
-/// `ctrl-?`: every bound sequence, a section per keymap scope.
-fn which_key_all(session: &Session) -> KeySections {
-    let k = &session.keymaps;
-    [
-        ("Normal", k.mode(Mode::Normal)),
-        ("Extend", k.mode(Mode::Extend)),
-        ("Insert", k.mode(Mode::Insert)),
-        ("Explorer", k.explorer()),
-        ("Terminal", k.terminal()),
-    ]
-    .into_iter()
-    .map(|(name, map)| {
-        let rows = map
-            .leaves()
-            .into_iter()
-            .map(|(ks, b)| {
-                let keys: Vec<String> = ks.iter().map(key_name).collect();
-                (keys.join(" "), binding_label(b))
-            })
-            .collect();
-        (Some(name.to_string()), rows)
-    })
-    .collect()
-}
-
-/// Which-key rows in columns filling up from the bottom right, above the
-/// message row; each section starts with its bold title. Columns that
-/// don't fit are dropped (the first ones are kept).
+/// The which-key popup at the bottom right, above the message row; a
+/// scrollable one ends in a footer with its position.
 fn render_which_key(
     grid: &mut Grid,
-    width: u16,
-    height: u16,
-    sections: &KeySections,
+    win: &Window,
+    p: &crate::core::which_key::Popup,
     hl: &Highlights,
 ) {
-    let mut lines: Vec<(String, bool)> = Vec::new();
-    for (title, rows) in sections {
-        let key_w = rows
-            .iter()
-            .map(|(k, _)| k.chars().count())
-            .max()
-            .unwrap_or(0);
-        if let Some(t) = title {
-            lines.push((format!(" {t} "), true));
-        }
-        lines.extend(
-            rows.iter()
-                .map(|(k, l)| (format!(" {k:<key_w$}  {l} "), false)),
-        );
-    }
-    let avail = height.saturating_sub(1) as usize;
-    if lines.is_empty() || avail == 0 {
-        return;
-    }
-    let col_h = lines.len().min(avail);
-    let cols: Vec<&[(String, bool)]> = lines.chunks(col_h).collect();
-    let widths: Vec<usize> = cols
-        .iter()
-        .map(|c| c.iter().map(|(l, _)| l.chars().count()).max().unwrap_or(0))
-        .collect();
-    let mut shown = cols.len();
-    while shown > 1 && widths[..shown].iter().sum::<usize>() > width as usize {
-        shown -= 1;
-    }
-    let total = (widths[..shown].iter().sum::<usize>()).min(width as usize) as u16;
     let style = hl.ui("Pmenu");
     let title = Style {
         bold: true,
         ..style
     };
-    let hidden: usize = cols[shown..].iter().map(|c| c.len()).sum();
-    let (mut x, top) = (width - total, (avail - col_h) as u16);
-    for (n, (col, w)) in cols.iter().zip(&widths).take(shown).enumerate() {
-        let w = (*w as u16).min(width - x);
-        for i in 0..col_h {
-            let (mut text, is_title) = col
-                .get(i)
-                .map_or((String::new(), false), |(l, t)| (l.clone(), *t));
-            if hidden > 0 && n + 1 == shown && i + 1 == col_h {
-                text = format!(" … {} more", hidden + 1);
-            }
-            grid.put_line(
-                x,
-                top + i as u16,
-                w,
-                &text,
-                if is_title { title } else { style },
-                1,
-            );
-        }
-        x += w;
+    let (w, h) = (p.width.min(win.width), p.height);
+    let x = win.width - w;
+    let top = win.height.saturating_sub(1).saturating_sub(h);
+    let body = if p.scrollable() { h - 1 } else { h };
+    for i in 0..body {
+        let (text, is_title) = p
+            .rows
+            .get(p.scroll + i as usize)
+            .map_or(("", false), |(l, t)| (l.as_str(), *t));
+        grid.put_line(x, top + i, w, text, if is_title { title } else { style }, 1);
+    }
+    if p.scrollable() {
+        let last = (p.scroll + body as usize).min(p.total());
+        let footer = format!(" {}-{}/{}  ctrl-d/u ", p.scroll + 1, last, p.total());
+        let pad = (w as usize).saturating_sub(footer.chars().count());
+        grid.put_line(
+            x,
+            top + body,
+            w,
+            &format!("{}{footer}", " ".repeat(pad)),
+            title,
+            1,
+        );
     }
 }
 
@@ -3045,26 +2953,61 @@ mod tests {
     }
 
     #[test]
-    fn question_mark_shows_the_context_keys_until_the_next_key() {
+    fn question_mark_popup_is_bounded_and_scrolls() {
         use crate::core::key::Key;
-        let mut f = fx(120, 40, "abc");
+        let mut f = fx(90, 30, "abc");
         f.s.handle_key(f.w, Key::char('?'));
+        let p = f.s.which_key_popup(f.w).expect("popup");
+        let (max_w, max_h) = crate::core::which_key::max_size(90, 30);
+        assert!(p.width <= max_w && p.height == max_h && p.scrollable());
         let lines = frame(&f).grid.lines();
-        assert!(lines.iter().any(|l| l.contains(" NOR ")), "{lines:#?}");
-        let words: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
+        assert!(lines.iter().any(|l| l.contains(" Normal ")), "{lines:#?}");
+        assert!(lines.iter().any(|l| l.contains("ctrl-d/u")), "{lines:#?}");
+        // ctrl-d/u scroll and keep the popup; any other key closes it and runs.
+        f.s.handle_key(f.w, Key::ctrl('d'));
+        let down = f.s.which_key_popup(f.w).unwrap().scroll;
+        assert!(down > 0);
         assert!(
-            words.windows(2).any(|w| w == ["g", "+prefix"]),
-            "{lines:#?}"
+            !frame(&f)
+                .grid
+                .lines()
+                .iter()
+                .any(|l| l.contains(" Normal "))
         );
-        f.s.handle_key(f.w, Key::char('l'));
-        assert!(!frame(&f).grid.lines().iter().any(|l| l.contains("+prefix")));
-        assert_eq!(f.s.window(f.w).unwrap().which_key, None);
-        // ctrl-?: every scope, full sequences, in columns.
-        f.s.handle_key(f.w, Key::ctrl('?'));
-        let lines = frame(&f).grid.lines().join("\n");
-        for want in [" Normal ", "g g", "move_file_start"] {
-            assert!(lines.contains(want), "{want}: {lines}");
+        f.s.handle_key(f.w, Key::ctrl('u'));
+        assert_eq!(f.s.which_key_popup(f.w).unwrap().scroll, 0);
+        for _ in 0..100 {
+            f.s.handle_key(f.w, Key::ctrl('d'));
         }
+        let p = f.s.which_key_popup(f.w).unwrap();
+        assert_eq!(p.scroll + p.height as usize - 1, p.total());
+        f.s.handle_key(f.w, Key::char('l'));
+        assert!(f.s.which_key_popup(f.w).is_none());
+        assert_eq!(f.s.window(f.w).unwrap().which_key_scroll, 0);
+        // ctrl-?: every scope, full sequences.
+        f.s.handle_key(f.w, Key::ctrl('?'));
+        let p = f.s.which_key_popup(f.w).unwrap();
+        let all: String = p.rows.iter().map(|(l, _)| l.as_str()).collect();
+        for want in [
+            " Normal ",
+            " Insert ",
+            " Terminal ",
+            "g g",
+            "move_file_start",
+        ] {
+            assert!(all.contains(want), "{want}");
+        }
+    }
+
+    #[test]
+    fn prefix_popup_scrolls_unless_the_prefix_binds_the_key() {
+        use crate::core::key::Key;
+        let mut f = fx(40, 12, "abc");
+        f.s.handle_key(f.w, Key::char('g'));
+        assert!(f.s.which_key_popup(f.w).unwrap().scrollable());
+        f.s.handle_key(f.w, Key::ctrl('d'));
+        assert!(f.s.window(f.w).unwrap().which_key_scroll > 0);
+        assert!(!f.s.window(f.w).unwrap().keys.pending.is_empty());
     }
 
     #[test]

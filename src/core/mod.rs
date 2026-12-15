@@ -41,3 +41,4 @@ pub mod term_buffers;
 pub mod text;
 pub mod typed;
 pub mod visual;
+pub mod which_key;
