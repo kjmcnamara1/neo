@@ -156,7 +156,9 @@ impl Session {
             self.update_search_flash(w);
             return Ok(());
         }
-        let (space, options, kind, has_completion, active_start) = {
+        // A menu that opened as you typed has nothing picked: Up/Down still
+        // walk history until Tab / ctrl-n / ctrl-p pick an item.
+        let (space, options, kind, has_completion, picked) = {
             let win = self.window(w).expect("window exists");
             let prompt = win.prompt.as_ref().expect("prompt open");
             (
@@ -164,9 +166,10 @@ impl Session {
                 win.options.clone(),
                 prompt.kind,
                 prompt.completion.is_some(),
-                (prompt.kind == PromptKind::Command)
-                    .then(|| prompt.completion.as_ref().map(|c| c.start))
-                    .flatten(),
+                prompt
+                    .completion
+                    .as_ref()
+                    .is_some_and(|c| c.selected.is_some()),
             )
         };
         let plain = key.mods == Default::default();
@@ -176,13 +179,14 @@ impl Session {
             _ => None,
         };
         if let Some(h) = history_kind
-            && !has_completion
+            && !picked
             && plain
             && matches!(key.code, KeyCode::Up | KeyCode::Down)
         {
             let entries = self.prompt_history.get(&h).cloned().unwrap_or_default();
             let win = self.window_mut(w).expect("window exists");
             let prompt = win.prompt.as_mut().expect("prompt open");
+            prompt.completion = None;
             prompt.history_step(&entries, key.code == KeyCode::Up);
             if h == '/' {
                 self.incsearch(w);
@@ -258,6 +262,13 @@ impl Session {
                         return Ok(());
                     }
                 } else if ctrl && key.code == KeyCode::Char('y') {
+                    if prompt
+                        .completion
+                        .as_ref()
+                        .is_some_and(|c| c.selected.is_none())
+                    {
+                        prompt.complete_step(true);
+                    }
                     if !prompt.accept_completion() {
                         prompt.completion = None;
                     }
@@ -283,15 +294,13 @@ impl Session {
         let prompt = win.prompt.as_mut().expect("prompt open");
         match prompt.handle(key) {
             PromptEvent::Pending => {
-                if let Some(orig_start) = active_start
-                    && is_edit_key
-                {
+                if kind == PromptKind::Command && is_edit_key {
                     let root = self.space(space).expect("space exists").root.clone();
                     let names = self.buffer_names(w);
                     let win = self.window_mut(w).expect("window exists");
                     let options = win.options.clone();
                     let prompt = win.prompt.as_mut().expect("prompt open");
-                    prompt.refresh_completion(orig_start, |before| {
+                    prompt.auto_complete(|before| {
                         complete_command_line_with(before, &root, &options, &names)
                     });
                 }
@@ -729,6 +738,24 @@ mod tests {
             .as_ref()
             .map(|p| p.line.clone())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn command_menu_opens_as_you_type_and_enter_runs_the_line() {
+        let mut f = with_text("x\n");
+        k(&mut f.s, f.w, ":noh");
+        let c = f
+            .win()
+            .prompt
+            .as_ref()
+            .unwrap()
+            .completion
+            .as_ref()
+            .unwrap();
+        assert_eq!(c.items[0].text, "noh");
+        assert_eq!(c.selected, None);
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert!(f.win().prompt.is_none());
     }
 
     #[test]
@@ -1520,7 +1547,9 @@ mod tests {
         assert_eq!(c.items[0].text, "cursorline");
         let second = c.items[1].text.clone();
         assert_eq!(second, "cursorblink");
-        // Navigate with Down / ctrl-n / Up / ctrl-p, then accept with Enter.
+        // Nothing is picked until ctrl-n; then Down / Up / ctrl-p navigate
+        // and Enter accepts.
+        press_key(&mut f.s, f.w, Key::ctrl('n'));
         press(&mut f.s, f.w, KeyCode::Down);
         assert_eq!(
             f.win()
@@ -1531,7 +1560,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .selected,
-            1
+            Some(1)
         );
         press_key(&mut f.s, f.w, Key::ctrl('p'));
         assert_eq!(
@@ -1543,7 +1572,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .selected,
-            0
+            Some(0)
         );
         press_key(&mut f.s, f.w, Key::ctrl('n'));
         press(&mut f.s, f.w, KeyCode::Enter);
@@ -1562,17 +1591,7 @@ mod tests {
         k(&mut f.s, f.w, ":set ");
         press(&mut f.s, f.w, KeyCode::Tab);
         k(&mut f.s, f.w, "zzz");
-        assert!(
-            f.win()
-                .prompt
-                .as_ref()
-                .unwrap()
-                .completion
-                .as_ref()
-                .unwrap()
-                .items
-                .is_empty()
-        );
+        assert!(f.win().prompt.as_ref().unwrap().completion.is_none());
         press(&mut f.s, f.w, KeyCode::Backspace);
         press(&mut f.s, f.w, KeyCode::Backspace);
         press(&mut f.s, f.w, KeyCode::Backspace);

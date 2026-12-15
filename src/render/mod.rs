@@ -598,7 +598,8 @@ fn render_completion(
     }
     let avail = (bottom - min_top) as usize;
     let shown = c.items.len().min(MENU_ROWS).min(avail);
-    let sel_idx = c.selected.min(c.items.len() - 1);
+    let sel = c.selected.map(|i| i.min(c.items.len() - 1));
+    let sel_idx = sel.unwrap_or(0);
     let first = if sel_idx >= shown {
         sel_idx + 1 - shown
     } else {
@@ -610,7 +611,7 @@ fn render_completion(
     let inner = label_w + if detail_w > 0 { 2 + detail_w } else { 0 };
     let box_w = (inner + 2).min(width as usize);
     let x = anchor_x.min(width as usize - box_w);
-    let (menu, sel, matched) = (hl.ui("Pmenu"), hl.ui("PmenuSel"), hl.ui("PickerMatch"));
+    let (menu, sel_style, matched) = (hl.ui("Pmenu"), hl.ui("PmenuSel"), hl.ui("PickerMatch"));
     let top = bottom - shown as u16;
     for (i, item) in c.items.iter().enumerate().skip(first).take(shown) {
         let raw = if detail_w > 0 {
@@ -626,7 +627,7 @@ fn render_completion(
         } else {
             format!(" {} ", item.text)
         };
-        let row_style = if i == sel_idx { sel } else { menu };
+        let row_style = if Some(i) == sel { sel_style } else { menu };
         let row_y = top + (i - first) as u16;
         let truncated = cells(&raw) > box_w;
         grid.put_line(
@@ -4548,7 +4549,7 @@ mod tests {
                         hits: vec![0, 7],
                     },
                 ],
-                selected: 0,
+                selected: Some(0),
                 start: 4,
             }),
             secret: false,
@@ -4591,7 +4592,7 @@ mod tests {
                         CompletionItem::plain("cccc"),
                         CompletionItem::plain("dddd"),
                     ],
-                    selected: 3,
+                    selected: Some(3),
                     start: 0,
                 }),
                 secret: false,

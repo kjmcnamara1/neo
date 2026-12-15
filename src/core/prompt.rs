@@ -88,7 +88,8 @@ impl CompletionItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Completion {
     pub items: Vec<CompletionItem>,
-    pub selected: usize,
+    /// `None` while the menu shows as you type and nothing is picked yet.
+    pub selected: Option<usize>,
     /// Char index where the completed word starts; it ends at the cursor.
     pub start: usize,
 }
@@ -232,7 +233,7 @@ impl Prompt {
         let selected = if forward { 0 } else { items.len() - 1 };
         self.completion = Some(Completion {
             items,
-            selected,
+            selected: Some(selected),
             start,
         });
     }
@@ -246,11 +247,12 @@ impl Prompt {
         if n == 0 {
             return false;
         }
-        c.selected = if forward {
-            (c.selected + 1) % n
-        } else {
-            (c.selected + n - 1) % n
-        };
+        c.selected = Some(match (c.selected, forward) {
+            (None, true) => 0,
+            (None, false) => n - 1,
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+        });
         true
     }
 
@@ -260,7 +262,7 @@ impl Prompt {
         let Some(c) = self.completion.as_ref() else {
             return false;
         };
-        let Some(item) = c.items.get(c.selected) else {
+        let Some(item) = c.selected.and_then(|i| c.items.get(i)) else {
             return false;
         };
         let (start, text) = (c.start, item.text.clone());
@@ -269,27 +271,20 @@ impl Prompt {
         true
     }
 
-    /// Re-runs `candidates` after an edit while completion was open, keeping
-    /// the popup active while the completed word still starts at `orig_start`.
-    pub fn refresh_completion(
+    /// Shows the candidates for the word before the cursor as you type, with
+    /// nothing picked (`Enter` still runs the line). Hidden while that word is
+    /// empty or nothing matches.
+    pub fn auto_complete(
         &mut self,
-        orig_start: usize,
         candidates: impl FnOnce(&str) -> Option<(usize, Vec<CompletionItem>)>,
     ) {
-        if self.cursor < orig_start {
-            self.completion = None;
-            return;
-        }
-        match candidates(self.before_cursor()) {
-            Some((start, items)) if start == orig_start => {
-                self.completion = Some(Completion {
-                    items,
-                    selected: 0,
-                    start,
-                });
-            }
-            _ => self.completion = None,
-        }
+        self.completion = candidates(self.before_cursor())
+            .filter(|(start, items)| *start < self.cursor && !items.is_empty())
+            .map(|(start, items)| Completion {
+                items,
+                selected: None,
+                start,
+            });
     }
 
     fn replace_word(&mut self, start: usize, with: &str) {
@@ -409,13 +404,13 @@ mod tests {
         p.complete(true, cands);
         // Opening completion does not overwrite the prompt line yet.
         assert_eq!((p.line.as_str(), p.cursor), ("e a tail", 3));
-        assert_eq!(p.completion.as_ref().unwrap().selected, 0);
+        assert_eq!(p.completion.as_ref().unwrap().selected, Some(0));
         p.complete(true, |_| unreachable!());
-        assert_eq!(p.completion.as_ref().unwrap().selected, 1);
+        assert_eq!(p.completion.as_ref().unwrap().selected, Some(1));
         p.complete(true, |_| unreachable!());
-        assert_eq!(p.completion.as_ref().unwrap().selected, 0);
+        assert_eq!(p.completion.as_ref().unwrap().selected, Some(0));
         p.complete(false, |_| unreachable!());
-        assert_eq!(p.completion.as_ref().unwrap().selected, 1);
+        assert_eq!(p.completion.as_ref().unwrap().selected, Some(1));
         assert!(p.accept_completion());
         assert_eq!((p.line.as_str(), p.cursor), ("e abc/ tail", 6));
         assert!(p.completion.is_none());
@@ -453,15 +448,15 @@ mod tests {
             ))
         });
         assert_eq!(p.completion.as_ref().unwrap().items.len(), 2);
-        // Narrow to 0 matches: completion stays open with empty items.
+        // Narrow to 0 matches: the menu hides.
         p.handle(Key::char('z'));
-        p.refresh_completion(4, |_| Some((4, vec![])));
-        assert_eq!(p.completion.as_ref().unwrap().items.len(), 0);
+        p.auto_complete(|_| Some((4, vec![])));
+        assert!(p.completion.is_none());
         // Backspace and narrow to 1 match, then Tab accepts it immediately.
         p.handle(key(KeyCode::Backspace));
         p.handle(Key::char('c'));
         p.handle(Key::char('l'));
-        p.refresh_completion(4, |_| Some((4, vec![CompletionItem::plain("cursorline")])));
+        p.auto_complete(|_| Some((4, vec![CompletionItem::plain("cursorline")])));
         assert_eq!(p.completion.as_ref().unwrap().items.len(), 1);
         p.complete(true, |_| unreachable!());
         assert_eq!(p.line, "set cursorline");
@@ -470,15 +465,27 @@ mod tests {
     }
 
     #[test]
-    fn refresh_completion_closes_when_cursor_moves_before_start_or_start_changes() {
+    fn auto_complete_shows_unpicked_and_hides_on_empty_word() {
         let mut p = Prompt::new(PromptKind::Command);
-        for c in "set ab".chars() {
+        for c in "set ".chars() {
             p.handle(Key::char(c));
         }
-        p.refresh_completion(4, |_| Some((0, vec![CompletionItem::plain("set")])));
+        p.auto_complete(|_| Some((4, vec![CompletionItem::plain("list")])));
         assert!(p.completion.is_none());
-        p.cursor = 3;
-        p.refresh_completion(4, |_| unreachable!());
-        assert!(p.completion.is_none());
+        p.handle(Key::char('l'));
+        let two = || {
+            Some((
+                4,
+                vec![CompletionItem::plain("list"), CompletionItem::plain("wrap")],
+            ))
+        };
+        p.auto_complete(|_| two());
+        assert_eq!(p.completion.as_ref().unwrap().selected, None);
+        // Nothing picked: Enter's accept does nothing, so the line runs.
+        assert!(!p.accept_completion());
+        p.auto_complete(|_| two());
+        // Tab picks the first item.
+        p.complete(true, |_| unreachable!());
+        assert_eq!(p.completion.as_ref().unwrap().selected, Some(0));
     }
 }
