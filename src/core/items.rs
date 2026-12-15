@@ -90,6 +90,9 @@ pub enum Live {
     WorkspaceSymbols(crate::lsp::ClientId),
 }
 
+/// Shown items the buffer's text holds before a pane scrolls near its end.
+pub const TEXT_ROWS: usize = if cfg!(test) { 50 } else { 1000 };
+
 /// How long a query change or new items wait for nucleo before showing
 /// what is matched so far (the rest comes from `tick`). Tests wait longer,
 /// so results there are complete.
@@ -105,6 +108,9 @@ pub struct ItemLayer {
     nucleo: Option<nucleo::Nucleo<u32>>,
     /// nucleo is still matching: `tick` has more to show.
     matching: bool,
+    /// Extra shown rows put in the buffer's text past `TEXT_ROWS` (grown as
+    /// a pane scrolls near the end, by `want_rows`; reset by a new query).
+    extra_rows: usize,
     query: String,
     pattern: Option<Pattern>,
     /// The query is a regex (smart case) instead of fuzzy.
@@ -135,6 +141,25 @@ impl ItemLayer {
 
     pub fn shown_len(&self) -> usize {
         self.shown.len()
+    }
+
+    /// How many shown items the buffer's text holds: building text for
+    /// every match of a huge list would cost every keystroke, so it holds
+    /// the best `TEXT_ROWS` and grows on demand.
+    pub fn text_rows(&self) -> usize {
+        self.shown.len().min(TEXT_ROWS + self.extra_rows)
+    }
+
+    /// Makes the text hold at least `rows` shown items (doubling, so
+    /// scrolling through a long list rebuilds it rarely). Whether it grew.
+    pub fn want_rows(&mut self, rows: usize) -> bool {
+        let have = self.text_rows();
+        if rows <= have || have == self.shown.len() {
+            return false;
+        }
+        let total = (TEXT_ROWS + self.extra_rows).max(rows) * 2;
+        self.extra_rows = total - TEXT_ROWS;
+        true
     }
 
     /// The item shown on `row`.
@@ -222,6 +247,7 @@ impl ItemLayer {
     }
 
     pub fn set_query(&mut self, query: &str) {
+        self.extra_rows = 0;
         let old = std::mem::replace(&mut self.query, query.to_string());
         let active = !query.trim().is_empty();
         self.pattern = (active && !self.regex_mode)
@@ -325,7 +351,7 @@ impl ItemLayer {
     /// The shown items' text, one per line.
     pub fn text(&self) -> String {
         let mut out = String::new();
-        for (i, s) in self.shown.iter().enumerate() {
+        for (i, s) in self.shown[..self.text_rows()].iter().enumerate() {
             if i > 0 {
                 out.push('\n');
             }
@@ -437,5 +463,22 @@ mod tests {
         assert_eq!(l.text(), "a b\nc  d");
         l.set_query("cd");
         assert_eq!(l.text(), "c  d");
+    }
+
+    #[test]
+    fn text_holds_the_best_rows_and_grows_on_demand() {
+        let texts: Vec<String> = (0..300).map(|i| format!("item{i}")).collect();
+        let mut l = ItemLayer::new();
+        l.set_items(texts.iter().map(|t| Item::plain(t)).collect());
+        assert_eq!(l.text_rows(), TEXT_ROWS);
+        assert_eq!(l.text().lines().count(), TEXT_ROWS);
+        assert!(!l.want_rows(TEXT_ROWS - 1));
+        assert!(l.want_rows(TEXT_ROWS + 10));
+        assert_eq!(l.text_rows(), (TEXT_ROWS + 10) * 2);
+        assert!(l.want_rows(1000));
+        assert_eq!(l.text_rows(), 300);
+        assert!(!l.want_rows(5000), "all shown already");
+        l.set_query("item1");
+        assert!(l.text_rows() <= TEXT_ROWS);
     }
 }

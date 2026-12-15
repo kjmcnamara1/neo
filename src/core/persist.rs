@@ -1,6 +1,6 @@
 //! What survives a server restart (`kill-server`, a reboot): each space, its
 //! windows' tiled layouts, what every pane shows and where its cursor is,
-//! and the text of unsaved buffers. Terminals restart their shell or
+//! the text of unsaved buffers, and marks. Terminals restart their shell or
 //! command in their last directory. Panels, undo history, `:set` options
 //! and terminal scrollback are not kept.
 
@@ -25,6 +25,8 @@ pub struct Snapshot {
     pub spaces: Vec<SpaceSnap>,
     #[serde(default)]
     pub last_positions: Vec<(PathBuf, usize, usize)>,
+    #[serde(default)]
+    pub marks: Vec<crate::core::marks::Mark>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -99,6 +101,7 @@ impl Session {
         Snapshot {
             spaces,
             last_positions,
+            marks: self.marks.clone(),
         }
     }
 
@@ -157,6 +160,7 @@ impl Session {
     /// next `neo` in a project reattaches its most recent window.
     pub fn restore(&mut self, snap: Snapshot) {
         self.last_positions = snap.last_positions;
+        self.marks = snap.marks;
         if self.last_positions.len() > MAX_LAST_POSITIONS {
             let drop_n = self.last_positions.len() - MAX_LAST_POSITIONS;
             self.last_positions.drain(..drop_n);

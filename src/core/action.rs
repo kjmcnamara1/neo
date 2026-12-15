@@ -259,11 +259,13 @@ pub enum Action {
     OpenPrompt(PromptKind),
     /// `ctrl-b`: back to where the last long jump left.
     JumpBackward,
-    /// `` ` `` + name: saves the selections as a mark (and a jump).
+    /// `` ` `` + name: saves the selections as a mark (and a jump);
+    /// `` ` ` `` only records a jump.
     SetMark(char),
     /// `'` + name: restores a mark's selections, recording a jump.
     GotoMark(char),
-    /// `' '`: swaps the current position with the last jump.
+    /// `' '`: swaps the current position with where the last jump left
+    /// (the jumplist is untouched).
     JumpAlternate,
     /// `ctrl-f`: forward again after `JumpBackward`.
     JumpForward,

@@ -15,11 +15,14 @@ pub type Jump = (BufferId, Selection);
 pub struct Jumplist {
     entries: Vec<Jump>,
     idx: usize,
+    /// Where `' '` goes: the position the last jump left (swapped by it).
+    alternate: Option<Jump>,
 }
 
 impl Jumplist {
     /// Records the position a jump leaves. Anything ahead is dropped.
     pub fn push(&mut self, jump: Jump) {
+        self.alternate = Some(jump.clone());
         self.entries.truncate(self.idx);
         if self.entries.last() != Some(&jump) {
             self.entries.push(jump);
@@ -43,9 +46,20 @@ impl Jumplist {
         Some(self.entries[self.idx].clone())
     }
 
-    /// The newest position behind the current one.
-    pub fn previous(&self) -> Option<&Jump> {
-        self.idx.checked_sub(1).and_then(|i| self.entries.get(i))
+    pub fn alternate(&self) -> Option<&Jump> {
+        self.alternate.as_ref()
+    }
+
+    pub fn set_alternate(&mut self, jump: Jump) {
+        self.alternate = Some(jump);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub fn forward(&mut self) -> Option<Jump> {
@@ -58,7 +72,7 @@ impl Jumplist {
 
     /// Maps the selections of `buf`'s entries through `cs`.
     pub fn map(&mut self, buf: BufferId, cs: &ChangeSet) {
-        for (b, sel) in &mut self.entries {
+        for (b, sel) in self.entries.iter_mut().chain(&mut self.alternate) {
             if *b == buf {
                 *sel = cs.map_selection(sel);
             }
@@ -78,6 +92,9 @@ impl Jumplist {
             .count();
         self.entries.retain(|(b, _)| keep(*b));
         self.idx = before;
+        if self.alternate.as_ref().is_some_and(|(b, _)| !keep(*b)) {
+            self.alternate = None;
+        }
     }
 }
 

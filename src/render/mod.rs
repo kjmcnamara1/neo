@@ -1514,7 +1514,14 @@ fn render_pane(
             rainbow_delimiters,
         ),
     };
-    let ext = extmark_layers(buffer, first..last, visible.clone(), pane.hl_ns, hl);
+    let mut ext = extmark_layers(buffer, first..last, visible.clone(), pane.hl_ns, hl);
+    let mark_style = hl.resolve(pane.hl_ns, "MarkSign");
+    for (name, at) in session.buffer_marks(buffer.id) {
+        let row = buffer.text.char_to_line(at.min(buffer.text.len_chars()));
+        if (first..last).contains(&row) {
+            ext.signs.insert(row, (name.to_string(), mark_style));
+        }
+    }
     let multi_diags;
     let diagnostics = match &buffer.multi {
         Some(_) => {

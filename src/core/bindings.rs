@@ -606,7 +606,6 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Normal, "alt-x", "shrink_to_line_bounds"),
     (Scope::Normal, "ctrl-a", "increment"),
     (Scope::Normal, "ctrl-x", "decrement"),
-    (Scope::Normal, "ctrl-s", "save_selection"),
     (Scope::Normal, "alt-enter", "open_excerpt"),
     (Scope::Normal, "g n", "goto_next_buffer"),
     (Scope::Normal, "g p", "goto_previous_buffer"),

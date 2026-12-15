@@ -163,9 +163,11 @@ impl Session {
     /// matching files inside their (open) directories.
     fn explorer_tree(&self, ex: &Explorer) -> Vec<Node> {
         match ex.walk.as_ref().filter(|l| !l.query().is_empty()) {
+            // The best matches only (`text_rows`): a whole huge repo's
+            // matches would cost every keystroke.
             Some(walk) => {
                 let paths =
-                    (0..walk.shown_len()).filter_map(|r| match &walk.item_at_row(r)?.target {
+                    (0..walk.text_rows()).filter_map(|r| match &walk.item_at_row(r)?.target {
                         Some(crate::core::items::Target::Path(p)) => Some(p.clone()),
                         _ => None,
                     });
@@ -322,7 +324,10 @@ impl Session {
             crate::core::options::SignColumn::No => 0,
             crate::core::options::SignColumn::Yes => 2,
             crate::core::options::SignColumn::Auto => {
-                if !buffer.diagnostics.is_empty() || buffer.extmarks.has_sign() {
+                if !buffer.diagnostics.is_empty()
+                    || buffer.extmarks.has_sign()
+                    || !self.buffer_marks(buf).is_empty()
+                {
                     2
                 } else {
                     0

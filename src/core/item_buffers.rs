@@ -147,6 +147,34 @@ impl Session {
         }
     }
 
+    /// Puts more shown items in an item buffer's text when a pane's cursor
+    /// or view gets within a screen of its end.
+    fn grow_item_text(&mut self) {
+        let mut grow = Vec::new();
+        for win in self.windows_iter() {
+            let area = self.window_area(win.id);
+            for (pane, rect) in win.layout.rects(area) {
+                let Some(p) = self.pane(pane) else { continue };
+                let Some(b) = self.buffer(p.buffer).filter(|b| b.items.is_some()) else {
+                    continue;
+                };
+                let len = b.text.len_chars();
+                let row = b.text.char_to_line(p.selection.primary().cursor().min(len));
+                let h = rect.height as usize;
+                grow.push((b.id, row.max(p.scroll + h) + 2 * h));
+            }
+        }
+        for (buf, rows) in grow {
+            let grew = self
+                .buffer_mut(buf)
+                .and_then(|b| b.items.as_mut())
+                .is_some_and(|l| l.want_rows(rows));
+            if grew {
+                self.refresh_items(buf, false);
+            }
+        }
+    }
+
     /// The layer whose query filters `b`: its items or an explorer's walk.
     fn match_layer<'a>(&self, b: &'a crate::core::buffer::Buffer) -> Option<&'a ItemLayer> {
         match &b.explorer {
@@ -260,6 +288,9 @@ impl Session {
             .collect();
         let b = self.buffer_mut(buf).expect("buffer exists");
         let text = b.items.as_ref().map(|l| l.text()).unwrap_or_default();
+        if !reset && b.text == text.as_str() {
+            return;
+        }
         b.set_text_untracked(&text);
         let new = b.text.clone();
         let last = last_line(&new);
@@ -288,6 +319,7 @@ impl Session {
     /// pane's cursor. Run before rendering.
     pub fn update_items(&mut self) {
         self.tick_matches();
+        self.grow_item_text();
         let mut jobs = Vec::new();
         for win in self.windows_iter() {
             let panes = win.layout.panes();
@@ -435,6 +467,26 @@ mod tests {
             p.scroll,
             p.title.clone(),
         )
+    }
+
+    #[test]
+    fn long_lists_grow_their_text_as_the_cursor_nears_the_end() {
+        use crate::core::items::TEXT_ROWS;
+        let mut f = fx(80, 24);
+        let items = (0..500).map(|i| Item::plain(&format!("i{i}"))).collect();
+        let (_, lp, _) = picker(&mut f, items);
+        let lines = |f: &Fx| {
+            f.s.buffer(f.s.pane(lp).unwrap().buffer)
+                .unwrap()
+                .text
+                .len_lines()
+        };
+        assert_eq!(lines(&f), TEXT_ROWS);
+        f.do_(crate::core::action::Action::Move(
+            crate::core::motion::Motion::FileEnd,
+        ));
+        f.s.update_items();
+        assert!(lines(&f) > TEXT_ROWS);
     }
 
     #[test]

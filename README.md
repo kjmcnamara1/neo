@@ -78,9 +78,9 @@ Any motion can take a count prefix, e.g. `3w`.
 | `zC` / `zO` | close / open the fold at the cursor and everything inside it |
 | `zM` / `zR` | close all folds / open all folds |
 | `gt` / `gc` / `gb` | go to the top / middle / bottom line of the view |
-| `ctrl-s` | save the position in the jumplist |
-| `` ` ``*x* | save the selections as mark *x* (also a jump; *x* shows in the sign column on the primary cursor's line) |
-| `'`*x* / `' '` | restore mark *x*'s selections (recording a jump) / swap with the last jump; `'`, `` ` `` and `"` list the marks or registers in which-key |
+| `` ` ` `` | save the position in the jumplist |
+| `` ` ``*x* | save the selections as mark *x* (also a jump; *x* shows in the sign column on the primary cursor's line). `a`–`z` are per file, other names global; marks are kept by path and survive server restarts |
+| `'`*x* / `' '` | restore mark *x*'s selections (recording a jump) / swap with where the last jump left (the jumplist is untouched); `'`, `` ` `` and `"` list the marks or registers in which-key |
 | `gn` / `gp` | show the space's next / previous buffer in this pane |
 | `ga` | show the buffer this pane showed before |
 | `ctrl-z` | suspend neo to the shell (`fg` resumes; the window stays in the server) |
@@ -930,7 +930,6 @@ To stop the server, run `neo --kill-server` (add `--session <name>` for a non-de
 These are known gaps; they are planned for later:
 
 - Configuration covers only three options, key bindings and highlighting.
-- Marks are not saved across server restarts.
 - Textobject patterns and pairs search only the `n_lines` window around each selection.
 - Language servers: completion flattens snippets (no tab stops). No range formatting, external formatters, inlay hints or semantic tokens. Hover shows markdown as plain text. A server that never answers a request isn't timed out.
 - Highlighting uses only `highlights.scm` and `injections.scm`: no folds, indents, locals or conceal. There is no 256-color fallback for RGB colors (truecolor is assumed), no in-editor install command and no `ensure_installed` list. Parsers stay loaded until the server exits.

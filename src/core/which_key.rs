@@ -178,7 +178,7 @@ impl Session {
                     Some(CharAction::SetMark | CharAction::GotoMark)
                 ) =>
             {
-                vec![(Some("Marks".into()), self.mark_rows())]
+                vec![(Some("Marks".into()), self.mark_rows(w))]
             }
             None if win.prompt.is_none()
                 && win.keys.awaiting == Some(CharAction::SelectRegister) =>
