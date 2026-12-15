@@ -19,6 +19,18 @@ All notable changes to neo are documented here. The format is based on
 - Marks (`` ` `` to set, `'` to restore, `''` to alternate), persisted across restarts.
 - `:cd` and `:pwd`; the `:` prompt's fuzzy completion menu opens as you type.
 - `neo --list-sessions`: list the sessions with a running server.
+- Kitty graphics image previews: picker and explorer previews show images
+  (PNG directly, other formats via ImageMagick) in terminals that answer the
+  graphics query, with a `[image: …]` placeholder otherwise
+  (`image_preview` option, `neo.image` Lua API). Images keep their aspect ratio and convert off the
+  server thread. Protocol version 13.
+- Smooth scrolling after snacks.nvim's `Snacks.scroll`: every key that
+  scrolls a pane (`ctrl-d`/`ctrl-u`, page keys, `g g`/`g e`, `z t`/`z z`/`z b`,
+  search jumps, …) animates over 200 ms in timed frames, the cursor staying
+  put (`require("neo.scroll").setup` takes snacks' `animate`/`animate_repeat`),
+  via the new `WinScrolled` event, `neo.win.{scroll,set_scroll}` and
+  `neo.defer_fn` timers.
+- The which-key popup waits 500 ms after the last key before it shows.
 
 ### Changed
 

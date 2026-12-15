@@ -191,7 +191,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 46] = [
+pub const OPTION_INFOS: [OptionInfo; 47] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -299,6 +299,11 @@ pub const OPTION_INFOS: [OptionInfo; 46] = [
         name: "ignorecase",
         kind: OptionKind::Bool,
         description: "ignore case when searching",
+    },
+    OptionInfo {
+        name: "image_preview",
+        kind: OptionKind::Bool,
+        description: "show images in picker/explorer previews (Kitty graphics)",
     },
     OptionInfo {
         name: "indent_guides",
@@ -431,8 +436,8 @@ pub const OPTION_INFOS: [OptionInfo; 46] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 46] = {
-    let mut out = [""; 46];
+pub const OPTION_NAMES: [&str; 47] = {
+    let mut out = [""; 47];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -486,6 +491,8 @@ pub struct Options {
     pub signcolumn: SignColumn,
     pub clipboard: ClipboardMode,
     pub commentstring: String,
+    /// Show images in picker/explorer previews when the terminal can.
+    pub image_preview: bool,
     pub indent_guides: bool,
     pub list: bool,
     pub listchars: String,
@@ -547,6 +554,7 @@ impl Default for Options {
             signcolumn: SignColumn::Auto,
             clipboard: ClipboardMode::None,
             commentstring: String::new(),
+            image_preview: true,
             indent_guides: true,
             list: false,
             listchars: DEFAULT_LISTCHARS.into(),
@@ -608,6 +616,7 @@ pub struct OptionsLayer {
     pub signcolumn: Option<SignColumn>,
     pub foldmethod: Option<FoldMethod>,
     pub commentstring: Option<String>,
+    pub image_preview: Option<bool>,
     pub indent_guides: Option<bool>,
     pub list: Option<bool>,
     pub listchars: Option<String>,
@@ -669,6 +678,7 @@ impl OptionsLayer {
             "expandtab" => Some(&mut self.expandtab),
             "detect_indent" => Some(&mut self.detect_indent),
             "shiftround" => Some(&mut self.shiftround),
+            "image_preview" => Some(&mut self.image_preview),
             "indent_guides" => Some(&mut self.indent_guides),
             "list" => Some(&mut self.list),
             "autopairs" => Some(&mut self.autopairs),
@@ -729,6 +739,7 @@ impl OptionsLayer {
         ov!(clipboard);
         ov!(signcolumn);
         ov!(foldmethod);
+        ov!(image_preview);
         ov!(indent_guides);
         ov!(list);
         ov!(autopairs);
@@ -881,6 +892,7 @@ impl Options {
             "expandtab" => Some(OptionValue::Bool(self.expandtab)),
             "detect_indent" => Some(OptionValue::Bool(self.detect_indent)),
             "shiftround" => Some(OptionValue::Bool(self.shiftround)),
+            "image_preview" => Some(OptionValue::Bool(self.image_preview)),
             "indent_guides" => Some(OptionValue::Bool(self.indent_guides)),
             "list" => Some(OptionValue::Bool(self.list)),
             "autopairs" => Some(OptionValue::Bool(self.autopairs)),
@@ -978,6 +990,7 @@ impl Options {
         self.expandtab = l.expandtab.unwrap_or(self.expandtab);
         self.detect_indent = l.detect_indent.unwrap_or(self.detect_indent);
         self.shiftround = l.shiftround.unwrap_or(self.shiftround);
+        self.image_preview = l.image_preview.unwrap_or(self.image_preview);
         self.clipboard = l.clipboard.unwrap_or(self.clipboard);
         self.signcolumn = l.signcolumn.unwrap_or(self.signcolumn);
         self.indent_guides = l.indent_guides.unwrap_or(self.indent_guides);

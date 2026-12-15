@@ -165,11 +165,17 @@ fn mouse_from_crossterm(ev: MouseEvent) -> Option<Mouse> {
 }
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The terminal answered the Kitty graphics query (set once at startup).
+static GRAPHICS: AtomicBool = AtomicBool::new(false);
 
 /// Restores the terminal. Idempotent: only the first call after entering acts.
 fn restore_terminal() {
     if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
         let mut out = io::stdout();
+        if GRAPHICS.load(Ordering::SeqCst) {
+            // Images outlive the alternate screen; take them down.
+            let _ = queue!(out, Print(crate::graphics::DELETE_ALL_SEQUENCE));
+        }
         let _ = queue!(
             out,
             DisableMouseCapture,
@@ -285,13 +291,22 @@ const RESET_CURSOR_COLOR: &str = "\x1b]112\x1b\\";
 /// The terminal's 16 ANSI colours, for theme colours given by index.
 type Palette = [Option<(u8, u8, u8)>; 16];
 
-/// Asks the terminal for its palette (OSC 4). The DA1 request after the
-/// queries ends the wait: every terminal answers it, in order.
-fn query_palette() -> Palette {
+/// Asks the terminal for its palette (OSC 4) and whether it speaks
+/// Kitty graphics. The wait ends on the DA1 reply — but some terminals
+/// (Ghostty, Kitty) answer DA1 before the graphics `OK`, so after DA1
+/// we keep reading a grace window for the graphics reply; if it never
+/// comes, a strong env hint (not inside tmux/screen, which may eat
+/// the APC) still counts as support.
+fn query_terminal() -> (Palette, bool) {
     use std::io::IsTerminal;
     use std::os::fd::AsFd;
     let mut out = io::stdout();
-    let mut q: String = (0..16).map(|i| format!("\x1b]4;{i};?\x1b\\")).collect();
+    let mut q = String::from(crate::graphics::QUERY_SEQUENCE);
+    q.push_str(
+        &(0..16)
+            .map(|i| format!("\x1b]4;{i};?\x1b\\"))
+            .collect::<String>(),
+    );
     q.push_str("\x1b[c");
     if !io::stdin().is_terminal()
         || out
@@ -299,13 +314,23 @@ fn query_palette() -> Palette {
             .and_then(|()| out.flush())
             .is_err()
     {
-        return [None; 16];
+        return ([None; 16], false);
     }
     let stdin = io::stdin();
     let fd = stdin.as_fd();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
     let mut buf = Vec::new();
-    while !has_da1(&buf) {
+    let mut da1_at: Option<std::time::Instant> = None;
+    loop {
+        if parse_kitty(&buf) {
+            break;
+        }
+        if has_da1(&buf) {
+            let at = *da1_at.get_or_insert_with(std::time::Instant::now);
+            if at.elapsed() > std::time::Duration::from_millis(300) {
+                break;
+            }
+        }
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let Ok(timeout) = rustix::event::Timespec::try_from(left) else {
             break;
@@ -323,7 +348,36 @@ fn query_palette() -> Palette {
             _ => break,
         }
     }
-    parse_palette(&buf)
+    let graphics = parse_kitty(&buf) || (da1_at.is_some() && env_graphics_hint());
+    (parse_palette(&buf), graphics)
+}
+
+/// Whether the environment says this is a Kitty-graphics terminal
+/// (Ghostty/Kitty/WezTerm/Contour) not behind a multiplexer that may
+/// swallow the APC. Only a fallback for when the query went unanswered.
+fn env_graphics_hint() -> bool {
+    let non_empty = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    if non_empty("TMUX") || non_empty("STY") {
+        return false;
+    }
+    if non_empty("KITTY_WINDOW_ID") || non_empty("WEZTERM_PANE") {
+        return true;
+    }
+    if let Ok(p) = std::env::var("TERM_PROGRAM")
+        && matches!(p.as_str(), "ghostty" | "WezTerm" | "kitty" | "contour")
+    {
+        return true;
+    }
+    matches!(std::env::var("TERM"), Ok(t) if t == "xterm-kitty" || t.contains("ghostty"))
+}
+
+/// Whether `buf` holds a Kitty graphics OK reply (`ESC _ G i=31;OK`).
+fn parse_kitty(buf: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(buf);
+    text.split("\x1b_G").skip(1).any(|reply| {
+        let head = reply.split("\x1b\\").next().unwrap_or_default();
+        head.contains(";OK")
+    })
 }
 
 /// Whether `buf` holds a DA1 reply (`ESC [ ? … c`).
@@ -380,14 +434,44 @@ fn color_rgb(c: Color, pal: &Palette) -> Option<(u8, u8, u8)> {
     }
 }
 
+/// The server's image boxes shrunk to each image's aspect ratio, using
+/// the terminal's cell pixel size when it reports one (an ioctl, only
+/// asked while images show).
+fn fit_images(images: &[crate::graphics::ImagePlacement]) -> Vec<crate::graphics::ImagePlacement> {
+    if images.is_empty() {
+        return Vec::new();
+    }
+    let cell = crossterm::terminal::window_size().ok().and_then(|s| {
+        (s.width > 0 && s.height > 0 && s.columns > 0 && s.rows > 0).then(|| {
+            (
+                u32::from(s.width) / u32::from(s.columns),
+                u32::from(s.height) / u32::from(s.rows),
+            )
+        })
+    });
+    images
+        .iter()
+        .map(|p| crate::graphics::fit(p, cell))
+        .collect()
+}
+
 /// Paints a draw message with the cursor's shape, colour (OSC 12; `None`
-/// resets it) and blink. Does not flush; the caller flushes once per frame.
+/// resets it) and blink. Images upload `uploads` first, then the
+/// placement diff against `placed` (the previous frame's): deletions
+/// for gone/changed placements, placements for new/changed ones;
+/// a `clear` frame deletes everything first. Does not flush; the
+/// caller flushes once per frame.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint(
     out: &mut impl Write,
     cells: &[CellUpdate],
     clear: bool,
     cursor: Option<(u16, u16)>,
     (shape, color, blink): (CursorShape, Option<(u8, u8, u8)>, bool),
+    uploads: &[crate::graphics::ImageUpload],
+    images: &[crate::graphics::ImagePlacement],
+    placed: &mut Vec<crate::graphics::ImagePlacement>,
+    graphics: bool,
 ) -> io::Result<()> {
     if clear {
         queue!(out, Clear(ClearType::All))?;
@@ -411,6 +495,36 @@ pub(crate) fn paint(
             .get(i + 1)
             .is_some_and(|n| n.cell.symbol.is_empty() && n.y == c.y && n.x == c.x + 1);
         next = Some((c.x + if wide { 2 } else { 1 }, c.y));
+    }
+    if graphics {
+        if clear && !placed.is_empty() {
+            queue!(out, Print(crate::graphics::DELETE_ALL_SEQUENCE))?;
+            placed.clear();
+        }
+        for up in uploads {
+            // Delete by image first: clears any stale placements of it
+            // (placement-scoped delete is unreliable in some terminals).
+            queue!(
+                out,
+                Print(crate::graphics::delete_image_sequence(up.id)),
+                Print(crate::graphics::transmit_sequence(up))
+            )?;
+        }
+        for old in placed.iter() {
+            if !images.iter().any(|p| p.id == old.id) {
+                queue!(out, Print(crate::graphics::delete_image_sequence(old.id)))?;
+            }
+        }
+        for p in images {
+            if !placed.contains(p) {
+                queue!(
+                    out,
+                    MoveTo(p.x, p.y),
+                    Print(crate::graphics::place_sequence(p))
+                )?;
+            }
+        }
+        *placed = images.to_vec();
     }
     queue!(out, SetAttribute(Attribute::Reset))?;
     queue!(
@@ -512,6 +626,12 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("cannot read current directory")?;
     let files = args.files.iter().map(|f| normalize_path(&cwd, f)).collect();
     let (width, height) = crossterm::terminal::size().context("cannot read terminal size")?;
+
+    // Query before Hello: the server needs the graphics answer, and the
+    // query reads stdin directly, so no event thread may run yet.
+    let _guard = TerminalGuard::enter()?;
+    let (palette, graphics) = query_terminal();
+    GRAPHICS.store(graphics, Ordering::SeqCst);
     write_msg(
         &mut stream,
         &ClientMsg::Hello {
@@ -522,11 +642,9 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
             height,
             env,
             cli,
+            graphics,
         },
     )?;
-
-    let _guard = TerminalGuard::enter()?;
-    let palette = query_palette();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
@@ -542,16 +660,25 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 Event::Key(k) => match key_from_crossterm(k) {
                     Some(key) if is_suspend(&key) => {
                         suspend();
-                        // A resize makes the server redraw everything.
+                        // A resize makes the server redraw everything; the
+                        // alternate screen was left, so images are gone.
                         let Ok((width, height)) = crossterm::terminal::size() else {
                             continue;
                         };
-                        ClientMsg::Resize { width, height }
+                        ClientMsg::Resize {
+                            width,
+                            height,
+                            images_lost: true,
+                        }
                     }
                     Some(key) => ClientMsg::Key(key),
                     None => continue,
                 },
-                Event::Resize(width, height) => ClientMsg::Resize { width, height },
+                Event::Resize(width, height) => ClientMsg::Resize {
+                    width,
+                    height,
+                    images_lost: false,
+                },
                 Event::Mouse(m) => match mouse_from_crossterm(m) {
                     Some(m) => ClientMsg::Mouse(m),
                     None => continue,
@@ -566,6 +693,7 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
         let _ = shutdown_handle.shutdown(Shutdown::Both);
     });
 
+    let mut placed: Vec<crate::graphics::ImagePlacement> = Vec::new();
     loop {
         match read_msg::<ServerMsg>(&mut stream) {
             Ok(Some(ServerMsg::Draw {
@@ -575,15 +703,28 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 cursor_shape,
                 cursor_color,
                 cursor_blink,
+                images,
+                uploads,
             })) => {
                 // Lock only for this frame; never hold it across a blocking read.
+                let images = fit_images(&images);
                 let mut out = BufWriter::new(io::stdout().lock());
                 let look = (
                     cursor_shape,
                     color_rgb(cursor_color, &palette),
                     cursor_blink,
                 );
-                paint(&mut out, &cells, clear, cursor, look)?;
+                paint(
+                    &mut out,
+                    &cells,
+                    clear,
+                    cursor,
+                    look,
+                    &uploads,
+                    &images,
+                    &mut placed,
+                    graphics,
+                )?;
                 out.flush()?;
             }
             Ok(Some(ServerMsg::ClipboardSet { primary, text })) => {
@@ -624,7 +765,7 @@ mod tests {
         assert_eq!(color_rgb(Color::Reset, &pal), None);
         let mut out = Vec::new();
         let look = (CursorShape::Underline, Some((1, 2, 255)), true);
-        paint(&mut out, &[], false, Some((0, 0)), look).unwrap();
+        paint_plain(&mut out, &[], false, Some((0, 0)), look);
         let s = String::from_utf8(out).unwrap();
         assert!(
             s.contains("\x1b]12;#0102ff\x1b\\") && s.contains("\x1b[3 q"),
@@ -647,10 +788,124 @@ mod tests {
         }
     }
 
+    fn paint_plain(
+        out: &mut Vec<u8>,
+        cells: &[CellUpdate],
+        clear: bool,
+        cursor: Option<(u16, u16)>,
+        look: (CursorShape, Option<(u8, u8, u8)>, bool),
+    ) {
+        let mut placed = Vec::new();
+        paint(
+            out,
+            cells,
+            clear,
+            cursor,
+            look,
+            &[],
+            &[],
+            &mut placed,
+            false,
+        )
+        .unwrap();
+    }
+
     fn painted(shape: CursorShape) -> String {
         let mut out = Vec::new();
-        paint(&mut out, &[], false, None, (shape, None, false)).unwrap();
+        paint_plain(&mut out, &[], false, None, (shape, None, false));
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn kitty_query_reply_parsed() {
+        assert!(parse_kitty(b"\x1b_Gi=31;OK\x1b\\"));
+        assert!(!parse_kitty(b"\x1b_Gi=31;EINVAL\x1b\\"));
+        assert!(!parse_kitty(b"\x1b[?62;22c"));
+    }
+
+    #[test]
+    fn paint_uploads_places_once_and_deletes() {
+        use crate::graphics::{ImagePlacement, ImageUpload};
+        let up = ImageUpload {
+            id: 3,
+            data: b"\x89PNG".to_vec(),
+        };
+        let p = ImagePlacement {
+            id: 3,
+            x: 2,
+            y: 1,
+            cols: 10,
+            rows: 5,
+            z: 0,
+            px: (10, 10),
+        };
+        let look = (CursorShape::Block, None, false);
+        let mut placed = Vec::new();
+        let mut out = Vec::new();
+        paint(
+            &mut out,
+            &[],
+            false,
+            None,
+            look,
+            &[up],
+            &[p],
+            &mut placed,
+            true,
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("\x1b_Ga=t,f=100,i=3"), "{s:?}");
+        assert!(s.contains("\x1b_Ga=p,i=3,p=1,c=10,r=5"), "{s:?}");
+        // Unchanged placement: nothing re-sent.
+        let mut out = Vec::new();
+        paint(
+            &mut out,
+            &[],
+            false,
+            None,
+            look,
+            &[],
+            &[p],
+            &mut placed,
+            true,
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("\x1b_G"), "{s:?}");
+        // Removed: placement deleted, data kept.
+        let mut out = Vec::new();
+        paint(
+            &mut out,
+            &[],
+            false,
+            None,
+            look,
+            &[],
+            &[],
+            &mut placed,
+            true,
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("\x1b_Ga=d,d=I,i=3"), "{s:?}");
+        assert!(placed.is_empty());
+        // Without graphics support nothing is emitted at all.
+        let mut out = Vec::new();
+        paint(
+            &mut out,
+            &[],
+            false,
+            None,
+            look,
+            &[],
+            &[p],
+            &mut placed,
+            false,
+        )
+        .unwrap();
+        assert!(!String::from_utf8(out).unwrap().contains("\x1b_G"));
+        assert!(placed.is_empty());
     }
 
     #[test]
@@ -660,14 +915,13 @@ mod tests {
             bg: Color::Indexed(238),
             ..Default::default()
         };
-        paint(
+        paint_plain(
             &mut out,
             &[cell(0, 0, "a", st)],
             false,
             Some((1, 0)),
             (CursorShape::Bar, None, false),
-        )
-        .unwrap();
+        );
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("\x1b[48;5;238m"));
         assert!(s.contains("\x1b[6 q"));
@@ -681,14 +935,13 @@ mod tests {
             italic: true,
             ..Default::default()
         };
-        paint(
+        paint_plain(
             &mut out,
             &[cell(0, 0, "a", st)],
             false,
             None,
             (CursorShape::Bar, None, false),
-        )
-        .unwrap();
+        );
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("\x1b[38;2;1;2;3m"));
         assert!(s.contains("\x1b[3m"));
@@ -701,14 +954,13 @@ mod tests {
             cell(0, 0, "a", Style::default()),
             cell(1, 0, "b", Style::default()),
         ];
-        paint(
+        paint_plain(
             &mut out,
             &cells,
             false,
             None,
             (CursorShape::Block, None, false),
-        )
-        .unwrap();
+        );
         assert_eq!(
             String::from_utf8(out).unwrap().matches("\x1b[1;").count(),
             1
@@ -720,14 +972,13 @@ mod tests {
         let mut out = Vec::new();
         let d = Style::default();
         let cells = [cell(0, 0, "世", d), cell(1, 0, "", d), cell(2, 0, "b", d)];
-        paint(
+        paint_plain(
             &mut out,
             &cells,
             false,
             None,
             (CursorShape::Block, None, false),
-        )
-        .unwrap();
+        );
         let s = String::from_utf8(out).unwrap();
         assert_eq!(s.matches("\x1b[1;").count(), 1);
         assert!(s.contains("世b"));
@@ -745,14 +996,13 @@ mod tests {
             cell(1, 0, "b", bold),
             cell(2, 0, "c", Style::default()),
         ];
-        paint(
+        paint_plain(
             &mut out,
             &cells,
             false,
             None,
             (CursorShape::Block, None, false),
-        )
-        .unwrap();
+        );
         let s = String::from_utf8(out).unwrap();
         // One style for "ab", then a reset before "c".
         let (a, c) = (s.find('a').unwrap(), s.find('c').unwrap());

@@ -165,10 +165,11 @@ impl Session {
         };
         let text = &b.text;
         let len = text.len_chars();
-        let row = (p.scroll + y.saturating_sub(rect.y) as usize).min(last_line(text));
+        let top = p.scroll;
+        let row = (top + y.saturating_sub(rect.y) as usize).min(last_line(text));
         let max_y = rect.y + rect.height.saturating_sub(1);
         let row = if y > max_y && rect.height > 0 {
-            (p.scroll + rect.height as usize - 1).min(last_line(text))
+            (top + rect.height as usize - 1).min(last_line(text))
         } else {
             row
         };

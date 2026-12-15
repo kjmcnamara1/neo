@@ -164,6 +164,11 @@ impl Session {
     pub fn which_key_popup(&self, w: WindowId) -> Option<Popup> {
         let win = self.window(w)?;
         let mode = win.mode;
+        // The automatic popups (a pending prefix, marks, registers) wait
+        // for `which_key_delay` after the last key; `next_wake` redraws.
+        let rested = win
+            .last_key_at
+            .is_none_or(|t| t.elapsed() >= self.which_key_delay);
         let sections = match win.which_key {
             Some(WhichKey::All) => all(self, w),
             Some(WhichKey::Context) => {
@@ -172,7 +177,8 @@ impl Session {
                     rows_of(&self.context_keymap(w, mode)),
                 )]
             }
-            None if win.prompt.is_none()
+            None if rested
+                && win.prompt.is_none()
                 && matches!(
                     win.keys.awaiting,
                     Some(CharAction::SetMark | CharAction::GotoMark)
@@ -180,12 +186,13 @@ impl Session {
             {
                 vec![(Some("Marks".into()), self.mark_rows(w))]
             }
-            None if win.prompt.is_none()
+            None if rested
+                && win.prompt.is_none()
                 && win.keys.awaiting == Some(CharAction::SelectRegister) =>
             {
                 vec![(Some("Registers".into()), self.register_rows())]
             }
-            None if win.prompt.is_none() && win.keys.awaiting.is_none() => {
+            None if rested && win.prompt.is_none() && win.keys.awaiting.is_none() => {
                 match self.binding_for(w, mode, &win.keys.pending) {
                     Some(Binding::Prefix(map)) => {
                         // A named prefix (`{ group = "…" }`) titles its keys.

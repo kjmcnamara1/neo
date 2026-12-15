@@ -1061,6 +1061,8 @@ fn offscreen_textobject_and_set_selections_scroll_cursor_into_view() {
         EvalLua(r#"require('neo.textobjects').add{ c = { pattern = "//[^\n]*", inner = "^//%s*().*()" } }"#.into()),
     )
     .unwrap();
+    // This checks where the view lands, not the animation on the way.
+    lua(&mut f, "require('neo.scroll').disable()").unwrap();
     cursor(&mut f, 9);
     assert_eq!(f.scroll(), 0);
     keys(&mut f, "m i n c");

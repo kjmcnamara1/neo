@@ -13,6 +13,7 @@ pub mod finder;
 mod flash_tests;
 pub mod fsops;
 pub mod git;
+pub mod graphics;
 pub mod highlight;
 pub mod install;
 pub mod lsp;

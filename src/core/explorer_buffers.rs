@@ -2352,6 +2352,12 @@ impl Session {
                 self.windows_iter()
                     .flat_map(|w| w.toasts.iter().map(|t| t.until)),
             )
+            .chain(self.timers.iter().map(|t| t.at))
+            .chain(self.windows_iter().filter_map(|w| {
+                let waiting = !w.keys.pending.is_empty() || w.keys.awaiting.is_some();
+                let due = w.last_key_at? + self.which_key_delay;
+                (waiting && due > now).then_some(due)
+            }))
             .chain(
                 // shortcut: polls nucleo every 15 ms while it matches; use its
                 // notify callback to post a server event if that shows up in profiles.
@@ -2381,11 +2387,11 @@ impl Session {
                 if t == pane =>
             {
                 let keep = self.preview_original(w);
-                self.preview_show(*t, path, keep, false);
+                self.preview_show(w, *t, path, keep, false);
                 self.set_preview_shown(w, path);
             }
             (Some(PreviewWant::Float(_, path)), Some(ExplorerPreview::Float { pane, .. })) => {
-                self.preview_show(*pane, path, None, true);
+                self.preview_show(w, *pane, path, None, true);
                 self.set_preview_shown(w, path);
             }
             _ => {
@@ -2475,7 +2481,43 @@ impl Session {
     /// Shows `path` in `pane` from its top (a file loaded for it is
     /// transient; one that can't load shows its error). The buffer it
     /// replaces is dropped if orphaned, unless it is `keep`.
-    fn preview_show(&mut self, pane: PaneId, path: &Path, keep: Option<BufferId>, titled: bool) {
+    fn preview_show(
+        &mut self,
+        w: WindowId,
+        pane: PaneId,
+        path: &Path,
+        keep: Option<BufferId>,
+        titled: bool,
+    ) {
+        self.clear_image_preview(w, pane);
+        // An image is placed over the pane; the buffer under it is a
+        // placeholder (also what a terminal without graphics shows).
+        if crate::graphics::is_image_path(path) {
+            let enabled = self.window(w).is_some_and(|win| win.options.image_preview);
+            let text = if enabled {
+                match self.show_image_in_pane(w, pane, path) {
+                    Ok(_) => format!("[image: {}]", path.display()),
+                    Err(e) => format!("[image: {}]\n{e}", path.display()),
+                }
+            } else {
+                format!("[image: {}]", path.display())
+            };
+            let buf = self.image_placeholder(&text);
+            let title = self.buffer(buf).map(|b| b.display_name());
+            let Some(p) = self.pane_mut(pane) else { return };
+            let old = std::mem::replace(&mut p.buffer, buf);
+            p.selection = Selection::single(Range::point(0, 0));
+            p.sticky = None;
+            p.scroll = 0;
+            p.hscroll = 0;
+            if titled {
+                p.title = title;
+            }
+            if old != buf && Some(old) != keep {
+                self.drop_if_orphan(old);
+            }
+            return;
+        }
         let fresh = self.buffer_for_file(path).is_none();
         let buf = match self.load_buffer(path, None) {
             Ok(b) => {
@@ -2520,7 +2562,7 @@ impl Session {
         };
         let keep = Some(p.buffer);
         self.window_mut(w).expect("window exists").explorer_preview = Some(saved);
-        self.preview_show(pane, &path, keep, false);
+        self.preview_show(w, pane, &path, keep, false);
     }
 
     fn start_float_preview(&mut self, w: WindowId, r: Rect, path: PathBuf) {
@@ -2546,7 +2588,7 @@ impl Session {
                 pane,
                 shown: path.clone(),
             });
-        self.preview_show(pane, &path, None, true);
+        self.preview_show(w, pane, &path, None, true);
     }
 
     /// Ends window `w`'s explorer preview: the main pane gets back what it
@@ -2565,6 +2607,7 @@ impl Session {
                 hscroll,
                 ..
             } => {
+                self.clear_image_preview(w, pane);
                 if self.buffer(buffer).is_none() {
                     return;
                 }
@@ -2578,7 +2621,10 @@ impl Session {
                     self.drop_if_orphan(cur);
                 }
             }
-            ExplorerPreview::Float { panel, .. } => self.close_panel(w, panel),
+            ExplorerPreview::Float { panel, pane, .. } => {
+                self.clear_image_preview(w, pane);
+                self.close_panel(w, panel);
+            }
         }
     }
 }
