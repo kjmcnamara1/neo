@@ -82,6 +82,36 @@ pub fn find_theme(dirs: &[PathBuf], name: &str) -> Result<Theme, String> {
     Err(msg)
 }
 
+/// Every theme name in `dirs` (first dir wins on a duplicate), in
+/// directory then file order.
+pub fn list_themes(dirs: &[PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir.join("themes")) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+            .collect();
+        files.sort();
+        for file in files {
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let Ok(t) = toml::from_str::<toml::Table>(&text) else {
+                continue;
+            };
+            if let Some(toml::Value::String(name)) = t.get("name")
+                && !out.contains(name)
+            {
+                out.push(name.clone());
+            }
+        }
+    }
+    out
+}
+
 pub fn default_theme() -> Theme {
     Theme::parse(include_str!("default.toml")).expect("embedded default.toml is valid")
 }
@@ -156,15 +186,16 @@ bg = "#3e4451"
     #[test]
     fn default_theme_is_ansi_and_grays() {
         let t = default_theme();
-        let ok = |c: &Option<Color>| match c {
+        let ok = |k: &str, c: &Option<Color>| match c {
             None | Some(Color::Reset) => true,
             // The 16 ANSI colours, or the 256-colour gray ramp (which
-            // terminal themes leave alone).
-            Some(Color::Indexed(n)) => *n <= 15 || *n >= 232,
+            // terminal themes leave alone). The dimmed staged-sign
+            // colours are the one deliberate exception (dark cube hues).
+            Some(Color::Indexed(n)) => *n <= 15 || *n >= 232 || k.starts_with("GitSignsStaged"),
             Some(Color::Rgb(..)) => false,
         };
         for (k, g) in &t.groups {
-            assert!(ok(&g.fg) && ok(&g.bg), "{k}");
+            assert!(ok(k, &g.fg) && ok(k, &g.bg), "{k}");
         }
         assert_eq!(t.groups["Selection"].bg, Some(Color::Indexed(8)));
         assert_eq!(t.groups["ErrorMsg"].fg, Some(Color::Indexed(1)));

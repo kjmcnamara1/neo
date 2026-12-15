@@ -111,6 +111,8 @@ pub struct Buffer {
     /// A pathless buffer the user marked to drop, even with text, once no
     /// pane shows it (`neo.bo.ephemeral`).
     pub ephemeral: bool,
+    /// Shown in the bufferline and the buffers picker (`neo.bo.listed`).
+    pub listed: bool,
     /// Loaded only to preview it: no language server, dropped once no
     /// pane shows it, until something shows it for real.
     pub transient: bool,
@@ -183,6 +185,7 @@ impl Buffer {
             sudo: false,
             keep: false,
             ephemeral: false,
+            listed: true,
             transient: false,
             keymaps: Keymaps::default(),
             options: OptionsLayer::default(),
@@ -239,6 +242,7 @@ impl Buffer {
             sudo: false,
             keep: false,
             ephemeral: false,
+            listed: true,
             transient: false,
             keymaps: Keymaps::default(),
             options: OptionsLayer::default(),

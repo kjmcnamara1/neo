@@ -460,6 +460,35 @@ pub(super) fn install<'s>(
         }),
     )?;
     win.set(
+        "sync_scroll",
+        run_fn!(|_lua, s, w, panes: Vec<u64>| {
+            let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
+            let mut group: Vec<PaneId> = Vec::new();
+            for p in panes {
+                let p = PaneId(p);
+                if !group.contains(&p) {
+                    group.push(p);
+                }
+            }
+            win.scroll_sync
+                .retain(|g| g.iter().all(|p| !group.contains(p)));
+            if group.len() > 1 {
+                win.scroll_sync.push(group);
+            }
+            Ok(())
+        }),
+    )?;
+    win.set(
+        "unsync_scroll",
+        run_fn!(|_lua, s, w, panes: Vec<u64>| {
+            let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
+            let dead: Vec<PaneId> = panes.iter().map(|p| PaneId(*p)).collect();
+            win.scroll_sync
+                .retain(|g| !g.iter().any(|p| dead.contains(p)));
+            Ok(())
+        }),
+    )?;
+    win.set(
         "list",
         run_fn!(|lua, s, w, _args: ()| {
             // Shown tiled and docked panes, focused first: what flash searches.
@@ -735,6 +764,8 @@ pub(super) fn install<'s>(
                 e.set("name", b.display_name())?;
                 e.set("path", b.path.as_ref().map(|p| p.display().to_string()))?;
                 e.set("modified", b.modified())?;
+                e.set("term", b.term.is_some())?;
+                e.set("listed", b.listed)?;
                 e.set("current", current == Some(*id))?;
                 out.push(e)?;
             }
@@ -826,6 +857,39 @@ pub(super) fn install<'s>(
         }),
     )?;
     neo.set(
+        "diff_hunks",
+        scope.create_function(|lua, (old, new): (Vec<String>, Vec<String>)| {
+            let hunks = crate::git::diff_hunks(&old, &new);
+            let out = lua.create_table()?;
+            for h in &hunks {
+                let e = lua.create_table()?;
+                e.set("old_start", h.old_start)?;
+                e.set("old_count", h.old_count)?;
+                e.set("new_start", h.new_start)?;
+                e.set("new_count", h.new_count)?;
+                e.set("removed", h.removed.clone())?;
+                e.set("added", h.added.clone())?;
+                out.push(e)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+    neo.set(
+        "git_patch",
+        scope.create_function(|_, (path, h): (String, Table)| {
+            let get = |k: &str| h.get::<usize>(k).unwrap_or(0);
+            let hunk = crate::git::Hunk {
+                old_start: get("old_start"),
+                old_count: get("old_count"),
+                new_start: get("new_start"),
+                new_count: get("new_count"),
+                removed: h.get::<Vec<String>>("removed").unwrap_or_default(),
+                added: h.get::<Vec<String>>("added").unwrap_or_default(),
+            };
+            Ok(crate::git::format_patch(&path, &hunk))
+        })?,
+    )?;
+    neo.set(
         "show_popup",
         run_fn!(|_lua, s, w, lines: Vec<String>| {
             let win = s.window_mut(w).ok_or_else(|| rt("window closed"))?;
@@ -870,6 +934,184 @@ pub(super) fn install<'s>(
         }),
     )?;
 
+    neo.set(
+        "recent_files",
+        run_fn!(|lua, s, _w, _args: ()| {
+            let out = lua.create_table()?;
+            for p in s.recent_files.iter().rev() {
+                out.push(p.display().to_string())?;
+            }
+            Ok(out)
+        }),
+    )?;
+    neo.set(
+        "prompt_history",
+        run_fn!(|lua, s, _w, _args: ()| {
+            let out = lua.create_table()?;
+            for e in s.prompt_history.get(&':').into_iter().flatten() {
+                out.push(e.clone())?;
+            }
+            Ok(out)
+        }),
+    )?;
+    neo.set(
+        "jumps",
+        run_fn!(|lua, s, w, _args: ()| {
+            let out = lua.create_table()?;
+            let pane = s.focused_pane_id(w);
+            let entries: Vec<_> = s
+                .pane(pane)
+                .map(|p| p.jumps.entries().to_vec())
+                .unwrap_or_default();
+            for (buf, sel) in entries {
+                let e = lua.create_table()?;
+                e.set("buf", buf.0)?;
+                let (path, row, col) = match s.buffer(buf) {
+                    Some(b) => {
+                        let at = sel.primary().cursor().min(b.text.len_chars());
+                        let (r, c) = text::char_to_pos(&b.text, at);
+                        (b.path.as_ref().map(|p| p.display().to_string()), r, c)
+                    }
+                    None => (None, 0, 0),
+                };
+                e.set("path", path)?;
+                e.set("pos", lua.create_sequence_from([row, col])?)?;
+                out.push(e)?;
+            }
+            Ok(out)
+        }),
+    )?;
+    neo.set(
+        "marks",
+        run_fn!(|lua, s, _w, _args: ()| {
+            let out = lua.create_table()?;
+            for m in &s.marks {
+                let e = lua.create_table()?;
+                e.set("name", m.name.to_string())?;
+                e.set("path", m.path.display().to_string())?;
+                let (row, col) = match s.buffer_for_file(&m.path).and_then(|b| s.buffer(b)) {
+                    Some(b) => {
+                        let at = m.ranges[m.primary].1.min(b.text.len_chars());
+                        text::char_to_pos(&b.text, at)
+                    }
+                    None => (0, 0),
+                };
+                e.set("pos", lua.create_sequence_from([row, col])?)?;
+                out.push(e)?;
+            }
+            Ok(out)
+        }),
+    )?;
+    neo.set(
+        "undo_history",
+        run_fn!(|lua, s, w, _args: ()| {
+            let out = lua.create_table()?;
+            let buf = s.focused_buffer(w);
+            let Some(b) = s.buffer(buf) else {
+                return Ok(out);
+            };
+            let (hist, _saved) = b.history_for_save();
+            let current = hist.current();
+            let text = &b.text;
+            let len = text.len_chars();
+            for idx in hist.chain() {
+                let e = lua.create_table()?;
+                e.set("idx", idx)?;
+                e.set("current", idx == current)?;
+                e.set("parent", hist.parent(idx).unwrap_or(0))?;
+                let changes = lua.create_table()?;
+                if let Some(cs) = hist.changes_of(idx) {
+                    for (from, to, ins) in cs.changes() {
+                        let c = lua.create_table()?;
+                        let (r1, c1) = text::char_to_pos(text, from.min(len));
+                        let (r2, c2) = text::char_to_pos(text, to.min(len));
+                        c.set("pos", lua.create_sequence_from([r1, c1])?)?;
+                        c.set("end_pos", lua.create_sequence_from([r2, c2])?)?;
+                        let shown: String = ins.chars().take(200).collect();
+                        c.set("text", shown)?;
+                        changes.push(c)?;
+                    }
+                }
+                e.set("changes", changes)?;
+                out.push(e)?;
+            }
+            Ok(out)
+        }),
+    )?;
+    neo.set(
+        "filetypes",
+        run_fn!(|lua, s, _w, _args: ()| {
+            let merged = crate::syntax::filetype::Filetypes::merged(
+                &s.config.filetype,
+                &s.lua_layer.filetype,
+            );
+            let out = lua.create_table()?;
+            for l in merged.languages() {
+                out.push(l)?;
+            }
+            Ok(out)
+        }),
+    )?;
+    neo.set(
+        "highlights",
+        run_fn!(|lua, s, _w, _args: ()| {
+            let fmt = |c: &crate::render::style::Color| match c {
+                crate::render::style::Color::Reset => "reset".to_string(),
+                crate::render::style::Color::Indexed(n) => n.to_string(),
+                crate::render::style::Color::Rgb(r, g, bl) => format!("#{r:02x}{g:02x}{bl:02x}"),
+            };
+            let out = lua.create_table()?;
+            for name in s.highlights.group_names() {
+                let e = lua.create_table()?;
+                e.set("name", name.clone())?;
+                if let Some(a) = s.highlights.group_attrs(&name) {
+                    if let Some(c) = &a.fg {
+                        e.set("fg", fmt(c))?;
+                    }
+                    if let Some(c) = &a.bg {
+                        e.set("bg", fmt(c))?;
+                    }
+                    if let Some(c) = &a.sp {
+                        e.set("sp", fmt(c))?;
+                    }
+                    if let Some(l) = &a.link {
+                        e.set("link", l.clone())?;
+                    }
+                    let mut attrs = Vec::new();
+                    for (on, label) in [
+                        (a.bold, "bold"),
+                        (a.italic, "italic"),
+                        (a.underline, "underline"),
+                        (a.undercurl, "undercurl"),
+                        (a.strikethrough, "strikethrough"),
+                        (a.reverse, "reverse"),
+                    ] {
+                        match on {
+                            Some(true) => attrs.push(label),
+                            Some(false) => attrs.push(label),
+                            None => {}
+                        }
+                    }
+                    if !attrs.is_empty() {
+                        e.set("attrs", attrs.join(","))?;
+                    }
+                }
+                out.push(e)?;
+            }
+            Ok(out)
+        }),
+    )?;
+    neo.set(
+        "themes",
+        run_fn!(|lua, s, _w, _args: ()| {
+            let out = lua.create_table()?;
+            for n in crate::highlight::theme::list_themes(&s.runtime_dirs()) {
+                out.push(n)?;
+            }
+            let current = s.lua_layer.theme.clone().or_else(|| s.config.theme.clone());
+            Ok((out, current))
+        }),
+    )?;
     neo.set(
         "spaces",
         run_fn!(|lua, s, w, _args: ()| {
@@ -1020,7 +1262,7 @@ pub(super) fn install<'s>(
         "options",
         run_fn!(|lua, s, _w, opts: Option<Table>| {
             if let Some(t) = opts {
-                let mut o = s.explorer_opts;
+                let mut o = s.explorer_opts.clone();
                 if let Some(c) = t.get::<Option<bool>>("classify")? {
                     o.classify = c;
                 }
@@ -1040,6 +1282,11 @@ pub(super) fn install<'s>(
                 if let Some(i) = t.get::<Option<bool>>("ignored")? {
                     o.ignored = i;
                 }
+                if let Some(list) = t.get::<Option<Table>>("exclude")? {
+                    o.exclude = list
+                        .sequence_values::<String>()
+                        .collect::<mlua::Result<Vec<String>>>()?;
+                }
                 s.explorer_set_opts(o);
             }
             let out = lua.create_table()?;
@@ -1047,6 +1294,7 @@ pub(super) fn install<'s>(
             out.set("ignored", s.explorer_opts.ignored)?;
             out.set("classify", s.explorer_opts.classify)?;
             out.set("collapse", s.explorer_opts.collapse)?;
+            out.set("exclude", s.explorer_opts.exclude.clone())?;
             match s.explorer_opts.preview {
                 Preview::Main => out.set("preview", "main")?,
                 Preview::Float => out.set("preview", "float")?,
@@ -1403,6 +1651,20 @@ pub(super) fn install_stateless(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    icons.set(
+        "list",
+        lua.create_function(|lua, ()| {
+            let out = lua.create_table()?;
+            for (name, glyph, rgb) in crate::core::devicons::ICONS {
+                let e = lua.create_table()?;
+                e.set("name", *name)?;
+                e.set("glyph", *glyph)?;
+                e.set("color", format!("#{:06x}", rgb & 0xff_ffff))?;
+                out.push(e)?;
+            }
+            Ok(out)
+        })?,
+    )?;
     neo.set("icons", icons)?;
     Ok(())
 }
@@ -1592,10 +1854,21 @@ fn walk_opts(s: &Session, w: WindowId, opts: Option<&Table>) -> mlua::Result<Wal
         Some(o) => o.get::<Option<String>>("cwd")?,
         None => None,
     };
+    let exclude: Vec<String> = match opts {
+        Some(o) => match o.get::<Option<Table>>("exclude")? {
+            Some(t) => t
+                .sequence_values::<String>()
+                .collect::<mlua::Result<Vec<String>>>()?,
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    };
     Ok(WalkOpts {
         cwd: cwd.map_or(root.clone(), |c| root.join(c)),
         hidden: get_bool("hidden")?,
         ignored: get_bool("ignored")?,
+        exclude,
+        filename_first: get_bool("filename_first")?,
     })
 }
 

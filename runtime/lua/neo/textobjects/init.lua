@@ -61,7 +61,8 @@ end
 -- `] <id>` / `[ <id>` select the next / previous `a` object (Helix's
 -- `]p`), for letter and digit ids; `] d`/`[ d` stay diagnostic jumps
 -- and `] t`/`[ t` stay todo comment jumps.
-local KEEP = { d = true, D = true, t = true }
+-- `h` is kept out too: gitsigns binds `] h`/`[ h` to its hunk jumps.
+local KEEP = { d = true, D = true, t = true, h = true }
 local keyed = false
 local function bind_brackets(id)
   if not keyed or KEEP[id] or not id:match("^%w$") then

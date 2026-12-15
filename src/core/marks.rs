@@ -284,6 +284,40 @@ mod tests {
             "{:?}",
             p.rows
         );
+        // `%` (this file) and `_` (black hole) always list, described.
+        assert!(
+            p.rows
+                .iter()
+                .any(|(l, _)| l.contains('%') && l.contains("current file")),
+            "{:?}",
+            p.rows
+        );
+        assert!(
+            p.rows
+                .iter()
+                .any(|(l, _)| l.contains('_') && l.contains("black hole")),
+            "{:?}",
+            p.rows
+        );
+    }
+
+    #[test]
+    fn percent_register_is_the_absolute_path() {
+        let mut f = fx(80, 12);
+        f.open_text("hello\n");
+        let path =
+            f.s.buffer(f.buffer_of(f.focus()))
+                .unwrap()
+                .path
+                .clone()
+                .unwrap();
+        press(&mut f, "\"%p");
+        assert!(
+            f.text().contains(&path.display().to_string()),
+            "{} in {:?}",
+            path.display(),
+            f.text()
+        );
     }
 
     #[test]

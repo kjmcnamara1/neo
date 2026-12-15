@@ -643,6 +643,8 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     session.update_explorer_previews();
     session.expire_yank_flashes();
     session.expire_toasts();
+    session.fire_cursor_moved();
+    session.sync_scrolled_panes();
     session.fire_text_changed();
     session.update_syntax();
     session.update_lsp();

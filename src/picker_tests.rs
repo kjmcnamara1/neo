@@ -200,7 +200,7 @@ fn user_source_with_confirm() {
 #[test]
 fn pickers_picker_opens_a_source() {
     let mut f = px();
-    keys(&mut f, "space p");
+    keys(&mut f, "space s p");
     typed(&mut f, "'buffers");
     keys(&mut f, "enter");
     let panel = &f.win().layout.panels()[0];
@@ -346,8 +346,8 @@ fn options_picker_lists_toggles_edits_and_steps() {
     keys(&mut f, "esc");
     assert!(f.win().layout.panels().is_empty());
 
-    // `space p` lists and opens `options`.
-    keys(&mut f, "space p");
+    // `space s p` lists and opens `options`.
+    keys(&mut f, "space s p");
     typed(&mut f, "'options");
     keys(&mut f, "enter");
     let panel = &f.win().layout.panels()[0];
@@ -500,10 +500,8 @@ fn workspaces_picker_deletes_and_adds() {
     assert_eq!(f.win().layout.panels().len(), 1);
     keys(&mut f, "q");
 
-    // `space p` lists `workspaces` and opens it.
+    // `space p` opens the projects (workspaces) picker directly.
     keys(&mut f, "space p");
-    typed(&mut f, "'workspaces");
-    keys(&mut f, "enter");
     assert_eq!(
         f.win().layout.panels()[0].title.as_deref(),
         Some("Workspaces")
@@ -546,4 +544,365 @@ fn keymaps_picker_lists_and_runs_bindings() {
     assert!(text.contains("normal") && text.contains("g e"), "{text}");
     keys(&mut f, "enter");
     assert!(f.win().layout.panels().is_empty());
+}
+
+fn close_picker(f: &mut Fx) {
+    keys(f, "esc q");
+    assert!(f.win().layout.panels().is_empty());
+}
+
+#[test]
+fn recent_files_resume_and_focus_list() {
+    let mut f = px();
+    let root = f._tmp.path().join("proj");
+    f.do_(crate::core::action::Action::OpenFile {
+        path: root.join("src/b.rs"),
+        force: false,
+    });
+    lua(&mut f, "assert(neo.recent_files()[1]:match('b.rs$'))").unwrap();
+    // The recent picker lists it first.
+    keys(&mut f, "space s r");
+    let rows = f.text();
+    assert!(rows.lines().next().unwrap().contains("b.rs"), "{rows}");
+    close_picker(&mut f);
+    // `space f`, filter, close, then resume with `space space`: the
+    // filter text comes back too.
+    keys(&mut f, "space f");
+    run_finders(&mut f);
+    typed(&mut f, "b.r");
+    close_picker(&mut f);
+    keys(&mut f, "space space");
+    assert_eq!(f.win().prompt.as_ref().unwrap().line, "b.r");
+    run_finders(&mut f);
+    assert_eq!(f.text(), "src/b.rs");
+    assert_eq!(f.win().layout.panels()[0].title.as_deref(), Some("Files"));
+    close_picker(&mut f);
+    // `focus = "list"` opens without the filter prompt.
+    lua(
+        &mut f,
+        "require('neo.picker').pick('buffers', { focus = 'list' })",
+    )
+    .unwrap();
+    assert!(f.win().prompt.is_none());
+    keys(&mut f, "q");
+}
+
+#[test]
+fn preview_main_shows_in_origin_and_restores() {
+    let mut f = px();
+    let origin = f.focus();
+    let origin_buf = f.buffer_of(origin);
+    lua(
+        &mut f,
+        "require('neo.picker').pick('files', { preview = 'main' })",
+    )
+    .unwrap();
+    run_finders(&mut f);
+    typed(&mut f, "b.r");
+    f.s.update_items();
+    let shown = f.s.pane(origin).unwrap().buffer;
+    assert_eq!(f.s.buffer(shown).unwrap().text.to_string(), "fn b() {}\n");
+    assert_ne!(shown, origin_buf);
+    keys(&mut f, "esc q");
+    assert!(f.win().layout.panels().is_empty());
+    assert_eq!(f.s.pane(origin).unwrap().buffer, origin_buf);
+    assert_eq!(f.text(), "alpha\n");
+}
+
+#[test]
+fn filename_first_puts_the_name_before_its_directory() {
+    let mut f = px();
+    lua(
+        &mut f,
+        "require('neo.picker').pick('files', { filename_first = true })",
+    )
+    .unwrap();
+    run_finders(&mut f);
+    let rows = f.text();
+    assert!(rows.lines().any(|l| l.contains("b.rs  src")), "{rows}");
+    assert!(
+        rows.lines().any(|l| l.trim_end().ends_with("a.txt")),
+        "{rows}"
+    );
+    close_picker(&mut f);
+}
+
+#[test]
+fn undo_picker_steps_back_to_a_revision() {
+    let mut f = px();
+    f.do_(crate::core::action::Action::EnterInsert(
+        crate::core::action::InsertPos::LineEnd,
+    ));
+    for c in "beta".chars() {
+        f.do_(crate::core::action::Action::InsertChar(c));
+    }
+    f.do_(crate::core::action::Action::ExitInsert);
+    assert_eq!(f.text(), "alphabeta\n");
+    keys(&mut f, "space s u");
+    assert_eq!(
+        f.win().layout.panels()[0].title.as_deref(),
+        Some("Undo history")
+    );
+    typed(&mut f, "'rev 0");
+    keys(&mut f, "enter");
+    assert_eq!(f.text(), "alpha\n");
+}
+
+#[test]
+fn command_history_picker_lists_and_runs() {
+    let mut f = px();
+    keys(&mut f, ":");
+    typed(&mut f, "pwd");
+    keys(&mut f, "enter");
+    keys(&mut f, "space :");
+    assert_eq!(
+        f.win().layout.panels()[0].title.as_deref(),
+        Some("Command history")
+    );
+    assert!(f.text().contains("pwd"), "{}", f.text());
+    keys(&mut f, "enter");
+    assert!(f.win().layout.panels().is_empty());
+}
+
+#[test]
+fn meta_sources_open() {
+    let mut f = px();
+    // filetypes (space T), highlights, icons, themes, notifications.
+    for (key, title) in [
+        ("space T", "Filetypes"),
+        ("space s H", "Highlights"),
+        ("space s i", "Icons"),
+        ("space u C", "Themes"),
+        ("space s n", "Notifications"),
+        ("space s j", "Jumps"),
+        ("space s m", "Marks"),
+    ] {
+        keys(&mut f, key);
+        assert_eq!(
+            f.win().layout.panels()[0].title.as_deref(),
+            Some(title),
+            "for {key}"
+        );
+        close_picker(&mut f);
+    }
+    // filetypes actually has language rows.
+    keys(&mut f, "space T");
+    assert!(f.text().contains("rust"), "{}", f.text());
+    close_picker(&mut f);
+}
+
+#[test]
+fn scratch_and_toggles_keys() {
+    let mut f = px();
+    keys(&mut f, "space .");
+    assert_eq!(f.text(), "");
+    assert_eq!(
+        f.s.buffer(f.buffer_of(f.focus())).unwrap().display_name(),
+        "[scratch]"
+    );
+    assert!(!f.win().options.wrap);
+    keys(&mut f, "space u w");
+    assert!(f.win().options.wrap);
+    keys(&mut f, "space u w");
+    assert!(!f.win().options.wrap);
+}
+
+#[test]
+fn terminal_toggle_keeps_its_scroll() {
+    use crate::term::TermIn;
+
+    let mut f = px();
+    keys(&mut f, "space t");
+    let panel = f.win().layout.panels()[0].clone();
+    let pane = panel.panes()[0];
+    let buf = f.s.pane(pane).unwrap().buffer;
+    assert!(f.s.buffer(buf).unwrap().term.is_some());
+    let text: String = (1..=40).map(|i| format!("line{i}\n")).collect();
+    f.s.term_input(buf, TermIn::Output(text.into_bytes()));
+    // Back to Normal mode with the cursor up in the scrollback; capture
+    // the scroll ensure_cursor_visible settled on.
+    keys_raw(&mut f, "ctrl-\\ ctrl-n");
+    f.s.focus_pane(f.w, pane);
+    lua(
+        &mut f,
+        "local t = require('neo.terminal'); \
+         local s = t.state[neo.window()]; \
+         neo.set_selections({ { cursor = { 20, 0 } } }); \
+         SAVED = neo.win.visible_rows(s.pane)[1]; \
+         assert(SAVED > 0)",
+    )
+    .unwrap();
+    keys(&mut f, "ctrl-'");
+    lua(
+        &mut f,
+        "local s = require('neo.terminal').state[neo.window()]; \
+         assert(s.preserve and s.scroll == SAVED)",
+    )
+    .unwrap();
+    keys(&mut f, "ctrl-'");
+    assert_eq!(
+        f.mode(),
+        crate::core::mode::Mode::Normal,
+        "reopened in Normal"
+    );
+    lua(
+        &mut f,
+        "assert(neo.win.visible_rows(require('neo.terminal').state[neo.window()].pane)[1] == SAVED)",
+    )
+    .unwrap();
+}
+
+#[test]
+fn terminal_ctrl_quote_toggles_from_any_mode() {
+    let mut f = px();
+    keys(&mut f, "space t");
+    assert_eq!(f.win().layout.panels().len(), 1);
+    assert_eq!(f.mode(), crate::core::mode::Mode::Insert);
+    lua(
+        &mut f,
+        "assert(not neo.bo.listed, 'toggle terminal unlisted'); \
+         local t = neo.terminal.open({}); \
+         for _, b in ipairs(neo.buffers()) do \
+           if b.id == t then assert(b.listed, 'other terminals listed') end \
+         end",
+    )
+    .unwrap();
+    // From the terminal's Insert mode: one panel, closed (not mirrored),
+    // back in Normal mode, where `space t` came from.
+    keys(&mut f, "ctrl-'");
+    assert!(f.win().layout.panels().is_empty());
+    assert_eq!(f.mode(), crate::core::mode::Mode::Normal);
+    // Opened from Insert mode: closing returns to Insert.
+    keys(&mut f, "i ctrl-'");
+    assert_eq!(f.win().layout.panels().len(), 1);
+    assert_eq!(f.win().layout.panels()[0].panes().len(), 1);
+    keys(&mut f, "ctrl-\\ ctrl-n ctrl-'");
+    assert!(f.win().layout.panels().is_empty());
+    assert_eq!(f.mode(), crate::core::mode::Mode::Insert);
+}
+
+#[test]
+fn cursor_moved_event_fires_on_moves() {
+    let mut f = px();
+    let root = f._tmp.path().join("proj");
+    std::fs::write(root.join("multi.txt"), "one\ntwo\nthree\n").unwrap();
+    f.do_(crate::core::action::Action::OpenFile {
+        path: root.join("multi.txt"),
+        force: false,
+    });
+    lua(
+        &mut f,
+        "N = 0; neo.on('CursorMoved', function() N = N + 1 end)",
+    )
+    .unwrap();
+    keys(&mut f, "j");
+    lua(&mut f, "assert(N >= 1)").unwrap();
+    keys(&mut f, "j");
+    lua(&mut f, "assert(N >= 2)").unwrap();
+}
+
+#[test]
+fn gitsigns_signs_stage_and_reset_hunks() {
+    use std::process::Command;
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let mut f = px();
+    let root = f._tmp.path().join("proj");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "a.txt"]);
+    git(&["commit", "-qm", "x"]);
+    // Buffer gains a line: one added hunk against the index.
+    f.do_(crate::core::action::Action::EnterInsert(
+        crate::core::action::InsertPos::LineEnd,
+    ));
+    f.do_(crate::core::action::Action::InsertNewline);
+    for c in "gamma".chars() {
+        f.do_(crate::core::action::Action::InsertChar(c));
+    }
+    f.do_(crate::core::action::Action::ExitInsert);
+    assert_eq!(f.text(), "alpha\ngamma\n");
+    // A restarted server shows the signs of restored buffers at once.
+    {
+        let snap = f.s.snapshot();
+        let mut g = px();
+        g.s.restore(snap);
+        let buf = g.s.buffer_for_file(&root.join("a.txt")).unwrap();
+        let ns = g.s.namespace_id("gitsigns");
+        let signs =
+            g.s.buffer(buf)
+                .unwrap()
+                .extmarks
+                .all()
+                .iter()
+                .filter(|m| m.ns == ns)
+                .count();
+        assert!(signs > 0, "restored buffer has gitsigns signs");
+    }
+    lua(&mut f, "require('neo.gitsigns').refresh(0)").unwrap();
+    lua(
+        &mut f,
+        "local ns = neo.api.create_namespace('gitsigns'); \
+         assert(#neo.buf.get_extmarks(0, ns, 0, 10) > 0); \
+         assert(#require('neo.gitsigns').hunks(0) == 1); \
+         neo.set_selections({ { cursor = { 1, 0 } } }); \
+         require('neo.gitsigns').stage_hunk(); \
+         assert(#require('neo.gitsigns').hunks(0) == 0); \
+         assert(#neo.buf.get_extmarks(0, ns, 0, 10) > 0, 'staged sign'); \
+         local gs = require('neo.gitsigns'); \
+         assert(gs.relative_time(os.time() - 5) == '5 secs ago'); \
+         assert(gs.relative_time(os.time() - 3600) == '1 hour ago'); \
+         assert(gs.relative_time(os.time() - 90000) == '1 day ago')",
+    )
+    .unwrap();
+    let status = git(&["status", "--porcelain"]);
+    assert!(status.starts_with('M'), "staged: {status}");
+    // A new line, then reset its hunk back to the index text.
+    f.do_(crate::core::action::Action::EnterInsert(
+        crate::core::action::InsertPos::LineEnd,
+    ));
+    f.do_(crate::core::action::Action::InsertNewline);
+    for c in "delta".chars() {
+        f.do_(crate::core::action::Action::InsertChar(c));
+    }
+    f.do_(crate::core::action::Action::ExitInsert);
+    lua(&mut f, "neo.set_selections({ { cursor = { 2, 0 } } })").unwrap();
+    keys(&mut f, "m i h");
+    let r = f.sel().primary();
+    assert_eq!(
+        (r.from(), r.to()),
+        (12, 18),
+        "`m i h` selects the hunk line"
+    );
+    lua(
+        &mut f,
+        "neo.set_selections({ { cursor = { 2, 0 } } }); \
+         require('neo.gitsigns').reset_hunk(); \
+         assert(#require('neo.gitsigns').hunks(0) == 0)",
+    )
+    .unwrap();
+    assert_eq!(f.text(), "alpha\ngamma\n");
 }

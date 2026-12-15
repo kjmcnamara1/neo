@@ -1,6 +1,7 @@
-//! The bufferline: one tab per file buffer of a window's space and per
-//! terminal buffer, on the window's top row. Pinned tabs come first, then
-//! the order tabs were moved into (`tab_order`), then the rest oldest first.
+//! The bufferline: one tab per file buffer of a window's space, on the
+//! window's top row (unlisted buffers, like the toggle terminal, have no tab). Pinned tabs come
+//! first, then the order tabs were moved into (`tab_order`), then the
+//! rest oldest first.
 
 use crate::core::diagnostic::Severity;
 use crate::core::ids::{BufferId, WindowId};
@@ -40,11 +41,11 @@ impl Session {
         let space = self.space(win.space).map_or(&[][..], |sp| &sp.buffers[..]);
         self.buffers_iter()
             .filter(|b| {
-                b.term.is_some()
-                    || (space.contains(&b.id)
-                        && b.items.is_none()
-                        && b.multi.is_none()
-                        && b.explorer.is_none())
+                b.listed
+                    && space.contains(&b.id)
+                    && b.items.is_none()
+                    && b.multi.is_none()
+                    && b.explorer.is_none()
             })
             .map(|b| b.id)
             .collect::<Vec<_>>()
@@ -226,21 +227,37 @@ mod tests {
     use crate::core::mouse::{Mouse, MouseKind};
 
     #[test]
-    fn terminal_tab_has_terminal_icon() {
+    fn unlisted_buffers_have_no_tab() {
         let mut f = fx(120, 10);
         f.s.window_mut(f.w).unwrap().options.bufferline = true;
         f.s.window_mut(f.w).unwrap().options.bufferline_auto_hide = false;
         let t = f.s.open_terminal(f.w, None).unwrap();
-        let tab =
-            f.s.bufferline(f.w)
-                .into_iter()
-                .find(|tab| tab.buf == t)
-                .unwrap();
-        assert!(tab.text.starts_with(" \u{e795} "));
-        assert!(matches!(
-            tab.paints[0],
-            (1, 1, super::TabPaint::Rgb(0x31b53e))
-        ));
+        assert!(f.s.bufferline(f.w).iter().any(|tab| tab.buf == t));
+        f.s.buffer_mut(t).unwrap().listed = false;
+        assert!(f.s.bufferline(f.w).iter().all(|tab| tab.buf != t));
+    }
+
+    #[test]
+    fn scroll_sync_follows_the_focused_pane() {
+        let mut f = fx(40, 10);
+        let text: String = (0..30).map(|i| format!("l{i}\n")).collect();
+        f.open_text(&text);
+        f.do_(Action::SplitPane(crate::core::layout::Axis::Column));
+        let panes = f.s.window(f.w).unwrap().layout.tiled_panes();
+        let (a, b) = (panes[0], panes[1]);
+        f.s.window_mut(f.w).unwrap().scroll_sync.push(vec![a, b]);
+        f.s.focus_pane(f.w, a);
+        f.s.pane_mut(a).unwrap().scroll = 4;
+        f.s.pane_mut(a).unwrap().selection =
+            crate::core::selection::Selection::single(crate::core::selection::Range::new(16, 17));
+        f.s.sync_scrolled_panes();
+        assert_eq!(f.s.pane(b).unwrap().scroll, 4);
+        let cursor = f.s.pane(b).unwrap().selection.primary().cursor();
+        assert_eq!(cursor, 16, "the cursor follows too");
+        f.s.focus_pane(f.w, b);
+        f.s.pane_mut(b).unwrap().scroll = 2;
+        f.s.sync_scrolled_panes();
+        assert_eq!(f.s.pane(a).unwrap().scroll, 2);
     }
 
     #[test]

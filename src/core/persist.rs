@@ -27,6 +27,9 @@ pub struct Snapshot {
     pub last_positions: Vec<(PathBuf, usize, usize)>,
     #[serde(default)]
     pub marks: Vec<crate::core::marks::Mark>,
+    /// Least recently shown first, like `last_positions`.
+    #[serde(default)]
+    pub recent_files: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -102,6 +105,7 @@ impl Session {
             spaces,
             last_positions,
             marks: self.marks.clone(),
+            recent_files: self.recent_files.clone(),
         }
     }
 
@@ -161,6 +165,11 @@ impl Session {
     pub fn restore(&mut self, snap: Snapshot) {
         self.last_positions = snap.last_positions;
         self.marks = snap.marks;
+        self.recent_files = snap.recent_files;
+        if self.recent_files.len() > MAX_LAST_POSITIONS {
+            let drop_n = self.recent_files.len() - MAX_LAST_POSITIONS;
+            self.recent_files.drain(..drop_n);
+        }
         if self.last_positions.len() > MAX_LAST_POSITIONS {
             let drop_n = self.last_positions.len() - MAX_LAST_POSITIONS;
             self.last_positions.drain(..drop_n);
@@ -270,6 +279,16 @@ pub(crate) fn push_last_position(
 ) {
     list.retain(|(p, _, _)| p != &path);
     list.push((path, line, col));
+    if list.len() > MAX_LAST_POSITIONS {
+        let extra = list.len() - MAX_LAST_POSITIONS;
+        list.drain(..extra);
+    }
+}
+
+/// Records `path` as most recently shown, deduped and capped.
+pub(crate) fn push_recent(list: &mut Vec<PathBuf>, path: PathBuf) {
+    list.retain(|p| p != &path);
+    list.push(path);
     if list.len() > MAX_LAST_POSITIONS {
         let extra = list.len() - MAX_LAST_POSITIONS;
         list.drain(..extra);

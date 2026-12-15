@@ -146,6 +146,10 @@ pub struct Window {
     pub sudo: Option<crate::core::sudo::SudoOp>,
     /// Pending write + follow-up action after a `PromptKind::SaveAs` submit.
     pub after_save: Option<(BufferId, crate::core::action::Action)>,
+    /// Pane groups whose scrolls are kept in sync (`neo.win.sync_scroll`).
+    pub scroll_sync: Vec<Vec<PaneId>>,
+    /// The focused pane's `(buffer, row)` last reported by `CursorMoved`.
+    pub cursor_seen: Option<(BufferId, usize)>,
     /// The explorer's preview of the file under its cursor.
     pub explorer_preview: Option<crate::core::explorer_buffers::ExplorerPreview>,
     /// The preview the cursor last asked for, and when it asked.
@@ -338,6 +342,7 @@ pub const AUTOCMD_EVENTS: &[&str] = &[
     "TermExit",
     "TextChanged",
     "WinScrolled",
+    "CursorMoved",
 ];
 
 #[derive(Clone, Debug)]
@@ -405,6 +410,8 @@ pub struct Session {
     site_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     pub(crate) last_positions: Vec<(PathBuf, usize, usize)>,
+    /// Files shown in a pane, least recently first (the `recent` picker).
+    pub(crate) recent_files: Vec<PathBuf>,
     /// Bufferline tab order set by moving tabs (others follow, oldest first).
     pub(crate) tab_order: Vec<BufferId>,
     /// Every toast shown, oldest first (bounded).
@@ -510,6 +517,7 @@ impl Session {
             site_dir: None,
             state_dir: None,
             last_positions: Vec::new(),
+            recent_files: Vec::new(),
             tab_order: Vec::new(),
             toast_history: std::collections::VecDeque::new(),
             pinned: BTreeSet::new(),
@@ -876,6 +884,8 @@ impl Session {
                 images: Vec::new(),
                 image_previews: BTreeMap::new(),
                 image_wanted: BTreeMap::new(),
+                scroll_sync: Vec::new(),
+                cursor_seen: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },
@@ -1049,7 +1059,11 @@ impl Session {
             };
             let win = self.window(w);
             let pane = win.and_then(|win| self.pane(win.focus));
-            let pos = pane.map_or(0, |p| p.selection.primary().head.min(b.text.len_chars()));
+            let insert = win.is_some_and(|x| x.mode == Mode::Insert);
+            let pos = pane.map_or(0, |p| {
+                let r = p.selection.primary();
+                (if insert { r.head } else { r.cursor() }).min(b.text.len_chars())
+            });
             let byte = b.text.char_to_byte(pos);
             let row = b.text.char_to_line(pos);
             let path = syntax.node_path(byte);
@@ -1101,7 +1115,10 @@ impl Session {
             }
         };
         if let Some(win) = self.window_mut(w) {
-            win.popup = Some(Popup::new(lines));
+            win.popup = Some(Popup {
+                groups: !tree && lines.first().is_some_and(|l| l.starts_with('@')),
+                ..Popup::new(lines)
+            });
         }
     }
 
@@ -1514,6 +1531,104 @@ impl Session {
             }
             let win = self.window_for_buffer(bid);
             self.emit_event("TextChanged", win, Some(bid), None);
+        }
+    }
+
+    /// Fires `CursorMoved` once per window whose focused pane's primary
+    /// cursor row (or buffer) moved since the last emission.
+    pub fn fire_cursor_moved(&mut self) {
+        if self.lua.is_none() {
+            return;
+        }
+        let wins: Vec<WindowId> = self.windows.keys().copied().collect();
+        for w in wins {
+            let Some(win) = self.windows.get(&w) else {
+                continue;
+            };
+            let Some(pane) = self.panes.get(&win.focus) else {
+                continue;
+            };
+            let buf = pane.buffer;
+            let at = pane.selection.primary().cursor();
+            let row = self
+                .buffers
+                .get(&buf)
+                .map_or(0, |b| b.text.char_to_line(at.min(b.text.len_chars())));
+            if win.cursor_seen == Some((buf, row)) {
+                continue;
+            }
+            if let Some(win) = self.windows.get_mut(&w) {
+                win.cursor_seen = Some((buf, row));
+            }
+            self.emit_event("CursorMoved", Some(w), Some(buf), None);
+        }
+    }
+
+    /// Keeps each `scroll_sync` group's panes at the master pane's scroll
+    /// (the focused pane when grouped, else the first): prunes panes that
+    /// are gone and clamps to each buffer's last line. A no-op without
+    /// groups.
+    pub fn sync_scrolled_panes(&mut self) {
+        let wins: Vec<WindowId> = self.windows.keys().copied().collect();
+        for w in wins {
+            let Some(groups) = self.windows.get(&w).map(|x| x.scroll_sync.clone()) else {
+                continue;
+            };
+            if groups.is_empty() {
+                continue;
+            }
+            let focus = self.windows.get(&w).map(|x| x.focus);
+            let mut cleaned = Vec::new();
+            for group in groups {
+                let group: Vec<PaneId> = group
+                    .into_iter()
+                    .filter(|p| self.panes.contains_key(p))
+                    .collect();
+                if group.len() < 2 {
+                    continue;
+                }
+                let master = group
+                    .iter()
+                    .copied()
+                    .find(|p| Some(*p) == focus)
+                    .unwrap_or(group[0]);
+                let (scroll, hscroll) = self
+                    .panes
+                    .get(&master)
+                    .map_or((0, 0), |p| (p.scroll, p.hscroll));
+                // The leader's cursor as (line, column), mirrored too.
+                let cursor = self.panes.get(&master).and_then(|p| {
+                    let text = &self.buffers.get(&p.buffer)?.text;
+                    let c = p.selection.primary().cursor().min(text.len_chars());
+                    let line = text.char_to_line(c);
+                    Some((line, c - text.line_to_char(line)))
+                });
+                for p in &group {
+                    if *p == master {
+                        continue;
+                    }
+                    let Some(pane) = self.panes.get_mut(p) else {
+                        continue;
+                    };
+                    let Some(text) = self.buffers.get(&pane.buffer).map(|b| &b.text) else {
+                        continue;
+                    };
+                    let last = crate::core::text::last_line(text);
+                    pane.scroll = scroll.min(last);
+                    pane.hscroll = hscroll;
+                    if let Some((line, col)) = cursor {
+                        let line = line.min(last);
+                        let start = text.line_to_char(line);
+                        let c = (start + col).min(crate::core::text::line_end(text, line));
+                        let range = crate::core::selection::Range::point(c, text.len_chars());
+                        pane.selection = crate::core::selection::Selection::single(range);
+                    }
+                }
+                cleaned.push(group);
+            }
+            if let Some(win) = self.windows.get_mut(&w) {
+                win.scroll_sync = cleaned;
+            }
         }
     }
 
@@ -2039,6 +2154,9 @@ impl Session {
         }
         if let Some(b) = self.buffers.get_mut(&buf) {
             b.transient = false;
+        }
+        if let Some(path) = self.buffers.get(&buf).and_then(|b| b.path.clone()) {
+            crate::core::persist::push_recent(&mut self.recent_files, path);
         }
         if old != buf {
             self.restore_last_position(w, buf);
@@ -3406,6 +3524,12 @@ impl Session {
     }
 
     pub(crate) fn read_register(&self, w: WindowId, reg: char) -> Option<Vec<String>> {
+        if reg == '%' {
+            return self
+                .buffer(self.focused_buffer(w))
+                .and_then(|b| b.path.as_ref())
+                .map(|p| vec![p.display().to_string()]);
+        }
         let mode = self
             .window(w)
             .map_or(crate::core::options::ClipboardMode::None, |win| {

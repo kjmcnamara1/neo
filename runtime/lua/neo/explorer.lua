@@ -6,6 +6,7 @@
 --     classify = true,   -- `*` after executables, `@` after links
 --     collapse = true,   -- `lua/neo/` for a directory holding only one
 --     preview = "main",  -- the file under the cursor: "main", "float" or false
+--     exclude = { ".jj", ".pytest_cache", ".ruff_cache" },  -- globs never listed
 --   }
 --   explorer.toggle()
 --
@@ -44,7 +45,7 @@ local function merge(dst, src)
   return dst
 end
 
-local OPTIONS = { "hidden", "ignored", "classify", "collapse", "preview" }
+local OPTIONS = { "hidden", "ignored", "classify", "collapse", "preview", "exclude" }
 
 function M.setup(opts)
   opts = opts or {}

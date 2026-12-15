@@ -117,6 +117,8 @@ Executed as Task 0 of Plan 8. No engine changes required:
 
 ### Plan 13 — Pickers, Git Hunks/Diffs & Terminal QoL
 
+*Done: `2026-12-15-neo-plan-13-pickers-git-terminal.md`.*
+
 8 items (`6.1`–`6.7`, `6.10`):
 
 - **6.1** Picker engine upgrades (`runtime/lua/neo/picker/`): `left`/`right`/`bottom`/`vscode`/`code_action` layouts (using `4.1` weighted sizes), `preview = "main"`, `auto_close = false`, `focus = "list"`, `filename_first` + devicons, **resume** (`<leader><space>`), **recent files** (`<leader>r`, persisted MRU).

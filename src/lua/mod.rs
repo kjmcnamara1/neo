@@ -1233,8 +1233,12 @@ pub(super) fn get_buf_option(
     if s.buffer(buf).is_none() {
         return Err(rt(format!("no buffer {}", buf.0)));
     }
-    if name == "ephemeral" {
-        return Ok(Value::Boolean(s.buffer(buf).is_some_and(|b| b.ephemeral)));
+    if let Some(b) = s.buffer(buf) {
+        match name {
+            "ephemeral" => return Ok(Value::Boolean(b.ephemeral)),
+            "listed" => return Ok(Value::Boolean(b.listed)),
+            _ => {}
+        }
     }
     if name == "filetype" {
         let ft = s.buffer_language(buf).unwrap_or_default();
@@ -1254,15 +1258,20 @@ pub(super) fn set_buf_option(
     name: &str,
     v: Value,
 ) -> mlua::Result<()> {
-    if name == "ephemeral" {
+    if name == "ephemeral" || name == "listed" {
         let on = match v {
-            Value::Nil | Value::Boolean(false) => false,
-            Value::Boolean(true) => true,
-            _ => return Err(rt("ephemeral must be a boolean")),
+            Value::Nil => name == "listed",
+            Value::Boolean(on) => on,
+            _ => return Err(rt(format!("{name} must be a boolean"))),
         };
-        s.buffer_mut(buf)
-            .ok_or_else(|| rt(format!("no buffer {}", buf.0)))?
-            .ephemeral = on;
+        let b = s
+            .buffer_mut(buf)
+            .ok_or_else(|| rt(format!("no buffer {}", buf.0)))?;
+        *if name == "listed" {
+            &mut b.listed
+        } else {
+            &mut b.ephemeral
+        } = on;
         return Ok(());
     }
     if name == "filetype" {
@@ -1697,8 +1706,18 @@ pub(crate) fn flush_events(session: &mut Session) {
         let Some(lua) = session.lua.clone() else {
             break;
         };
+        // A windowless event runs in a window whose space holds its buffer,
+        // so `neo.buffers()`/`neo.cwd()` see it.
+        let in_space = |w: &&crate::core::session::Window| {
+            ev.buf.is_none_or(|b| {
+                session
+                    .space(w.space)
+                    .is_some_and(|sp| sp.buffers.contains(&b))
+            })
+        };
         let Some(w) =
             ev.w.filter(|id| session.window(*id).is_some())
+                .or_else(|| session.windows_iter().find(in_space).map(|w| w.id))
                 .or_else(|| session.windows_iter().map(|w| w.id).next())
         else {
             continue;
@@ -2918,7 +2937,7 @@ mod tests {
             &mut f,
             r#"
             local opts = neo.options()
-            assert(#opts == 47)
+            assert(#opts == 49)
             local by = {}
             for _, o in ipairs(opts) do
                 by[o.name] = o

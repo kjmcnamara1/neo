@@ -229,6 +229,19 @@ pub fn split_line_motion(
     })
 }
 
+/// Moves a cursor sitting on a non-empty line's ending back onto the
+/// line's last char (Normal/Extend `l`, `j`, `k` never land on the EOL).
+pub fn off_line_end(text: &Rope, range: Range, extend: bool) -> Range {
+    let c = range.cursor().min(text.len_chars());
+    let line = text.char_to_line(c);
+    let (ls, le) = (line_start(text, line), line_end(text, line));
+    if c >= le && le > ls {
+        goto(text, range, le - 1, extend)
+    } else {
+        range
+    }
+}
+
 fn goto(text: &Rope, range: Range, target: usize, extend: bool) -> Range {
     range.put_cursor(target, text.len_chars(), extend)
 }
