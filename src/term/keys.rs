@@ -47,6 +47,26 @@ pub fn encode_key(key: Key, app_cursor: bool, _app_keypad: bool) -> Option<Vec<u
     }
 }
 
+/// Encodes one mouse event for a PTY child: `button` is the xterm button
+/// code (motion adds 32, wheel up/down are 64/65), `x`/`y` are 1-based.
+/// SGR presses end `M`, releases `m`; the legacy encoding uses button 3
+/// for a release and 32-based coordinates.
+pub fn encode_mouse(sgr: bool, button: u32, x: u16, y: u16, press: bool) -> Vec<u8> {
+    if sgr {
+        return format!("\x1b[<{button};{x};{y}{}", if press { 'M' } else { 'm' }).into_bytes();
+    }
+    let b = button + if press { 0 } else { 3 };
+    let enc = |v: u32| (32 + v).min(255) as u8;
+    vec![
+        0x1b,
+        b'[',
+        b'M',
+        enc(b),
+        enc(u32::from(x)),
+        enc(u32::from(y)),
+    ]
+}
+
 fn modifier_param(mods: Modifiers) -> u8 {
     1 + u8::from(mods.shift) + 2 * u8::from(mods.alt) + 4 * u8::from(mods.ctrl)
 }

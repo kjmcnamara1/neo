@@ -56,10 +56,21 @@ fn absolute_env_dir(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
     v.map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
-pub fn socket_path(session: &str) -> io::Result<PathBuf> {
+pub fn runtime_dir() -> io::Result<PathBuf> {
     let xdg = absolute_env_dir(std::env::var_os("XDG_RUNTIME_DIR"));
     let uid = rustix::process::getuid().as_raw();
-    Ok(runtime_dir_in(xdg.as_deref(), uid)?.join(format!("{session}.sock")))
+    runtime_dir_in(xdg.as_deref(), uid)
+}
+
+pub fn socket_path(session: &str) -> io::Result<PathBuf> {
+    Ok(runtime_dir()?.join(format!("{session}.sock")))
+}
+
+/// The session name a socket path belongs to, if it is one.
+pub fn session_name_from_socket(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".sock")?;
+    validate_session_name(name).ok()?;
+    Some(name)
 }
 
 /// `$XDG_CONFIG_HOME/neo` (if absolute), else `$HOME/.config/neo`. Holds
@@ -285,6 +296,20 @@ mod tests {
         for bad in ["", "a/b", "..", "a b", &"x".repeat(65)] {
             assert!(validate_session_name(bad).is_err());
         }
+    }
+
+    #[test]
+    fn session_name_from_socket_filter() {
+        assert_eq!(
+            session_name_from_socket(Path::new("/x/work.sock")),
+            Some("work")
+        );
+        assert_eq!(
+            session_name_from_socket(Path::new("/x/work.sock.lock")),
+            None
+        );
+        assert_eq!(session_name_from_socket(Path::new("/x/a b.sock")), None);
+        assert_eq!(session_name_from_socket(Path::new("/x/work.txt")), None);
     }
 
     #[test]

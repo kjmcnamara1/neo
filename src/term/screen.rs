@@ -173,6 +173,10 @@ struct ScreenState {
     cursor_visible: bool,
     cursor_shape: CursorShape,
     bracketed_paste: bool,
+    /// DECSET mouse reporting: 0 off, else 1000/1002/1003.
+    mouse_mode: u16,
+    /// DECSET 1006: SGR mouse encoding.
+    mouse_sgr: bool,
     last_char: Option<char>,
     title: Option<String>,
     cwd: Option<PathBuf>,
@@ -213,6 +217,8 @@ impl Screen {
                 cursor_visible: true,
                 cursor_shape: CursorShape::default(),
                 bracketed_paste: false,
+                mouse_mode: 0,
+                mouse_sgr: false,
                 last_char: None,
                 title: None,
                 cwd: None,
@@ -268,6 +274,16 @@ impl Screen {
 
     pub fn bracketed_paste(&self) -> bool {
         self.state.bracketed_paste
+    }
+
+    /// The DECSET mouse-reporting mode the app asked for (0: none).
+    pub fn mouse_mode(&self) -> u16 {
+        self.state.mouse_mode
+    }
+
+    /// Whether the app asked for SGR (1006) mouse encoding.
+    pub fn mouse_sgr(&self) -> bool {
+        self.state.mouse_sgr
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -568,6 +584,8 @@ impl ScreenState {
         self.cursor_visible = true;
         self.cursor_shape = CursorShape::default();
         self.bracketed_paste = false;
+        self.mouse_mode = 0;
+        self.mouse_sgr = false;
         self.last_char = None;
         self.reported_cmd = None;
         self.phase = Phase::Plain;
@@ -1489,6 +1507,14 @@ impl Perform for ScreenState {
                             }
                         }
                         2004 => self.bracketed_paste = set,
+                        1000 | 1002 | 1003 => {
+                            if set {
+                                self.mouse_mode = sub[0];
+                            } else if self.mouse_mode == sub[0] {
+                                self.mouse_mode = 0;
+                            }
+                        }
+                        1006 => self.mouse_sgr = set,
                         _ => {}
                     }
                 }

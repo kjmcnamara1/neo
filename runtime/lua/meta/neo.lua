@@ -49,6 +49,7 @@
 ---@class NeoBufOptions : NeoOptions
 ---@field filetype string
 ---@field ephemeral boolean drop this unnamed buffer, text and all, once no pane shows it
+---@field listed boolean shown in the bufferline and the buffers picker (default true)
 
 ---@class NeoSelectionEnd
 ---@field row integer 0-based line index
@@ -347,9 +348,24 @@ function neo_win.set_title(pane_id, title) end
 ---@return integer[] rows `{ first, last }` (0-based, end exclusive) of visible rows in `pane_id`
 function neo_win.visible_rows(pane_id) end
 
+--- Sets a pane's first visible buffer row (its scroll).
+---@param pane_id integer
+---@param row integer
+function neo_win.set_scroll(pane_id, row) end
+
 --- The window's shown tiled and docked panes (no floats), focused first.
 ---@return integer[]
 function neo_win.list() end
+
+---The pane's scroll (first buffer line shown, 0-based).
+---@param pane_id? integer
+---@return integer
+function neo_win.scroll(pane_id) end
+
+---Sets the scroll without moving the cursor into view.
+---@param pane_id integer|nil
+---@param line integer
+function neo_win.set_scroll(pane_id, line) end
 
 ---@class NeoItemsApi
 local neo_items = {}
@@ -439,6 +455,11 @@ function neo_terminal.send(buf_id, text) end
 ---@return boolean
 function neo_terminal.running(buf_id) end
 
+---Whether the buffer is a terminal (running or exited).
+---@param buf_id integer
+---@return boolean
+function neo_terminal.is(buf_id) end
+
 function neo_terminal.enter_insert() end
 
 ---@param buf_id? integer
@@ -485,6 +506,10 @@ function neo_icons.get(name, kind) end
 
 ---@param overrides table<string, NeoIconSpec>
 function neo_icons.add(overrides) end
+
+--- Every built-in devicon entry (Lua overrides not included).
+---@return { name: string, glyph: string, color: string }[]
+function neo_icons.list() end
 
 ---@class NeoPluginSpec
 ---@field [1]? string `"owner/repo"` shorthand (or a URL)
@@ -717,3 +742,47 @@ function neo.show_popup(lines) end
 --- The configured language servers (built-in, `config.toml`, Lua).
 ---@return { name: string, languages: string[] }[]
 function neo.lsp_servers() end
+
+--- Files shown in a pane this session, most recent first (capped).
+---@return string[]
+function neo.recent_files() end
+
+--- The `:` lines entered this session, oldest first.
+---@return string[]
+function neo.prompt_history() end
+
+--- The focused pane's jumplist entries, oldest first.
+---@return { buf: integer, path?: string, pos: integer[] }[]
+function neo.jumps() end
+
+--- Every mark: name, file path and 0-based `{ row, col }` when loaded.
+---@return { name: string, path: string, pos: integer[] }[]
+function neo.marks() end
+
+--- The focused buffer's undo chain (root to the redoable future).
+---@return { idx: integer, current: boolean, parent: integer, changes: { pos: integer[], end_pos: integer[], text: string }[] }[]
+function neo.undo_history() end
+
+--- Every language name the filetype tables can produce, sorted.
+---@return string[]
+function neo.filetypes() end
+
+--- The merged highlight groups with their own attributes.
+---@return { name: string, fg?: string, bg?: string, sp?: string, link?: string, attrs?: string }[]
+function neo.highlights() end
+
+--- Every theme name on the runtime path, and the current one.
+---@return string[], string?
+function neo.themes() end
+
+--- Line hunks turning `old` into `new` (gitsigns-style, no context).
+---@param old string[]
+---@param new string[]
+---@return { old_start: integer, old_count: integer, new_start: integer, new_count: integer, removed: string[], added: string[] }[]
+function neo.diff_hunks(old, new) end
+
+--- `hunk` as a zero-context unified patch for repo-relative `path`.
+---@param path string
+---@param hunk { old_start: integer, old_count: integer, new_start: integer, new_count: integer, removed: string[], added: string[] }
+---@return string
+function neo.git_patch(path, hunk) end

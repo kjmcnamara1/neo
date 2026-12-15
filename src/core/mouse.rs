@@ -11,6 +11,7 @@ use crate::core::selection::Selection;
 use crate::core::session::Session;
 use crate::core::text::{crlf_safe, last_line, line_end};
 use crate::core::visual::layout_line;
+use crate::term::keys::encode_mouse;
 
 /// Left-button events, the wheel, and middle/right presses, in window cells.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +58,20 @@ impl Session {
             MouseKind::Drag => Some(focus),
             _ => self.pane_at(w, m.x, m.y),
         };
+        // A terminal app that asked for mouse reporting (htop, vim, ...)
+        // gets the event instead of neo's own click handling, in Insert
+        // mode (live PTY). The client sends no button-up, so a press is
+        // followed by a synthesized release.
+        if insert
+            && let Some(pane) = target
+            && let Some((buf, bytes)) = self.term_mouse_bytes(w, pane, m)
+        {
+            if pane != focus {
+                self.focus_pane(w, pane);
+            }
+            self.term_send(buf, bytes);
+            return;
+        }
         let Some(pane) = target else { return };
         if let Some(win) = self.window_mut(w) {
             win.popup = None;
@@ -92,6 +107,46 @@ impl Session {
         }
         self.clamp_explorer_cursors(w);
         self.ensure_cursor_visible(w);
+    }
+
+    /// The bytes to forward `m` to `pane`'s terminal when its app asked
+    /// for mouse reporting, as `(buffer, bytes)`; a drag needs mode
+    /// 1002/1003, a press-release pair is synthesized for a click.
+    fn term_mouse_bytes(
+        &self,
+        w: WindowId,
+        pane: PaneId,
+        m: Mouse,
+    ) -> Option<(crate::core::ids::BufferId, Vec<u8>)> {
+        let p = self.pane(pane)?;
+        let b = self.buffer(p.buffer)?;
+        let term = b.term.as_ref()?;
+        if term.exited {
+            return None;
+        }
+        let mode = term.screen.mouse_mode();
+        if mode == 0 {
+            return None;
+        }
+        let rect = self.text_rect(w, pane)?;
+        if m.x < rect.x || m.y < rect.y || m.x >= rect.x + rect.width || m.y >= rect.y + rect.height
+        {
+            return None;
+        }
+        let (x, y) = (m.x - rect.x + 1, m.y - rect.y + 1);
+        let sgr = term.screen.mouse_sgr();
+        let bytes = match m.kind {
+            MouseKind::Down => {
+                let mut v = encode_mouse(sgr, 0, x, y, true);
+                v.extend(encode_mouse(sgr, 0, x, y, false));
+                v
+            }
+            MouseKind::Drag if mode >= 1002 => encode_mouse(sgr, 32, x, y, true),
+            MouseKind::ScrollUp => encode_mouse(sgr, 64, x, y, true),
+            MouseKind::ScrollDown => encode_mouse(sgr, 65, x, y, true),
+            _ => return None,
+        };
+        Some((p.buffer, bytes))
     }
 
     /// The topmost pane drawn at (`x`, `y`).
@@ -165,10 +220,11 @@ impl Session {
         };
         let text = &b.text;
         let len = text.len_chars();
-        let row = (p.scroll + y.saturating_sub(rect.y) as usize).min(last_line(text));
+        let top = p.scroll;
+        let row = (top + y.saturating_sub(rect.y) as usize).min(last_line(text));
         let max_y = rect.y + rect.height.saturating_sub(1);
         let row = if y > max_y && rect.height > 0 {
-            (p.scroll + rect.height as usize - 1).min(last_line(text))
+            (top + rect.height as usize - 1).min(last_line(text))
         } else {
             row
         };
@@ -218,5 +274,72 @@ mod tests {
         assert_ne!(f.focus(), first);
         f.s.handle_mouse(f.w, click(MouseKind::Down, 0, 0));
         assert_eq!(f.focus(), first);
+    }
+
+    #[test]
+    fn forwards_mouse_to_apps_reporting_it() {
+        use crate::core::action::InsertPos;
+        use crate::term::{TermIn, TermOut};
+
+        let mut f = fx(40, 10);
+        let buf = f.s.create_terminal(f.root(), None, None, 40, 10);
+        f.s.show_buffer(f.w, buf);
+        f.s.apply(f.w, Action::EnterInsert(InsertPos::LineEnd))
+            .unwrap();
+        let rect = f.s.text_rect(f.w, f.focus()).unwrap();
+        let click = Mouse {
+            kind: MouseKind::Down,
+            x: rect.x + 2,
+            y: rect.y + 1,
+        };
+        let sent = |f: &mut crate::core::action::tests::Fx| -> Vec<u8> {
+            f.s.take_term_outbox()
+                .into_iter()
+                .filter_map(|o| match o {
+                    TermOut::Write(_, b) => Some(b),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
+        // No mouse reporting yet: neo keeps the click.
+        f.s.handle_mouse(f.w, click);
+        assert!(sent(&mut f).is_empty());
+        // 1000 + SGR: press + synthesized release, 1-based pane coords.
+        f.s.term_input(buf, TermIn::Output(b"\x1b[?1000h\x1b[?1006h".to_vec()));
+        // The reporting-less click above took neo out of Insert.
+        f.s.apply(f.w, Action::EnterInsert(InsertPos::LineEnd))
+            .unwrap();
+        f.s.handle_mouse(f.w, click);
+        assert_eq!(sent(&mut f), b"\x1b[<0;3;2M\x1b[<0;3;2m".to_vec());
+        // A drag needs 1002; the wheel forwards as button 65.
+        f.s.handle_mouse(
+            f.w,
+            Mouse {
+                kind: MouseKind::Drag,
+                x: rect.x + 3,
+                y: rect.y + 1,
+            },
+        );
+        assert!(sent(&mut f).is_empty());
+        f.s.handle_mouse(
+            f.w,
+            Mouse {
+                kind: MouseKind::ScrollDown,
+                x: rect.x + 2,
+                y: rect.y + 1,
+            },
+        );
+        assert_eq!(sent(&mut f), b"\x1b[<65;3;2M".to_vec());
+        f.s.term_input(buf, TermIn::Output(b"\x1b[?1002h".to_vec()));
+        f.s.handle_mouse(
+            f.w,
+            Mouse {
+                kind: MouseKind::Drag,
+                x: rect.x + 3,
+                y: rect.y + 1,
+            },
+        );
+        assert_eq!(sent(&mut f), b"\x1b[<32;4;2M".to_vec());
     }
 }

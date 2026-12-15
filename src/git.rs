@@ -218,6 +218,224 @@ fn parse_numstat(top: &Path, out: &[u8]) -> HashMap<PathBuf, (u32, u32)> {
     map
 }
 
+/// One change group between two line sets (gitsigns-style hunk, no context).
+/// Starts are 0-based line indices.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Hunk {
+    pub old_start: usize,
+    pub old_count: usize,
+    pub new_start: usize,
+    pub new_count: usize,
+    pub removed: Vec<String>,
+    pub added: Vec<String>,
+}
+
+impl Hunk {
+    /// Whether the new-side `row` belongs to this hunk (a deletion hunk
+    /// covers the row it deletes before).
+    pub fn covers(&self, row: usize) -> bool {
+        if self.new_count > 0 {
+            row >= self.new_start && row < self.new_start + self.new_count
+        } else {
+            row == self.new_start
+        }
+    }
+}
+
+/// `text` as lines without their breaks (a trailing break makes no empty
+/// last line).
+pub fn lines_of(text: &str) -> Vec<String> {
+    text.lines().map(str::to_string).collect()
+}
+
+/// The hunks turning `old` into `new`: common prefix/suffix trimmed, then
+/// an LCS over the middle (capped: a very different huge middle is one
+/// hunk for the whole middle).
+pub fn diff_hunks(old: &[String], new: &[String]) -> Vec<Hunk> {
+    let mut lo = 0;
+    while lo < old.len() && lo < new.len() && old[lo] == new[lo] {
+        lo += 1;
+    }
+    let mut hi_old = old.len();
+    let mut hi_new = new.len();
+    while hi_old > lo && hi_new > lo && old[hi_old - 1] == new[hi_new - 1] {
+        hi_old -= 1;
+        hi_new -= 1;
+    }
+    let (mo, mn) = (&old[lo..hi_old], &new[lo..hi_new]);
+    if mo.is_empty() && mn.is_empty() {
+        return Vec::new();
+    }
+    let whole = |hunks: &mut Vec<Hunk>| {
+        hunks.push(Hunk {
+            old_start: lo,
+            old_count: mo.len(),
+            new_start: lo,
+            new_count: mn.len(),
+            removed: mo.to_vec(),
+            added: mn.to_vec(),
+        });
+    };
+    if mo.len().saturating_mul(mn.len()) > 4_000_000 {
+        let mut hunks = Vec::new();
+        whole(&mut hunks);
+        return hunks;
+    }
+    // LCS lengths from the end of the middle.
+    let (n, m) = (mo.len(), mn.len());
+    let mut dp = vec![0usize; (n + 1) * (m + 1)];
+    let at = |dp: &[usize], i: usize, j: usize| dp[i * (m + 1) + j];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * (m + 1) + j] = if mo[i] == mn[j] {
+                at(&dp, i + 1, j + 1) + 1
+            } else {
+                at(&dp, i + 1, j).max(at(&dp, i, j + 1))
+            };
+        }
+    }
+    let mut hunks = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && mo[i] == mn[j] {
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let start_old = lo + i;
+        let start_new = lo + j;
+        let (mut removed, mut added) = (Vec::new(), Vec::new());
+        while i < n || j < m {
+            if i < n && j < m && mo[i] == mn[j] {
+                break;
+            }
+            if j < m && (i == n || at(&dp, i, j + 1) >= at(&dp, i + 1, j)) {
+                added.push(mn[j].clone());
+                j += 1;
+            } else {
+                removed.push(mo[i].clone());
+                i += 1;
+            }
+        }
+        hunks.push(Hunk {
+            old_start: start_old,
+            old_count: removed.len(),
+            new_start: start_new,
+            new_count: added.len(),
+            removed,
+            added,
+        });
+    }
+    hunks
+}
+
+/// `hunk` as a zero-context unified patch for `path` (repo-relative), for
+/// `git apply` (staged with `--cached`, reversed with `--reverse`).
+pub fn format_patch(path: &str, hunk: &Hunk) -> String {
+    let start = |s: usize, c: usize| {
+        if c == 0 { s } else { s + 1 }
+    };
+    let mut out = format!(
+        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -{},{} +{},{} @@\n",
+        start(hunk.old_start, hunk.old_count),
+        hunk.old_count,
+        start(hunk.new_start, hunk.new_count),
+        hunk.new_count,
+    );
+    for l in &hunk.removed {
+        out.push('-');
+        out.push_str(l);
+        out.push('\n');
+    }
+    for l in &hunk.added {
+        out.push('+');
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// The index (staged) text of `path`, or `None` outside a work tree / not
+/// in the index.
+pub fn index_text(dir: &Path, path: &Path) -> Result<Option<String>, String> {
+    show_at(dir, path, "")
+}
+
+/// The `HEAD` text of `path`, like [`index_text`].
+pub fn head_text(dir: &Path, path: &Path) -> Result<Option<String>, String> {
+    show_at(dir, path, "HEAD")
+}
+
+fn show_at(dir: &Path, path: &Path, rev: &str) -> Result<Option<String>, String> {
+    let Some(top) = top(dir) else {
+        return Ok(None);
+    };
+    let Ok(rel) = path.strip_prefix(&top) else {
+        return Ok(None);
+    };
+    let spec = if rev.is_empty() {
+        format!(":{}", rel.display())
+    } else {
+        format!("{rev}:{}", rel.display())
+    };
+    match git(&top, &["show", &spec]) {
+        Ok(b) => Ok(Some(String::from_utf8_lossy(&b).into_owned())),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Who last touched one line, from `git blame --line-porcelain`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Blame {
+    pub commit: String,
+    pub author: String,
+    pub time: i64,
+    pub summary: String,
+}
+
+/// Parses the first (only) block of `blame --line-porcelain` output.
+pub fn parse_blame(out: &str) -> Option<Blame> {
+    let mut b = Blame::default();
+    let mut lines = out.lines();
+    b.commit = lines.next()?.split(' ').next()?.to_string();
+    for line in lines {
+        if let Some(v) = line.strip_prefix("author ") {
+            b.author = v.to_string();
+        } else if let Some(v) = line.strip_prefix("author-time ") {
+            b.time = v.parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("summary ") {
+            b.summary = v.to_string();
+        } else if line.starts_with('\t') {
+            break;
+        }
+    }
+    Some(b)
+}
+
+/// The blame of 1-based `line` of `path` as on disk.
+pub fn blame_line(dir: &Path, path: &Path, line: usize) -> Result<Option<Blame>, String> {
+    let Some(top) = top(dir) else {
+        return Ok(None);
+    };
+    let Ok(rel) = path.strip_prefix(&top) else {
+        return Ok(None);
+    };
+    let range = format!("-L{line},{line}");
+    match git(
+        &top,
+        &[
+            "blame",
+            "--line-porcelain",
+            &range,
+            "--",
+            &rel.display().to_string(),
+        ],
+    ) {
+        Ok(b) => Ok(parse_blame(&String::from_utf8_lossy(&b))),
+        Err(_) => Ok(None),
+    }
+}
+
 /// What `status` returns.
 pub type GitResult = Result<HashMap<PathBuf, GitStatus>, String>;
 
@@ -300,6 +518,106 @@ u UU N... 100644 100644 100644 100644 a a a d.rs\0? e.rs\0";
         assert_eq!(m.get(Path::new("/t/bin")), None);
         let m = parse_numstat(Path::new("/t"), b"1\t0\t\0old.rs\0new.rs\0" as &[u8]);
         assert_eq!(m.get(Path::new("/t/new.rs")), Some(&(1, 0)));
+    }
+
+    #[test]
+    fn diff_hunks_group_changes() {
+        let old: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| (*s).into()).collect();
+        let new: Vec<String> = ["a", "x", "c", "d", "e"]
+            .iter()
+            .map(|s| (*s).into())
+            .collect();
+        let hs = diff_hunks(&old, &new);
+        assert_eq!(hs.len(), 2);
+        assert_eq!(
+            (
+                hs[0].old_start,
+                hs[0].old_count,
+                hs[0].new_start,
+                hs[0].new_count
+            ),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(hs[0].removed, ["b"]);
+        assert_eq!(hs[0].added, ["x"]);
+        assert_eq!(
+            (
+                hs[1].old_start,
+                hs[1].old_count,
+                hs[1].new_start,
+                hs[1].new_count
+            ),
+            (4, 0, 4, 1)
+        );
+        assert!(hs[0].covers(1) && !hs[0].covers(2) && hs[1].covers(4));
+        // A deletion at the top covers row 0.
+        let hs = diff_hunks(&["a".to_string(), "b".to_string()], &["b".to_string()]);
+        assert_eq!(
+            (
+                hs[0].old_start,
+                hs[0].old_count,
+                hs[0].new_start,
+                hs[0].new_count
+            ),
+            (0, 1, 0, 0)
+        );
+        assert!(hs[0].covers(0));
+        assert!(diff_hunks(&old, &old).is_empty());
+        assert!(diff_hunks(&[], &[]).is_empty());
+        let hs = diff_hunks(&[], &["x".to_string()]);
+        assert_eq!(hs[0].added, ["x"]);
+        let patch = format_patch("f.txt", &hs[0]);
+        assert!(patch.starts_with("diff --git a/f.txt b/f.txt\n"), "{patch}");
+        assert!(patch.contains("@@ -0,0 +1,1 @@\n+x\n"), "{patch}");
+    }
+
+    #[test]
+    fn hunks_index_and_blame_of_a_work_tree() {
+        // Reuses the temp-repo setup of `status_of_a_work_tree...`.
+        if !has_git() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().join("repo");
+        std::fs::create_dir_all(&r).unwrap();
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&r)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_DATE", "2024-01-02T03:04:05Z")
+                .env("GIT_COMMITTER_DATE", "2024-01-02T03:04:05Z")
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(r.join("a.txt"), "one\ntwo\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-qm", "first"]);
+        let idx = index_text(&r, &r.join("a.txt")).unwrap().unwrap();
+        assert_eq!(idx, "one\ntwo\n");
+        assert_eq!(head_text(&r, &r.join("a.txt")).unwrap().unwrap(), idx);
+        assert_eq!(index_text(&r, &r.join("nope.txt")).unwrap(), None);
+        let blame = blame_line(&r, &r.join("a.txt"), 2).unwrap().unwrap();
+        assert_eq!(blame.author, "t");
+        assert_eq!(blame.summary, "first");
+        assert_eq!(blame.commit.len(), 40);
+        std::fs::write(r.join("a.txt"), "one\nTWO\n").unwrap();
+        let hs = diff_hunks(&lines_of(&idx), &lines_of("one\nTWO\n"));
+        assert_eq!(hs.len(), 1);
+        assert_eq!(hs[0].added, ["TWO"]);
     }
 
     fn has_git() -> bool {

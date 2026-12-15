@@ -117,6 +117,8 @@ Executed as Task 0 of Plan 8. No engine changes required:
 
 ### Plan 13 — Pickers, Git Hunks/Diffs & Terminal QoL
 
+*Done: `2026-12-15-neo-plan-13-pickers-git-terminal.md`.*
+
 8 items (`6.1`–`6.7`, `6.10`):
 
 - **6.1** Picker engine upgrades (`runtime/lua/neo/picker/`): `left`/`right`/`bottom`/`vscode`/`code_action` layouts (using `4.1` weighted sizes), `preview = "main"`, `auto_close = false`, `focus = "list"`, `filename_first` + devicons, **resume** (`<leader><space>`), **recent files** (`<leader>r`, persisted MRU).
@@ -130,10 +132,30 @@ Executed as Task 0 of Plan 8. No engine changes required:
 
 ### Plan 14 — Kitty Graphics & Smooth Scrolling
 
+*Done: `2026-12-15-neo-plan-14-kitty-smooth-scroll.md`. Kitty graphics is in the Rust core (`src/graphics.rs`); smooth scrolling is a Lua plugin over `neo.defer_fn`. The bump took 11 → 12 (Plan 11 had taken 10 → 11).*
+
 2 items (`7.5`, `7.7`):
 
-- **7.5** Kitty graphics image preview (`Snacks.image` float/picker preview via `ServerMsg` APC image placement + client `tuios` passthrough without unicode placeholders). *(Bumps `PROTOCOL_VERSION` 10 → 11)*
+- **7.5** Kitty graphics image preview (`Snacks.image` float/picker preview via `ServerMsg` APC image placement + client `tuios` passthrough without unicode placeholders). *(Bumps `PROTOCOL_VERSION` 11 → 12)*
 - **7.7** Smooth animated scrolling (`Snacks.scroll` ease-in-out scroll stepping via `Session::next_wake`).
+
+---
+
+### Plan 15 — Async Lua & a Responsive Server Thread
+
+*Planned: `2026-12-15-neo-plan-15-async-lua.md`.* Streaming `neo.job`
+output and stdin, a coroutine `neo.async` helper, format-on-save and the
+other `neo.system` callers off the server thread (parked writes), and
+LSP reply decoding / first parses moved to worker threads.
+
+---
+
+### Plan 16 — Cheap Scrolling
+
+*Planned: `2026-12-15-neo-plan-16-scroll-redraw.md`.* A `ScrollOp` in
+`ServerMsg::Draw` the client turns into a terminal scroll region (with
+DECSLRM margins for vertical splits), so a one-line scroll sends only the
+exposed rows; then a per-pane row cache so `render_pane` renders only them.
 
 ---
 

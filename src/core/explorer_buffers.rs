@@ -87,7 +87,7 @@ impl Session {
             }
         }
         let id = self.create_scratch(Some(root_label(root)), false);
-        let opts = self.explorer_opts;
+        let opts = self.explorer_opts.clone();
         let mut ex = Explorer::new(root.to_path_buf(), opts, &mut || self.alloc());
         ex.owner = owner;
         let b = self.buffer_mut(id).expect("just made");
@@ -108,7 +108,7 @@ impl Session {
         open: &BTreeSet<PathBuf>,
         ignored: bool,
     ) -> std::io::Result<Vec<Node>> {
-        let entries = crate::finder::list_dir(dir, opts.hidden, opts.ignored)?;
+        let entries = crate::finder::list_dir(dir, opts.hidden, opts.ignored, &opts.exclude)?;
         Ok(Self::nodes_of(opts, dir, entries, open, ignored))
     }
 
@@ -120,8 +120,10 @@ impl Session {
         open: &BTreeSet<PathBuf>,
         ignored: bool,
     ) -> Vec<Node> {
-        let list =
-            |d: &Path| crate::finder::list_dir(d, opts.hidden, opts.ignored).unwrap_or_default();
+        let (hidden, ignored_opt, exclude) = (opts.hidden, opts.ignored, opts.exclude.clone());
+        let list = |d: &Path| {
+            crate::finder::list_dir(d, hidden, ignored_opt, &exclude).unwrap_or_default()
+        };
         let mut out = Vec::new();
         for mut l in entries {
             let mut path = dir.join(&l.name);
@@ -142,7 +144,7 @@ impl Session {
             }
             let children = match inside {
                 Some(entries) if open.contains(&path) => {
-                    Some(Self::nodes_of(opts, &path, entries, open, ignored))
+                    Some(Self::nodes_of(opts.clone(), &path, entries, open, ignored))
                 }
                 _ => None,
             };
@@ -173,7 +175,9 @@ impl Session {
                     });
                 filtered_tree(&ex.root, paths)
             }
-            None => Self::explorer_nodes(ex.opts, &ex.root, &ex.open, false).unwrap_or_default(),
+            None => {
+                Self::explorer_nodes(ex.opts.clone(), &ex.root, &ex.open, false).unwrap_or_default()
+            }
         }
     }
 
@@ -190,7 +194,7 @@ impl Session {
             .buffer_mut(buf)
             .and_then(|b| b.explorer.as_mut())
             .expect("explorer");
-        let opts = ex.opts;
+        let opts = ex.opts.clone();
         let start = ex.walk.is_none() && !query.is_empty();
         if start {
             let mut walk = crate::core::items::ItemLayer::new();
@@ -206,6 +210,8 @@ impl Session {
                 cwd,
                 hidden: opts.hidden,
                 ignored: opts.ignored,
+                exclude: opts.exclude.clone(),
+                filename_first: false,
             };
             self.start_finder(buf, crate::finder::FinderSpec::Files(walk));
         }
@@ -590,7 +596,7 @@ impl Session {
             (end - 1, to, None)
         } else {
             let ignored = ex.entries.get(&id).is_some_and(|e| e.ignored);
-            let children = Self::explorer_nodes(ex.opts, &path, &ex.open, ignored)
+            let children = Self::explorer_nodes(ex.opts.clone(), &path, &ex.open, ignored)
                 .map_err(|e| format!("explorer: {e}"))?;
             let mut ex = self
                 .buffer_mut(buf)
@@ -838,14 +844,14 @@ impl Session {
     /// Sets the options of new explorers and of every explorer; clean
     /// explorers re-list.
     pub(crate) fn explorer_set_opts(&mut self, opts: ExplorerOpts) {
-        self.explorer_opts = opts;
+        self.explorer_opts = opts.clone();
         let bufs: Vec<BufferId> = self
             .buffers_iter()
             .filter(|b| b.explorer.is_some())
             .map(|b| b.id)
             .collect();
         for b in bufs {
-            self.explorer_set_buffer_opts(b, opts);
+            self.explorer_set_buffer_opts(b, opts.clone());
         }
     }
 
@@ -859,8 +865,10 @@ impl Session {
         let Some(ex) = b.explorer.as_mut() else {
             return;
         };
-        let old = std::mem::replace(&mut ex.opts, opts);
-        let relist = (old.hidden, old.ignored) != (opts.hidden, opts.ignored);
+        let relist = ex.opts.hidden != opts.hidden
+            || ex.opts.ignored != opts.ignored
+            || ex.opts.exclude != opts.exclude;
+        ex.opts = opts;
         let query = ex.walk.as_ref().map(|l| l.query().to_string());
         if !clean {
             return;
@@ -905,7 +913,7 @@ impl Session {
         if b.modified() {
             return Err(DIRTY.into());
         }
-        let mut opts = b.explorer.as_ref().expect("explorer").opts;
+        let mut opts = b.explorer.as_ref().expect("explorer").opts.clone();
         change(&mut opts);
         self.explorer_set_buffer_opts(buf, opts);
         Ok(())
@@ -1367,6 +1375,32 @@ mod tests {
         assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
     }
 
+    #[test]
+    fn exclude_globs_are_never_listed() {
+        let (mut f, b) = setup();
+        let r = root(&f);
+        std::fs::create_dir_all(r.join(".jj")).unwrap();
+        std::fs::write(r.join(".jj/HEAD"), "x").unwrap();
+        std::fs::write(r.join("skip.me"), "").unwrap();
+        // Dotfiles shown, the default excludes still hidden.
+        let mut o = f.s.explorer_opts.clone();
+        o.hidden = true;
+        f.s.explorer_set_opts(o);
+        let text = shown(&f, b);
+        assert!(text.contains(".hidden"), "{text}");
+        assert!(!text.contains(".jj"), "{text}");
+        assert!(text.contains("skip.me"), "{text}");
+        // A user glob relists without the match.
+        let mut o = f.s.explorer_opts.clone();
+        o.exclude.push("*.me".into());
+        f.s.explorer_set_opts(o);
+        let text = shown(&f, b);
+        assert!(
+            !text.contains("skip.me") && text.contains("README.md"),
+            "{text}"
+        );
+    }
+
     /// The explorer in a 30-cell left dock, the file pane as origin.
     fn docked(f: &mut Fx, b: BufferId) -> (PaneId, PaneId) {
         let origin = f.focus();
@@ -1435,7 +1469,7 @@ mod tests {
     #[test]
     fn float_preview_opens_beside_and_closes_on_leave() {
         let (mut f, b) = setup();
-        let mut o = f.s.explorer_opts;
+        let mut o = f.s.explorer_opts.clone();
         o.preview = crate::core::explorer::Preview::Float;
         f.s.explorer_set_opts(o);
         let (origin, p) = docked(&mut f, b);
@@ -1462,7 +1496,7 @@ mod tests {
         assert!(f.win().layout.panel(panel).is_none());
         assert_eq!(f.focus(), origin);
         // Off: nothing.
-        let mut o = f.s.explorer_opts;
+        let mut o = f.s.explorer_opts.clone();
         o.preview = crate::core::explorer::Preview::Off;
         f.s.explorer_set_opts(o);
         f.s.window_mut(f.w).unwrap().focus = p;
@@ -1816,11 +1850,19 @@ mod tests {
     fn toggles_are_per_explorer_and_options_reach_all() {
         let (mut f, b) = setup();
         let other = f.s.open_explorer(&root(&f).join("src")).unwrap();
-        let opts = |f: &Fx, b: BufferId| f.s.buffer(b).unwrap().explorer.as_ref().unwrap().opts;
+        let opts = |f: &Fx, b: BufferId| {
+            f.s.buffer(b)
+                .unwrap()
+                .explorer
+                .as_ref()
+                .unwrap()
+                .opts
+                .clone()
+        };
         keys(&mut f, "alt-h");
         assert!(opts(&f, b).hidden);
         assert!(!opts(&f, other).hidden);
-        let mut o = f.s.explorer_opts;
+        let mut o = f.s.explorer_opts.clone();
         o.classify = false;
         f.s.explorer_set_opts(o);
         assert!(!opts(&f, b).classify && !opts(&f, other).classify);
@@ -1956,7 +1998,7 @@ mod tests {
         );
         keys(&mut f, "y");
         assert!(r.join("two/x.rs").exists() && !r.join("deep").exists());
-        let mut o = f.s.explorer_opts;
+        let mut o = f.s.explorer_opts.clone();
         o.collapse = false;
         std::fs::create_dir_all(r.join("p/q")).unwrap();
         f.s.explorer_set_opts(o);
@@ -2352,6 +2394,12 @@ impl Session {
                 self.windows_iter()
                     .flat_map(|w| w.toasts.iter().map(|t| t.until)),
             )
+            .chain(self.timers.iter().map(|t| t.at))
+            .chain(self.windows_iter().filter_map(|w| {
+                let waiting = !w.keys.pending.is_empty() || w.keys.awaiting.is_some();
+                let due = w.last_key_at? + self.which_key_delay;
+                (waiting && due > now).then_some(due)
+            }))
             .chain(
                 // shortcut: polls nucleo every 15 ms while it matches; use its
                 // notify callback to post a server event if that shows up in profiles.
@@ -2381,11 +2429,11 @@ impl Session {
                 if t == pane =>
             {
                 let keep = self.preview_original(w);
-                self.preview_show(*t, path, keep, false);
+                self.preview_show(w, *t, path, keep, false);
                 self.set_preview_shown(w, path);
             }
             (Some(PreviewWant::Float(_, path)), Some(ExplorerPreview::Float { pane, .. })) => {
-                self.preview_show(*pane, path, None, true);
+                self.preview_show(w, *pane, path, None, true);
                 self.set_preview_shown(w, path);
             }
             _ => {
@@ -2475,7 +2523,43 @@ impl Session {
     /// Shows `path` in `pane` from its top (a file loaded for it is
     /// transient; one that can't load shows its error). The buffer it
     /// replaces is dropped if orphaned, unless it is `keep`.
-    fn preview_show(&mut self, pane: PaneId, path: &Path, keep: Option<BufferId>, titled: bool) {
+    fn preview_show(
+        &mut self,
+        w: WindowId,
+        pane: PaneId,
+        path: &Path,
+        keep: Option<BufferId>,
+        titled: bool,
+    ) {
+        self.clear_image_preview(w, pane);
+        // An image is placed over the pane; the buffer under it is a
+        // placeholder (also what a terminal without graphics shows).
+        if crate::graphics::is_image_path(path) {
+            let enabled = self.window(w).is_some_and(|win| win.options.image_preview);
+            let text = if enabled {
+                match self.show_image_in_pane(w, pane, path) {
+                    Ok(_) => format!("[image: {}]", path.display()),
+                    Err(e) => format!("[image: {}]\n{e}", path.display()),
+                }
+            } else {
+                format!("[image: {}]", path.display())
+            };
+            let buf = self.image_placeholder(&text);
+            let title = self.buffer(buf).map(|b| b.display_name());
+            let Some(p) = self.pane_mut(pane) else { return };
+            let old = std::mem::replace(&mut p.buffer, buf);
+            p.selection = Selection::single(Range::point(0, 0));
+            p.sticky = None;
+            p.scroll = 0;
+            p.hscroll = 0;
+            if titled {
+                p.title = title;
+            }
+            if old != buf && Some(old) != keep {
+                self.drop_if_orphan(old);
+            }
+            return;
+        }
         let fresh = self.buffer_for_file(path).is_none();
         let buf = match self.load_buffer(path, None) {
             Ok(b) => {
@@ -2520,7 +2604,7 @@ impl Session {
         };
         let keep = Some(p.buffer);
         self.window_mut(w).expect("window exists").explorer_preview = Some(saved);
-        self.preview_show(pane, &path, keep, false);
+        self.preview_show(w, pane, &path, keep, false);
     }
 
     fn start_float_preview(&mut self, w: WindowId, r: Rect, path: PathBuf) {
@@ -2546,7 +2630,7 @@ impl Session {
                 pane,
                 shown: path.clone(),
             });
-        self.preview_show(pane, &path, None, true);
+        self.preview_show(w, pane, &path, None, true);
     }
 
     /// Ends window `w`'s explorer preview: the main pane gets back what it
@@ -2565,6 +2649,7 @@ impl Session {
                 hscroll,
                 ..
             } => {
+                self.clear_image_preview(w, pane);
                 if self.buffer(buffer).is_none() {
                     return;
                 }
@@ -2578,7 +2663,10 @@ impl Session {
                     self.drop_if_orphan(cur);
                 }
             }
-            ExplorerPreview::Float { panel, .. } => self.close_panel(w, panel),
+            ExplorerPreview::Float { panel, pane, .. } => {
+                self.clear_image_preview(w, pane);
+                self.close_panel(w, panel);
+            }
         }
     }
 }

@@ -41,7 +41,31 @@ impl TestClient {
         width: u16,
         height: u16,
     ) -> TestClient {
-        Self::connect_opts(sock, cwd, space, files, width, height, vec![], vec![])
+        Self::connect_opts(
+            sock,
+            cwd,
+            space,
+            files,
+            width,
+            height,
+            vec![],
+            vec![],
+            false,
+        )
+    }
+
+    fn connect_graphics(sock: &Path, cwd: &Path) -> TestClient {
+        Self::connect_opts(
+            sock,
+            cwd,
+            SpaceRequest::Auto,
+            &[],
+            80,
+            24,
+            vec![],
+            vec![],
+            true,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -54,6 +78,7 @@ impl TestClient {
         height: u16,
         env: Vec<(String, String)>,
         cli: Vec<(String, String)>,
+        graphics: bool,
     ) -> TestClient {
         let mut stream = UnixStream::connect(sock).unwrap();
         stream
@@ -70,6 +95,7 @@ impl TestClient {
                 height,
                 env,
                 cli,
+                graphics,
             },
         )
         .unwrap();
@@ -168,6 +194,74 @@ fn first_message_is_full_clear_draw() {
     let cwd = proj(tmp.path(), "a");
     let mut c = TestClient::connect(&sock, &cwd, SpaceRequest::Auto, &[]);
     assert!(matches!(c.recv(), ServerMsg::Draw { clear: true, .. }));
+}
+
+#[test]
+fn kitty_graphics_uploads_once_and_places() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, _h) = start(tmp.path());
+    let cwd = proj(tmp.path(), "a");
+    let mut c = TestClient::connect_graphics(&sock, &cwd);
+    assert!(matches!(c.recv(), ServerMsg::Draw { clear: true, .. }));
+    // Type like a human: a burst of keys into the `:` prompt wedges its
+    // completion (pre-existing), slow typing does not.
+    fn typed(c: &mut TestClient, text: &str) {
+        for ch in text.chars() {
+            c.send_key(Key::char(ch));
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        for _ in 0..2 {
+            c.send_key(Key {
+                code: KeyCode::Enter,
+                mods: Modifiers::default(),
+            });
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    // Upload a tiny "PNG" (magic, IHDR size + payload) and place it.
+    typed(
+        &mut c,
+        ":lua neo.image.show(neo.image.upload(\"\\137\\080\\078\\071\\013\\010\\026\\010\\000\\000\\000\\013IHDR\\000\\000\\000\\001\\000\\000\\000\\001payload\"), { x = 1, y = 1, cols = 2, rows = 2 })",
+    );
+    let mut seen = None;
+    for _ in 0..400 {
+        match c.recv() {
+            ServerMsg::Draw {
+                images, uploads, ..
+            } if !images.is_empty() => {
+                seen = Some((images, uploads));
+                break;
+            }
+            ServerMsg::Draw { .. } => continue,
+            other => panic!("expected Draw, got {other:?}"),
+        }
+    }
+    let (images, uploads) = seen.expect("a draw carrying the placement");
+    assert_eq!(uploads.len(), 1, "first sight uploads the data");
+    assert_eq!(uploads[0].id, images[0].id);
+    assert!(uploads[0].data.starts_with(b"\x89PNG"));
+    assert_eq!(
+        (images[0].x, images[0].y, images[0].cols, images[0].rows),
+        (1, 1, 2, 2)
+    );
+    // Clearing removes the placement; the data is not re-sent after.
+    typed(&mut c, ":lua neo.image.clear()");
+    let mut cleared = false;
+    for _ in 0..400 {
+        match c.recv() {
+            ServerMsg::Draw {
+                images, uploads, ..
+            } => {
+                assert!(uploads.is_empty(), "no re-upload after the first");
+                if images.is_empty() {
+                    cleared = true;
+                    break;
+                }
+            }
+            other => panic!("expected Draw, got {other:?}"),
+        }
+    }
+    assert!(cleared, "a draw after clear carries no placements");
 }
 
 #[test]
@@ -443,6 +537,7 @@ fn hello_cli_option_sets_tab_width() {
             24,
             vec![],
             cli,
+            false,
         );
         let g = c.expect_draw_until(|g| g.lines()[0].contains('x'));
         g.lines()[0].chars().position(|ch| ch == 'x').unwrap()
@@ -466,6 +561,7 @@ fn hello_invalid_env_shows_error_in_draw() {
         24,
         kv("tab_width", "abc"),
         vec![],
+        false,
     );
     let g = c.expect_draw_until(|g| {
         g.lines()

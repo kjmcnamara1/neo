@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::Path;
 
 use crate::core::action::Action;
 use crate::core::layout::Axis;
@@ -117,7 +117,8 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         Some(n) => (n, true),
         None => (name, false),
     };
-    let path = || (!args.is_empty()).then(|| PathBuf::from(args));
+    let tilde = |p: &str| crate::paths::expand_tilde(Path::new(p));
+    let path = || (!args.is_empty()).then(|| tilde(args));
     let split = |axis: Axis| {
         let mut v = vec![Action::SplitPane(axis)];
         v.extend(path().map(|path| Action::OpenFile { path, force: false }));
@@ -139,7 +140,7 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
             } else if let Some(rest) = args.strip_prefix("--no-format ") {
                 let p = rest.trim();
                 Ok(vec![Action::WriteRaw {
-                    path: (!p.is_empty()).then(|| PathBuf::from(p)),
+                    path: (!p.is_empty()).then(|| tilde(p)),
                 }])
             } else {
                 Ok(vec![Action::Write { path: path() }])
@@ -165,7 +166,9 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "vs" | "vsplit" => split(Axis::Row),
         "close-space" => Ok(vec![Action::CloseSpace { force }]),
         "space" | "workspace" if args.is_empty() => Err("usage: :space <name-or-path>".to_string()),
-        "space" | "workspace" => Ok(vec![Action::SwitchSpace(args.to_string())]),
+        "space" | "workspace" => Ok(vec![Action::SwitchSpace(
+            tilde(args).to_string_lossy().into_owned(),
+        )]),
         "detach" => Ok(vec![Action::Detach]),
         "set" => {
             let usage = || "usage: :set <option> <value>".to_string();
@@ -460,6 +463,16 @@ mod tests {
             parse("workspace ../other").unwrap(),
             vec![SwitchSpace("../other".into())]
         );
+        // `~` expands against HOME in every path argument.
+        let home = crate::paths::expand_tilde(std::path::Path::new("~"));
+        assert_eq!(
+            parse("e ~/notes.md").unwrap(),
+            vec![OpenFile {
+                path: home.join("notes.md"),
+                force: false
+            }]
+        );
+        assert_eq!(parse("cd ~").unwrap(), vec![ChangeDir(Some(home.clone()))]);
         assert_eq!(
             parse("w --no-format").unwrap(),
             vec![WriteRaw { path: None }]

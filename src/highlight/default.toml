@@ -401,6 +401,11 @@ fg = "black"
 bg = "green"
 bold = true
 
+[ModeTerminal]
+fg = "black"
+bg = "yellow"
+bold = true
+
 [ModeExtend]
 fg = "black"
 bg = "magenta"
@@ -535,3 +540,35 @@ fg = "magenta"
 
 [TodoSignTEST]
 fg = "magenta"
+
+[GitSignsAdd]
+fg = "green"
+
+[GitSignsChange]
+fg = "yellow"
+
+[GitSignsDelete]
+fg = "red"
+
+[GitSignsTopdelete]
+fg = "red"
+
+[GitSignsChangedelete]
+fg = "yellow"
+
+[GitSignsCurrentLineBlame]
+fg = "bright_black"
+italic = true
+
+[DiffAdd]
+fg = "green"
+
+[DiffDelete]
+fg = "red"
+
+[DiffHeader]
+fg = "blue"
+bold = true
+
+[DevIcon]
+fg = "cyan"

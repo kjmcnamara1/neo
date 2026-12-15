@@ -86,18 +86,38 @@ pub fn normalize(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges
 }
 
-/// Each range with its nesting level (1 = outermost).
+/// Each range with its nesting level (1 = outermost), in input order.
+/// A stack over the ranges sorted outer-first: render calls this every
+/// frame, and the pairwise count was quadratic (milliseconds on a big
+/// file). Fold ranges nest (they may only share a boundary line).
 pub fn with_levels(ranges: &[(usize, usize)]) -> Vec<((usize, usize), usize)> {
-    ranges
-        .iter()
-        .map(|&r| {
-            let level = 1 + ranges
-                .iter()
-                .filter(|&&(s, e)| (s, e) != r && s <= r.0 && r.1 <= e)
-                .count();
-            (r, level)
-        })
-        .collect()
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_by(|&a, &b| {
+        ranges[a]
+            .0
+            .cmp(&ranges[b].0)
+            .then(ranges[b].1.cmp(&ranges[a].1))
+    });
+    let mut levels = vec![0; ranges.len()];
+    let mut stack: Vec<((usize, usize), usize)> = Vec::new();
+    for i in order {
+        let r = ranges[i];
+        while stack
+            .last()
+            .is_some_and(|&((s, e), _)| !(s <= r.0 && r.1 <= e))
+        {
+            stack.pop();
+        }
+        // A duplicate shares its twin's level.
+        let level = match stack.last() {
+            Some(&(t, l)) if t == r => l,
+            Some(&(_, l)) => l + 1,
+            None => 1,
+        };
+        levels[i] = level;
+        stack.push((r, level));
+    }
+    ranges.iter().copied().zip(levels).collect()
 }
 
 /// The closed fold hiding `line`, if any (the widest such fold).
@@ -244,6 +264,19 @@ mod tests {
     fn levels_count_containers() {
         let r = vec![(0, 5), (2, 4), (6, 7)];
         assert_eq!(with_levels(&r), vec![((0, 5), 1), ((2, 4), 2), ((6, 7), 1)]);
+        // Input order kept, duplicates share a level, a shared boundary
+        // line is not nesting.
+        let r = [(6, 7), (2, 4), (0, 5), (2, 4), (4, 9)];
+        assert_eq!(
+            with_levels(&r),
+            vec![
+                ((6, 7), 2),
+                ((2, 4), 2),
+                ((0, 5), 1),
+                ((2, 4), 2),
+                ((4, 9), 1)
+            ]
+        );
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub struct StatusInfo<'a> {
     pub frozen: bool,
     /// The window's focused pane.
     pub focused: bool,
+    /// A terminal buffer (Insert mode there labels `TRM`, not `INS`).
+    pub term: bool,
     /// The session's and the space's names.
     pub session: &'a str,
     pub space: &'a str,
@@ -94,6 +96,7 @@ impl Session {
             mode: win.mode,
             frozen: p.frozen().is_some(),
             focused,
+            term: b.term.is_some(),
             session: &self.name,
             space: &space.name,
             cwd: basename(&space.root),

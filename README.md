@@ -20,6 +20,7 @@ neo finds its **system runtime directory** (the Lua plugins it ships) in this or
 ```
 neo [FILES]... [--session NAME] [--space NAME | --new-space] [--set NAME=VALUE]...
 neo --kill-server [--session NAME] [--force]
+neo --list-sessions
 neo --install-grammar [LANG]...
 ```
 
@@ -32,6 +33,7 @@ neo --install-grammar [LANG]...
 | `--set NAME=VALUE` | Set an [option](#options) for this terminal only. Repeatable, e.g. `--set tab_width=2 --set scrolloff=3`. A flag without `=` aborts startup. An unknown name or a bad value is shown as an error message (valid flags still apply). |
 | `--kill-server` | Stop the session's server instead of attaching. Refuses if any buffer has unsaved changes. Can't be combined with files, `--space`, `--new-space` or `--set`. |
 | `--force` | With `--kill-server`, stop even if buffers have unsaved changes. |
+| `--list-sessions` | Print the name of each session with a running server (one per line), then exit. Stale socket files from dead servers are skipped. Prints `no sessions running` when there are none. Can't be combined with files, `--space`, `--new-space`, `--set`, `--kill-server` or `--install-grammar`; `--session` is ignored. |
 | `--install-grammar [LANG]...` | Install or update tree-sitter grammars, then exit (see [Installing grammars](#installing-grammars)). It never contacts a server. Can't be combined with files, `--space`, `--new-space` or `--kill-server`. |
 
 The first `neo` starts the server in the background automatically. Quitting (`:q`, `:qa`) only detaches, like tmux: the server keeps every space, layout and running terminal, and the next `neo` in the project gets the window back. The session is also saved to `~/.local/state/neo/<session>.json` (about a second after each change), so a new server, after `neo --kill-server` or a reboot, restores the spaces, layouts, open files with unsaved edits and cursors, and restarts terminals in their last directory. Panels, undo history and terminal scrollback are not restored. Delete that file to start fresh.
@@ -134,7 +136,7 @@ neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.ne
 | `>` / `<` | indent / unindent the selected lines (`indent_width` spaces) |
 | `"<r>` | use register `<r>` for the next `y`/`d`/`c`/`p` |
 
-The registers are `"` (default), `a`–`z`, `_` (black hole), `/` (last search) and `@` (the last macro, as key names such as `i h i esc`). They are shared across every terminal in the session. There is no system clipboard yet.
+The registers are `"` (default), `a`–`z`, `_` (black hole, discards), `%` (the current file's absolute path, read-only), `/` (last search), `@` (the last macro, as key names such as `i h i esc`), `+` and `*` (clipboard, see the `clipboard` option). They are shared across every terminal in the session. Waiting for a register after `"` lists each one's description and contents (the black hole and `%` always list).
 
 **History**
 
@@ -174,12 +176,19 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 | `space f` | files in the project (honouring `.gitignore`) |
 | `space /` | live grep |
 | `space b` | the space's buffers |
-| `space w` | workspaces (spaces) |
+| `space space` | resume the last picker |
+| `space w` / `space p` | workspaces (spaces) / projects |
 | `space d` / `space D` | diagnostics in this buffer / everywhere |
-| `space s` / `space S` | symbols in this buffer / the workspace |
+| `space s s` / `space s S` | symbols in this buffer / the workspace |
+| `space s r` | recent files (`space r` is rename, below) |
+| `space s j` / `space s u` | jumps / this buffer's undo history |
+| `space s k` / `space s o` / `space o` | keymaps / options |
+| `space s H` / `space s n` / `space s i` / `space s M` / `space s m` | highlights / notifications / icons / man pages / marks |
+| `space u C` | themes (applying one previews it live) |
+| `space :` | command history (confirm runs it) |
+| `space T` | filetypes (sets this buffer's) |
 | `gr` | references to the symbol under the cursor |
-| `space o` | options (toggle booleans, edit numbers) |
-| `space p` | the list of pickers |
+| `space .` / `space S` | a scratch buffer |
 | `space e` | toggle the file explorer (see [Explorer](#explorer)) |
 
 **Language servers** (see [Language servers](#language-servers))
@@ -324,7 +333,7 @@ Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the f
 | `sticky_context` | 0-20 | 0 | pinned fold-ancestor lines above the cursor view (0: off) |
 | `indent_guides` | on/off | on | vertical guides on indent steps (`SnacksIndent1`..`8`; the cursor block's guide is `SnacksIndentScope1`..`8`); also `[filetype.options.<lang>]` / `neo.bo` |
 | `rainbow_delimiters` | on/off | off | colour `@punctuation.bracket` spans by nesting depth (`RainbowDelimiterRed`/`Yellow`/`Blue`/`Orange`/`Green`/`Violet`/`Cyan`) |
-| `scrollbar` | on/off | off | a scrollbar on the pane's right edge: the visible window (`ScrollbarThumb`) plus markers for diagnostics, sign extmarks (todo), search matches and trailing whitespace |
+| `scrollbar` | on/off | on | a scrollbar on the pane's right edge showing the visible window (`ScrollbarThumb`), hidden while the buffer fits |
 | `dim_scope` | on/off | off | dim (`Dim`) lines outside the cursor's innermost fold |
 | `bigfile_threshold` | 0-100000000 | 1500000 | buffers over this many bytes get no syntax and no guides/rainbow/scrollbar/dim |
 | `autopairs` | on/off | on | insert and delete bracket and quote pairs together in Insert mode |
@@ -642,7 +651,7 @@ Pickers live in the runtime (`runtime/lua/neo/picker/`) and are configured from 
 ```lua
 local picker = require("neo.picker")
 picker.setup {
-  layout = "ivy",                                 -- default, vertical, ivy, sidebar, select
+  layout = "ivy",                                 -- default, vertical, ivy, sidebar, select, left, right, bottom, vscode, code_action
   sources = { files = { hidden = true } },        -- per-source defaults
   keys = { ["ctrl-t"] = "toggle_preview" },       -- list keys: action name, function(picker) or false
   layouts = {                                     -- add or replace layouts
@@ -654,7 +663,17 @@ picker.pick { title = "Colours", items = { { text = "red" }, { text = "blue", he
   confirm = function(p, item) p:close(); neo.notify(item.hex) end }
 ```
 
-A layout is a `neo.win.open` spec (below) whose panes are the placeholders `"list"` and `"preview"`. Items given in Lua take `text` or `segments = { { text, group }, ... }`, and optionally `file` (relative to the space root), `buf`, `pos = { row, col }` and `end_pos`; any other fields come back from `picker:current()`. Sources: `files`, `grep`, `buffers`, `workspaces`, `diagnostics`, `diagnostics_workspace`, `lsp_references`, `lsp_symbols`, `lsp_workspace_symbols`, `options`, `pickers`.
+A layout is a `neo.win.open` spec (below) whose panes are the placeholders `"list"` and `"preview"` (each optionally `{ pane = "list", weight = n }` for its share of the box). Per-picker options include `layout`, `preview = "main"` (preview in the pane the picker opened from, restored on close; `picker:close()` puts its buffer, selections and scroll back), `auto_close = false` (a confirm opens the item in the origin pane and stays open), `focus = "list"` (open on the list, no filter prompt), and for `files` `filename_first = true` (each row is its devicon, name, then directory) and `exclude = { ... }` (globs the walk skips). `picker.resume()` (`space space`) reopens the last picker; the last picker opened is remembered per session.
+
+Items given in Lua take `text` or `segments = { { text, group }, ... }`, and optionally `file` (relative to the space root), `buf`, `pos = { row, col }` and `end_pos`; any other fields come back from `picker:current()`. Sources: `files`, `grep`, `buffers`, `recent`, `workspaces`/`projects`, `command_history`, `jumps`, `marks`, `undo`, `filetypes`, `diagnostics`, `diagnostics_workspace`, `lsp_references`, `lsp_symbols`, `lsp_workspace_symbols`, `lsp_incoming_calls`, `lsp_outgoing_calls`, `keymaps`, `options`, `highlights`, `themes`, `notifications`, `icons`, `man`, `breadcrumbs`, `pickers`.
+
+Option toggles live under `space u` (`require("neo.toggles")`; neo has no `<localleader>`): `u w` wrap, `u n` number, `u r` relativenumber, `u b` bufferline, `u d` diagnostics, `u s` treesitter highlighting, `u I` indent guides, `u D` dim scope (`u h` inlay hints is `neo.visual`'s). The `diagnostics` option hides diagnostic underlines and signs; `treesitter = false` draws plain text. `require("neo.dashboard").open()` shows a scratch dashboard with the common keys and recent files (`enter` opens one); it has no default key.
+
+### Git hunks, diffs and lazygit
+
+`require("neo.gitsigns")` puts gitsigns-style signs (`GitSignsAdd/Change/Delete/Topdelete/Changedelete`) in the sign column for buffer-versus-index hunks; lines changed only in the index (staged, clean in the buffer) get `GitSignsStaged*` colours, which (like gitsigns) default to the matching unstaged group at half brightness unless a theme sets them. `]`/`[` with `h` jump between hunks, `m i h` selects one. `space g s` stages the hunk at the cursor, `space g u` unstages it, `space g r` resets it in the buffer, `space g i` toggles an inline preview of its deleted lines, and `space g b` toggles current-line blame (`You · 2 days ago · subject`, or `Not Committed Yet`, `GitSignsCurrentLineBlame`): it follows the cursor, vanishing as soon as it moves and reappearing after a second at rest (like gitsigns' `current_line_blame` with `ignore_whitespace`). The index and HEAD text are fetched once (`git show`) and cached per buffer, so staging from outside neo shows after `require("neo.gitsigns").refresh()`; blame names the file as committed on disk.
+
+`require("neo.diffview")` shows the focused file's diff against the index: `space g d` unified in a split, `space g D` side by side (index left, buffer right, scroll-synced, `q` closes). Any set of panes can be scroll-synced the same way (`neo.win.sync_scroll({ pane_a, pane_b })`). When difftastic (`difft`) or `delta` is installed, `pretty = "auto"` (the default) renders through it instead, plain. `space g g` opens `lazygit` in a floating terminal (`space g f`: in the current file's directory). `neo.diff_hunks(old, new)` and `neo.git_patch(path, hunk)` expose the same pure diff to Lua.
 
 ### Windows from Lua
 
@@ -684,8 +703,10 @@ The functions underneath (like the plugin API, they need a window):
 | `neo.win.focus(pane)` / `neo.win.current()` / `neo.win.buf(pane)` | focus a pane / the focused pane / a pane's buffer |
 | `neo.win.list()` | the window's shown tiled and docked panes (no floats), focused first |
 | `neo.win.hide(pane, bool)` / `neo.win.set_title(pane, title)` | hide (no space taken) or show a panel's pane / set its title |
+| `neo.win.set_scroll(pane, row)` | set a pane's first visible buffer row |
+| `neo.win.sync_scroll(panes)` / `neo.win.unsync_scroll(panes)` | keep the panes' scrolls in sync (the focused pane leads) / stop |
 | `neo.items.set(buf, items)` | make `buf` an item buffer with these items (see above) |
-| `neo.items.files(buf, opts)` / `neo.items.grep(buf, opts)` | fill it in the background: `{ cwd?, hidden?, ignored? }`, and for grep `pattern` or `live = true` |
+| `neo.items.files(buf, opts)` / `neo.items.grep(buf, opts)` | fill it in the background: `{ cwd?, hidden?, ignored?, exclude?, filename_first? }`, and for grep `pattern` or `live = true` |
 | `neo.items.lsp(buf, kind)` | fill it from the language server: `"references"`, `"document_symbols"`, `"workspace_symbols"` (live), `"definition"`, `"declaration"`, `"type_definition"`, `"implementation"` |
 | `neo.items.query(buf[, q])` / `neo.items.count(buf)` | get or set the filter / the shown and total counts and whether a finder runs |
 | `neo.items.current(pane?)` / `neo.items.selected(pane?)` | the item under the cursor / the items on every selected row |
@@ -694,6 +715,11 @@ The functions underneath (like the plugin API, they need a window):
 | `neo.items.preview(buf, pane)` | preview the item under the cursor in `pane` |
 | `neo.open(path_or_buf, pos?)` | open it in the focused pane at `pos`, recording a jump |
 | `neo.buffers()` / `neo.diagnostics_all()` / `neo.options()` / `neo.cwd()` | the space's buffers / every buffer's diagnostics / the window's options (`{ name, type, value, default, min?, max?, description }`) / the space root |
+| `neo.recent_files()` / `neo.prompt_history()` / `neo.jumps()` / `neo.marks()` | shown files, most recent first (persisted) / `:` lines entered / the focused pane's jumplist / every mark, with `{ row, col }` positions |
+| `neo.undo_history()` | the focused buffer's undo chain (`{ idx, current, parent, changes }`, root to the redoable future) |
+| `neo.filetypes()` / `neo.highlights()` / `neo.themes()` | every language name the filetype tables produce / the merged highlight groups with their attributes / every theme name on the runtime path and the current one |
+| `neo.diff_hunks(old, new)` / `neo.git_patch(path, hunk)` | line hunks between two line lists / a hunk as a zero-context unified patch (`git apply`) |
+| `neo.icons.list()` | every built-in devicon entry (`{ name, glyph, color }`; Lua overrides not included) |
 | `neo.spaces()` | all spaces in the session (`id`, `name`, `root`, `current`, `modified`, `windows`, `attached`, `buffers`, `branch`, `last_used`) |
 | `neo.space.switch(id_or_name)` | switch the attached client to another space (returns the new window id) |
 | `neo.space.open(path[, { name? }])` | open (or find) the space for directory `path` and switch to it (returns the new window id) |
@@ -744,6 +770,7 @@ explorer.setup {
   classify = true,           -- `*` after executables, `@` after links
   collapse = true,           -- one line for a directory holding only a directory
   preview = "main",          -- "main", "float" or false
+  exclude = { ".jj", ".pytest_cache", ".ruff_cache" },  -- globs never listed (the default)
   layouts = { right = { dock = "right", size = 35, "list" } },
 }
 neo.keys.normal["space E"] = function() explorer.open { layout = "select", dir = "src" } end
@@ -943,10 +970,11 @@ Comments, surround and dial ship as Lua in the runtime (`runtime/lua/neo/`), key
 
 ## Terminal buffers
 
-Open a terminal buffer with `:term [cmd]` / `:terminal [cmd]` or toggle a docked bottom terminal panel with `space t` (`require("neo.terminal")`).
+Open a terminal buffer with `:term [cmd]` / `:terminal [cmd]` or toggle a docked bottom terminal panel with `space t` (`require("neo.terminal")`). `ctrl-'` toggles the same single panel from Normal, Extend and Insert mode alike (created on first use; closed scrolled away from the prompt in Normal mode it reopens there at the same scroll, closed at the prompt it reopens in Insert as before); closing it returns you in the mode you opened it from. The toggle is purely Lua (`runtime/plugin/terminal.lua` + `neo.terminal`). The toggle terminal's buffer is unlisted (`neo.bo.listed = false`), so it has no bufferline tab and is not in the buffers picker; other terminals are listed. In Insert mode in a terminal the mode indicator reads `TRM` (`ModeTerminal`).
 A terminal buffer is named after the title its program sets, else `<cwd>: <process>` after its foreground process and that process's directory (read from `/proc` on Linux), plus `[exited N]` once it ends. `:rename-terminal <name>` gives it a fixed name; `:rename-terminal` alone restores the default.
 
 - **Insert mode**: keys go to the running PTY process (supporting full-screen TUI apps on the alternate screen, ANSI 16/256/RGB colors, cursor visibility and shape). Press `Esc` on the primary screen, or `ctrl-\ ctrl-n` anywhere (including full-screen TUI apps where `Esc` goes to the app), to return to Normal mode.
+- **Mouse reporting**: a program that turns mouse reporting on (DECSET 1000/1002/1003, htop, vim, …) receives clicks, drags and the wheel at its pane coordinates (SGR encoding when it asks for 1006, legacy otherwise) instead of neo placing the cursor. The client sends no button-up, so a click is a press plus a synthesized release; middle/right buttons are not forwarded (they close bufferline tabs).
 - **Normal / Extend mode**: scrollback and program output are read-only, so all neo motions, search (`/`, `?`, `n`, `N`), yank (`y`), selections, multicursors and macros work freely across history. On an interactive shell (`fish`, `bash`, `zsh`), OSC 133 shell integration marks the active command-line area after the prompt so all Normal/Extend edit and change actions (`d`, `c`, `r`, `p`, `~`, `ctrl-a`/`ctrl-x`, `u`/`U`, multicursors, `.`, textobjects) work natively there and flush back to the shell on `Enter` or `Tab` (`ctrl-c` discards a draft and sends `SIGINT`).
 - **Prompt, output, and boundary isolation**: `P` / `O` select prompts and non-empty command outputs (`m a P`, `m i P`, `] P`, `[ P`, `] O`, `[ O`, `g [`, `g ]`, with `] <id>` / `[ <id>` placing the cursor at the end/start in the direction of travel). `p` selects paragraphs in both scrollback and the active command line. Scrollback and editable input act as separate halves (`x`, `X`, `%`, textobjects, and Normal motions never combine them unless you explicitly extend across with `v`; `%%` selects the whole buffer).
 - **Configuration & Lua**: customize terminal Normal/Extend keys under `[keys.terminal]` (`neo.keys.terminal`), keep exited terminals open with `auto_close_terminal = false` (`:set auto_close_terminal false`), and configure panel layout via `require("neo.terminal").setup({ layout = ... })` or drive buffers directly with `neo.terminal.{open,zones,send,running,enter_insert}`.
@@ -982,7 +1010,7 @@ These are known gaps; they are planned for later:
 - A capture can't unset an attribute (such as `bold`) that a lower-priority capture set.
 - `; inherits:` names are read only from the files that are used (the base and the `; extends` files). Neovim also reads them from a second base file that it otherwise ignores. An `inherits` modeline without the colon isn't recognized.
 - A file you open replaces the pane's buffer. Replaced buffers stay in the session; `gn` / `gp` and the buffers picker reach them.
-- Pickers: panes in a box share its space equally (no per-pane sizes); confirm opens only the item under the cursor; no frecency, history or resume; previews show files and buffers only. `:reload-config` closes open pickers.
+- Pickers: confirm opens only the item under the cursor (or the selection, for multibuffers); no frecency ranking; previews show files and buffers only. `:reload-config` closes open pickers.
 - Explorer: no trash (deletes are permanent) and no file watching (changes made outside neo, git status included, show after `:reload`, an apply or a write from neo). Filtered views don't collapse directories or gray ignored files. Moving across filesystems fails and is reported. Buffers of deleted files stay open. `:wa` doesn't write explorer buffers.
 - Multibuffers: language server features (hover, goto, completion, rename, code actions) and textobjects don't work inside one; `alt-enter` opens the file first. Excerpts can't be expanded in place. `alt-u` / `alt-U` don't work there. A file renamed with `:w <path>` keeps its old header. `:w` there doesn't format on save, like `:wa`.
 - No system clipboard. A file changed on disk isn't reloaded by itself: use `:reload` (or `:reload-all`).

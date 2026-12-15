@@ -34,11 +34,29 @@ impl Session {
         let recording = win.recording.is_some() && !win.prompt.as_ref().is_some_and(|p| p.secret);
         let was_insert = win.mode == Mode::Insert;
         let sw = self.window_switches.len();
+        let view = |s: &Self| {
+            let p = s.pane(s.window(w)?.focus)?;
+            Some((p.id, p.buffer, p.scroll))
+        };
+        let before = view(self);
+        if let Some(win) = self.window_mut(w) {
+            win.last_key_at = Some(std::time::Instant::now());
+        }
         self.handle_key_inner(w, key);
         let active = self.window_after(w, sw);
         self.clamp_explorer_cursors(active);
+        self.sync_scrolled_panes();
+        self.fire_cursor_moved();
         if active != w || self.replaying > 0 {
             return;
+        }
+        // A key that scrolled the focused pane (same buffer): `detail` is
+        // the scroll before it, for smooth scrolling to animate from.
+        if let (Some((p, b, from)), Some((p2, b2, to))) = (before, view(self))
+            && (p, b) == (p2, b2)
+            && from != to
+        {
+            self.emit_event("WinScrolled", Some(w), Some(b), Some(from.to_string()));
         }
         let Some(win) = self.window_mut(w) else {
             return;
@@ -1340,6 +1358,23 @@ mod tests {
         k(&mut f.s, f.w, "x");
         assert!(f.s.which_key_popup(f.w).is_none());
         assert_eq!(f.text(), "xab");
+    }
+
+    #[test]
+    fn which_key_waits_for_the_delay() {
+        let mut f = with_text("ab");
+        f.s.which_key_delay = std::time::Duration::from_millis(500);
+        k(&mut f.s, f.w, "g");
+        assert!(f.s.which_key_popup(f.w).is_none(), "not yet");
+        let due = f.s.next_wake().expect("wakes to show it");
+        assert!(due > std::time::Instant::now());
+        f.s.window_mut(f.w).unwrap().last_key_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(501));
+        assert!(f.s.which_key_popup(f.w).is_some());
+        // Asked for explicitly, it shows at once.
+        k(&mut f.s, f.w, "esc");
+        press_key(&mut f.s, f.w, Key::ctrl('?'));
+        assert!(f.s.which_key_popup(f.w).is_some());
     }
 
     #[test]

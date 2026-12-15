@@ -146,12 +146,26 @@ pub struct Window {
     pub sudo: Option<crate::core::sudo::SudoOp>,
     /// Pending write + follow-up action after a `PromptKind::SaveAs` submit.
     pub after_save: Option<(BufferId, crate::core::action::Action)>,
+    /// Pane groups whose scrolls are kept in sync (`neo.win.sync_scroll`).
+    pub scroll_sync: Vec<Vec<PaneId>>,
+    /// The focused pane's `(buffer, row)` last reported by `CursorMoved`.
+    pub cursor_seen: Option<(BufferId, usize)>,
     /// The explorer's preview of the file under its cursor.
     pub explorer_preview: Option<crate::core::explorer_buffers::ExplorerPreview>,
     /// The preview the cursor last asked for, and when it asked.
     pub preview_wanted: Option<crate::core::explorer_buffers::PreviewWanted>,
     /// True after `ctrl-\` in terminal Insert mode, awaiting `ctrl-n`/`n`.
     pub term_escape_pending: bool,
+    /// When this window last got a key (delays the which-key popup).
+    pub last_key_at: Option<std::time::Instant>,
+    /// The client terminal answered the Kitty graphics query.
+    pub graphics: bool,
+    /// Placed images (Kitty graphics), drawn over the cells.
+    pub images: Vec<crate::graphics::ImagePlacement>,
+    /// Preview pane -> image id placed over it (picker/explorer).
+    pub image_previews: BTreeMap<PaneId, u32>,
+    /// Preview pane -> image still converting off-thread for it.
+    pub image_wanted: BTreeMap<PaneId, PathBuf>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -287,6 +301,15 @@ impl Pane {
     }
 }
 
+/// A `neo.defer_fn` callback due at `at` in window `w` (`id` is its
+/// pending-callback registry id).
+#[derive(Clone, Debug)]
+pub(crate) struct Timer {
+    pub at: std::time::Instant,
+    pub w: WindowId,
+    pub id: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct JobRequest {
     pub id: u64,
@@ -318,6 +341,8 @@ pub const AUTOCMD_EVENTS: &[&str] = &[
     "LspAttach",
     "TermExit",
     "TextChanged",
+    "WinScrolled",
+    "CursorMoved",
 ];
 
 #[derive(Clone, Debug)]
@@ -387,6 +412,8 @@ pub struct Session {
     plugins_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     pub(crate) last_positions: Vec<(PathBuf, usize, usize)>,
+    /// Files shown in a pane, least recently first (the `recent` picker).
+    pub(crate) recent_files: Vec<PathBuf>,
     /// Bufferline tab order set by moving tabs (others follow, oldest first).
     pub(crate) tab_order: Vec<BufferId>,
     /// Every toast shown, oldest first (bounded).
@@ -445,6 +472,20 @@ pub struct Session {
     clipboard_backend: crate::clipboard::ClipboardBackend,
     clipboard_outbox: Vec<(WindowId, bool, String)>,
     last_system_clipboard: HashMap<char, String>,
+    /// Uploaded images by id, with when they were stored (see
+    /// `Session::prune_images`).
+    pub(crate) image_store: HashMap<u32, (std::sync::Arc<Vec<u8>>, std::time::Instant)>,
+    /// path -> (mtime nanos, size, image id) for `image_load` caching.
+    pub(crate) image_paths: HashMap<PathBuf, (u128, u64, u32)>,
+    pub(crate) next_image_id: u32,
+    /// Image conversions for the server to run off-thread
+    /// (`take_image_loads` → `image_loaded`), and the paths in flight.
+    pub(crate) image_loads: Vec<crate::graphics::ImageLoad>,
+    pub(crate) image_loading: std::collections::HashSet<PathBuf>,
+    /// Pending `neo.defer_fn` callbacks.
+    pub(crate) timers: Vec<Timer>,
+    /// How long a pending prefix waits before its which-key popup shows.
+    pub which_key_delay: std::time::Duration,
     pub(crate) pending_events: std::collections::VecDeque<AutocmdEvent>,
     pub(crate) autocmd_depth: usize,
     pub(crate) jobs: BTreeMap<u64, (WindowId, u32, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
@@ -479,6 +520,7 @@ impl Session {
             plugins_dir: None,
             state_dir: None,
             last_positions: Vec::new(),
+            recent_files: Vec::new(),
             tab_order: Vec::new(),
             toast_history: std::collections::VecDeque::new(),
             pinned: BTreeSet::new(),
@@ -508,6 +550,13 @@ impl Session {
             clipboard_backend: crate::clipboard::ClipboardBackend::Memory,
             clipboard_outbox: Vec::new(),
             last_system_clipboard: HashMap::new(),
+            image_store: HashMap::new(),
+            image_paths: HashMap::new(),
+            next_image_id: 1,
+            image_loads: Vec::new(),
+            image_loading: std::collections::HashSet::new(),
+            timers: Vec::new(),
+            which_key_delay: std::time::Duration::from_millis(500),
             pending_events: std::collections::VecDeque::new(),
             autocmd_depth: 0,
             jobs: BTreeMap::new(),
@@ -833,6 +882,13 @@ impl Session {
                 explorer_preview: None,
                 preview_wanted: None,
                 term_escape_pending: false,
+                last_key_at: None,
+                graphics: false,
+                images: Vec::new(),
+                image_previews: BTreeMap::new(),
+                image_wanted: BTreeMap::new(),
+                scroll_sync: Vec::new(),
+                cursor_seen: None,
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },
@@ -1040,7 +1096,11 @@ impl Session {
             };
             let win = self.window(w);
             let pane = win.and_then(|win| self.pane(win.focus));
-            let pos = pane.map_or(0, |p| p.selection.primary().head.min(b.text.len_chars()));
+            let insert = win.is_some_and(|x| x.mode == Mode::Insert);
+            let pos = pane.map_or(0, |p| {
+                let r = p.selection.primary();
+                (if insert { r.head } else { r.cursor() }).min(b.text.len_chars())
+            });
             let byte = b.text.char_to_byte(pos);
             let row = b.text.char_to_line(pos);
             let path = syntax.node_path(byte);
@@ -1092,7 +1152,10 @@ impl Session {
             }
         };
         if let Some(win) = self.window_mut(w) {
-            win.popup = Some(Popup::new(lines));
+            win.popup = Some(Popup {
+                groups: !tree && lines.first().is_some_and(|l| l.starts_with('@')),
+                ..Popup::new(lines)
+            });
         }
     }
 
@@ -1508,6 +1571,104 @@ impl Session {
         }
     }
 
+    /// Fires `CursorMoved` once per window whose focused pane's primary
+    /// cursor row (or buffer) moved since the last emission.
+    pub fn fire_cursor_moved(&mut self) {
+        if self.lua.is_none() {
+            return;
+        }
+        let wins: Vec<WindowId> = self.windows.keys().copied().collect();
+        for w in wins {
+            let Some(win) = self.windows.get(&w) else {
+                continue;
+            };
+            let Some(pane) = self.panes.get(&win.focus) else {
+                continue;
+            };
+            let buf = pane.buffer;
+            let at = pane.selection.primary().cursor();
+            let row = self
+                .buffers
+                .get(&buf)
+                .map_or(0, |b| b.text.char_to_line(at.min(b.text.len_chars())));
+            if win.cursor_seen == Some((buf, row)) {
+                continue;
+            }
+            if let Some(win) = self.windows.get_mut(&w) {
+                win.cursor_seen = Some((buf, row));
+            }
+            self.emit_event("CursorMoved", Some(w), Some(buf), None);
+        }
+    }
+
+    /// Keeps each `scroll_sync` group's panes at the master pane's scroll
+    /// (the focused pane when grouped, else the first): prunes panes that
+    /// are gone and clamps to each buffer's last line. A no-op without
+    /// groups.
+    pub fn sync_scrolled_panes(&mut self) {
+        let wins: Vec<WindowId> = self.windows.keys().copied().collect();
+        for w in wins {
+            let Some(groups) = self.windows.get(&w).map(|x| x.scroll_sync.clone()) else {
+                continue;
+            };
+            if groups.is_empty() {
+                continue;
+            }
+            let focus = self.windows.get(&w).map(|x| x.focus);
+            let mut cleaned = Vec::new();
+            for group in groups {
+                let group: Vec<PaneId> = group
+                    .into_iter()
+                    .filter(|p| self.panes.contains_key(p))
+                    .collect();
+                if group.len() < 2 {
+                    continue;
+                }
+                let master = group
+                    .iter()
+                    .copied()
+                    .find(|p| Some(*p) == focus)
+                    .unwrap_or(group[0]);
+                let (scroll, hscroll) = self
+                    .panes
+                    .get(&master)
+                    .map_or((0, 0), |p| (p.scroll, p.hscroll));
+                // The leader's cursor as (line, column), mirrored too.
+                let cursor = self.panes.get(&master).and_then(|p| {
+                    let text = &self.buffers.get(&p.buffer)?.text;
+                    let c = p.selection.primary().cursor().min(text.len_chars());
+                    let line = text.char_to_line(c);
+                    Some((line, c - text.line_to_char(line)))
+                });
+                for p in &group {
+                    if *p == master {
+                        continue;
+                    }
+                    let Some(pane) = self.panes.get_mut(p) else {
+                        continue;
+                    };
+                    let Some(text) = self.buffers.get(&pane.buffer).map(|b| &b.text) else {
+                        continue;
+                    };
+                    let last = crate::core::text::last_line(text);
+                    pane.scroll = scroll.min(last);
+                    pane.hscroll = hscroll;
+                    if let Some((line, col)) = cursor {
+                        let line = line.min(last);
+                        let start = text.line_to_char(line);
+                        let c = (start + col).min(crate::core::text::line_end(text, line));
+                        let range = crate::core::selection::Range::point(c, text.len_chars());
+                        pane.selection = crate::core::selection::Selection::single(range);
+                    }
+                }
+                cleaned.push(group);
+            }
+            if let Some(win) = self.windows.get_mut(&w) {
+                win.scroll_sync = cleaned;
+            }
+        }
+    }
+
     /// Brings every buffer's syntax up to date: (re)detects its language
     /// from its path (so `:w <newpath>` and filetype changes apply), then
     /// reparses the dirty ones. New syntax errors are logged and shown once
@@ -1530,6 +1691,19 @@ impl Session {
         // (buffer, language) pairs that may need an install.
         let mut wants = Vec::new();
         let mut ft_events = Vec::new();
+        // Indent folds are cached at the tab width a buffer is shown with
+        // (per language, detected indent); render recomputes on a miss.
+        let default_tab = Options::resolve(&[&self.config.options]).tab_width;
+        let tabs: HashMap<BufferId, usize> = self
+            .buffers
+            .keys()
+            .map(|&id| {
+                let tab = self
+                    .window_for_buffer(id)
+                    .map_or(default_tab, |w| self.buffer_options(w, id).tab_width);
+                (id, tab)
+            })
+            .collect();
         for b in self.buffers.values_mut() {
             if let Some(lang) = Self::refresh_syntax(
                 b,
@@ -1543,9 +1717,13 @@ impl Session {
                 ft_events.push((b.id, lang));
             }
             // Fold caches ride along: foldmethod ranges for render and
-            // scroll math, computed at the configured tab width.
+            // scroll math.
+            let tab = tabs.get(&b.id).copied().unwrap_or(default_tab);
+            if b.fold_cache_version == b.version && b.fold_tab_width != tab {
+                b.indent_folds = crate::core::fold::indent_folds(&b.text, tab);
+                b.fold_tab_width = tab;
+            }
             if b.fold_cache_version != b.version {
-                let tab = Options::resolve(&[&self.config.options]).tab_width;
                 b.indent_folds = crate::core::fold::indent_folds(&b.text, tab);
                 b.fold_tab_width = tab;
                 b.syntax_folds = match &b.syntax {
@@ -2014,6 +2192,9 @@ impl Session {
         if let Some(b) = self.buffers.get_mut(&buf) {
             b.transient = false;
         }
+        if let Some(path) = self.buffers.get(&buf).and_then(|b| b.path.clone()) {
+            crate::core::persist::push_recent(&mut self.recent_files, path);
+        }
         if old != buf {
             self.restore_last_position(w, buf);
             self.drop_if_orphan(old);
@@ -2373,6 +2554,7 @@ impl Session {
     /// belonged to the old one, so every panel closes and buffer keymaps
     /// empty.
     pub(crate) fn lua_state_replaced(&mut self) {
+        self.timers.clear();
         let ws: Vec<WindowId> = self.windows.keys().copied().collect();
         for w in ws {
             if let Some(win) = self.windows.get_mut(&w) {
@@ -3379,6 +3561,12 @@ impl Session {
     }
 
     pub(crate) fn read_register(&self, w: WindowId, reg: char) -> Option<Vec<String>> {
+        if reg == '%' {
+            return self
+                .buffer(self.focused_buffer(w))
+                .and_then(|b| b.path.as_ref())
+                .map(|p| vec![p.display().to_string()]);
+        }
         let mode = self
             .window(w)
             .map_or(crate::core::options::ClipboardMode::None, |win| {

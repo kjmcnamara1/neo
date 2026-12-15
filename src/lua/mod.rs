@@ -268,6 +268,18 @@ fn new_state(
     neo.set("flash", lua.create_table()?)?;
     neo.set("on", lua.create_function(register_autocmd)?)?;
     neo.set("off", lua.create_function(unregister_autocmd)?)?;
+    // Monotonic milliseconds for animation timing (os.clock is CPU time
+    // and stalls while the server idles).
+    neo.set(
+        "now",
+        lua.create_function(|_, ()| {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            Ok(START
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis() as u64)
+        })?,
+    )?;
     let g = lua.globals();
     g.set("neo", neo)?;
     lua.set_named_registry_value(FNS, lua.create_table()?)?;
@@ -547,6 +559,35 @@ fn with_host<R>(
                     out.push(e)?;
                 }
                 Ok(out)
+            })?,
+        )?;
+        neo.set(
+            "defer_fn",
+            scope.create_function(move |lua, (ms, f): (u64, Function)| {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let id = add_pending(lua, f)?;
+                s.timers.push(crate::core::session::Timer {
+                    at: std::time::Instant::now() + std::time::Duration::from_millis(ms),
+                    w,
+                    id,
+                });
+                Ok(id)
+            })?,
+        )?;
+        neo.set(
+            "defer_cancel",
+            scope.create_function(move |lua, id: u32| {
+                let mut h = borrow()?;
+                let (s, _) = h.run()?;
+                let before = s.timers.len();
+                s.timers.retain(|t| t.id != id);
+                if s.timers.len() != before {
+                    let _ = take_pending(lua, id);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
             })?,
         )?;
         neo.set(
@@ -1206,8 +1247,12 @@ pub(super) fn get_buf_option(
     if s.buffer(buf).is_none() {
         return Err(rt(format!("no buffer {}", buf.0)));
     }
-    if name == "ephemeral" {
-        return Ok(Value::Boolean(s.buffer(buf).is_some_and(|b| b.ephemeral)));
+    if let Some(b) = s.buffer(buf) {
+        match name {
+            "ephemeral" => return Ok(Value::Boolean(b.ephemeral)),
+            "listed" => return Ok(Value::Boolean(b.listed)),
+            _ => {}
+        }
     }
     if name == "filetype" {
         let ft = s.buffer_language(buf).unwrap_or_default();
@@ -1227,15 +1272,20 @@ pub(super) fn set_buf_option(
     name: &str,
     v: Value,
 ) -> mlua::Result<()> {
-    if name == "ephemeral" {
+    if name == "ephemeral" || name == "listed" {
         let on = match v {
-            Value::Nil | Value::Boolean(false) => false,
-            Value::Boolean(true) => true,
-            _ => return Err(rt("ephemeral must be a boolean")),
+            Value::Nil => name == "listed",
+            Value::Boolean(on) => on,
+            _ => return Err(rt(format!("{name} must be a boolean"))),
         };
-        s.buffer_mut(buf)
-            .ok_or_else(|| rt(format!("no buffer {}", buf.0)))?
-            .ephemeral = on;
+        let b = s
+            .buffer_mut(buf)
+            .ok_or_else(|| rt(format!("no buffer {}", buf.0)))?;
+        *if name == "listed" {
+            &mut b.listed
+        } else {
+            &mut b.ephemeral
+        } = on;
         return Ok(());
     }
     if name == "filetype" {
@@ -1688,8 +1738,18 @@ pub(crate) fn flush_events(session: &mut Session) {
         let Some(lua) = session.lua.clone() else {
             break;
         };
+        // A windowless event runs in a window whose space holds its buffer,
+        // so `neo.buffers()`/`neo.cwd()` see it.
+        let in_space = |w: &&crate::core::session::Window| {
+            ev.buf.is_none_or(|b| {
+                session
+                    .space(w.space)
+                    .is_some_and(|sp| sp.buffers.contains(&b))
+            })
+        };
         let Some(w) =
             ev.w.filter(|id| session.window(*id).is_some())
+                .or_else(|| session.windows_iter().find(in_space).map(|w| w.id))
                 .or_else(|| session.windows_iter().map(|w| w.id).next())
         else {
             continue;
@@ -1836,6 +1896,58 @@ pub(crate) fn finish_job(
         let msg = format!("lua: job: {}", flatten(&e, INIT));
         eprintln!("{msg}");
         session.push_error(w, msg);
+    }
+}
+
+/// Fires due `neo.defer_fn` callbacks (at most 64 per reconcile; the
+/// rest are pushed 16 ms out so a 0 ms self-rescheduling callback can
+/// not spin the server loop). Run before rendering.
+pub(crate) fn fire_timers(session: &mut Session) {
+    let now = std::time::Instant::now();
+    let mut due = Vec::new();
+    let mut keep = Vec::new();
+    for t in std::mem::take(&mut session.timers) {
+        if t.at <= now && due.len() < 64 {
+            due.push(t);
+        } else if t.at <= now {
+            keep.push(crate::core::session::Timer {
+                at: now + std::time::Duration::from_millis(16),
+                ..t
+            });
+        } else {
+            keep.push(t);
+        }
+    }
+    session.timers = keep;
+    due.sort_by_key(|t| t.at);
+    let Some(lua) = session.lua.clone() else {
+        return;
+    };
+    for t in due {
+        if session.window(t.w).is_none() {
+            continue;
+        }
+        let Ok(Some(f)) = take_pending(&lua, t.id) else {
+            continue;
+        };
+        session.in_lua = true;
+        let switch_pos = session.window_switches.len();
+        let res = with_host(
+            &lua,
+            Host::Run {
+                session,
+                w: t.w,
+                switch_pos,
+            },
+            || f.call::<()>(()),
+        );
+        session.in_lua = false;
+        flush_events(session);
+        if let Err(e) = res {
+            let msg = format!("lua: timer: {}", flatten(&e, INIT));
+            eprintln!("{msg}");
+            session.push_error(t.w, msg);
+        }
     }
 }
 
@@ -2870,12 +2982,13 @@ mod tests {
             &mut f,
             r#"
             local opts = neo.options()
-            assert(#opts == 46)
+            assert(#opts == 49)
             local by = {}
             for _, o in ipairs(opts) do
                 by[o.name] = o
                 assert(type(o.description) == "string" and #o.description > 0)
             end
+            assert(by.image_preview and by.image_preview.type == "bool" and by.image_preview.value == true)
             assert(by.tab_width.type == "int")
             assert(by.tab_width.value == 2 and by.tab_width.default == 4)
             assert(by.tab_width.min == 1 and by.tab_width.max == 16)
@@ -2885,6 +2998,97 @@ mod tests {
             "#,
         )
         .unwrap();
+    }
+
+    fn scroll_fx(f: &mut Fx, setup: &str) {
+        let runtime = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime");
+        f.s.set_system_runtime(runtime);
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("init.lua"), setup).unwrap();
+        f.s.load_config(dir);
+        f.open_lines(100);
+    }
+
+    fn press_keys(f: &mut Fx, keys: &str) {
+        press(f, &crate::core::keyparse::parse_keys(keys).unwrap());
+    }
+
+    fn cursor_line(f: &Fx) -> usize {
+        let text = &f.s.buffer(f.buffer_of(f.focus())).unwrap().text;
+        text.char_to_line(f.sel().primary().cursor())
+    }
+
+    fn fire_due_timers(f: &mut Fx) {
+        for t in f.s.timers.iter_mut() {
+            t.at = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        }
+        crate::lua::fire_timers(&mut f.s);
+    }
+
+    /// Fires timers until none is left; the scrolls seen on the way.
+    /// Frames are timed, so this waits a few ms between them.
+    fn run_animation(f: &mut Fx) -> Vec<usize> {
+        let mut seen = vec![f.scroll()];
+        for _ in 0..500 {
+            if f.s.timers.is_empty() {
+                return seen;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            fire_due_timers(f);
+            seen.push(f.scroll());
+        }
+        panic!("animation never ended");
+    }
+
+    #[test]
+    fn smooth_scroll_replays_the_scroll_over_time() {
+        let mut f = fx(80, 24);
+        scroll_fx(&mut f, "");
+        let t0 = std::time::Instant::now();
+        press_keys(&mut f, "g e");
+        // Rewound to the scroll before; the cursor is already at the end.
+        assert_eq!(f.scroll(), 0);
+        assert_eq!(cursor_line(&f), 99);
+        let seen = run_animation(&mut f);
+        let took = t0.elapsed();
+        let target = *seen.last().unwrap();
+        assert!(target > 50, "{seen:?}");
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "monotonic: {seen:?}");
+        assert!(seen.len() > 3, "several frames: {seen:?}");
+        // Timed: done in about `total` (200 ms), however many frames ran.
+        assert!(took < std::time::Duration::from_millis(600), "{took:?}");
+        // The cursor never moved.
+        assert_eq!(cursor_line(&f), 99);
+        // Back to the top: same thing upward (a quick repeat is shorter).
+        press_keys(&mut f, "g g");
+        assert_eq!(f.scroll(), target);
+        run_animation(&mut f);
+        assert_eq!((f.scroll(), cursor_line(&f)), (0, 0));
+        // One-line scrolls (`j` at the bottom edge) stay instant.
+        while f.scroll() == 0 {
+            press_keys(&mut f, "j");
+        }
+        assert_eq!(f.scroll(), 1);
+        assert!(f.s.timers.is_empty());
+    }
+
+    #[test]
+    fn smooth_scroll_yields_to_a_key_mid_animation() {
+        let mut f = fx(80, 24);
+        scroll_fx(&mut f, "");
+        press_keys(&mut f, "g e");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fire_due_timers(&mut f);
+        let mid = f.scroll();
+        assert!(mid < 50, "mid-way: {mid}");
+        // `k` acts on the cursor at the end; its scrolloff snap animates
+        // from the scroll shown.
+        press_keys(&mut f, "k");
+        assert_eq!(f.scroll(), mid, "rewound to what was shown");
+        let seen = run_animation(&mut f);
+        assert_eq!(cursor_line(&f), 98, "{seen:?}");
+        assert!(f.scroll() > 50 && f.scroll() <= 98, "{seen:?}");
     }
 
     #[test]
