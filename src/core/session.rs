@@ -232,6 +232,34 @@ pub struct Pane {
     /// The selection `i`/`a` started from, which undo restores, until the
     /// insert session's first edit records it.
     pub(crate) insert_origin: Option<Selection>,
+    /// Freeze mode (`tab`): the frozen selections of `BufferId`, kept in
+    /// place (mapped through edits) while `selection` moves alone. Stale
+    /// once the pane shows another buffer; see `Pane::frozen`.
+    pub(crate) frozen: Option<(BufferId, Selection)>,
+}
+
+impl Pane {
+    /// The frozen selections, if freeze mode is on for the shown buffer.
+    pub fn frozen(&self) -> Option<&Selection> {
+        self.frozen
+            .as_ref()
+            .filter(|(b, _)| *b == self.buffer)
+            .map(|(_, s)| s)
+    }
+
+    /// The frozen and live selections together, the live primary primary:
+    /// what render draws.
+    pub fn shown_selection(&self) -> Selection {
+        match self.frozen() {
+            None => self.selection.clone(),
+            Some(f) => {
+                let mut ranges = f.ranges().to_vec();
+                let primary = ranges.len() + self.selection.primary_index();
+                ranges.extend_from_slice(self.selection.ranges());
+                Selection::new(ranges, primary)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -471,6 +499,7 @@ impl Session {
                 title: None,
                 select_all_split: false,
                 insert_origin: None,
+                frozen: None,
             },
         );
         id
@@ -2597,6 +2626,9 @@ impl Session {
             pane.jumps.map(buf, changes);
         }
         for pane in self.panes.values_mut().filter(|p| p.buffer == buf) {
+            if let Some((_, f)) = pane.frozen.as_mut().filter(|(fb, _)| *fb == buf) {
+                *f = crlf_safe(&b.text, changes.map_selection(f).clamp(len));
+            }
             match &focus {
                 Some((id, after)) if *id == pane.id => {
                     pane.selection = crlf_safe(&b.text, after.clone().clamp(len));

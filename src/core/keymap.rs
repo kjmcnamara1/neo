@@ -138,7 +138,7 @@ mod tests {
         };
         assert!(matches!(
             normal.get(&esc),
-            Some(Binding::Action(Action::ClearSearchHighlight))
+            Some(Binding::Action(Action::NormalEscape))
         ));
         assert!(matches!(
             ks.mode(Mode::Extend).get(&esc),

@@ -12,6 +12,8 @@ use crate::git::{GitQuery, RepoInfo};
 #[derive(Debug, PartialEq)]
 pub struct StatusInfo<'a> {
     pub mode: Mode,
+    /// The pane is in freeze mode (`tab`).
+    pub frozen: bool,
     /// The window's focused pane.
     pub focused: bool,
     /// The session's and the space's names.
@@ -86,6 +88,7 @@ impl Session {
         });
         Some(StatusInfo {
             mode: win.mode,
+            frozen: p.frozen().is_some(),
             focused,
             session: &self.name,
             space: &space.name,

@@ -200,8 +200,15 @@ pub enum Action {
     SearchNext,
     SearchPrev,
     SearchSelection,
-    /// `esc` / `:noh`: stop highlighting register `/` matches.
+    /// `:noh`: stop highlighting register `/` matches.
     ClearSearchHighlight,
+    /// `tab`: enter freeze mode (every selection frozen, the primary moves
+    /// on alone), or, already frozen, add the live selections to the frozen.
+    Freeze,
+    /// Leave freeze mode: drop the live selections, the frozen come back.
+    Unfreeze,
+    /// Normal-mode `esc`: `Unfreeze` when frozen, else `ClearSearchHighlight`.
+    NormalEscape,
     /// Edit the focused item buffer's query in the filter prompt.
     FilterItems,
     /// Explorer `enter`: opens the selected files, else folds or unfolds
@@ -1300,6 +1307,29 @@ impl Session {
             Action::ClearSearchHighlight => {
                 self.window_mut(w).expect("window exists").hlsearch = false;
             }
+            Action::Freeze => {
+                let pane = self.pane_mut(focus).expect("focused pane exists");
+                let frozen = match pane.frozen() {
+                    None => pane.selection.clone(),
+                    Some(f) => pane
+                        .selection
+                        .ranges()
+                        .iter()
+                        .fold(f.clone(), |acc, r| acc.push(*r)),
+                };
+                if pane.frozen().is_none() {
+                    pane.selection = pane.selection.clone().keep_primary();
+                }
+                pane.frozen = Some((pane.buffer, frozen));
+            }
+            Action::Unfreeze => self.unfreeze(focus),
+            Action::NormalEscape => {
+                if self.pane(focus).is_some_and(|p| p.frozen().is_some()) {
+                    self.unfreeze(focus);
+                } else {
+                    self.window_mut(w).expect("window exists").hlsearch = false;
+                }
+            }
             Action::OpenPrompt(kind) => {
                 let origin = matches!(kind, PromptKind::Search { .. }).then(|| {
                     let pane = self.pane(focus).expect("focused pane exists");
@@ -2321,6 +2351,14 @@ impl Session {
             .get('/')
             .and_then(|v| v.first().cloned())
             .ok_or_else(|| failed("pattern not found"))
+    }
+
+    fn unfreeze(&mut self, pane: PaneId) {
+        let Some(p) = self.pane_mut(pane) else { return };
+        if let Some(f) = p.frozen().cloned() {
+            p.selection = f;
+        }
+        p.frozen = None;
     }
 
     fn search(&mut self, w: WindowId, pattern: &str, forward: bool) -> Result<(), ActionError> {

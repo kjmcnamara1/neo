@@ -252,7 +252,7 @@ bold = true
 italic = true
 
 # Mode colours: the statusline's mode indicator and the terminal cursor
-# (whose cell is painted only by optional CursorNormal/Insert/Extend groups).
+# (whose cell is painted only by optional CursorNormal/Insert/Extend/Freeze groups).
 [ModeNormal]
 fg = "black"
 bg = "blue"
@@ -266,6 +266,12 @@ bold = true
 [ModeExtend]
 fg = "black"
 bg = "magenta"
+bold = true
+
+# Normal mode in a frozen pane (`tab`).
+[ModeFreeze]
+fg = "black"
+bg = "white"
 bold = true
 
 # Other cursors sit between the primary and Selection (bright_black):

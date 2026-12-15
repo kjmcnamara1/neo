@@ -233,7 +233,10 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         Mode::Insert => CursorShape::Bar,
         Mode::Extend => CursorShape::Underline,
     };
-    let (_, mode_group) = statusline::mode_name(mode);
+    let focus_frozen = session
+        .pane(win.focus)
+        .is_some_and(|p| p.frozen().is_some());
+    let (_, mode_group) = statusline::mode_name(mode, focus_frozen);
     let mut cursor_color = session.highlights.ui(&format!("Mode{mode_group}")).bg;
     if mode == Mode::Insert
         && let Some(term) = session
@@ -1307,7 +1310,7 @@ fn render_pane(
         normal.overlaid(hl.resolve(pane.hl_ns, &format!("DiagnosticVirtualText{}", s.group())))
     });
     let selection = hl.resolve(pane.hl_ns, "Selection");
-    let (_, mode_group) = statusline::mode_name(mode);
+    let (_, mode_group) = statusline::mode_name(mode, pane.frozen().is_some());
     let primary_style = hl.resolve(pane.hl_ns, &format!("Cursor{mode_group}"));
     let (secondary_style, inactive_style) = (
         hl.resolve(pane.hl_ns, "CursorSecondary"),
@@ -1325,8 +1328,10 @@ fn render_pane(
             ..Style::default()
         },
     };
-    let ranges = pane.selection.ranges();
-    let primary = pane.selection.primary_index();
+    // Frozen selections draw as secondary ones.
+    let shown = pane.shown_selection();
+    let ranges = shown.ranges();
+    let primary = shown.primary_index();
     let mut terminal_cursor = None;
     let hscroll = pane.hscroll;
     let width = rect.width as usize;

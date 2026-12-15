@@ -1398,4 +1398,31 @@ mod tests {
         press(&mut f.s, f.w, KeyCode::Enter);
         assert!(f.message().unwrap().error);
     }
+
+    #[test]
+    fn freeze_moves_the_primary_alone() {
+        let mut f = with_text("one two three four\n");
+        let focus = f.focus();
+        f.s.pane_mut(focus).unwrap().selection =
+            crate::core::selection::Selection::new(vec![Range::new(0, 3), Range::new(4, 7)], 1);
+        press(&mut f.s, f.w, KeyCode::Tab);
+        assert_eq!(f.sel().ranges(), &[Range::new(4, 7)]);
+        assert!(f.s.status_info(f.w, focus).unwrap().frozen);
+        // Moves and edits touch only the live selection; frozen ones follow edits.
+        k(&mut f.s, f.w, "w");
+        assert_eq!(f.sel().ranges().len(), 1);
+        k(&mut f.s, f.w, "d");
+        assert_eq!(f.text(), "one twothree four\n");
+        assert_eq!(f.sel().ranges().len(), 1);
+        // tab adds the live selection to the frozen and stays frozen.
+        press(&mut f.s, f.w, KeyCode::Tab);
+        let frozen = f.focused_pane().frozen().unwrap().clone();
+        assert_eq!(frozen.ranges().len(), 3);
+        // esc drops the live selection and brings back every frozen one.
+        k(&mut f.s, f.w, "b");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.sel(), frozen);
+        assert!(f.focused_pane().frozen().is_none());
+        assert!(!f.s.status_info(f.w, focus).unwrap().frozen);
+    }
 }

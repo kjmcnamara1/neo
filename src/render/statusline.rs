@@ -17,8 +17,11 @@ type Segments = Vec<(String, Style)>;
 
 /// The mode's label and highlight group, shared by the mode indicator and
 /// the primary cursor (`Cursor<Mode>` links to `Mode<Mode>` by default).
-pub fn mode_name(mode: Mode) -> (&'static str, &'static str) {
+/// The label and group suffix (`Mode<suffix>`) of `mode`; Normal mode in
+/// a frozen pane is `FRZ`/`Freeze`.
+pub fn mode_name(mode: Mode, frozen: bool) -> (&'static str, &'static str) {
     match mode {
+        Mode::Normal if frozen => ("FRZ", "Freeze"),
         Mode::Normal => ("NOR", "Normal"),
         Mode::Insert => ("INS", "Insert"),
         Mode::Extend => ("EXT", "Extend"),
@@ -85,7 +88,7 @@ fn builtin(info: &StatusInfo, group: &dyn Fn(&str) -> Style) -> (Segments, Segme
     let plain = group("StatusLine");
     let mut left = Vec::new();
     if info.focused {
-        let (label, mode) = mode_name(info.mode);
+        let (label, mode) = mode_name(info.mode, info.frozen);
         left.push((format!(" {label} "), group(&format!("Mode{mode}"))));
     }
     if info.session != "default" {
@@ -159,7 +162,7 @@ fn lua_segments(
     group: &dyn Fn(&str) -> Style,
 ) -> mlua::Result<(Segments, Segments)> {
     let t = lua.create_table()?;
-    let (label, mode) = mode_name(info.mode);
+    let (label, mode) = mode_name(info.mode, info.frozen);
     t.set("mode", mode.to_lowercase())?;
     t.set("mode_label", label)?;
     t.set("focused", info.focused)?;

@@ -95,6 +95,7 @@ neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.ne
 | `C` | copy the selection to the next line (adds a cursor) |
 | `,` | keep only the primary selection |
 | `alt-,` | remove the primary selection |
+| `Tab` | freeze: every selection stays put (drawn as secondary ones) and the primary moves on alone; every key acts on it only. `Tab` again adds it to the frozen ones (still frozen); `Esc` drops it and brings every frozen selection back. The statusline shows `FRZ` (`ModeFreeze`) |
 | `(` / `)` | make the previous / next selection primary |
 | `s` | select the regex matches inside the selections (an empty regex reuses the last search) |
 | `S` | split the selections on a regex |
@@ -148,7 +149,7 @@ Each buffer has its own undo tree. One insert session, or one normal-mode comman
 | `/` / `?` | search forward / backward (regex). The selection moves to the match as you type; `Esc` puts it back. An empty pattern repeats the last search |
 | `n` / `N` | next / previous match: moves the primary selection there and keeps the others (Extend mode adds the match as a new selection). The message `search wrapped` means the search went past the end |
 | `*` | use the current selection as the search pattern |
-| `Esc` | stop highlighting the matches (also `:noh`) |
+| `Esc` | stop highlighting the matches (also `:noh`); when frozen, leave freeze instead |
 
 Every match of the search pattern in view is highlighted (`Search`) while you type it and after a search, until `Esc` or `:noh`.
 
@@ -188,7 +189,7 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 | `=` | have the language server format the selection (one selection only) |
 | `]d` / `[d` | select the next / previous diagnostic (wrapping), showing its message |
 | `]D` / `[D` | select the last / first diagnostic |
-| `ctrl-o` / `ctrl-i` (`Tab`) | jump back / forward through the pane's jumplist |
+| `ctrl-o` / `ctrl-i` | jump back / forward through the pane's jumplist (`Tab` is freeze, so a terminal without the kitty keyboard protocol has no jump forward) |
 | `alt-enter` | in a [multibuffer](#multibuffers): open the excerpt under the cursor in its file |
 
 **Windows and panes**
@@ -705,7 +706,7 @@ neo.api.lsp_config("rust-analyzer", { settings = { ["rust-analyzer"] = { cargo =
 
 **Diagnostics** underline the text they cover and show the most severe message starting on a line after its end (`■ message`). They follow your edits until the server sends new ones. `]d` / `[d` select them one by one and show the full message; `m a d` selects the one around the cursor.
 
-**Goto** (`gd`, `gD`, `gy`, `gi`) opens the first location the server returns, in the focused pane, and selects the symbol. When there are several, a picker lists them instead. Each goto records where you were in the pane's **jumplist**: `ctrl-o` goes back and `ctrl-i` (or `Tab`) forward. The jumplist holds 50 positions per pane, and they follow edits.
+**Goto** (`gd`, `gD`, `gy`, `gi`) opens the first location the server returns, in the focused pane, and selects the symbol. When there are several, a picker lists them instead. Each goto records where you were in the pane's **jumplist**: `ctrl-o` goes back and `ctrl-i` forward. The jumplist holds 50 positions per pane, and they follow edits.
 
 **Hover** (`space k`) shows the server's documentation for the symbol under the cursor in a popup next to it, as plain text. Any key closes it.
 
