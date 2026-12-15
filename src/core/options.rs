@@ -62,6 +62,34 @@ impl SignColumn {
     }
 }
 
+/// Where fold ranges come from (`foldmethod`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoldMethod {
+    #[default]
+    Indent,
+    Syntax,
+}
+
+impl FoldMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FoldMethod::Indent => "indent",
+            FoldMethod::Syntax => "syntax",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim() {
+            "indent" => Ok(FoldMethod::Indent),
+            "syntax" => Ok(FoldMethod::Syntax),
+            other => Err(format!(
+                "invalid value for foldmethod: {other} (expected indent or syntax)"
+            )),
+        }
+    }
+}
+
 /// Default value for the `listchars` option (matches Neovim).
 pub const DEFAULT_LISTCHARS: &str = "tab:> ,trail:-,nbsp:+";
 
@@ -163,7 +191,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 30] = [
+pub const OPTION_INFOS: [OptionInfo; 37] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -183,6 +211,11 @@ pub const OPTION_INFOS: [OptionInfo; 30] = [
         name: "autowrite",
         kind: OptionKind::Bool,
         description: "write modified buffers when leaving them",
+    },
+    OptionInfo {
+        name: "breakindent",
+        kind: OptionKind::Bool,
+        description: "indent wrapped continuation lines to the line's indent",
     },
     OptionInfo {
         name: "bufferline",
@@ -225,6 +258,21 @@ pub const OPTION_INFOS: [OptionInfo; 30] = [
         description: "insert spaces for a tab",
     },
     OptionInfo {
+        name: "foldenable",
+        kind: OptionKind::Bool,
+        description: "enable folding (closed folds hide their lines)",
+    },
+    OptionInfo {
+        name: "foldlevel",
+        kind: OptionKind::Int { min: 0, max: 99 },
+        description: "folds at or below this level start open",
+    },
+    OptionInfo {
+        name: "foldmethod",
+        kind: OptionKind::Str,
+        description: "fold ranges from: indent or syntax (folds.scm)",
+    },
+    OptionInfo {
         name: "ignorecase",
         kind: OptionKind::Bool,
         description: "ignore case when searching",
@@ -238,6 +286,11 @@ pub const OPTION_INFOS: [OptionInfo; 30] = [
         name: "indent_width",
         kind: OptionKind::Int { min: 1, max: 16 },
         description: "spaces per indent step",
+    },
+    OptionInfo {
+        name: "linebreak",
+        kind: OptionKind::Bool,
+        description: "wrap at whitespace where it fits",
     },
     OptionInfo {
         name: "list",
@@ -295,6 +348,11 @@ pub const OPTION_INFOS: [OptionInfo; 30] = [
         description: "show the statusline",
     },
     OptionInfo {
+        name: "sticky_context",
+        kind: OptionKind::Int { min: 0, max: 20 },
+        description: "pinned ancestor lines above the cursor (0: off)",
+    },
+    OptionInfo {
         name: "tab_width",
         kind: OptionKind::Int { min: 1, max: 16 },
         description: "display width of a tab character",
@@ -317,11 +375,16 @@ pub const OPTION_INFOS: [OptionInfo; 30] = [
         kind: OptionKind::Int { min: 0, max: 20 },
         description: "most columns in the which-key popup (0: as many as fit)",
     },
+    OptionInfo {
+        name: "wrap",
+        kind: OptionKind::Bool,
+        description: "soft-wrap long lines instead of horizontal scrolling",
+    },
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 30] = {
-    let mut out = [""; 30];
+pub const OPTION_NAMES: [&str; 37] = {
+    let mut out = [""; 37];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -384,6 +447,18 @@ pub struct Options {
     pub undofile: bool,
     pub undolevels: usize,
     pub which_key_columns: usize,
+    /// Soft-wrap long lines onto continuation rows.
+    pub wrap: bool,
+    /// Break wrapped lines at whitespace where it fits.
+    pub linebreak: bool,
+    /// Paint continuations shifted by the line's indent.
+    pub breakindent: bool,
+    pub foldenable: bool,
+    pub foldmethod: FoldMethod,
+    /// Folds deeper than this start closed (99: all open).
+    pub foldlevel: usize,
+    /// Maximum pinned ancestor rows (0: off).
+    pub sticky_context: usize,
 }
 
 impl Default for Options {
@@ -419,6 +494,14 @@ impl Default for Options {
             undofile: true,
             undolevels: 10_000,
             which_key_columns: 1,
+            // Wrap is opt-in: neo's panes were built on horizontal scroll.
+            wrap: false,
+            linebreak: false,
+            breakindent: false,
+            foldenable: true,
+            foldmethod: FoldMethod::Indent,
+            foldlevel: 99,
+            sticky_context: 0,
         }
     }
 }
@@ -433,6 +516,8 @@ pub struct OptionsLayer {
     pub sidescrolloff: Option<usize>,
     pub undolevels: Option<usize>,
     pub which_key_columns: Option<usize>,
+    pub foldlevel: Option<usize>,
+    pub sticky_context: Option<usize>,
     pub cursorline: Option<bool>,
     pub ignorecase: Option<bool>,
     pub smartcase: Option<bool>,
@@ -448,6 +533,7 @@ pub struct OptionsLayer {
     pub shiftround: Option<bool>,
     pub clipboard: Option<ClipboardMode>,
     pub signcolumn: Option<SignColumn>,
+    pub foldmethod: Option<FoldMethod>,
     pub commentstring: Option<String>,
     pub indent_guides: Option<bool>,
     pub list: Option<bool>,
@@ -457,6 +543,10 @@ pub struct OptionsLayer {
     pub autowrite: Option<bool>,
     pub confirm: Option<bool>,
     pub undofile: Option<bool>,
+    pub wrap: Option<bool>,
+    pub linebreak: Option<bool>,
+    pub breakindent: Option<bool>,
+    pub foldenable: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -476,6 +566,8 @@ impl OptionsLayer {
             "sidescrolloff" => Some(&mut self.sidescrolloff),
             "undolevels" => Some(&mut self.undolevels),
             "which_key_columns" => Some(&mut self.which_key_columns),
+            "foldlevel" => Some(&mut self.foldlevel),
+            "sticky_context" => Some(&mut self.sticky_context),
             _ => None,
         }
     }
@@ -502,6 +594,10 @@ impl OptionsLayer {
             "autowrite" => Some(&mut self.autowrite),
             "confirm" => Some(&mut self.confirm),
             "undofile" => Some(&mut self.undofile),
+            "wrap" => Some(&mut self.wrap),
+            "linebreak" => Some(&mut self.linebreak),
+            "breakindent" => Some(&mut self.breakindent),
+            "foldenable" => Some(&mut self.foldenable),
             _ => None,
         }
     }
@@ -525,6 +621,8 @@ impl OptionsLayer {
         ov!(sidescrolloff);
         ov!(undolevels);
         ov!(which_key_columns);
+        ov!(foldlevel);
+        ov!(sticky_context);
         ov!(cursorline);
         ov!(ignorecase);
         ov!(smartcase);
@@ -540,6 +638,7 @@ impl OptionsLayer {
         ov!(shiftround);
         ov!(clipboard);
         ov!(signcolumn);
+        ov!(foldmethod);
         ov!(indent_guides);
         ov!(list);
         ov!(autopairs);
@@ -547,6 +646,10 @@ impl OptionsLayer {
         ov!(autowrite);
         ov!(confirm);
         ov!(undofile);
+        ov!(wrap);
+        ov!(linebreak);
+        ov!(breakindent);
+        ov!(foldenable);
         if let Some(cs) = &top.commentstring {
             self.commentstring = Some(cs.clone());
         }
@@ -564,6 +667,10 @@ impl OptionsLayer {
         }
         if name == "signcolumn" {
             self.signcolumn = Some(SignColumn::parse(value)?);
+            return Ok(());
+        }
+        if name == "foldmethod" {
+            self.foldmethod = Some(FoldMethod::parse(value)?);
             return Ok(());
         }
         if name == "commentstring" {
@@ -608,6 +715,10 @@ impl OptionsLayer {
         }
         if name == "signcolumn" {
             self.signcolumn = None;
+            return Ok(());
+        }
+        if name == "foldmethod" {
+            self.foldmethod = None;
             return Ok(());
         }
         if name == "commentstring" {
@@ -655,6 +766,8 @@ impl Options {
             "sidescrolloff" => Some(OptionValue::Int(self.sidescrolloff)),
             "undolevels" => Some(OptionValue::Int(self.undolevels)),
             "which_key_columns" => Some(OptionValue::Int(self.which_key_columns)),
+            "foldlevel" => Some(OptionValue::Int(self.foldlevel)),
+            "sticky_context" => Some(OptionValue::Int(self.sticky_context)),
             "cursorline" => Some(OptionValue::Bool(self.cursorline)),
             "ignorecase" => Some(OptionValue::Bool(self.ignorecase)),
             "smartcase" => Some(OptionValue::Bool(self.smartcase)),
@@ -675,6 +788,11 @@ impl Options {
             "autowrite" => Some(OptionValue::Bool(self.autowrite)),
             "confirm" => Some(OptionValue::Bool(self.confirm)),
             "undofile" => Some(OptionValue::Bool(self.undofile)),
+            "wrap" => Some(OptionValue::Bool(self.wrap)),
+            "linebreak" => Some(OptionValue::Bool(self.linebreak)),
+            "breakindent" => Some(OptionValue::Bool(self.breakindent)),
+            "foldenable" => Some(OptionValue::Bool(self.foldenable)),
+            "foldmethod" => Some(OptionValue::Str(self.foldmethod.as_str().to_string())),
             "clipboard" => Some(OptionValue::Str(self.clipboard.as_str().to_string())),
             "signcolumn" => Some(OptionValue::Str(self.signcolumn.as_str().to_string())),
             "commentstring" => Some(OptionValue::Str(self.commentstring.clone())),
@@ -736,6 +854,8 @@ impl Options {
         self.sidescrolloff = l.sidescrolloff.unwrap_or(self.sidescrolloff);
         self.undolevels = l.undolevels.unwrap_or(self.undolevels);
         self.which_key_columns = l.which_key_columns.unwrap_or(self.which_key_columns);
+        self.foldlevel = l.foldlevel.unwrap_or(self.foldlevel);
+        self.sticky_context = l.sticky_context.unwrap_or(self.sticky_context);
         self.cursorline = l.cursorline.unwrap_or(self.cursorline);
         self.ignorecase = l.ignorecase.unwrap_or(self.ignorecase);
         self.smartcase = l.smartcase.unwrap_or(self.smartcase);
@@ -758,6 +878,11 @@ impl Options {
         self.autowrite = l.autowrite.unwrap_or(self.autowrite);
         self.confirm = l.confirm.unwrap_or(self.confirm);
         self.undofile = l.undofile.unwrap_or(self.undofile);
+        self.wrap = l.wrap.unwrap_or(self.wrap);
+        self.linebreak = l.linebreak.unwrap_or(self.linebreak);
+        self.breakindent = l.breakindent.unwrap_or(self.breakindent);
+        self.foldenable = l.foldenable.unwrap_or(self.foldenable);
+        self.foldmethod = l.foldmethod.unwrap_or(self.foldmethod);
         if let Some(cs) = &l.commentstring {
             self.commentstring = cs.clone();
         }
@@ -908,6 +1033,7 @@ mod tests {
                     let v = match info.name {
                         "clipboard" => "none",
                         "signcolumn" => "yes",
+                        "foldmethod" => "indent",
                         "listchars" => DEFAULT_LISTCHARS,
                         _ => "# %s",
                     };
