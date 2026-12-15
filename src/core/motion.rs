@@ -21,6 +21,11 @@ pub enum Motion {
     CharRight,
     LineUp,
     LineDown,
+    /// One display row down (`gj`): within a wrapped line when wrap is
+    /// on, else the next line. Needs the pane width, so `Session`
+    /// intercepts it before this module's pure motions run.
+    DisplayLineDown,
+    DisplayLineUp,
     NextWordStart,
     PrevWordStart,
     NextWordEnd,
@@ -241,10 +246,10 @@ fn step(text: &Rope, range: Range, motion: Motion, extend: bool) -> Range {
             extend,
         ),
         Motion::CharRight => goto(text, range, (c + 1).min(line_end(text, line)), extend),
-        Motion::LineUp | Motion::LineDown => {
+        Motion::LineUp | Motion::LineDown | Motion::DisplayLineUp | Motion::DisplayLineDown => {
             let ls = line_start(text, line);
             let col = c.saturating_sub(ls);
-            let target = if motion == Motion::LineUp {
+            let target = if matches!(motion, Motion::LineUp | Motion::DisplayLineUp) {
                 line.saturating_sub(1)
             } else {
                 (line + 1).min(last_line(text))

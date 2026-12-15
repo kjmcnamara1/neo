@@ -69,7 +69,13 @@ impl Row {
 /// last whitespace that fits instead of mid-word; a single word longer
 /// than the width still hard-breaks. A glyph wider than the remaining
 /// segment space starts the next segment (never split).
-pub fn line_segments(line: &str, width: usize, tab_width: usize, wrap: bool, linebreak: bool) -> Vec<Seg> {
+pub fn line_segments(
+    line: &str,
+    width: usize,
+    tab_width: usize,
+    wrap: bool,
+    linebreak: bool,
+) -> Vec<Seg> {
     let glyphs = layout_line(line, tab_width);
     let total = glyphs.last().map_or(0, |g| g.col + g.width);
     if !wrap || width == 0 || total <= width {
@@ -182,7 +188,13 @@ pub fn rows_from(
             }
         }
         let text_line = get_line(line);
-        let segs = line_segments(&text_line, cfg.width, cfg.tab_width, cfg.wrap, cfg.linebreak);
+        let segs = line_segments(
+            &text_line,
+            cfg.width,
+            cfg.tab_width,
+            cfg.wrap,
+            cfg.linebreak,
+        );
         let last_seg = segs.len() - 1;
         for (i, seg) in segs.into_iter().enumerate() {
             if max > 0 && out.len() >= max {
@@ -239,12 +251,111 @@ pub fn line_at_row(
     rows.get(row).map_or(shown - 1, |r| r.line())
 }
 
+/// Display rows buffer line `line` itself occupies: its wrapped
+/// segments plus virtual rows, 1 for a closed fold's start line, 0
+/// for a line hidden inside a closed fold.
+pub fn line_rows(
+    get_line: impl Fn(usize) -> String,
+    cfg: &Cfg,
+    line: usize,
+    shown: usize,
+) -> usize {
+    if line >= shown {
+        return 0;
+    }
+    let virt = cfg.virt_lines.get(&line).copied().unwrap_or(0);
+    if cfg.closed_folds.iter().any(|&(s, e)| s < line && line <= e) {
+        return 0;
+    }
+    if cfg.closed_folds.iter().any(|&(s, _)| s == line) {
+        return 1 + virt;
+    }
+    line_segments(
+        &get_line(line),
+        cfg.width,
+        cfg.tab_width,
+        cfg.wrap,
+        cfg.linebreak,
+    )
+    .len()
+        + virt
+}
+
+/// One display-row step from `pos` (for `gj`/`gk`): the same paint
+/// column on the next/previous segment of the same or the adjacent
+/// line. At the buffer's edges the position is unchanged.
+pub fn step_display(text: &ropey::Rope, cfg: &Cfg, pos: usize, down: bool) -> usize {
+    use crate::core::text::{last_line, line_end, line_start};
+    use crate::core::visual::{char_col, layout_line};
+    let len = text.len_chars();
+    let pos = pos.min(len);
+    let last = last_line(text);
+    let line = text.char_to_line(pos).min(last);
+    let ls = line_start(text, line);
+    let rel = pos - ls;
+    let line_text = text.slice(ls..line_end(text, line)).to_string();
+    let segs = line_segments(&line_text, cfg.width, cfg.tab_width, true, cfg.linebreak);
+    let si = segs
+        .iter()
+        .position(|s| rel < s.char_end)
+        .unwrap_or(segs.len() - 1);
+    let seg_indent = |idx: usize, tline: &str| {
+        if cfg.breakindent && idx > 0 {
+            line_indent(tline, cfg.tab_width)
+        } else {
+            0
+        }
+    };
+    let cur_col = char_col(&line_text, rel, cfg.tab_width);
+    let paint_col = seg_indent(si, &line_text) + cur_col - segs[si].col;
+    let (tline, tsegs, tsi) = if down {
+        if si + 1 < segs.len() {
+            (line, segs.clone(), si + 1)
+        } else if line < last {
+            let t = text
+                .slice(line_start(text, line + 1)..line_end(text, line + 1))
+                .to_string();
+            (
+                line + 1,
+                line_segments(&t, cfg.width, cfg.tab_width, true, cfg.linebreak),
+                0,
+            )
+        } else {
+            return pos;
+        }
+    } else if si > 0 {
+        (line, segs.clone(), si - 1)
+    } else if line > 0 {
+        let t = text
+            .slice(line_start(text, line - 1)..line_end(text, line - 1))
+            .to_string();
+        let ts = line_segments(&t, cfg.width, cfg.tab_width, true, cfg.linebreak);
+        let top = ts.len() - 1;
+        (line - 1, ts, top)
+    } else {
+        return pos;
+    };
+    let tls = line_start(text, tline);
+    let ttext = text.slice(tls..line_end(text, tline)).to_string();
+    let tseg = tsegs[tsi];
+    let want = paint_col + tseg.col - seg_indent(tsi, &ttext);
+    let glyphs = layout_line(&ttext, cfg.tab_width);
+    let target_rel = glyphs
+        .iter()
+        .filter(|g| g.char_start >= tseg.char_start && g.char_start < tseg.char_end)
+        .find(|g| g.col + g.width > want)
+        .map_or(tseg.char_end.min(ttext.chars().count()), |g| g.char_start);
+    tls + target_rel
+}
+
 /// Virtual-row counts per buffer line from a buffer's extmarks.
 pub fn virt_line_counts(buffer: &Buffer) -> HashMap<usize, usize> {
     let mut out: HashMap<usize, usize> = HashMap::new();
     for m in buffer.extmarks.all() {
         if !m.virt_lines.is_empty() {
-            let line = buffer.text.char_to_line(m.start.min(buffer.text.len_chars()));
+            let line = buffer
+                .text
+                .char_to_line(m.start.min(buffer.text.len_chars()));
             *out.entry(line).or_insert(0) += m.virt_lines.len();
         }
     }
@@ -266,7 +377,14 @@ mod tests {
     fn nowrap_is_one_segment() {
         assert_eq!(line_segments("abcdefgh", 3, 4, false, false).len(), 1);
         assert_eq!(line_segments("abcdefgh", 3, 4, false, true).len(), 1);
-        assert_eq!(line_segments("", 3, 4, true, false), vec![Seg { char_start: 0, char_end: 0, col: 0 }]);
+        assert_eq!(
+            line_segments("", 3, 4, true, false),
+            vec![Seg {
+                char_start: 0,
+                char_end: 0,
+                col: 0
+            }]
+        );
     }
 
     #[test]
@@ -281,13 +399,17 @@ mod tests {
     fn linebreak_prefers_whitespace() {
         let got = line_segments("aa bb cc", 4, 4, true, true);
         assert_eq!(
-            got.iter().map(|s| (s.char_start, s.char_end)).collect::<Vec<_>>(),
+            got.iter()
+                .map(|s| (s.char_start, s.char_end))
+                .collect::<Vec<_>>(),
             vec![(0, 3), (3, 6), (6, 8)]
         );
         // No whitespace to break at: hard break like nowrap mode.
         let got = line_segments("aaaaaa", 4, 4, true, true);
         assert_eq!(
-            got.iter().map(|s| (s.char_start, s.char_end)).collect::<Vec<_>>(),
+            got.iter()
+                .map(|s| (s.char_start, s.char_end))
+                .collect::<Vec<_>>(),
             vec![(0, 4), (4, 6)]
         );
     }
@@ -325,7 +447,9 @@ mod tests {
         };
         let rows = rows_from(get, &cfg, 0, 0, lines.len(), lines.len());
         assert_eq!(
-            rows.iter().filter(|r| matches!(r, Row::Virt { .. })).count(),
+            rows.iter()
+                .filter(|r| matches!(r, Row::Virt { .. }))
+                .count(),
             2
         );
         // Starting inside the fold jumps past it.

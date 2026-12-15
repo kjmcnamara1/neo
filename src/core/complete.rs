@@ -266,7 +266,14 @@ mod tests {
 
         assert_eq!(
             texts(complete_command_line("set ^b", root, &opts)),
-            Some((4, vec!["bufferline".into(), "bufferline_auto_hide".into()]))
+            Some((
+                4,
+                vec![
+                    "bufferline".into(),
+                    "breakindent".into(),
+                    "bufferline_auto_hide".into()
+                ]
+            ))
         );
 
         assert_eq!(

@@ -1788,7 +1788,21 @@ impl Session {
             v.sel.clone()
         };
         let focus = self.focused_pane_id(w);
-        let vertical = matches!(m, Motion::LineUp | Motion::LineDown);
+        // `gj`/`gk` move by display row when the pane wraps; without
+        // wrap they are plain line moves.
+        let display = matches!(m, Motion::DisplayLineDown | Motion::DisplayLineUp);
+        let wrapping = display
+            && self.pane(focus).is_some_and(|p| {
+                let o = self.buffer_options(w, p.buffer);
+                o.wrap
+                    && self.buffer(p.buffer).is_some_and(|b| {
+                        b.items.is_none()
+                            && b.multi.is_none()
+                            && b.term.is_none()
+                            && b.explorer.is_none()
+                    })
+            });
+        let vertical = matches!(m, Motion::LineUp | Motion::LineDown) || (display && !wrapping);
         let mut cols = None;
         let sel = if vertical {
             let tab_width = self.window_options(w).tab_width;
@@ -1800,7 +1814,7 @@ impl Session {
             let moved = apply_vertical(
                 &v.text,
                 &base,
-                m == Motion::LineUp,
+                matches!(m, Motion::LineUp | Motion::DisplayLineUp),
                 count,
                 extend,
                 &c,
@@ -1808,6 +1822,8 @@ impl Session {
             );
             cols = Some(c);
             moved
+        } else if display {
+            self.display_line_move(w, m == Motion::DisplayLineDown, count, &base, extend)
         } else if let Some(split) = self.term_split(w, m) {
             crate::core::motion::split_line_motion(&v.text, &base, m, extend, split)
         } else {
@@ -1825,6 +1841,45 @@ impl Session {
         if let Some(pane) = self.pane_mut(focus) {
             pane.sticky = cols.map(|c| (pane.selection.clone(), c));
         }
+    }
+
+    /// `gj`/`gk` with wrap on: each range steps `count` display rows
+    /// through the same expansion rendering uses.
+    fn display_line_move(
+        &mut self,
+        w: WindowId,
+        down: bool,
+        count: usize,
+        base: &Selection,
+        extend: bool,
+    ) -> Selection {
+        let v = self.view(w);
+        let focus = self.focused_pane_id(w);
+        let pane_buf = self.pane(focus).map_or_else(|| BufferId(0), |p| p.buffer);
+        let options = self.buffer_options(w, pane_buf);
+        let (folded, virt) = self.pane_display_inputs(focus);
+        let width = self
+            .text_rect(w, focus)
+            .map_or(1, |r| (r.width as usize).max(1));
+        let cfg = crate::core::display::Cfg {
+            width,
+            tab_width: options.tab_width,
+            wrap: true,
+            linebreak: options.linebreak,
+            breakindent: options.breakindent,
+            closed_folds: &folded,
+            virt_lines: &virt,
+        };
+        let len = v.text.len_chars();
+        let mut ranges = Vec::with_capacity(base.ranges().len());
+        for range in base.ranges() {
+            let mut pos = range.cursor().min(len);
+            for _ in 0..count.max(1) {
+                pos = crate::core::display::step_display(&v.text, &cfg, pos, down);
+            }
+            ranges.push(range.put_cursor(pos, len, extend));
+        }
+        Selection::new(ranges, base.primary_index())
     }
 
     /// Where the focused terminal's command line starts, for the line

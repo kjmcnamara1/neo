@@ -23,6 +23,9 @@ underline = true
 [Substitute]
 link = "IncSearch"
 
+[Folded]
+link = "Comment"
+
 [FlashMatch]
 link = "Search"
 

@@ -79,6 +79,9 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         relativenumber: win.options.relativenumber,
         sign_width: 0,
         list: None,
+        wrap: win.options.wrap,
+        linebreak: win.options.linebreak,
+        breakindent: win.options.breakindent,
     };
 
     let floats: Vec<_> = win
@@ -124,6 +127,9 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             list: opts.list.then(|| {
                 crate::core::options::ListChars::parse(&opts.listchars).unwrap_or_default()
             }),
+            wrap: opts.wrap,
+            linebreak: opts.linebreak,
+            breakindent: opts.breakindent,
             ..ctx
         };
         let rect = session.pane_body(w, pane_id, rect);
@@ -1170,6 +1176,12 @@ struct PaneCtx<'a> {
     sign_width: u16,
     /// Invisible character markers (`list` / `listchars`), when enabled.
     list: Option<crate::core::options::ListChars>,
+    /// Soft-wrap long lines onto continuation rows.
+    wrap: bool,
+    /// Break wrapped lines at whitespace where it fits.
+    linebreak: bool,
+    /// Shift wrapped continuations by the line's indent.
+    breakindent: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1225,6 +1237,9 @@ fn render_pane(
         relativenumber,
         sign_width,
         list,
+        wrap,
+        linebreak,
+        breakindent,
     } = *ctx;
     let yanked: &[(usize, usize)] = yank_flash
         .filter(|f| f.pane == pane.id && f.buffer == buffer.id && f.version == buffer.version)
@@ -1248,7 +1263,58 @@ fn render_pane(
     };
     let lines = buffer.line_count();
     let first = pane.scroll.min(lines);
-    let last = pane.scroll.saturating_add(rect.height as usize).min(lines);
+    // The selection, early: display rows and the phantom last line
+    // below depend on where the cursor is.
+    let shown_sel = pane.shown_selection();
+    let ranges = shown_sel.ranges();
+    let primary = shown_sel.primary_index();
+    let num_cursor = {
+        let r = &ranges[primary];
+        let pos = if mode == Mode::Insert {
+            r.head
+        } else {
+            r.cursor()
+        };
+        buffer.text.char_to_line(pos.min(buffer.text.len_chars()))
+    };
+    // The empty line after a final line ending is drawn only while the
+    // cursor is on it (Insert at the end of the file).
+    let shown_lines = if buffer.term.is_none() && num_cursor <= last_line(&buffer.text) {
+        last_line(&buffer.text) + 1
+    } else {
+        buffer.line_count()
+    };
+    // Display rows: wrap, closed folds and virtual lines expand buffer
+    // lines onto screen rows. Item, multi, terminal and explorer
+    // buffers keep the plain 1:1 mapping (their rows are bespoke).
+    let special = buffer.items.is_some()
+        || buffer.multi.is_some()
+        || buffer.term.is_some()
+        || buffer.explorer.is_some();
+    let virt_counts = if special {
+        std::collections::HashMap::new()
+    } else {
+        crate::core::display::virt_line_counts(buffer)
+    };
+    let dcfg = crate::core::display::Cfg {
+        width: rect.width as usize,
+        tab_width,
+        wrap: wrap && !special,
+        linebreak: linebreak && !special,
+        breakindent: breakindent && !special,
+        closed_folds: if special { &[][..] } else { &pane.folded[..] },
+        virt_lines: &virt_counts,
+    };
+    let wrap_active = dcfg.wrap;
+    let drows = crate::core::display::rows_from(
+        |i| buffer.line(i),
+        &dcfg,
+        first,
+        rect.height as usize,
+        shown_lines,
+        shown_lines,
+    );
+    let last = drows.last().map_or(first, |r| r.line() + 1).max(first);
     let visible = buffer.text.line_to_char(first)..buffer.text.line_to_char(last);
     let base_zero = Style::default();
     let syntax = match (&buffer.items, &buffer.multi, &buffer.term) {
@@ -1362,26 +1428,14 @@ fn render_pane(
             ..Style::default()
         },
     };
-    // Frozen selections draw as secondary ones.
-    let shown = pane.shown_selection();
-    let ranges = shown.ranges();
-    let primary = shown.primary_index();
     let mut terminal_cursor = None;
-    let hscroll = pane.hscroll;
+    // Wrapping replaces horizontal scrolling.
+    let hscroll = if wrap_active { 0 } else { pane.hscroll };
     let width = rect.width as usize;
     let suppress_cursorline = buffer
         .term
         .as_ref()
         .is_some_and(|t| mode == Mode::Insert || t.in_alt_screen());
-    let num_cursor = {
-        let r = &ranges[primary];
-        let pos = if mode == Mode::Insert {
-            r.head
-        } else {
-            r.cursor()
-        };
-        buffer.text.char_to_line(pos.min(buffer.text.len_chars()))
-    };
     // An explorer's cursorline is its cursor; elsewhere it follows focus
     // and hides in Insert mode.
     let cursor_row = (!suppress_cursorline
@@ -1415,34 +1469,73 @@ fn render_pane(
         .as_ref()
         .map(|ex| crate::core::explorer::decor_rows(&buffer.text, ex, first..last));
 
-    // The empty line after a final line ending is drawn only while the
-    // cursor is on it (Insert at the end of the file).
-    let shown = if buffer.term.is_none() && num_cursor <= last_line(&buffer.text) {
-        last_line(&buffer.text) + 1
-    } else {
-        buffer.line_count()
-    };
+    let folded_style = hl.resolve(pane.hl_ns, "Folded");
     for row in 0..rect.height {
-        let idx = pane.scroll.saturating_add(row as usize);
         let y = rect.y + row;
-        if idx >= shown {
+        let Some(drow) = drows.get(row as usize).copied() else {
             grid.put_line(full.x, y, full.width, "", normal, tab_width);
             if sign_w > 0 {
                 grid.put_line(full.x, y, sign_w, "", sign_col, tab_width);
             }
             continue;
+        };
+        if let crate::core::display::Row::Virt { line: vline, k } = drow {
+            grid.put_line(full.x, y, full.width, "", normal, tab_width);
+            if sign_w > 0 {
+                grid.put_line(full.x, y, sign_w, "", sign_col, tab_width);
+            }
+            if let Some(chunks) = ext.virt_rows.get(&vline).and_then(|rows| rows.get(k)) {
+                let mut col = 0usize;
+                for (text, st) in chunks {
+                    col = draw_eol_span(
+                        grid,
+                        (rect, y),
+                        0,
+                        col,
+                        text,
+                        normal.overlaid(*st),
+                        tab_width,
+                    );
+                }
+            }
+            continue;
         }
+        let (idx, seg, is_fold, fold_end) = match drow {
+            crate::core::display::Row::Text { line, seg } => (line, seg, false, line),
+            crate::core::display::Row::Fold { start, end } => (
+                start,
+                crate::core::display::Seg {
+                    char_start: 0,
+                    char_end: usize::MAX,
+                    col: 0,
+                },
+                true,
+                end,
+            ),
+            crate::core::display::Row::Virt { .. } => unreachable!(),
+        };
+        let first_seg = seg.char_start == 0;
         let line = buffer.line(idx);
         let line_start = buffer.text.line_to_char(idx);
         let line_end = line_start + line.chars().count();
         let glyphs = layout_line(&line, tab_width);
+        let is_last_seg = seg.char_end >= line_end - line_start;
+        // Paint-column shift for this segment: continuations start at
+        // the line's indent (breakindent) or column 0.
+        let indent = if wrap_active && breakindent && !first_seg {
+            crate::core::display::line_indent(&line, tab_width)
+        } else {
+            0
+        };
+        let shift: isize = indent as isize - seg.col as isize;
         let decor = decors.as_ref().and_then(|d| d.get(idx - first));
         let on_cursor = cursor_row == Some(idx);
         let is_multi_header = matches!(
             multi_rows.as_ref().and_then(|r| r.get(idx - first)),
             Some(Row::Header { .. })
         );
-        let row_list = pane_list.filter(|_| !is_multi_header);
+        // listchars paint whole lines; while wrapping they are off (v1).
+        let row_list = pane_list.filter(|_| !is_multi_header && !wrap_active);
         let trail_from = if row_list.is_some_and(|lc| lc.trail.is_some()) {
             line.chars().count()
                 - line
@@ -1477,7 +1570,11 @@ fn render_pane(
             if decor.is_some_and(|d| g.char_start >= d.visible) {
                 break;
             }
-            if g.col + g.width <= hscroll {
+            if g.char_start < seg.char_start || g.char_start >= seg.char_end {
+                continue;
+            }
+            let gcol = (g.col as isize + shift).max(0) as usize;
+            if gcol + g.width <= hscroll {
                 continue;
             }
             let (abs_start, abs_end) = (line_start + g.char_start, line_start + g.char_end);
@@ -1555,9 +1652,9 @@ fn render_pane(
                 None => style,
             };
             if let Some(ListGlyph::Tab((a, b, c_opt))) = list_glyph {
-                let end_col = (g.col + g.width).min(hscroll + width);
-                for col in g.col.max(hscroll)..end_col {
-                    let k = col - g.col;
+                let end_col = (gcol + g.width).min(hscroll + width);
+                for col in gcol.max(hscroll)..end_col {
+                    let k = col - gcol;
                     let ch = if k == 0 {
                         label.map_or(a, |(l, _)| l)
                     } else if let Some(c) = c_opt.filter(|_| k + 1 == g.width) {
@@ -1573,19 +1670,19 @@ fn render_pane(
                         style,
                     );
                 }
-                if g.col + g.width > hscroll + width {
+                if gcol + g.width > hscroll + width {
                     break;
                 }
                 continue;
             }
-            if g.col < hscroll {
+            if gcol < hscroll {
                 // Cut by the left edge: the visible part is blank.
-                for c in hscroll..(g.col + g.width).min(hscroll + width) {
+                for c in hscroll..(gcol + g.width).min(hscroll + width) {
                     grid.put(rect.x + (c - hscroll) as u16, y, " ", style);
                 }
                 continue;
             }
-            let off = g.col - hscroll;
+            let off = gcol - hscroll;
             if off + g.width > width {
                 break;
             }
@@ -1617,14 +1714,40 @@ fn render_pane(
 
         // A label after a match that ends the line goes in the virtual
         // cell just past the last glyph.
-        if let Some(&(l, rainbow)) = flash_labels.get(&line_end) {
-            let col = glyphs.last().map_or(0, |g| g.col + g.width);
+        if is_last_seg
+            && !is_fold
+            && let Some(&(l, rainbow)) = flash_labels.get(&line_end)
+        {
+            let col = glyphs
+                .last()
+                .map_or(0, |g| (g.col + g.width) as isize + shift)
+                .max(0) as usize;
             if col >= hscroll && col - hscroll < width {
                 grid.put(
                     rect.x + (col - hscroll) as u16,
                     y,
                     &l.to_string(),
                     flash_label_style(rainbow),
+                );
+            }
+        }
+
+        if is_fold {
+            // The fold row: the start line, then how much it hides.
+            let total = glyphs.last().map_or(0, |g| g.col + g.width);
+            let start_col = total.min(hscroll + width);
+            let suffix = format!(" ⋯ +{}", fold_end - idx);
+            for (k, ch) in suffix.chars().enumerate() {
+                let col = start_col + k;
+                if col < hscroll || col - hscroll >= width {
+                    break;
+                }
+                let mut buf = [0u8; 4];
+                grid.put(
+                    rect.x + (col - hscroll) as u16,
+                    y,
+                    ch.encode_utf8(&mut buf),
+                    row_normal.overlaid(folded_style),
                 );
             }
         }
@@ -1663,7 +1786,7 @@ fn render_pane(
             }
         }
 
-        if sign_w > 0 {
+        if sign_w > 0 && (first_seg || is_fold) {
             let sign_base = if on_cursor {
                 sign_col.overlaid(cursorline_style)
             } else {
@@ -1700,6 +1823,7 @@ fn render_pane(
                 grid.put_line(rect.x, y, rect.width, &rule, separator, tab_width);
             }
             _ if num_w > 0
+                && (first_seg || is_fold)
                 && buffer.multi.is_none()
                 && buffer.explorer.is_none()
                 && buffer.items.is_none() =>
@@ -1732,32 +1856,37 @@ fn render_pane(
             _ => {}
         }
 
-        let mut eol_col = glyphs.last().map_or(0, |g| g.col + g.width);
-        if let Some(d) = diags.eol.get(&idx) {
-            // One cell after the line's last cell.
-            let first = d.message.lines().next().unwrap_or("");
-            eol_col = draw_eol_span(
-                grid,
-                (rect, y),
-                hscroll,
-                eol_col + 1,
-                &format!("■ {first}"),
-                row_normal.overlaid(virtual_text[d.severity as usize - 1]),
-                tab_width,
-            );
-        }
-        if let Some(chunks) = ext.virt_text.get(&idx) {
-            let mut col = eol_col + 1;
-            for (text, st) in chunks {
-                col = draw_eol_span(
+        let mut eol_col = glyphs
+            .last()
+            .map_or(0, |g| ((g.col + g.width) as isize + shift).max(0) as usize);
+        // End-of-line virtual text belongs to the line's last row.
+        if !is_fold && is_last_seg {
+            if let Some(d) = diags.eol.get(&idx) {
+                // One cell after the line's last cell.
+                let first = d.message.lines().next().unwrap_or("");
+                eol_col = draw_eol_span(
                     grid,
                     (rect, y),
                     hscroll,
-                    col,
-                    text,
-                    row_normal.overlaid(*st),
+                    eol_col + 1,
+                    &format!("■ {first}"),
+                    row_normal.overlaid(virtual_text[d.severity as usize - 1]),
                     tab_width,
                 );
+            }
+            if let Some(chunks) = ext.virt_text.get(&idx) {
+                let mut col = eol_col + 1;
+                for (text, st) in chunks {
+                    col = draw_eol_span(
+                        grid,
+                        (rect, y),
+                        hscroll,
+                        col,
+                        text,
+                        row_normal.overlaid(*st),
+                        tab_width,
+                    );
+                }
             }
         }
         if let Some(lc) = row_list
@@ -1804,13 +1933,20 @@ fn render_pane(
             // In an explorer the hidden suffix takes no cells: a cursor in
             // it (or on the line break) sits just after the name.
             let rel = decor.map_or(pos - line_start, |d| (pos - line_start).min(d.visible));
-            let (col, cw) = glyphs
+            let found = glyphs
                 .iter()
-                .find(|g| g.char_start <= rel && rel < g.char_end)
-                .map_or_else(
-                    || (char_col(&line, rel, tab_width), 1),
-                    |g| (g.col, g.width),
-                );
+                .find(|g| g.char_start <= rel && rel < g.char_end);
+            let (col, cw) = match found {
+                Some(g) if g.char_start >= seg.char_start && g.char_start < seg.char_end => {
+                    (((g.col as isize + shift).max(0)) as usize, g.width)
+                }
+                Some(_) => continue,
+                None if is_last_seg => (
+                    ((char_col(&line, rel, tab_width) as isize + shift).max(0) as usize),
+                    1,
+                ),
+                None => continue,
+            };
             if col < hscroll || col - hscroll >= width {
                 continue;
             }
@@ -1851,6 +1987,8 @@ struct ExtMarks {
     hl: Vec<Style>,
     line_hl: HashMap<usize, Style>,
     virt_text: HashMap<usize, Vec<(String, Style)>>,
+    /// Virtual lines per buffer line, marks in (priority, id) order.
+    virt_rows: HashMap<usize, Vec<Vec<(String, Style)>>>,
     signs: HashMap<usize, (String, Style)>,
     number_hl: HashMap<usize, Style>,
 }
@@ -1915,13 +2053,30 @@ fn extmark_layers<'a>(
                 }
             }
         }
-        if !m.virt_text.is_empty() {
+        if !m.virt_text.is_empty() && m.virt_text_pos == crate::core::extmark::VirtTextPos::Eol {
             let row = buffer.text.char_to_line(m.start.min(len));
             if lines.contains(&row) {
                 let entry = out.virt_text.entry(row).or_default();
                 for (text, group) in &m.virt_text {
                     let st = group.as_deref().map_or(Style::default(), &mut resolve);
                     entry.push((text.clone(), st));
+                }
+            }
+        }
+        if !m.virt_lines.is_empty() {
+            let row = buffer.text.char_to_line(m.start.min(len));
+            if lines.contains(&row) {
+                let entry = out.virt_rows.entry(row).or_default();
+                for vline in &m.virt_lines {
+                    entry.push(
+                        vline
+                            .iter()
+                            .map(|(text, group)| {
+                                let st = group.as_deref().map_or(Style::default(), &mut resolve);
+                                (text.clone(), st)
+                            })
+                            .collect(),
+                    );
                 }
             }
         }
@@ -2740,6 +2895,72 @@ mod tests {
         let fr = frame(&f);
         assert_eq!(fr.grid.get(9, 1).style.bg, bg, "focused (right)");
         assert_ne!(fr.grid.get(1, 1).style.bg, bg, "unfocused (left)");
+    }
+
+    #[test]
+    fn wrap_splits_long_lines_onto_continuation_rows() {
+        let mut f = fx(8, 4, "abcdefghij\nxy\n");
+        f.s.window_mut(f.w).unwrap().options.wrap = true;
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 0).trim_end(), "abcdefgh");
+        assert_eq!(row_of(&fr, 1).trim_end(), "ij");
+        assert_eq!(row_of(&fr, 2).trim_end(), "xy");
+    }
+
+    #[test]
+    fn nowrap_keeps_horizontal_scrolling() {
+        let f = fx(8, 4, "abcdefghij\nxy\n");
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 0).trim_end(), "abcdefgh");
+        assert_eq!(row_of(&fr, 1).trim_end(), "xy");
+    }
+
+    #[test]
+    fn breakindent_shifts_continuations() {
+        let mut f = fx(8, 4, "  abcdefghij\n");
+        let win = f.s.window_mut(f.w).unwrap();
+        win.options.wrap = true;
+        win.options.breakindent = true;
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 0).trim_end(), "  abcdef");
+        assert_eq!(row_of(&fr, 1).trim_end(), "  ghij");
+    }
+
+    #[test]
+    fn gj_gk_move_by_display_row_when_wrapping() {
+        use crate::core::motion::Motion;
+        let mut f = fx(8, 4, "abcdefghij\nxy\n");
+        f.s.window_mut(f.w).unwrap().options.wrap = true;
+        let cursor = |f: &Fx| {
+            let win = f.s.window(f.w).unwrap();
+            f.s.pane(win.focus).unwrap().selection.primary().cursor()
+        };
+        assert_eq!(cursor(&f), 0);
+        f.s.apply(f.w, Action::Move(Motion::DisplayLineDown))
+            .unwrap();
+        assert_eq!(cursor(&f), 8, "gj stays on the wrapped line");
+        f.s.apply(f.w, Action::Move(Motion::DisplayLineDown))
+            .unwrap();
+        assert_eq!(cursor(&f), 11, "gj crosses to the next line");
+        f.s.apply(f.w, Action::Move(Motion::DisplayLineUp)).unwrap();
+        assert_eq!(cursor(&f), 8, "gk returns to the continuation");
+    }
+
+    #[test]
+    fn wrapped_cursor_scrolls_by_display_rows() {
+        let content = "aaaaaaaaaa\nbbbbbbbbbb\ncccccccccc\ndddddddddd\n";
+        let mut f = fx(8, 3, content);
+        f.s.window_mut(f.w).unwrap().options.wrap = true;
+        // Each line wraps to 2 rows in a 3-row pane; going to the end
+        // must scroll so the last line's rows are on screen.
+        f.s.apply(f.w, Action::Move(crate::core::motion::Motion::FileEnd))
+            .unwrap();
+        let fr = frame(&f);
+        let shown: Vec<String> = (0..3).map(|y| row_of(&fr, y)).collect();
+        assert!(
+            shown.iter().any(|r| r.trim_end() == "dd"),
+            "last wrapped row visible: {shown:?}"
+        );
     }
 
     #[test]

@@ -2695,7 +2695,7 @@ mod tests {
             &mut f,
             r#"
             local opts = neo.options()
-            assert(#opts == 30)
+            assert(#opts == 37)
             local by = {}
             for _, o in ipairs(opts) do
                 by[o.name] = o
