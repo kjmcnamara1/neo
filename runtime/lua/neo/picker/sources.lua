@@ -272,6 +272,8 @@ end
 M.lsp_references = lsp("references", "References")
 M.lsp_symbols = lsp("document_symbols", "Symbols")
 M.lsp_workspace_symbols = lsp("workspace_symbols", "Workspace symbols", true)
+M.lsp_incoming_calls = lsp("incoming_calls", "Incoming calls")
+M.lsp_outgoing_calls = lsp("outgoing_calls", "Outgoing calls")
 
 -- Items already in `opts.buf` (multi-result goto).
 M.locations = { title = "Locations" }

@@ -24,6 +24,10 @@ pub enum ItemsKind {
     /// Live: asked again with each query.
     WorkspaceSymbols,
     Goto(GotoKind),
+    /// `prepareCallHierarchy`, then `CallsOf` for its first item;
+    /// `true` for incoming calls.
+    Calls(bool),
+    CallsOf(bool),
 }
 
 impl ItemsKind {
@@ -33,6 +37,9 @@ impl ItemsKind {
             ItemsKind::DocumentSymbols => "textDocument/documentSymbol",
             ItemsKind::WorkspaceSymbols => "workspace/symbol",
             ItemsKind::Goto(k) => k.method(),
+            ItemsKind::Calls(_) => "textDocument/prepareCallHierarchy",
+            ItemsKind::CallsOf(true) => "callHierarchy/incomingCalls",
+            ItemsKind::CallsOf(false) => "callHierarchy/outgoingCalls",
         }
     }
 
@@ -42,6 +49,7 @@ impl ItemsKind {
             ItemsKind::DocumentSymbols => "documentSymbolProvider",
             ItemsKind::WorkspaceSymbols => "workspaceSymbolProvider",
             ItemsKind::Goto(k) => k.provider(),
+            ItemsKind::Calls(_) | ItemsKind::CallsOf(_) => "callHierarchyProvider",
         }
     }
 
@@ -51,6 +59,8 @@ impl ItemsKind {
             ItemsKind::DocumentSymbols => "document symbols",
             ItemsKind::WorkspaceSymbols => "workspace symbols",
             ItemsKind::Goto(k) => k.label(),
+            ItemsKind::Calls(true) | ItemsKind::CallsOf(true) => "incoming calls",
+            ItemsKind::Calls(false) | ItemsKind::CallsOf(false) => "outgoing calls",
         }
     }
 
@@ -64,6 +74,8 @@ impl ItemsKind {
             "declaration" => ItemsKind::Goto(GotoKind::Declaration),
             "type_definition" => ItemsKind::Goto(GotoKind::TypeDefinition),
             "implementation" => ItemsKind::Goto(GotoKind::Implementation),
+            "incoming_calls" => ItemsKind::Calls(true),
+            "outgoing_calls" => ItemsKind::Calls(false),
             _ => return None,
         })
     }
@@ -221,7 +233,8 @@ impl Session {
                 p["context"] = json!({ "includeDeclaration": true });
                 p
             }
-            ItemsKind::Goto(_) => self.lsp_position_params(w, id),
+            ItemsKind::Goto(_) | ItemsKind::Calls(_) => self.lsp_position_params(w, id),
+            ItemsKind::CallsOf(_) => return Err("calls need a prepared item".to_string()),
             ItemsKind::DocumentSymbols => {
                 let uri = &self.lsp.clients[&id].docs[&doc].uri;
                 json!({ "textDocument": { "uri": uri } })
@@ -276,6 +289,15 @@ impl Session {
         if self.buffer(list).is_none_or(|b| b.items.is_none()) {
             return;
         }
+        if let ItemsKind::Calls(incoming) = kind
+            && let Some(item) = v.as_array().and_then(|a| a.first())
+            && let Some(c) = self.lsp.clients.get_mut(&id)
+        {
+            let kind = ItemsKind::CallsOf(incoming);
+            let pending = Pending::Items { w, list, doc, kind };
+            c.request(kind.method(), json!({ "item": item }), pending);
+            return;
+        }
         let items = self.lsp_list(id, w, doc, kind, v);
         self.set_items(list, items);
         if let Some(l) = self.buffer_mut(list).and_then(|b| b.items.as_mut()) {
@@ -317,6 +339,28 @@ impl Session {
                 let mut out = Vec::new();
                 for s in v.as_array().into_iter().flatten() {
                     self.symbol_items(&mut texts, (doc, enc), s, 0, &mut out);
+                }
+                out
+            }
+            ItemsKind::Calls(_) => Vec::new(),
+            ItemsKind::CallsOf(incoming) => {
+                let side = if incoming { "from" } else { "to" };
+                let mut out = Vec::new();
+                for call in v.as_array().into_iter().flatten() {
+                    let it = &call[side];
+                    let name = it["name"].as_str().unwrap_or("?");
+                    let mut item = symbol_text(0, name, symbol_kind(it), it["detail"].as_str());
+                    if let Some(path) = it["uri"].as_str().and_then(uri_to_path) {
+                        let r = it.get("selectionRange").or(it.get("range"));
+                        if let (Some(r), Some(t)) = (
+                            r.and_then(|r| serde_json::from_value::<LspRange>(r.clone()).ok()),
+                            texts.get(&path),
+                        ) {
+                            item.pos = Some(row_col(t, r.start, enc));
+                        }
+                        item.target = Some(Target::Path(path));
+                    }
+                    out.push(item);
                 }
                 out
             }

@@ -11,7 +11,8 @@ use crate::core::items::{ItemPos, Target};
 
 const LIST_CAPS: &str = r#"{"textDocumentSync": 2, "definitionProvider": true,
     "referencesProvider": true, "documentSymbolProvider": true,
-    "workspaceSymbolProvider": true, "positionEncoding": "utf-16"}"#;
+    "workspaceSymbolProvider": true, "callHierarchyProvider": true,
+    "positionEncoding": "utf-16"}"#;
 
 fn list(l: &mut L) -> BufferId {
     let b = l.f.s.create_scratch(None, true);
@@ -149,4 +150,32 @@ fn several_goto_results_open_the_picker() {
     assert_eq!(l.msg(), "pick locations definitions 2");
     // No jump happened.
     assert_eq!(l.f.buffer_of(l.f.focus()), a);
+}
+
+#[test]
+fn incoming_calls_prepare_then_list_callers() {
+    let mut l = lfx("");
+    let (id, _) = l.running("a.fk", "fn foo\nfn bar\n", caps(LIST_CAPS));
+    let b = list(&mut l);
+    l.f.s.lsp_items(l.f.w, b, ItemsKind::Calls(true)).unwrap();
+    let out = l.f.s.take_lsp_outbox();
+    let rid = request_id(&out, "textDocument/prepareCallHierarchy");
+    let a = super::uri::path_to_uri(&l.proj.join("a.fk"));
+    let r = |line: u32| json!({"start": {"line": line, "character": 3}, "end": {"line": line, "character": 6}});
+    let foo = json!({"name": "foo", "kind": 12, "uri": a, "range": r(0), "selectionRange": r(0)});
+    l.input(id, Message::reply(rid, json!([foo.clone()])));
+    let out = l.f.s.take_lsp_outbox();
+    let rid = request_id(&out, "callHierarchy/incomingCalls");
+    assert_eq!(
+        super::tests::params(&out, "callHierarchy/incomingCalls")["item"],
+        foo
+    );
+    let bar = json!({"name": "bar", "kind": 12, "uri": a, "range": r(1), "selectionRange": r(1), "detail": "fn()"});
+    l.input(
+        id,
+        Message::reply(rid, json!([{"from": bar, "fromRanges": []}])),
+    );
+    assert_eq!(texts(&l, b), ["bar  Function  fn()"]);
+    assert_eq!(item(&l, b, 0).pos, Some(ItemPos { row: 1, col: 3 }));
+    assert!(!l.f.s.buffer(b).unwrap().items.as_ref().unwrap().running);
 }

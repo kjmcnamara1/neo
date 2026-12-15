@@ -366,7 +366,7 @@ function neo_items.files(buf_id, opts) end
 function neo_items.grep(buf_id, opts) end
 
 ---@param buf_id integer
----@param kind string
+---@param kind "references"|"document_symbols"|"workspace_symbols"|"definition"|"declaration"|"type_definition"|"implementation"|"incoming_calls"|"outgoing_calls"
 function neo_items.lsp(buf_id, kind) end
 
 ---@param buf_id integer
