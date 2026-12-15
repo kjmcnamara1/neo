@@ -244,10 +244,11 @@ mod tests {
         assert_eq!(cl.detail, "true");
 
         let (_, rn) = complete_command_line("set rn", root, &opts).unwrap();
-        assert_eq!(rn[0].text, "relativenumber");
+        assert_eq!(rn[0].text, "rainbow_delimiters");
+        assert_eq!(rn[1].text, "relativenumber");
 
         assert_eq!(
-            texts(complete_command_line("set rnb", root, &opts)),
+            texts(complete_command_line("set reln", root, &opts)),
             Some((4, vec!["relativenumber".into()]))
         );
 
@@ -271,6 +272,7 @@ mod tests {
                 vec![
                     "bufferline".into(),
                     "breakindent".into(),
+                    "bigfile_threshold".into(),
                     "bufferline_auto_hide".into()
                 ]
             ))

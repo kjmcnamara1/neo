@@ -25,9 +25,9 @@
 
 ### Task 1: Options and default groups
 
-- [ ] `scrollbar`, `rainbow_delimiters`, `dim_scope`, `bigfile_threshold` in `options.rs` (infos/slots/overlay/get/apply).
-- [ ] Default groups: `SnacksIndent1..8`, `SnacksIndentScope1..8`, `RainbowDelimiter*`, `ScrollbarThumb`, `Dim`.
-- [ ] Commit `feat: visual options (scrollbar, rainbow delimiters, dim scope, bigfile)`.
+- [x] `scrollbar`, `rainbow_delimiters`, `dim_scope`, `bigfile_threshold` in `options.rs` (infos/slots/overlay/get/apply).
+- [x] Default groups: `SnacksIndent1..8`, `SnacksIndentScope1..8`, `RainbowDelimiter*`, `ScrollbarThumb`, `Dim`.
+- [x] Commit `feat: visual options (scrollbar, rainbow delimiters, dim scope, bigfile)`.
 
 ### Task 2: Indent guides, dim scope, bigfile guard (`3.7`, `3.13`)
 

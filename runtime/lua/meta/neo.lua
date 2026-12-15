@@ -37,6 +37,10 @@
 ---@field confirm boolean
 ---@field undofile boolean
 ---@field undolevels integer 0..100000 (default 10000)
+---@field bigfile_threshold integer 0..100000000 (default 1500000)
+---@field dim_scope boolean
+---@field rainbow_delimiters boolean
+---@field scrollbar boolean
 
 ---@class NeoBufOptions : NeoOptions
 ---@field filetype string

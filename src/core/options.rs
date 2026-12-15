@@ -191,7 +191,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 37] = [
+pub const OPTION_INFOS: [OptionInfo; 41] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -211,6 +211,11 @@ pub const OPTION_INFOS: [OptionInfo; 37] = [
         name: "autowrite",
         kind: OptionKind::Bool,
         description: "write modified buffers when leaving them",
+    },
+    OptionInfo {
+        name: "bigfile_threshold",
+        kind: OptionKind::Int { min: 0, max: 100_000_000 },
+        description: "buffers over this many bytes skip syntax and heavy visuals",
     },
     OptionInfo {
         name: "breakindent",
@@ -251,6 +256,11 @@ pub const OPTION_INFOS: [OptionInfo; 37] = [
         name: "cursorline",
         kind: OptionKind::Bool,
         description: "highlight the cursor line",
+    },
+    OptionInfo {
+        name: "dim_scope",
+        kind: OptionKind::Bool,
+        description: "dim lines outside the cursor's fold scope",
     },
     OptionInfo {
         name: "expandtab",
@@ -313,9 +323,19 @@ pub const OPTION_INFOS: [OptionInfo; 37] = [
         description: "show one statusline per tiled pane",
     },
     OptionInfo {
+        name: "rainbow_delimiters",
+        kind: OptionKind::Bool,
+        description: "colour brackets by nesting depth",
+    },
+    OptionInfo {
         name: "relativenumber",
         kind: OptionKind::Bool,
         description: "show line distances from the cursor line",
+    },
+    OptionInfo {
+        name: "scrollbar",
+        kind: OptionKind::Bool,
+        description: "show a scrollbar with diagnostic/search/todo markers",
     },
     OptionInfo {
         name: "scrolloff",
@@ -383,8 +403,8 @@ pub const OPTION_INFOS: [OptionInfo; 37] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 37] = {
-    let mut out = [""; 37];
+pub const OPTION_NAMES: [&str; 41] = {
+    let mut out = [""; 41];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -459,6 +479,14 @@ pub struct Options {
     pub foldlevel: usize,
     /// Maximum pinned ancestor rows (0: off).
     pub sticky_context: usize,
+    /// Buffers over this many bytes skip syntax and heavy visuals.
+    pub bigfile_threshold: usize,
+    /// Dim lines outside the cursor's fold scope.
+    pub dim_scope: bool,
+    /// Colour brackets by nesting depth.
+    pub rainbow_delimiters: bool,
+    /// Show a scrollbar with markers on the pane's right edge.
+    pub scrollbar: bool,
 }
 
 impl Default for Options {
@@ -502,6 +530,10 @@ impl Default for Options {
             foldmethod: FoldMethod::Indent,
             foldlevel: 99,
             sticky_context: 0,
+            bigfile_threshold: 1_500_000,
+            dim_scope: false,
+            rainbow_delimiters: false,
+            scrollbar: false,
         }
     }
 }
@@ -518,6 +550,7 @@ pub struct OptionsLayer {
     pub which_key_columns: Option<usize>,
     pub foldlevel: Option<usize>,
     pub sticky_context: Option<usize>,
+    pub bigfile_threshold: Option<usize>,
     pub cursorline: Option<bool>,
     pub ignorecase: Option<bool>,
     pub smartcase: Option<bool>,
@@ -547,6 +580,9 @@ pub struct OptionsLayer {
     pub linebreak: Option<bool>,
     pub breakindent: Option<bool>,
     pub foldenable: Option<bool>,
+    pub dim_scope: Option<bool>,
+    pub rainbow_delimiters: Option<bool>,
+    pub scrollbar: Option<bool>,
 }
 
 fn check(name: &str, value: usize, min: usize, max: usize) -> Result<(), String> {
@@ -568,6 +604,7 @@ impl OptionsLayer {
             "which_key_columns" => Some(&mut self.which_key_columns),
             "foldlevel" => Some(&mut self.foldlevel),
             "sticky_context" => Some(&mut self.sticky_context),
+            "bigfile_threshold" => Some(&mut self.bigfile_threshold),
             _ => None,
         }
     }
@@ -598,6 +635,9 @@ impl OptionsLayer {
             "linebreak" => Some(&mut self.linebreak),
             "breakindent" => Some(&mut self.breakindent),
             "foldenable" => Some(&mut self.foldenable),
+            "dim_scope" => Some(&mut self.dim_scope),
+            "rainbow_delimiters" => Some(&mut self.rainbow_delimiters),
+            "scrollbar" => Some(&mut self.scrollbar),
             _ => None,
         }
     }
@@ -650,6 +690,10 @@ impl OptionsLayer {
         ov!(linebreak);
         ov!(breakindent);
         ov!(foldenable);
+        ov!(bigfile_threshold);
+        ov!(dim_scope);
+        ov!(rainbow_delimiters);
+        ov!(scrollbar);
         if let Some(cs) = &top.commentstring {
             self.commentstring = Some(cs.clone());
         }
@@ -768,6 +812,7 @@ impl Options {
             "which_key_columns" => Some(OptionValue::Int(self.which_key_columns)),
             "foldlevel" => Some(OptionValue::Int(self.foldlevel)),
             "sticky_context" => Some(OptionValue::Int(self.sticky_context)),
+            "bigfile_threshold" => Some(OptionValue::Int(self.bigfile_threshold)),
             "cursorline" => Some(OptionValue::Bool(self.cursorline)),
             "ignorecase" => Some(OptionValue::Bool(self.ignorecase)),
             "smartcase" => Some(OptionValue::Bool(self.smartcase)),
@@ -792,6 +837,9 @@ impl Options {
             "linebreak" => Some(OptionValue::Bool(self.linebreak)),
             "breakindent" => Some(OptionValue::Bool(self.breakindent)),
             "foldenable" => Some(OptionValue::Bool(self.foldenable)),
+            "dim_scope" => Some(OptionValue::Bool(self.dim_scope)),
+            "rainbow_delimiters" => Some(OptionValue::Bool(self.rainbow_delimiters)),
+            "scrollbar" => Some(OptionValue::Bool(self.scrollbar)),
             "foldmethod" => Some(OptionValue::Str(self.foldmethod.as_str().to_string())),
             "clipboard" => Some(OptionValue::Str(self.clipboard.as_str().to_string())),
             "signcolumn" => Some(OptionValue::Str(self.signcolumn.as_str().to_string())),
@@ -856,6 +904,7 @@ impl Options {
         self.which_key_columns = l.which_key_columns.unwrap_or(self.which_key_columns);
         self.foldlevel = l.foldlevel.unwrap_or(self.foldlevel);
         self.sticky_context = l.sticky_context.unwrap_or(self.sticky_context);
+        self.bigfile_threshold = l.bigfile_threshold.unwrap_or(self.bigfile_threshold);
         self.cursorline = l.cursorline.unwrap_or(self.cursorline);
         self.ignorecase = l.ignorecase.unwrap_or(self.ignorecase);
         self.smartcase = l.smartcase.unwrap_or(self.smartcase);
@@ -882,6 +931,9 @@ impl Options {
         self.linebreak = l.linebreak.unwrap_or(self.linebreak);
         self.breakindent = l.breakindent.unwrap_or(self.breakindent);
         self.foldenable = l.foldenable.unwrap_or(self.foldenable);
+        self.dim_scope = l.dim_scope.unwrap_or(self.dim_scope);
+        self.rainbow_delimiters = l.rainbow_delimiters.unwrap_or(self.rainbow_delimiters);
+        self.scrollbar = l.scrollbar.unwrap_or(self.scrollbar);
         self.foldmethod = l.foldmethod.unwrap_or(self.foldmethod);
         if let Some(cs) = &l.commentstring {
             self.commentstring = cs.clone();

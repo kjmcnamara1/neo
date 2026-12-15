@@ -29,6 +29,81 @@ link = "Comment"
 [Context]
 link = "Comment"
 
+[SnacksIndent1]
+fg = 238
+
+[SnacksIndent2]
+fg = 239
+
+[SnacksIndent3]
+fg = 240
+
+[SnacksIndent4]
+fg = 241
+
+[SnacksIndent5]
+fg = 242
+
+[SnacksIndent6]
+fg = 243
+
+[SnacksIndent7]
+fg = 244
+
+[SnacksIndent8]
+fg = 245
+
+[SnacksIndentScope1]
+fg = 244
+
+[SnacksIndentScope2]
+fg = 245
+
+[SnacksIndentScope3]
+fg = 246
+
+[SnacksIndentScope4]
+fg = 247
+
+[SnacksIndentScope5]
+fg = 248
+
+[SnacksIndentScope6]
+fg = 249
+
+[SnacksIndentScope7]
+fg = 250
+
+[SnacksIndentScope8]
+fg = 251
+
+[RainbowDelimiterRed]
+fg = "red"
+
+[RainbowDelimiterYellow]
+fg = "yellow"
+
+[RainbowDelimiterBlue]
+fg = "blue"
+
+[RainbowDelimiterOrange]
+fg = "bright_red"
+
+[RainbowDelimiterGreen]
+fg = "green"
+
+[RainbowDelimiterViolet]
+fg = "magenta"
+
+[RainbowDelimiterCyan]
+fg = "cyan"
+
+[ScrollbarThumb]
+fg = 245
+
+[Dim]
+fg = 243
+
 [FlashMatch]
 link = "Search"
 
