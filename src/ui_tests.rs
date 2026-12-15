@@ -241,3 +241,32 @@ fn snippets_expand_with_tab_stops_and_words_complete_locally() {
     let menu = f.win().menu.as_ref().expect("word menu");
     assert_eq!(menu.items[0].label, "other_thing");
 }
+
+#[test]
+fn external_formatter_runs_on_save_and_space_f() {
+    let mut f = ux("");
+    let p = f.root().join("a.sh");
+    std::fs::write(&p, "keep\nb\na\nkeep2\n").unwrap();
+    f.do_(crate::core::action::Action::OpenFile {
+        path: p.clone(),
+        force: false,
+    });
+    // `sort` stands in for a formatter; the unchanged head stays put.
+    lua(
+        &mut f,
+        r#"require("neo.format").setup {
+             formatters = { sorter = { cmd = { "sort" } } },
+             formatters_by_ft = { bash = { "missing_tool", "sorter" } },
+           }
+           require("neo.format").config.formatters.missing_tool = { cmd = { "/nonexistent/fmt" } }"#,
+    );
+    f.do_(crate::core::action::Action::Write { path: None });
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\nb\nkeep\nkeep2\n");
+    let b = f.buffer_of(f.focus()).0;
+    lua(
+        &mut f,
+        &format!("neo.buf.set_lines({b}, {{ 'z', 'y', '' }})"),
+    );
+    keys(&mut f, "space F");
+    assert_eq!(f.text(), "y\nz\n");
+}

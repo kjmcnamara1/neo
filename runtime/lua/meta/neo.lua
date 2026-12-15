@@ -617,3 +617,10 @@ function neo.toast_history() end
 --- symbol with its 0-based `{ row, col }`.
 ---@return { text: string, pos?: integer[] }[]
 function neo.breadcrumbs() end
+
+--- Runs `cmd` to completion, blocking the editor (bounded by
+--- `opts.timeout_ms`, default 5000). `error` is set when it can't start.
+---@param cmd string[]
+---@param opts? NeoJobOpts
+---@return NeoJobResult
+function neo.system(cmd, opts) end

@@ -1149,11 +1149,46 @@ pub(super) fn install<'s>(
         )?,
     )?;
     neo.set(
+        "system",
+        scope.create_function(move |lua, (cmd, opts): (Vec<String>, Option<Table>)| {
+            if cmd.is_empty() {
+                return Err(rt("neo.system: cmd must not be empty"));
+            }
+            let req = {
+                let mut h = borrow()?;
+                let (s, w) = h.run()?;
+                let (cwd, stdin, env, timeout) = parse_job_opts(s, w, opts.as_ref())?;
+                crate::core::session::JobRequest {
+                    id: 0,
+                    cmd,
+                    cwd,
+                    stdin,
+                    env,
+                    // Blocks the server: always bounded.
+                    timeout: Some(timeout.unwrap_or(SYSTEM_TIMEOUT)),
+                    cancel: Default::default(),
+                }
+            };
+            let r = crate::server::run_job(req);
+            let t = lua.create_table()?;
+            t.set("status", r.status)?;
+            t.set("code", r.status)?;
+            t.set("stdout", lua.create_string(&r.stdout)?)?;
+            t.set("stderr", lua.create_string(&r.stderr)?)?;
+            t.set("timed_out", r.timed_out)?;
+            t.set("error", r.error)?;
+            Ok(t)
+        })?,
+    )?;
+    neo.set(
         "job_cancel",
         run_fn!(|_lua, s, _w, id: u64| Ok(s.cancel_job(id))),
     )?;
     Ok(())
 }
+
+/// `neo.system`'s timeout when the caller gives none.
+const SYSTEM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Stateless helpers registered directly in `new_state` (available in `init.lua`).
 pub(super) fn install_stateless(lua: &Lua) -> mlua::Result<()> {
