@@ -122,7 +122,9 @@ fn builtin(info: &StatusInfo, group: &dyn Fn(&str) -> Style) -> (Segments, Segme
         left.push((" [+]".into(), plain));
     }
     if info.readonly {
-        left.push((" [RO]".into(), plain));
+        left.push((" \u{f023}".into(), plain));
+    } else if info.sudo {
+        left.push((" \u{f09c}".into(), plain));
     }
     if let Some((added, removed)) = info.diff {
         if added > 0 {
@@ -173,6 +175,7 @@ fn lua_segments(
     t.set("name", info.name.as_str())?;
     t.set("modified", info.modified)?;
     t.set("readonly", info.readonly)?;
+    t.set("sudo", info.sudo)?;
     t.set("filetype", info.filetype.as_str())?;
     t.set("selections", info.selections)?;
     t.set("primary", info.primary)?;

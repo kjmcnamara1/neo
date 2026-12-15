@@ -163,14 +163,6 @@ pub enum Action {
     },
     /// `:write-all`: every modified buffer with a path.
     WriteAll,
-    /// `:suda-read [path]`: read a root-owned file via `sudo`.
-    SudaRead {
-        path: Option<PathBuf>,
-    },
-    /// `:suda-write [path]`: write current buffer via `sudo tee`.
-    SudaWrite {
-        path: Option<PathBuf>,
-    },
     /// `:enew`: replace focused pane's buffer with a fresh scratch buffer.
     NewBuffer {
         force: bool,
@@ -871,7 +863,12 @@ impl Session {
                     }
                 }
                 let full = self.resolve_path(w, &path);
-                self.open_file(w, &full)?;
+                match self.open_file(w, &full) {
+                    Err(crate::core::buffer::OpenError::SudoPending) => {}
+                    r => {
+                        r?;
+                    }
+                }
             }
             Action::NewBuffer { force } => {
                 if !force {
@@ -954,8 +951,6 @@ impl Session {
             Action::WriteRaw { path } => {
                 self.save_with(w, path, None, true)?;
             }
-            Action::SudaRead { path } => self.run_suda(w, false, path)?,
-            Action::SudaWrite { path } => self.run_suda(w, true, path)?,
             Action::WriteQuit { force } => {
                 if !self.save(w, None, Some(force))? {
                     return self.dispatch(w, Action::ClosePane { force }, ctx);
@@ -1687,25 +1682,6 @@ impl Session {
         crate::paths::normalize_path(root, p)
     }
 
-    fn run_suda(
-        &mut self,
-        w: WindowId,
-        write: bool,
-        path: Option<PathBuf>,
-    ) -> Result<(), ActionError> {
-        let method = if write { "write" } else { "read" };
-        let arg = match path {
-            Some(p) => {
-                let full = self.resolve_path(w, &p);
-                serde_json::to_string(&full.display().to_string())
-                    .map_err(|e| failed(e.to_string()))?
-            }
-            None => "nil".to_string(),
-        };
-        let code = format!("require('neo.suda').{method}({arg})");
-        self.run_lua(w, LuaCall::Chunk(code))
-    }
-
     /// Replaces `buf`'s text with its file's, as one undoable change, and
     /// marks it saved.
     fn reload_buffer(&mut self, buf: BufferId) -> Result<(), String> {
@@ -1820,6 +1796,17 @@ impl Session {
         };
         let detail = target.as_ref().map(|p| p.display().to_string());
         self.emit_event("BufWritePre", w, Some(buf), detail.clone());
+        // A file this process can't write saves through sudo.
+        if let (Some(w), Some(p)) = (w, &target)
+            && !crate::core::sudo::writable(&crate::core::buffer::write_target(p))
+        {
+            let op = crate::core::sudo::SudoOp::Write {
+                buf,
+                path: crate::core::buffer::write_target(p),
+            };
+            self.sudo_start(w, op).map_err(failed)?;
+            return Ok(());
+        }
         let b = self
             .buffer_mut(buf)
             .ok_or_else(|| failed("buffer is gone"))?;

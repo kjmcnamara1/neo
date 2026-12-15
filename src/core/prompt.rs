@@ -21,6 +21,8 @@ pub enum PromptKind {
     Filter,
     /// Save-as prompt triggered after answering `y` to unsaved close confirmation.
     SaveAs,
+    /// The sudo password for `Window.sudo` (secret, never kept).
+    Sudo,
 }
 
 /// What a regex prompt does with the selections.
@@ -138,7 +140,8 @@ impl Prompt {
             PromptKind::Lua(_)
             | PromptKind::Rename
             | PromptKind::RenameSpace
-            | PromptKind::SaveAs => self.label.clone(),
+            | PromptKind::SaveAs
+            | PromptKind::Sudo => self.label.clone(),
             PromptKind::Regex(op) => op.label().to_string(),
             PromptKind::Filter => "filter: ".to_string(),
             _ => self.prefix().to_string(),
@@ -152,7 +155,8 @@ impl Prompt {
             | PromptKind::RenameSpace
             | PromptKind::Regex(_)
             | PromptKind::Filter
-            | PromptKind::SaveAs => ':',
+            | PromptKind::SaveAs
+            | PromptKind::Sudo => ':',
             PromptKind::Command => ':',
             PromptKind::Search { forward: true } => '/',
             PromptKind::Search { forward: false } => '?',

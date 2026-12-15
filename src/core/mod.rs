@@ -44,6 +44,7 @@ pub mod snippet;
 pub mod snippet_session;
 pub mod statusline;
 pub mod substitute;
+pub mod sudo;
 pub mod term_buffers;
 pub mod text;
 pub mod typed;

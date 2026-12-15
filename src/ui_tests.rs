@@ -328,3 +328,92 @@ fn venv_selector_finds_venvs_and_configures_servers() {
     let py = ty.settings["python"]["pythonPath"].as_str().unwrap();
     assert!(py.ends_with("/.venv/bin/python"), "{py}");
 }
+
+/// The groups `simple_syntax` put on row `row`, as `(text, group)`.
+fn simple_spans(f: &Fx, row: usize) -> Vec<(String, String)> {
+    let b = f.s.buffer(f.s.focused_buffer(f.w)).unwrap();
+    let mut out: Vec<(usize, String, String)> = b
+        .extmarks
+        .all()
+        .iter()
+        .filter(|m| b.text.char_to_line(m.start) == row)
+        .filter_map(|m| {
+            let text = b.text.slice(m.start..m.end).to_string();
+            Some((m.start, text, m.hl.clone()?))
+        })
+        .collect();
+    out.sort();
+    out.into_iter().map(|(_, t, g)| (t, g)).collect()
+}
+
+fn open_named(f: &mut Fx, rel: &str, text: &str) {
+    let p = f._tmp.path().join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, text).unwrap();
+    f.s.apply(
+        f.w,
+        crate::core::action::Action::OpenFile {
+            path: p,
+            force: false,
+        },
+    )
+    .unwrap();
+}
+
+fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+    v.iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+#[test]
+fn simple_syntax_highlights_grammarless_files() {
+    let mut f = ux("a\n");
+    open_named(
+        &mut f,
+        "fstab",
+        "# comment\nUUID=ab12 /boot vfat defaults 0 2\n",
+    );
+    assert_eq!(simple_spans(&f, 0), pairs(&[("# comment", "@comment")]));
+    assert_eq!(
+        simple_spans(&f, 1),
+        pairs(&[
+            ("UUID=ab12", "@constant"),
+            ("/boot", "@string.special.path"),
+            ("vfat", "@type"),
+            ("defaults", "@attribute"),
+            ("0", "@number"),
+            ("2", "@number"),
+        ])
+    );
+    open_named(&mut f, "proj/.env", "export KEY=\"v $HOME\" # x\n");
+    assert_eq!(
+        simple_spans(&f, 0),
+        pairs(&[
+            ("export", "@keyword"),
+            ("KEY", "@variable"),
+            ("=", "@operator"),
+            ("\"v $HOME\"", "@string"),
+            ("$HOME", "@variable"),
+            ("# x", "@comment"),
+        ])
+    );
+    open_named(&mut f, "crontab", "*/5 * * * * echo hi\n");
+    let s = simple_spans(&f, 0);
+    assert_eq!(s[0], ("*/5".into(), "@number".into()));
+    assert_eq!(s[5], ("echo hi".into(), "@string".into()));
+    // Edits re-highlight.
+    keys(&mut f, "g g i # esc");
+    f.s.fire_text_changed();
+    assert_eq!(simple_spans(&f, 0)[0].1, "@comment");
+    open_named(&mut f, "x.conf", "[main]\nport = 8080\n");
+    assert_eq!(simple_spans(&f, 0), pairs(&[("[main]", "@type")]));
+    assert_eq!(
+        simple_spans(&f, 1),
+        pairs(&[
+            ("port", "@property"),
+            ("=", "@operator"),
+            ("8080", "@number")
+        ])
+    );
+}

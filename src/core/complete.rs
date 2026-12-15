@@ -209,7 +209,6 @@ mod tests {
                     "write-quit".to_string(),
                     // Fuzzy: `w`, `r` in order.
                     "workspace".to_string(),
-                    "suda-write".to_string(),
                 ]
             ))
         );

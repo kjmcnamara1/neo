@@ -51,6 +51,11 @@ pub enum OpenError {
     InvalidUtf8,
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// Unreadable: a sudo password prompt is open for it.
+    #[error("waiting for the sudo password")]
+    SudoPending,
+    #[error("{0}")]
+    Sudo(String),
 }
 
 /// What `Buffer::reload_change` found.
@@ -98,6 +103,8 @@ pub struct Buffer {
     pub nofile: bool,
     /// Edits are refused.
     pub readonly: bool,
+    /// Read or written through sudo (the statusline shows it unlocked).
+    pub sudo: bool,
     /// A pathless buffer that stays when no pane shows it, until
     /// `neo.buf.delete`.
     pub keep: bool,
@@ -169,6 +176,7 @@ impl Buffer {
             name: None,
             nofile: false,
             readonly: false,
+            sudo: false,
             keep: false,
             ephemeral: false,
             transient: false,
@@ -193,12 +201,15 @@ impl Buffer {
     /// `path` must already be normalized. A missing file yields an empty
     /// buffer carrying that path.
     pub fn open(id: BufferId, path: &Path) -> Result<Buffer, OpenError> {
-        let text = read_file(path)?
-            .map(|s| ropey::Rope::from_str(&s))
-            .unwrap_or_default();
+        Ok(Buffer::open_text(id, path, read_file(path)?))
+    }
+
+    /// A buffer for `path` holding `text` (read elsewhere, e.g. via sudo).
+    pub fn open_text(id: BufferId, path: &Path, text: Option<String>) -> Buffer {
+        let text = text.map(|s| ropey::Rope::from_str(&s)).unwrap_or_default();
         let line_ending = detect_line_ending(&text);
         let disk_meta = file_meta(path);
-        Ok(Buffer {
+        Buffer {
             id,
             path: Some(path.to_path_buf()),
             text,
@@ -219,6 +230,7 @@ impl Buffer {
             name: None,
             nofile: false,
             readonly: false,
+            sudo: false,
             keep: false,
             ephemeral: false,
             transient: false,
@@ -237,7 +249,7 @@ impl Buffer {
             indent_folds: Vec::new(),
             syntax_folds: Vec::new(),
             syntax_indents: Vec::new(),
-        })
+        }
     }
 
     /// Dropped from the session once no pane shows it: a pathless buffer
@@ -510,6 +522,21 @@ impl Buffer {
         self.disk_warned_meta = None;
     }
 
+    /// Records that the text was just written to `path` (by `write` or
+    /// through sudo).
+    pub fn mark_written(&mut self, path: &Path) {
+        self.path = Some(path.to_path_buf());
+        // A pending insert session (maybe another window's) stays whole.
+        self.saved_version = self.version;
+        self.saved_in_pending = self.pending.is_some();
+        if !self.saved_in_pending {
+            self.saved = self.history.current();
+        }
+        self.save_count = self.save_count.wrapping_add(1);
+        self.disk_meta = self.path.as_deref().and_then(file_meta);
+        self.disk_warned_meta = None;
+    }
+
     /// Atomically write the buffer; returns `(lines, bytes)`.
     pub fn write(&mut self, path: Option<&Path>) -> Result<(usize, usize), WriteError> {
         let candidate = match path {
@@ -529,17 +556,7 @@ impl Buffer {
             .into_owned();
         let tmp = target.with_file_name(format!(".{name}.neo-{}.tmp", std::process::id()));
         self.write_atomic(&target, &tmp)?;
-        self.path = Some(candidate);
-        // A pending insert session (maybe another window's) stays whole.
-        self.saved_version = self.version;
-        self.saved_in_pending = self.pending.is_some();
-        if !self.saved_in_pending {
-            self.saved = self.history.current();
-        }
-        self.save_count = self.save_count.wrapping_add(1);
-        self.disk_meta = self.path.as_deref().and_then(file_meta);
-        self.disk_warned_meta = None;
-
+        self.mark_written(&candidate);
         let ends_nl =
             self.text.len_chars() > 0 && self.text.char(self.text.len_chars() - 1) == '\n';
         let lines = self.text.len_lines() - usize::from(ends_nl);
@@ -603,7 +620,7 @@ fn read_file(path: &Path) -> Result<Option<String>, OpenError> {
 /// The file a write to `path` replaces: the canonical path when it
 /// exists, else `path` with its symlinks followed by hand, so a dangling
 /// link's target is created rather than the link replaced.
-fn write_target(path: &Path) -> PathBuf {
+pub(crate) fn write_target(path: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(path) {
         return c;
     }

@@ -142,6 +142,8 @@ pub struct Window {
     pub search_origin: Option<(PaneId, Selection, usize)>,
     /// Confirmation waiting on `y`/`n`/`c` (`Window.confirm`).
     pub confirm: Option<Confirm>,
+    /// What the open sudo password prompt is for.
+    pub sudo: Option<crate::core::sudo::SudoOp>,
     /// Pending write + follow-up action after a `PromptKind::SaveAs` submit.
     pub after_save: Option<(BufferId, crate::core::action::Action)>,
     /// The explorer's preview of the file under its cursor.
@@ -360,6 +362,8 @@ pub struct Session {
     panes: BTreeMap<PaneId, Pane>,
     buffers: BTreeMap<BufferId, Buffer>,
     pub(crate) registers: Registers,
+    /// The sudo command (tests swap in a fake).
+    pub(crate) sudo_cmd: Vec<String>,
     /// `` ` ``/`'` marks (`core/marks.rs`), mapped through edits, persisted.
     pub marks: Vec<crate::core::marks::Mark>,
     pub(crate) keymaps: Keymaps,
@@ -457,6 +461,7 @@ impl Session {
             panes: BTreeMap::new(),
             buffers: BTreeMap::new(),
             registers: Registers::default(),
+            sudo_cmd: vec!["sudo".into()],
             marks: Default::default(),
             keymaps: Keymaps::defaults(),
             config: Config::default(),
@@ -821,6 +826,7 @@ impl Session {
                 search_origin: None,
                 confirm: None,
                 after_save: None,
+                sudo: None,
                 explorer_preview: None,
                 preview_wanted: None,
                 term_escape_pending: false,
@@ -1841,7 +1847,17 @@ impl Session {
         let buf = if path.is_dir() {
             self.open_explorer(path)?
         } else {
-            self.load_buffer(path, None)?
+            match self.load_buffer(path, None) {
+                Err(OpenError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    let op = crate::core::sudo::SudoOp::Open(path.to_path_buf());
+                    return match self.sudo_start(w, op) {
+                        Ok(true) => Ok(self.focused_buffer(w)),
+                        Ok(false) => Err(OpenError::SudoPending),
+                        Err(e) => Err(OpenError::Sudo(e)),
+                    };
+                }
+                r => r?,
+            }
         };
         self.show_buffer(w, buf);
         if is_new {
@@ -1857,11 +1873,24 @@ impl Session {
         path: &Path,
         space: Option<SpaceId>,
     ) -> Result<BufferId, OpenError> {
+        self.load_buffer_with(path, space, None)
+    }
+
+    /// `load_buffer`, with the file's `text` already read (via sudo).
+    pub(crate) fn load_buffer_with(
+        &mut self,
+        path: &Path,
+        space: Option<SpaceId>,
+        text: Option<String>,
+    ) -> Result<BufferId, OpenError> {
         let buf = match self.buffer_for_file(path) {
             Some(b) => b,
             None => {
                 let id = BufferId(self.next_id);
-                let mut buffer = Buffer::open(id, path)?;
+                let mut buffer = match text {
+                    Some(t) => Buffer::open_text(id, path, Some(t)),
+                    None => Buffer::open(id, path)?,
+                };
                 if let Some(dir) = &self.state_dir {
                     let first_line = buffer.line(0);
                     let lang = self

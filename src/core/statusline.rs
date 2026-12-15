@@ -24,7 +24,11 @@ pub struct StatusInfo<'a> {
     /// The file's basename, else the buffer's name.
     pub name: String,
     pub modified: bool,
+    /// Edits refused, or a file this process can't write (and sudo
+    /// hasn't unlocked).
     pub readonly: bool,
+    /// Read or written through sudo: saves go through sudo too.
+    pub sudo: bool,
     pub filetype: String,
     pub selections: usize,
     /// 1-based: the primary selection's index.
@@ -99,7 +103,12 @@ impl Session {
                 .map(basename)
                 .unwrap_or_else(|| b.display_name()),
             modified: b.modified(),
-            readonly: b.readonly,
+            readonly: b.readonly
+                || (!b.sudo
+                    && b.path.as_deref().is_some_and(|p| {
+                        !crate::core::sudo::writable(&crate::core::buffer::write_target(p))
+                    })),
+            sudo: b.sudo,
             filetype,
             selections: ranges.len(),
             primary: primary + 1,

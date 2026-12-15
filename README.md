@@ -443,6 +443,22 @@ xsh = "xonsh"
 
 Precedence: your file names, built-in file names, your extensions, built-in extensions, then a `#!` shebang line (`/usr/bin/env` aware; `python3.11` counts as python). Template suffixes are handled specially: a trailing `.tera` means the `tera` language, and a trailing `.tmpl` is stripped and the rest re-detected (`foo.toml.tmpl` is toml). A language with no parser stays unhighlighted, with no message. `:w <newpath>` re-detects the language.
 
+### Files without a grammar
+
+A file with no filetype gets simple pattern highlighting from `runtime/lua/neo/simple_syntax.lua` (extmarks, re-made on each edit; buffers over 5000 lines stay plain): `fstab`/`mtab`/`crypttab`, `hosts`, crontabs (`crontab`, `/etc/crontab`, `cron.d/`, `spool/cron/`), `.env`/`.env.*`/`*.env`/`.envrc`, ignore files (`.gitignore`, `.dockerignore`, …), `passwd`/`group`/`shadow`, and `key = value` config (`*.conf`, `*.cfg`, `*rc`, anything under `/etc/`). Add your own in `init.lua`:
+
+```lua
+local ss = require("neo.simple_syntax")
+ss.filenames["myapp.rc"] = "conf"                 -- reuse a definition (by basename or full path)
+ss.defs.mine = function(line, add)                -- add(start, end_exclusive, group), 1-based bytes
+  local s, e = line:find("^%w+")
+  if s then add(s, e + 1, "@keyword") end
+end
+ss.filenames["notes.mine"] = "mine"
+```
+
+Mapping the file to a tree-sitter language (`[filetype.filename]`) turns this off for it.
+
 ### Installing grammars
 
 ```sh
@@ -559,7 +575,7 @@ These go in `init.lua` (rebuilt on every `:reload-config`) or run at runtime (th
 | `neo.api.set_auto_install(bool)` | turn auto-install on or off |
 | `neo.api.add_predicate(name, fn)` | a custom query predicate (see [Queries](#queries)) |
 | `neo.api.add_directive(name, fn)` | a custom query directive; `fn(ctx, args)` may return a properties table merged into the match (string values set, `false` removes) |
-| `neo.api.set_statusline(fn)` | replace the built-in statusline (`nil` restores it). `fn(s)` returns the left and right parts, each a string or a list of strings and `{ text, hl = "Group" }`. `s` has `mode` (`normal`/`insert`/`extend`), `mode_label`, `focused`, `width`, `session`, `space`, `cwd` (basename), `name` (basename), `modified`, `readonly`, `filetype`, `selections`, `primary`, `line`, `col`, `lines`, `progress`, `git` (`branch`, `ahead`, `behind`, `staged`, `modified`, `untracked`, `conflicts`) and `diff` (`added`, `removed`). It runs while drawing: keep it fast, and it can't call other `neo.*` functions |
+| `neo.api.set_statusline(fn)` | replace the built-in statusline (`nil` restores it). `fn(s)` returns the left and right parts, each a string or a list of strings and `{ text, hl = "Group" }`. `s` has `mode` (`normal`/`insert`/`extend`), `mode_label`, `focused`, `width`, `session`, `space`, `cwd` (basename), `name` (basename), `modified`, `readonly` (also true for a file neo can't write), `sudo`, `filetype`, `selections`, `primary`, `line`, `col`, `lines`, `progress`, `git` (`branch`, `ahead`, `behind`, `staged`, `modified`, `untracked`, `conflicts`) and `diff` (`added`, `removed`). It runs while drawing: keep it fast, and it can't call other `neo.*` functions |
 | `neo.api.lsp_config(name, spec)` | configure a language server; `spec` takes `[lsp.<name>]`'s keys and merges into earlier calls (see [Language servers](#language-servers)) |
 
 In a pane with a namespace, each step of a group's name fallback checks the namespace first, then the global groups. UI groups outside panes (the message line, `WinSeparator`) use the global groups only.
@@ -912,6 +928,7 @@ A terminal buffer is named after the title its program sets, else `<cwd>: <proce
 
 - A close or quit that would drop a modified buffer is **refused** with `unsaved changes: <names>; add ! to override`. This covers `:q` on a split, `:close-space`, `ctrl-w q/Q/X`, and `:e` from a modified `[scratch]`. Add `!` to force it: `:q!`, `:e! file`.
 - **Detaching never loses data.** `:detach`, `:q` / `:wq` on the last pane, or simply closing the terminal, leaves the window, its layout, its terminals (still running) and its unsaved edits in the server. Run `neo` again in the same project (and session) to get them back.
+- sudo is built in. A file neo can't read opens through `sudo cat`, and a file it can't write (or create) saves through `sudo dd`. Cached sudo credentials are tried first (`sudo -n`); otherwise a masked `[sudo] password` prompt asks, and the password goes to `sudo -S` on stdin only (never stored, never recorded into a macro). The statusline shows a lock (``) next to a file neo can't write and an open lock (``) once sudo has read or written it.
 - Saving is atomic: the file is written to a temp file and renamed into place. Symlinks are written through, file permissions are kept, and CRLF line endings are preserved.
 
 ## Typical workflows

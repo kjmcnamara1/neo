@@ -30,7 +30,8 @@ impl Session {
     /// stopped the recording, or a macro is replaying).
     pub fn handle_key(&mut self, w: WindowId, key: Key) {
         let Some(win) = self.window(w) else { return };
-        let recording = win.recording.is_some();
+        // A password typed into a secret prompt never lands in a macro.
+        let recording = win.recording.is_some() && !win.prompt.as_ref().is_some_and(|p| p.secret);
         let was_insert = win.mode == Mode::Insert;
         let sw = self.window_switches.len();
         self.handle_key_inner(w, key);
@@ -362,6 +363,7 @@ impl Session {
                         Ok(())
                     }
                     PromptKind::Lua(id) => self.run_lua(w, LuaCall::Prompt(id, s)),
+                    PromptKind::Sudo => self.sudo_submit(w, &s).map_err(ActionError::Failed),
                     PromptKind::SaveAs => {
                         let p = s.trim();
                         if p.is_empty() {
