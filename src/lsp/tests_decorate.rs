@@ -142,3 +142,37 @@ fn move_tells_servers_and_applies_their_edits() {
         ["textDocument/didClose", "textDocument/didOpen"]
     );
 }
+
+#[test]
+fn cursor_line_diagnostics_show_below_it() {
+    let mut l = lfx("[options]\ndiagnostic_lines = true\n");
+    let (_, b) = l.running("a.fk", "aa\nbb\n", caps(CAPS));
+    let d = |start, msg: &str, severity| crate::core::diagnostic::Diagnostic {
+        range: start..start + 1,
+        severity,
+        message: msg.into(),
+        source: None,
+        code: None,
+        client: super::ClientId(1),
+    };
+    use crate::core::diagnostic::Severity::{Error, Warn};
+    l.f.s.buffer_mut(b).unwrap().diagnostics = vec![
+        d(0, "w", Warn),
+        d(1, "e\nmore", Error),
+        d(3, "other", Error),
+    ];
+    l.tick();
+    let m = marks(&mut l, b, super::decorate::NS_DIAGNOSTIC_LINES);
+    let rows: Vec<&str> = m[0].virt_lines.iter().map(|r| r[0].0.as_str()).collect();
+    assert_eq!(rows, ["  ● e", "    more", "  ● w"]);
+    let lines = crate::render::render_window(&l.f.s, l.f.w).grid.lines();
+    let at = lines.iter().position(|r| r.contains("● e")).expect("drawn");
+    assert!(
+        lines[at - 1].contains("aa") && lines[at + 3].contains("bb"),
+        "{lines:?}"
+    );
+    l.f.set_sel(Range::point(3, 6));
+    l.tick();
+    let m = marks(&mut l, b, super::decorate::NS_DIAGNOSTIC_LINES);
+    assert_eq!((m.len(), m[0].start), (1, 3));
+}

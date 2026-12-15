@@ -42,6 +42,7 @@
 ---@field rainbow_delimiters boolean
 ---@field scrollbar boolean
 ---@field winbar boolean
+---@field diagnostic_lines boolean
 ---@field inlay_hints boolean
 ---@field references_highlight boolean
 

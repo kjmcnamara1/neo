@@ -191,7 +191,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 44] = [
+pub const OPTION_INFOS: [OptionInfo; 45] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -264,6 +264,11 @@ pub const OPTION_INFOS: [OptionInfo; 44] = [
         name: "dim_scope",
         kind: OptionKind::Bool,
         description: "dim lines outside the cursor's fold scope",
+    },
+    OptionInfo {
+        name: "diagnostic_lines",
+        kind: OptionKind::Bool,
+        description: "show the cursor line's diagnostics in full below it",
     },
     OptionInfo {
         name: "expandtab",
@@ -421,8 +426,8 @@ pub const OPTION_INFOS: [OptionInfo; 44] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 44] = {
-    let mut out = [""; 44];
+pub const OPTION_NAMES: [&str; 45] = {
+    let mut out = [""; 45];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -507,6 +512,7 @@ pub struct Options {
     pub scrollbar: bool,
     /// A breadcrumbs row atop each tiled file pane.
     pub winbar: bool,
+    pub diagnostic_lines: bool,
     pub inlay_hints: bool,
     pub references_highlight: bool,
 }
@@ -557,6 +563,7 @@ impl Default for Options {
             rainbow_delimiters: false,
             scrollbar: false,
             winbar: false,
+            diagnostic_lines: false,
             inlay_hints: false,
             references_highlight: true,
         }
@@ -609,6 +616,7 @@ pub struct OptionsLayer {
     pub rainbow_delimiters: Option<bool>,
     pub scrollbar: Option<bool>,
     pub winbar: Option<bool>,
+    pub diagnostic_lines: Option<bool>,
     pub inlay_hints: Option<bool>,
     pub references_highlight: Option<bool>,
 }
@@ -667,6 +675,7 @@ impl OptionsLayer {
             "rainbow_delimiters" => Some(&mut self.rainbow_delimiters),
             "scrollbar" => Some(&mut self.scrollbar),
             "winbar" => Some(&mut self.winbar),
+            "diagnostic_lines" => Some(&mut self.diagnostic_lines),
             "inlay_hints" => Some(&mut self.inlay_hints),
             "references_highlight" => Some(&mut self.references_highlight),
             _ => None,
@@ -726,6 +735,7 @@ impl OptionsLayer {
         ov!(rainbow_delimiters);
         ov!(scrollbar);
         ov!(winbar);
+        ov!(diagnostic_lines);
         ov!(inlay_hints);
         ov!(references_highlight);
         if let Some(cs) = &top.commentstring {
@@ -875,6 +885,7 @@ impl Options {
             "rainbow_delimiters" => Some(OptionValue::Bool(self.rainbow_delimiters)),
             "scrollbar" => Some(OptionValue::Bool(self.scrollbar)),
             "winbar" => Some(OptionValue::Bool(self.winbar)),
+            "diagnostic_lines" => Some(OptionValue::Bool(self.diagnostic_lines)),
             "inlay_hints" => Some(OptionValue::Bool(self.inlay_hints)),
             "references_highlight" => Some(OptionValue::Bool(self.references_highlight)),
             "foldmethod" => Some(OptionValue::Str(self.foldmethod.as_str().to_string())),
@@ -972,6 +983,7 @@ impl Options {
         self.rainbow_delimiters = l.rainbow_delimiters.unwrap_or(self.rainbow_delimiters);
         self.scrollbar = l.scrollbar.unwrap_or(self.scrollbar);
         self.winbar = l.winbar.unwrap_or(self.winbar);
+        self.diagnostic_lines = l.diagnostic_lines.unwrap_or(self.diagnostic_lines);
         self.inlay_hints = l.inlay_hints.unwrap_or(self.inlay_hints);
         self.references_highlight = l.references_highlight.unwrap_or(self.references_highlight);
         self.foldmethod = l.foldmethod.unwrap_or(self.foldmethod);

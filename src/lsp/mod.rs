@@ -223,6 +223,8 @@ pub struct Lsp {
     stops: Vec<ClientId>,
     /// Decoration request state per shown buffer.
     pub(crate) deco: HashMap<BufferId, decorate::Deco>,
+    /// Buffers holding cursor-line diagnostic marks.
+    pub(crate) diagnostic_lines: BTreeSet<BufferId>,
     next_id: u64,
 }
 

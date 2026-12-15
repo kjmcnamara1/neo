@@ -4,6 +4,8 @@
 //! option, hidden while inserting) and the references of the symbol under
 //! the cursor (`LspReference{Text,Read,Write}`, `references_highlight`).
 //! Requested from `update_lsp` whenever what they show is out of date.
+//! Also the cursor line's diagnostics in full, as virtual lines below it
+//! (`diagnostic_lines`, tiny-inline-diagnostic style).
 
 use std::collections::BTreeSet;
 
@@ -19,6 +21,7 @@ use crate::core::session::Session;
 pub const NS_SEMANTIC: &str = "lsp.semantic";
 pub const NS_INLAY: &str = "lsp.inlay";
 pub const NS_REFERENCES: &str = "lsp.references";
+pub const NS_DIAGNOSTIC_LINES: &str = "diagnostic.lines";
 
 /// One kind of buffer decoration's request state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,8 +170,77 @@ impl Session {
                 };
             }
         }
-        for w in attached {
+        for &w in &attached {
             self.update_references(w);
+        }
+        self.update_diagnostic_lines(&attached);
+    }
+
+    /// Below the focused cursor line of each window with
+    /// `diagnostic_lines` (outside Insert mode): its diagnostics, most
+    /// severe first, every message line in `DiagnosticVirtualText*`.
+    fn update_diagnostic_lines(&mut self, attached: &[WindowId]) {
+        let ns = self.namespace_id(NS_DIAGNOSTIC_LINES);
+        let mut want: std::collections::BTreeMap<BufferId, Vec<Extmark>> = Default::default();
+        for &w in attached {
+            let win = self.window(w).expect("listed");
+            if !win.options.diagnostic_lines || win.mode == Mode::Insert {
+                continue;
+            }
+            let buf = self.focused_buffer(w);
+            let pane = self.pane(self.focused_pane_id(w)).expect("focused");
+            let b = self.buffer(buf).expect("focused");
+            let t = &b.text;
+            let line = t.char_to_line(pane.selection.primary().cursor().min(t.len_chars()));
+            let mut ds: Vec<_> = b
+                .diagnostics
+                .iter()
+                .filter(|d| t.char_to_line(d.range.start.min(t.len_chars())) == line)
+                .collect();
+            if ds.is_empty() {
+                continue;
+            }
+            ds.sort_by_key(|d| d.severity);
+            let mut rows = Vec::new();
+            for d in ds {
+                let group = format!("DiagnosticVirtualText{}", d.severity.group());
+                for (i, l) in d.message.lines().enumerate() {
+                    let lead = if i == 0 { "  ● " } else { "    " };
+                    rows.push(vec![(format!("{lead}{l}"), Some(group.clone()))]);
+                }
+            }
+            let at = t.line_to_char(line);
+            want.entry(buf).or_default().push(Extmark {
+                start: at,
+                end: at,
+                virt_lines: rows,
+                ..Extmark::default()
+            });
+        }
+        let had = std::mem::take(&mut self.lsp.diagnostic_lines);
+        for buf in had
+            .iter()
+            .chain(want.keys())
+            .copied()
+            .collect::<BTreeSet<_>>()
+        {
+            let marks = want.remove(&buf).unwrap_or_default();
+            if !marks.is_empty() {
+                self.lsp.diagnostic_lines.insert(buf);
+            }
+            if let Some(b) = self.buffer_mut(buf) {
+                // Untouched when unchanged, so render caches stay valid.
+                let same = b
+                    .extmarks
+                    .all()
+                    .iter()
+                    .filter(|m| m.ns == ns)
+                    .map(|m| (&m.virt_lines, m.start))
+                    .eq(marks.iter().map(|m| (&m.virt_lines, m.start)));
+                if !same {
+                    b.extmarks.replace_ns(ns, marks);
+                }
+            }
         }
     }
 
