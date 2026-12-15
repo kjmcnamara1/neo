@@ -9,7 +9,7 @@ use crate::core::session::SpaceRequest;
 use crate::render::{CellUpdate, Color, CursorShape};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 13;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -24,11 +24,16 @@ pub enum ClientMsg {
         env: Vec<(String, String)>,
         /// `--set name=value` flags.
         cli: Vec<(String, String)>,
+        /// The terminal answered the Kitty graphics query.
+        graphics: bool,
     },
     Key(Key),
     Resize {
         width: u16,
         height: u16,
+        /// The client left and re-entered the alternate screen (suspend
+        /// + `fg`): its image cache is gone and must be re-uploaded.
+        images_lost: bool,
     },
     /// `neo --kill-server`; may be the only message on a connection.
     Shutdown {
@@ -46,6 +51,10 @@ pub enum ServerMsg {
         cursor_shape: CursorShape,
         cursor_color: Color,
         cursor_blink: bool,
+        /// Images placed over the cells (empty without Kitty graphics).
+        images: Vec<crate::graphics::ImagePlacement>,
+        /// Image data not yet uploaded to this client.
+        uploads: Vec<crate::graphics::ImageUpload>,
     },
     Exit {
         error: Option<String>,
@@ -143,6 +152,7 @@ mod tests {
             height: 24,
             env: vec![("tab_width".into(), "2".into())],
             cli: vec![("scrolloff".into(), "1".into())],
+            graphics: true,
         }
     }
 
@@ -162,6 +172,8 @@ mod tests {
             cursor_shape: CursorShape::Bar,
             cursor_color: Color::Indexed(2),
             cursor_blink: true,
+            images: vec![],
+            uploads: vec![],
         };
         let mut buf = Vec::new();
         write_msg(&mut buf, &ClientMsg::Key(Key::ctrl('w'))).unwrap();
@@ -171,6 +183,7 @@ mod tests {
             &ClientMsg::Resize {
                 width: 1,
                 height: 2,
+                images_lost: true,
             },
         )
         .unwrap();
@@ -200,7 +213,8 @@ mod tests {
             read_msg::<ClientMsg>(&mut cur).unwrap(),
             Some(ClientMsg::Resize {
                 width: 1,
-                height: 2
+                height: 2,
+                images_lost: true
             })
         );
         assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), Some(draw));
@@ -223,7 +237,7 @@ mod tests {
     /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
     #[test]
     fn wire_format_snapshot() {
-        assert_eq!(PROTOCOL_VERSION, 11);
+        assert_eq!(PROTOCOL_VERSION, 13);
         let enc = |m: &dyn erased::Ser| m.bytes();
         let hello = ClientMsg::Hello {
             cwd: "/p".into(),
@@ -233,6 +247,7 @@ mod tests {
             height: 24,
             env: vec![("a".into(), "b".into())],
             cli: vec![],
+            graphics: false,
         };
         let draw = ServerMsg::Draw {
             clear: true,
@@ -252,10 +267,12 @@ mod tests {
             cursor_shape: CursorShape::Bar,
             cursor_color: Color::Indexed(2),
             cursor_blink: true,
+            images: vec![],
+            uploads: vec![],
         };
         assert_eq!(
             enc(&hello),
-            &[0, 2, 47, 112, 0, 0, 80, 24, 1, 1, 97, 1, 98, 0][..],
+            &[0, 2, 47, 112, 0, 0, 80, 24, 1, 1, 97, 1, 98, 0, 0][..],
             "Hello"
         );
         assert_eq!(
@@ -280,7 +297,7 @@ mod tests {
         assert_eq!(
             enc(&draw),
             &[
-                0, 1, 1, 1, 2, 1, 97, 2, 1, 2, 3, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 4, 1, 1, 2, 1
+                0, 1, 1, 1, 2, 1, 97, 2, 1, 2, 3, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 4, 1, 1, 2, 1, 0, 0
             ][..],
             "Draw"
         );

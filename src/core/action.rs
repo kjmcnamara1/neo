@@ -2708,6 +2708,7 @@ pub(crate) mod tests {
         let mut s = Session::new("t");
         // Screen-exact tests use every row; statusline tests turn it on.
         s.config.options.statusline = Some(false);
+        s.which_key_delay = std::time::Duration::ZERO;
         let w = s.attach(&root, &SpaceRequest::Auto, width, height);
         Fx { _tmp: tmp, s, w }
     }

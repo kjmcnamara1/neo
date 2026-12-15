@@ -351,6 +351,16 @@ function neo_win.visible_rows(pane_id) end
 ---@return integer[]
 function neo_win.list() end
 
+---The pane's scroll (first buffer line shown, 0-based).
+---@param pane_id? integer
+---@return integer
+function neo_win.scroll(pane_id) end
+
+---Sets the scroll without moving the cursor into view.
+---@param pane_id integer|nil
+---@param line integer
+function neo_win.set_scroll(pane_id, line) end
+
 ---@class NeoItemsApi
 local neo_items = {}
 
@@ -438,6 +448,11 @@ function neo_terminal.send(buf_id, text) end
 ---@param buf_id integer
 ---@return boolean
 function neo_terminal.running(buf_id) end
+
+---Whether the buffer is a terminal (running or exited).
+---@param buf_id integer
+---@return boolean
+function neo_terminal.is(buf_id) end
 
 function neo_terminal.enter_insert() end
 

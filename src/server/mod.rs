@@ -52,6 +52,8 @@ enum Event {
     Job(u64, crate::core::session::JobResult),
     /// A PTY terminal sent output, exited, or failed to spawn.
     Term(crate::core::ids::BufferId, crate::term::TermIn),
+    /// An image conversion ended.
+    Image(crate::graphics::ImageLoad, Result<Vec<u8>, String>),
 }
 
 struct Client {
@@ -63,6 +65,10 @@ struct Client {
     last: Option<Grid>,
     last_cursor: Option<(u16, u16)>,
     last_cursor_look: (CursorShape, Color, bool),
+    /// Image ids already transmitted to this terminal.
+    sent_images: std::collections::HashSet<u32>,
+    /// Placements sent with the last draw.
+    last_images: Vec<crate::graphics::ImagePlacement>,
 }
 
 pub struct Server {
@@ -289,6 +295,13 @@ impl Server {
                     let _ = tx.send(Event::Git(job.id, job.run()));
                 });
             }
+            for load in session.take_image_loads() {
+                let tx = finders_tx.clone();
+                thread::spawn(move || {
+                    let r = load.run();
+                    let _ = tx.send(Event::Image(load, r));
+                });
+            }
             for job in session.take_job_spawns() {
                 let tx = finders_tx.clone();
                 thread::spawn(move || {
@@ -512,6 +525,8 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     last: None,
                     last_cursor: None,
                     last_cursor_look: (CursorShape::default(), Color::Reset, false),
+                    sent_images: std::collections::HashSet::new(),
+                    last_images: Vec::new(),
                 },
             );
         }
@@ -528,6 +543,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
         Event::Finder(id, msg) => session.finder_input(id, msg),
         Event::Git(id, result) => session.git_done(id, result),
         Event::Job(id, result) => session.job_done(id, result),
+        Event::Image(load, result) => session.image_loaded(load, result),
         Event::Term(buf, input) => session.term_input(buf, input),
         Event::Msg(id, msg) => {
             let Some(client) = clients.get_mut(&id) else {
@@ -542,11 +558,13 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     height,
                     env,
                     cli,
+                    graphics,
                 } => {
                     if client.window.is_some() {
                         return;
                     }
                     let w = session.attach(&cwd, &space, width.min(MAX_DIM), height.min(MAX_DIM));
+                    session.set_window_graphics(w, graphics);
                     client.window = Some(w);
                     // Errors are shown on the window by set_overrides.
                     session.set_overrides(w, &env, &cli);
@@ -572,10 +590,18 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     let error = session.try_shutdown(force).err();
                     let _ = client.tx.send(ServerMsg::Exit { error });
                 }
-                ClientMsg::Resize { width, height } => {
+                ClientMsg::Resize {
+                    width,
+                    height,
+                    images_lost,
+                } => {
                     let Some(w) = client.window else { return };
                     session.resize(w, width.min(MAX_DIM), height.min(MAX_DIM));
                     client.last = None;
+                    if images_lost {
+                        client.sent_images.clear();
+                        client.last_images.clear();
+                    }
                 }
             }
         }
@@ -590,6 +616,7 @@ fn apply_window_switches(session: &mut Session, clients: &mut HashMap<ClientId, 
             if client.window == Some(from) {
                 client.window = Some(to);
                 client.last = None;
+                client.last_images.clear();
             }
         }
     }
@@ -611,6 +638,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         _ => true,
     });
     session.drop_stale_multis();
+    session.prune_images();
     session.update_items();
     session.update_explorer_previews();
     session.expire_yank_flashes();
@@ -619,6 +647,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     session.update_syntax();
     session.update_lsp();
     session.update_terminals();
+    crate::lua::fire_timers(session);
     for (w, primary, text) in session.take_clipboard_outbox() {
         for client in clients.values() {
             if client.window == Some(w) {
@@ -638,11 +667,38 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
             None => frame.grid.diff(&Grid::new(0, 0)),
         };
         let look = (frame.cursor_shape, frame.cursor_color, frame.cursor_blink);
+        // The client deletes by image before re-placing, so an image is
+        // (re-)uploaded when this terminal hasn't got it or its placement
+        // changed. Ids no longer placed are forgotten (their data is gone
+        // client-side), so re-placing later re-uploads.
+        let mut uploads = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for p in &frame.images {
+            let changed = !client
+                .last_images
+                .iter()
+                .any(|old| old.id == p.id && old == p);
+            if (changed || !client.sent_images.contains(&p.id))
+                && seen.insert(p.id)
+                && let Some(data) = session.image_data(p.id)
+            {
+                uploads.push(crate::graphics::ImageUpload {
+                    id: p.id,
+                    data: (*data).clone(),
+                });
+            }
+        }
+        client
+            .sent_images
+            .retain(|id| frame.images.iter().any(|p| p.id == *id));
         if clear
             || !cells.is_empty()
             || frame.cursor != client.last_cursor
             || look != client.last_cursor_look
+            || frame.images != client.last_images
+            || !uploads.is_empty()
         {
+            let upload_ids: Vec<u32> = uploads.iter().map(|u| u.id).collect();
             let _ = client.tx.send(ServerMsg::Draw {
                 clear,
                 cells,
@@ -650,8 +706,12 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
                 cursor_shape: frame.cursor_shape,
                 cursor_color: frame.cursor_color,
                 cursor_blink: frame.cursor_blink,
+                images: frame.images.clone(),
+                uploads,
             });
+            client.sent_images.extend(upload_ids);
         }
+        client.last_images = frame.images;
         client.last = Some(frame.grid);
         client.last_cursor = frame.cursor;
         client.last_cursor_look = look;

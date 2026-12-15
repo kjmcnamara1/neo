@@ -340,10 +340,10 @@ impl Session {
                     .iter()
                     .find(|(p, _)| *p == preview)
                     .map_or(0, |(_, r)| r.height as usize);
-                jobs.push((b.id, list, preview, height));
+                jobs.push((win.id, b.id, list, preview, height));
             }
         }
-        for (buf, list, preview, height) in jobs {
+        for (w, buf, list, preview, height) in jobs {
             let item = self.item_under_cursor(list);
             let want = item.and_then(|i| Some((i.target.clone()?, i.pos)));
             let end = item.and_then(|i| i.end);
@@ -354,39 +354,67 @@ impl Session {
             if let Some(l) = self.buffer_mut(buf).and_then(|b| b.items.as_mut()) {
                 l.previewed = Some(want.clone());
             }
-            self.show_preview(preview, want, end, height);
+            self.show_preview(w, preview, want, end, height);
         }
     }
 
     /// Shows `target` in the preview pane with the cursor at `pos` (up to
     /// `end`) and its line centred; nothing, or an open error, shows a
-    /// scratch buffer.
+    /// scratch buffer. An image target is placed over the pane (Kitty
+    /// graphics) with a placeholder buffer under it.
     fn show_preview(
         &mut self,
+        w: WindowId,
         pane: PaneId,
         want: Option<(Target, Option<ItemPos>)>,
         end: Option<ItemPos>,
         height: usize,
     ) {
+        self.clear_image_preview(w, pane);
         let message = |s: &mut Session, text: &str| {
             let b = s.create_scratch(None, true);
             s.buffer_mut(b).expect("just made").set_text_untracked(text);
             b
         };
-        let (buf, pos) = match want {
-            None => (message(self, ""), None),
-            Some((Target::Buffer(b), pos)) if self.buffer(b).is_some() => (b, pos),
-            Some((Target::Buffer(_), _)) => (message(self, "buffer is gone"), None),
-            Some((Target::Path(path), pos)) => {
-                let fresh = self.buffer_for_file(&path).is_none();
-                match self.load_buffer(&path, None) {
-                    Ok(b) => {
-                        if fresh {
-                            self.buffer_mut(b).expect("just loaded").transient = true;
+        let image_path = match &want {
+            Some((Target::Path(p), _)) if crate::graphics::is_image_path(p) => Some(p.clone()),
+            Some((Target::Buffer(b), _)) => self
+                .buffer(*b)
+                .and_then(|x| x.path.clone())
+                .filter(|p| crate::graphics::is_image_path(p)),
+            _ => None,
+        };
+        let (buf, pos) = if let Some(path) = &image_path {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let enabled = self.window(w).is_some_and(|win| win.options.image_preview);
+            let text = if enabled {
+                match self.show_image_in_pane(w, pane, path) {
+                    Ok(_) => format!("[image: {name}]"),
+                    Err(e) => format!("[image: {name}]\n{e}"),
+                }
+            } else {
+                format!("[image: {name}]")
+            };
+            (self.image_placeholder(&text), None)
+        } else {
+            match want {
+                None => (message(self, ""), None),
+                Some((Target::Buffer(b), pos)) if self.buffer(b).is_some() => (b, pos),
+                Some((Target::Buffer(_), _)) => (message(self, "buffer is gone"), None),
+                Some((Target::Path(path), pos)) => {
+                    let fresh = self.buffer_for_file(&path).is_none();
+                    match self.load_buffer(&path, None) {
+                        Ok(b) => {
+                            if fresh {
+                                self.buffer_mut(b).expect("just loaded").transient = true;
+                            }
+                            (b, pos)
                         }
-                        (b, pos)
+                        Err(e) => (message(self, &e.to_string()), None),
                     }
-                    Err(e) => (message(self, &e.to_string()), None),
                 }
             }
         };
@@ -539,6 +567,51 @@ mod tests {
         f.s.update_items();
         assert_eq!(shown(&f, pp).0, "is a directory");
         assert!(f.s.buffer(open).is_some());
+    }
+
+    #[test]
+    fn preview_places_images_and_falls_back_without_graphics() {
+        let mut f = fx(80, 24);
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        png.extend_from_slice(b"\0\0\0\rIHDR\0\0\0\x04\0\0\0\x02payload");
+        let img_path = f._tmp.path().join("proj").join("tiny.png");
+        std::fs::write(&img_path, &png).unwrap();
+        let mut img = Item::plain("tiny.png");
+        img.target = Some(Target::Path(img_path));
+        let txt = file_item(&f, "b.txt", "body\n", 0, 0);
+        let (_, _lp, pp) = picker(&mut f, vec![img, txt]);
+        // No graphics yet: placeholder text, no placement, binary unread.
+        f.s.update_items();
+        assert!(f.win().images.is_empty());
+        assert!(shown(&f, pp).0.contains("[image: tiny.png]"));
+        // With graphics, moving away and back places the image.
+        f.s.set_window_graphics(f.w, true);
+        f.do_(crate::core::action::Action::Move(
+            crate::core::motion::Motion::LineDown,
+        ));
+        f.s.update_items();
+        assert!(f.win().images.is_empty());
+        assert_eq!(shown(&f, pp).0, "body\n");
+        f.do_(crate::core::action::Action::Move(
+            crate::core::motion::Motion::LineUp,
+        ));
+        f.s.update_items();
+        // Converted off-thread: nothing placed until the load lands.
+        assert!(f.win().images.is_empty());
+        let loads = f.s.take_image_loads();
+        assert_eq!(loads.len(), 1);
+        for load in loads {
+            let r = load.run();
+            f.s.image_loaded(load, r);
+        }
+        assert_eq!(f.win().images.len(), 1);
+        let placed = f.win().images[0];
+        assert!(placed.cols > 0 && placed.rows > 0, "{placed:?}");
+        assert!(shown(&f, pp).0.contains("[image: tiny.png]"));
+        // Closing the panel (via its list pane) prunes the preview image.
+        f.do_(crate::core::action::Action::ClosePane { force: false });
+        f.s.prune_images();
+        assert!(f.win().images.is_empty());
     }
 
     #[test]

@@ -437,6 +437,29 @@ pub(super) fn install<'s>(
         }),
     )?;
     win.set(
+        "scroll",
+        run_fn!(|_lua, s, w, pane: Option<u64>| {
+            let p = pane_or_focus(s, w, pane)?;
+            Ok(s.pane(p).map(|x| x.scroll))
+        }),
+    )?;
+    // Smooth scrolling's primitive: unlike a motion it leaves the cursor
+    // alone (no ensure_cursor_visible snapping the scroll back to it).
+    win.set(
+        "set_scroll",
+        run_fn!(|_lua, s, w, (pane, line): (Option<u64>, usize)| {
+            let p = pane_or_focus(s, w, pane)?;
+            let last = s
+                .pane(p)
+                .and_then(|x| s.buffer(x.buffer))
+                .map_or(0, |b| crate::core::text::last_line(&b.text));
+            if let Some(pane) = s.pane_mut(p) {
+                pane.scroll = line.min(last);
+            }
+            Ok(())
+        }),
+    )?;
+    win.set(
         "list",
         run_fn!(|lua, s, w, _args: ()| {
             // Shown tiled and docked panes, focused first: what flash searches.
@@ -1152,6 +1175,12 @@ pub(super) fn install<'s>(
         }),
     )?;
     terminal.set(
+        "is",
+        run_fn!(|_lua, s, _w, buf: u64| Ok(s
+            .buffer(BufferId(buf))
+            .is_some_and(|b| b.term.is_some()))),
+    )?;
+    terminal.set(
         "running",
         run_fn!(|_lua, s, _w, buf: u64| {
             Ok(s.buffer(BufferId(buf))
@@ -1184,6 +1213,76 @@ pub(super) fn install<'s>(
         }),
     )?;
     neo.set("terminal", terminal)?;
+
+    let image = lua.create_table()?;
+    image.set(
+        "capable",
+        run_fn!(|_lua, s, w, _args: ()| Ok(s.window(w).is_some_and(|x| x.graphics))),
+    )?;
+    image.set(
+        "load",
+        run_fn!(|_lua, s, _w, path: String| s.image_load(Path::new(&path)).map_err(rt)),
+    )?;
+    image.set(
+        "upload",
+        run_fn!(|_lua, s, _w, data: mlua::LuaString| {
+            s.image_upload(data.as_bytes().to_vec()).map_err(rt)
+        }),
+    )?;
+    image.set(
+        "show",
+        run_fn!(|_lua, s, w, (id, opts): (u32, Option<Table>)| {
+            let mut rect: Option<(u16, u16, u16, u16)> = None;
+            let (mut pane, mut x, mut y, mut cols, mut rows, mut z) =
+                (None, None, None, None, None, None);
+            if let Some(o) = &opts {
+                pane = o.get::<Option<u64>>("pane")?;
+                x = o.get::<Option<u16>>("x")?;
+                y = o.get::<Option<u16>>("y")?;
+                cols = o.get::<Option<u16>>("cols")?;
+                rows = o.get::<Option<u16>>("rows")?;
+                z = o.get::<Option<i32>>("z")?;
+            }
+            let win = s.window(w).ok_or_else(|| rt("window closed"))?;
+            let focus = win.focus.0;
+            let p = pane.or(
+                (x.is_none() || y.is_none() || cols.is_none() || rows.is_none()).then_some(focus),
+            );
+            if let Some(p) = p {
+                rect = s
+                    .text_rect(w, PaneId(p))
+                    .map(|r| (r.x, r.y, r.width, r.height));
+            }
+            let (dx, dy, dw, dh) = rect.unwrap_or((0, 0, 40, 20));
+            s.image_place(
+                w,
+                id,
+                x.unwrap_or(dx),
+                y.unwrap_or(dy),
+                cols.unwrap_or(dw),
+                rows.unwrap_or(dh),
+                z.unwrap_or(0),
+            )
+            .map_err(rt)?;
+            Ok(())
+        }),
+    )?;
+    image.set(
+        "preview",
+        run_fn!(|_lua, s, w, (path, pane): (String, Option<u64>)| {
+            let p = pane_or_focus(s, w, pane)?;
+            // nil while it converts; it is placed once ready.
+            s.show_image_in_pane(w, p, Path::new(&path)).map_err(rt)
+        }),
+    )?;
+    image.set(
+        "clear",
+        run_fn!(|_lua, s, w, id: Option<u32>| {
+            s.image_clear(w, id);
+            Ok(())
+        }),
+    )?;
+    neo.set("image", image)?;
     neo.set(
         "job",
         scope.create_function(

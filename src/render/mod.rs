@@ -42,6 +42,9 @@ pub struct Frame {
     /// The terminal cursor's colour (`Reset`: the terminal's own).
     pub cursor_color: Color,
     pub cursor_blink: bool,
+    /// Kitty placements, clipped to the window (empty when the client
+    /// terminal has no graphics support).
+    pub images: Vec<crate::graphics::ImagePlacement>,
 }
 
 fn empty_frame() -> Frame {
@@ -51,6 +54,7 @@ fn empty_frame() -> Frame {
         cursor_shape: CursorShape::default(),
         cursor_color: Color::Reset,
         cursor_blink: false,
+        images: Vec::new(),
     }
 }
 
@@ -405,12 +409,27 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         render_which_key(&mut grid, win, &p, &session.highlights);
     }
 
+    let images = if win.graphics {
+        win.images
+            .iter()
+            .filter(|p| p.x < win.width && p.y < win.height && p.cols > 0 && p.rows > 0)
+            .map(|p| crate::graphics::ImagePlacement {
+                cols: p.cols.min(win.width - p.x),
+                rows: p.rows.min(win.height - p.y),
+                ..*p
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     Frame {
         grid,
         cursor,
         cursor_shape,
         cursor_color,
         cursor_blink: win.options.cursorblink,
+        images,
     }
 }
 
@@ -1663,15 +1682,17 @@ fn render_pane(
     let cursor_indent = line_ind(num_cursor);
     let scope_level = cursor_indent / indent_w;
     let (mut scope_lo, mut scope_hi) = (num_cursor, num_cursor + 1);
-    if guides_ok {
-        while scope_lo > 0 {
+    // Only visible rows paint the scope, so the scan stops at the view
+    // (unbounded, a top-level cursor walked the whole file every frame).
+    if guides_ok && scope_level > 0 {
+        while scope_lo > first {
             let l = scope_lo - 1;
             if !buffer.line(l).trim().is_empty() && line_ind(l) < cursor_indent {
                 break;
             }
             scope_lo = l;
         }
-        while scope_hi < lines
+        while scope_hi < last
             && (buffer.line(scope_hi).trim().is_empty() || line_ind(scope_hi) >= cursor_indent)
         {
             scope_hi += 1;
@@ -2824,6 +2845,7 @@ mod tests {
         let mut s = Session::new("t");
         // Screen-exact tests use every row; statusline tests turn it on.
         s.config.options.statusline = Some(false);
+        s.which_key_delay = std::time::Duration::ZERO;
         let w = s.attach(&root, &SpaceRequest::Auto, width, height);
         // These tests pin exact screen rows and columns without a number
         // gutter or bufferline; each has its own test.
