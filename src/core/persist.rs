@@ -171,6 +171,16 @@ impl Session {
                 self.restore_window(space, w);
             }
         }
+        // Restored files are opened like any other: plugins that decorate
+        // on `BufOpen` (pattern syntax, todo comments, …) see them too.
+        let files: Vec<BufferId> = self
+            .buffers_iter()
+            .filter(|b| b.path.is_some() && b.items.is_none() && b.explorer.is_none())
+            .map(|b| b.id)
+            .collect();
+        for buf in files {
+            self.emit_event("BufOpen", None, Some(buf), None);
+        }
     }
 
     fn restore_window(&mut self, space: SpaceId, snap: WindowSnap) {

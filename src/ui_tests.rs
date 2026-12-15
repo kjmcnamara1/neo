@@ -417,3 +417,19 @@ fn simple_syntax_highlights_grammarless_files() {
         ])
     );
 }
+
+#[test]
+fn restored_buffers_get_bufopen_decorations() {
+    let mut f = ux("a\n");
+    open_named(&mut f, "fstab", "UUID=ab12 /boot vfat defaults 0 2\n");
+    let path = f._tmp.path().join("fstab");
+    let snap = f.s.snapshot();
+    let mut g = ux("b\n");
+    g.s.restore(snap);
+    let buf = g.s.buffer_for_file(&path).expect("restored");
+    let marks = g.s.buffer(buf).unwrap().extmarks.all().len();
+    assert!(
+        marks >= 6,
+        "fstab fields highlighted after restore: {marks}"
+    );
+}
