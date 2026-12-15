@@ -85,6 +85,12 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         closed_folds: &[],
         fold_ranges: &[],
         sticky_context: win.options.sticky_context,
+        indent_width: win.options.indent_width,
+        indent_guides: win.options.indent_guides,
+        dim_scope: win.options.dim_scope,
+        rainbow_delimiters: win.options.rainbow_delimiters,
+        scrollbar: win.options.scrollbar,
+        bigfile: false,
     };
 
     let floats: Vec<_> = win
@@ -122,7 +128,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         }
         let opts = session.buffer_options(w, buffer.id);
         let folded = session.effective_closed_folds(pane_id, &opts);
-        let all_folds = if opts.sticky_context > 0 {
+        let all_folds = if opts.sticky_context > 0 || opts.dim_scope {
             session.all_fold_ranges(buffer.id, &opts)
         } else {
             Vec::new()
@@ -142,6 +148,12 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             closed_folds: &folded,
             fold_ranges: &all_folds,
             sticky_context: opts.sticky_context,
+            indent_width: opts.indent_width,
+            indent_guides: opts.indent_guides,
+            dim_scope: opts.dim_scope,
+            rainbow_delimiters: opts.rainbow_delimiters,
+            scrollbar: opts.scrollbar,
+            bigfile: buffer.text.len_bytes() > opts.bigfile_threshold,
             ..ctx
         };
         let rect = session.pane_body(w, pane_id, rect);
@@ -1200,6 +1212,13 @@ struct PaneCtx<'a> {
     fold_ranges: &'a [(usize, usize)],
     /// Pinned ancestor rows at the pane top (0: off).
     sticky_context: usize,
+    indent_width: usize,
+    indent_guides: bool,
+    dim_scope: bool,
+    rainbow_delimiters: bool,
+    scrollbar: bool,
+    /// The buffer is over `bigfile_threshold`: no syntax or heavy visuals.
+    bigfile: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1261,6 +1280,12 @@ fn render_pane(
         closed_folds,
         fold_ranges,
         sticky_context,
+        indent_width,
+        indent_guides,
+        dim_scope,
+        rainbow_delimiters: _rainbow_delimiters,
+        scrollbar: _scrollbar,
+        bigfile,
     } = *ctx;
     let yanked: &[(usize, usize)] = yank_flash
         .filter(|f| f.pane == pane.id && f.buffer == buffer.id && f.version == buffer.version)
@@ -1360,6 +1385,7 @@ fn render_pane(
         (None, None, Some(term)) => {
             term_styles(buffer, term, first..last, visible.clone(), base_zero)
         }
+        (None, None, None) if bigfile => vec![Style::default(); visible.len()],
         (None, None, None) => syntax_styles(
             buffer,
             visible.clone(),
@@ -1504,6 +1530,44 @@ fn render_pane(
         .as_ref()
         .map(|ex| crate::core::explorer::decor_rows(&buffer.text, ex, first..last));
 
+    // Indent guides and the cursor's indent block (scope): contiguous
+    // lines at or deeper than the cursor line, blanks included.
+    let indent_w = indent_width.max(1);
+    let guides_ok = indent_guides && !special && !bigfile;
+    let line_ind = |i: usize| crate::core::display::line_indent(&buffer.line(i), tab_width);
+    let cursor_indent = line_ind(num_cursor);
+    let scope_level = cursor_indent / indent_w;
+    let (mut scope_lo, mut scope_hi) = (num_cursor, num_cursor + 1);
+    if guides_ok {
+        while scope_lo > 0 {
+            let l = scope_lo - 1;
+            if !buffer.line(l).trim().is_empty() && line_ind(l) < cursor_indent {
+                break;
+            }
+            scope_lo = l;
+        }
+        while scope_hi < lines
+            && (buffer.line(scope_hi).trim().is_empty() || line_ind(scope_hi) >= cursor_indent)
+        {
+            scope_hi += 1;
+        }
+    }
+    let indent_styles: [Style; 8] =
+        std::array::from_fn(|i| hl.resolve(pane.hl_ns, &format!("SnacksIndent{}", i + 1)));
+    let indent_scope_styles: [Style; 8] =
+        std::array::from_fn(|i| hl.resolve(pane.hl_ns, &format!("SnacksIndentScope{}", i + 1)));
+    // Dim scope: the innermost fold range holding the cursor.
+    let dim_style = hl.resolve(pane.hl_ns, "Dim");
+    let dim_range = if dim_scope && !special && !bigfile {
+        fold_ranges
+            .iter()
+            .copied()
+            .filter(|&(a, b)| a <= num_cursor && num_cursor <= b)
+            .min_by_key(|&(a, b)| b - a)
+    } else {
+        None
+    };
+
     let folded_style = hl.resolve(pane.hl_ns, "Folded");
     let context_style = hl.resolve(pane.hl_ns, "Context");
     for (i, &sline) in sticky_lines.iter().enumerate() {
@@ -1596,6 +1660,9 @@ fn render_pane(
         let shift: isize = indent as isize - seg.col as isize;
         let decor = decors.as_ref().and_then(|d| d.get(idx - first));
         let on_cursor = cursor_row == Some(idx);
+        let dimmed = dim_range.is_some_and(|(a, b)| !(a <= idx && idx <= b));
+        let leading_chars = line.chars().take_while(|&c| c == ' ' || c == '\t').count();
+        let guide_row = guides_ok && !is_fold && first_seg;
         let is_multi_header = matches!(
             multi_rows.as_ref().and_then(|r| r.get(idx - first)),
             Some(Row::Header { .. })
@@ -1722,6 +1789,27 @@ fn render_pane(
             let rel = abs_start.checked_sub(visible.start);
             let mut base =
                 row_base.overlaid(rel.and_then(|i| syntax.get(i)).copied().unwrap_or_default());
+            if dimmed {
+                base = base.overlaid(dim_style);
+            }
+            // Indent guide: a space in the leading whitespace on an
+            // indent-step boundary.
+            let guide_glyph = guide_row
+                && g.char_start < leading_chars
+                && buffer.text.char(abs_start) == ' '
+                && gcol % indent_w == indent_w - 1;
+            if guide_glyph {
+                let st = if scope_level > 0
+                    && scope_lo <= idx
+                    && idx < scope_hi
+                    && gcol == scope_level * indent_w - 1
+                {
+                    indent_scope_styles[(scope_level - 1) % 8]
+                } else {
+                    indent_styles[(gcol / indent_w) % 8]
+                };
+                base = base.overlaid(st);
+            }
             if let Some(&st) = rel.and_then(|i| ext.hl.get(i)) {
                 base = base.overlaid(st);
             }
@@ -1835,6 +1923,7 @@ fn render_pane(
                     list_text = ch.to_string();
                     list_text.as_str()
                 }
+                (None, _) if guide_glyph => "│",
                 (None, _) => g.symbol.as_str(),
             };
             let blank = label.is_none() && symbol.chars().all(|c| c == ' ');
@@ -3184,6 +3273,64 @@ mod tests {
         assert_eq!(row_of(&fr, 0).trim_end(), "fn a() {");
         assert_eq!(row_of(&fr, 1).trim_end(), "    if y {");
         assert_eq!(row_of(&fr, 2).trim_end(), "        z();");
+    }
+
+    #[test]
+    fn indent_guides_paint_step_boundaries() {
+        let mut f = fx(24, 8, FOLD_SRC);
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(3, 1).symbol, "│");
+        assert_eq!(fr.grid.get(3, 1).style.fg, Color::Indexed(238));
+        assert_eq!(fr.grid.get(7, 3).symbol, "│");
+        assert_eq!(fr.grid.get(7, 3).style.fg, Color::Indexed(239));
+        // Off entirely with the option.
+        f.s.window_mut(f.w).unwrap().options.indent_guides = false;
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(3, 1).symbol, " ");
+    }
+
+    #[test]
+    fn indent_scope_guide_uses_scope_group_on_cursor_block() {
+        let mut f = fx(24, 8, FOLD_SRC);
+        // Cursor on line 3 (`        z();`, indent 8): its own indent
+        // boundary guide is the scope colour, line 1's is not.
+        set_sel(&mut f, vec![Range::point(37, 38)], 0);
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(7, 3).symbol, "│");
+        assert_eq!(fr.grid.get(7, 3).style.fg, Color::Indexed(245));
+        assert_eq!(fr.grid.get(3, 1).style.fg, Color::Indexed(238));
+    }
+
+    #[test]
+    fn dim_scope_dims_lines_outside_cursor_fold() {
+        let mut f = fx(24, 8, FOLD_SRC);
+        f.s.window_mut(f.w).unwrap().options.dim_scope = true;
+        // Cursor on line 3; innermost fold is lines 2..=4.
+        set_sel(&mut f, vec![Range::point(38, 39)], 0);
+        let fr = frame(&f);
+        assert_eq!(
+            fr.grid.get(0, 6).style.fg,
+            Color::Indexed(243),
+            "line 6 dimmed"
+        );
+        assert_eq!(
+            fr.grid.get(0, 0).style.fg,
+            Color::Indexed(243),
+            "line 0 dimmed"
+        );
+        assert_ne!(
+            fr.grid.get(8, 3).style.fg,
+            Color::Indexed(243),
+            "line 3 kept"
+        );
+    }
+
+    #[test]
+    fn bigfile_threshold_disables_guides() {
+        let mut f = fx(24, 8, FOLD_SRC);
+        set_opt(&mut f, "bigfile_threshold", "10");
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(3, 1).symbol, " ", "no guides in a big buffer");
     }
 
     fn add_mark(f: &mut Fx, mark: crate::core::extmark::Extmark) {

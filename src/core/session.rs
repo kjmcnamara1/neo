@@ -1329,6 +1329,7 @@ impl Session {
                 .set_custom_predicates(crate::lua::predicate_names(lua));
         }
         let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
+        let big_threshold = self.bigfile_threshold();
         // (buffer, language) pairs that may need an install.
         let mut wants = Vec::new();
         let mut ft_events = Vec::new();
@@ -1340,6 +1341,7 @@ impl Session {
                 &filetypes,
                 &self.installing,
                 &mut wants,
+                b.text.len_bytes() > big_threshold,
             ) {
                 ft_events.push((b.id, lang));
             }
@@ -1385,6 +1387,16 @@ impl Session {
     /// One buffer's step of [`Session::update_syntax`]: re-detects its
     /// language, then reparses it if dirty. Languages that may need an
     /// install are added to `wants`.
+    /// The smallest `bigfile_threshold` over attached(=all) windows:
+    /// a buffer bigger than every window's threshold skips syntax.
+    pub fn bigfile_threshold(&self) -> usize {
+        self.windows
+            .values()
+            .map(|w| w.options.bigfile_threshold)
+            .min()
+            .unwrap_or(1_500_000)
+    }
+
     fn refresh_syntax(
         b: &mut Buffer,
         loader: &mut SyntaxLoader,
@@ -1392,6 +1404,7 @@ impl Session {
         filetypes: &Filetypes,
         installing: &BTreeSet<String>,
         wants: &mut Vec<(BufferId, String)>,
+        big: bool,
     ) -> Option<String> {
         let lang = b
             .filetype_override
@@ -1403,6 +1416,12 @@ impl Session {
         } else {
             None
         };
+        if big {
+            // Bigfile: language still detected (FileType fires), but no
+            // parse is kept.
+            b.syntax = None;
+            return changed_ft;
+        }
         match (&b.syntax, lang) {
             (Some(s), Some(lang)) if s.lang == lang => {}
             (_, Some(lang)) => {
@@ -1437,6 +1456,7 @@ impl Session {
             return Err(format!("invalid query kind \"{kind}\""));
         }
         let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
+        let big_threshold = self.bigfile_threshold();
         let Some(b) = self.buffers.get_mut(&buf) else {
             return Ok(Some(Vec::new()));
         };
@@ -1448,6 +1468,7 @@ impl Session {
             &filetypes,
             &self.installing,
             &mut wants,
+            b.text.len_bytes() > big_threshold,
         );
         if !wants.is_empty() {
             self.queue_installs(wants);

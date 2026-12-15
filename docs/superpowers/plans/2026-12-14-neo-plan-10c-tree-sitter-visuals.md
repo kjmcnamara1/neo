@@ -31,9 +31,9 @@
 
 ### Task 2: Indent guides, dim scope, bigfile guard (`3.7`, `3.13`)
 
-- [ ] `PaneCtx` fields from per-pane `buffer_options`; guides + scope painting in the glyph loop; `Dim` overlay outside the cursor's fold scope; fold ranges populated when `dim_scope` too.
-- [ ] Bigfile: `Session::bigfile_threshold()` (min over windows); `update_syntax` skips syntax for big buffers; render skips spans/guides when big.
-- [ ] Tests; commit `feat: indent guides, scope dimming and bigfile guard`.
+- [x] `PaneCtx` fields from per-pane `buffer_options`; guides + scope painting in the glyph loop; `Dim` overlay outside the cursor's fold scope; fold ranges populated when `dim_scope` too.
+- [x] Bigfile: `Session::bigfile_threshold()` (min over windows); `update_syntax` skips syntax for big buffers; render skips spans/guides when big.
+- [x] Tests; commit `feat: indent guides, scope dimming and bigfile guard`.
 
 ### Task 3: Rainbow delimiters (`3.8`)
 

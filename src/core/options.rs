@@ -214,7 +214,10 @@ pub const OPTION_INFOS: [OptionInfo; 41] = [
     },
     OptionInfo {
         name: "bigfile_threshold",
-        kind: OptionKind::Int { min: 0, max: 100_000_000 },
+        kind: OptionKind::Int {
+            min: 0,
+            max: 100_000_000,
+        },
         description: "buffers over this many bytes skip syntax and heavy visuals",
     },
     OptionInfo {
