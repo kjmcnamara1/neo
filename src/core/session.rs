@@ -306,6 +306,7 @@ pub const AUTOCMD_EVENTS: &[&str] = &[
     "PaneEnter",
     "LspAttach",
     "TermExit",
+    "TextChanged",
 ];
 
 #[derive(Clone, Debug)]
@@ -1272,6 +1273,35 @@ impl Session {
             b.syntax = None;
         }
         errors
+    }
+
+    /// Fires `TextChanged` once per file buffer whose `version` moved since
+    /// the last emission. Called before `update_syntax` in server reconcile.
+    pub fn fire_text_changed(&mut self) {
+        if self.lua.is_none() {
+            return;
+        }
+        let mut changed: Vec<BufferId> = self
+            .buffers
+            .values()
+            .filter(|b| {
+                !b.nofile
+                    && b.items.is_none()
+                    && b.explorer.is_none()
+                    && b.multi.is_none()
+                    && b.term.is_none()
+                    && b.version != b.last_text_changed_version
+            })
+            .map(|b| b.id)
+            .collect();
+        changed.sort_by_key(|b| b.0);
+        for bid in changed {
+            if let Some(b) = self.buffers.get_mut(&bid) {
+                b.last_text_changed_version = b.version;
+            }
+            let win = self.window_for_buffer(bid);
+            self.emit_event("TextChanged", win, Some(bid), None);
+        }
     }
 
     /// Brings every buffer's syntax up to date: (re)detects its language

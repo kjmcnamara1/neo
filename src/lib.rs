@@ -31,3 +31,5 @@ mod term_tests;
 mod test_support;
 #[cfg(test)]
 mod textobjects_tests;
+#[cfg(test)]
+mod todo_tests;

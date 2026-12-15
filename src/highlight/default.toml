@@ -335,3 +335,91 @@ fg = "yellow"
 
 [StatusLineRemoved]
 fg = "red"
+
+[TodoBgFIX]
+fg = "black"
+bg = "red"
+bold = true
+
+[TodoFgFIX]
+fg = "red"
+
+[TodoSignFIX]
+fg = "red"
+
+[TodoBgTODO]
+fg = "black"
+bg = "blue"
+bold = true
+
+[TodoFgTODO]
+fg = "blue"
+
+[TodoSignTODO]
+fg = "blue"
+
+[TodoBgDONE]
+fg = "black"
+bg = "green"
+bold = true
+
+[TodoFgDONE]
+fg = "green"
+
+[TodoSignDONE]
+fg = "green"
+
+[TodoBgHACK]
+fg = "black"
+bg = "yellow"
+bold = true
+
+[TodoFgHACK]
+fg = "yellow"
+
+[TodoSignHACK]
+fg = "yellow"
+
+[TodoBgWARN]
+fg = "black"
+bg = "yellow"
+bold = true
+
+[TodoFgWARN]
+fg = "yellow"
+
+[TodoSignWARN]
+fg = "yellow"
+
+[TodoBgPERF]
+fg = "black"
+bg = "magenta"
+bold = true
+
+[TodoFgPERF]
+fg = "magenta"
+
+[TodoSignPERF]
+fg = "magenta"
+
+[TodoBgNOTE]
+fg = "black"
+bg = "cyan"
+bold = true
+
+[TodoFgNOTE]
+fg = "cyan"
+
+[TodoSignNOTE]
+fg = "cyan"
+
+[TodoBgTEST]
+fg = "black"
+bg = "magenta"
+bold = true
+
+[TodoFgTEST]
+fg = "magenta"
+
+[TodoSignTEST]
+fg = "magenta"

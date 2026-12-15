@@ -59,8 +59,9 @@ end
 
 -- Adds, replaces (whole) or, with `false`, removes objects.
 -- `] <id>` / `[ <id>` select the next / previous `a` object (Helix's
--- `]p`), for letter and digit ids; `] d` / `[ d` stay diagnostic jumps.
-local KEEP = { d = true, D = true }
+-- `]p`), for letter and digit ids; `] d`/`[ d` stay diagnostic jumps
+-- and `] t`/`[ t` stay todo comment jumps.
+local KEEP = { d = true, D = true, t = true }
 local keyed = false
 local function bind_brackets(id)
   if not keyed or KEEP[id] or not id:match("^%w$") then

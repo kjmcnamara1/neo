@@ -614,6 +614,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     session.update_items();
     session.update_explorer_previews();
     session.expire_yank_flashes();
+    session.fire_text_changed();
     session.update_syntax();
     session.update_lsp();
     session.update_terminals();

@@ -2835,6 +2835,13 @@ mod tests {
             neo.on("ModeChanged", function(ev)
                 _G.events[#_G.events + 1] = "mode:" .. ev.detail
             end)
+            neo.on("TextChanged", { pattern = "*.py", callback = function(ev)
+                _G.text_changed = (_G.text_changed or 0) + 1
+                _G.text_changed_buf = ev.buf
+            end })
+            neo.on("TextChanged", { pattern = "*.rs", callback = function()
+                _G.rs_text_changed = (_G.rs_text_changed or 0) + 1
+            end })
             _G.bad_id = bad_id
             "#,
         );
@@ -2858,10 +2865,27 @@ mod tests {
         f.s.update_syntax();
         // Re-running update_syntax does not re-emit FileType.
         f.s.update_syntax();
+        // Unmodified open does not emit TextChanged.
+        f.s.fire_text_changed();
+        lua(&mut f, "assert(_G.text_changed == nil)").unwrap();
 
-        // BufWritePre edit lands on disk.
+        // BufWritePre edit lands on disk and triggers one TextChanged on reconcile.
         f.s.apply(f.w, Write { path: None }).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "Y = 1\n");
+        f.s.fire_text_changed();
+        f.s.fire_text_changed();
+        // Non-file scratch buffers do not fire TextChanged.
+        lua(
+            &mut f,
+            "local b = neo.buf.create{ lines = { 'hi' } }; neo.buf.set_lines(b, { 'bye' })",
+        )
+        .unwrap();
+        f.s.fire_text_changed();
+        lua(
+            &mut f,
+            "assert(_G.text_changed == 1 and _G.rs_text_changed == nil)",
+        )
+        .unwrap();
 
         // ModeChanged fires on mode transition.
         f.s.apply(f.w, EnterInsert(crate::core::action::InsertPos::Before))

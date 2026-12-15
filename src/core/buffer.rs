@@ -80,6 +80,8 @@ pub struct Buffer {
     pub syntax: Option<Syntax>,
     /// Bumped by every text change; the LSP document version.
     pub version: i32,
+    /// `version` at the last `TextChanged` autocmd emission.
+    pub(crate) last_text_changed_version: i32,
     /// Bumped by every successful write (drives `didSave`).
     pub save_count: u32,
     /// The text at the last LSP sync and the change made since, composed;
@@ -146,6 +148,7 @@ impl Buffer {
             pending: None,
             syntax: None,
             version: 0,
+            last_text_changed_version: 0,
             save_count: 0,
             lsp_sync: None,
             diagnostics: Vec::new(),
@@ -189,6 +192,7 @@ impl Buffer {
             pending: None,
             syntax: None,
             version: 0,
+            last_text_changed_version: 0,
             save_count: 0,
             lsp_sync: None,
             diagnostics: Vec::new(),
