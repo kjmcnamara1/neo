@@ -261,14 +261,14 @@ pub const OPTION_INFOS: [OptionInfo; 45] = [
         description: "highlight the cursor line",
     },
     OptionInfo {
-        name: "dim_scope",
-        kind: OptionKind::Bool,
-        description: "dim lines outside the cursor's fold scope",
-    },
-    OptionInfo {
         name: "diagnostic_lines",
         kind: OptionKind::Bool,
         description: "show the cursor line's diagnostics in full below it",
+    },
+    OptionInfo {
+        name: "dim_scope",
+        kind: OptionKind::Bool,
+        description: "dim lines outside the cursor's fold scope",
     },
     OptionInfo {
         name: "expandtab",
