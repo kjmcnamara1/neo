@@ -112,3 +112,33 @@ fn references_follow_the_cursor_and_jump() {
     assert!(methods(&l.tick()).contains(&"textDocument/documentHighlight".to_string()));
     assert!(marks(&mut l, b, NS_REFERENCES).is_empty());
 }
+
+#[test]
+fn move_tells_servers_and_applies_their_edits() {
+    let mut l = lfx("");
+    let caps_s = r#"{"textDocumentSync": 2, "workspace": {"fileOperations": {
+        "willRename": {"filters": []}, "didRename": {"filters": []}}}}"#;
+    let (id, b) = l.running("a.fk", "use a\n", caps(caps_s));
+    l.f.do_(Action::MoveFile("sub/b.fk".into()));
+    let to = l.f.root().join("sub/b.fk");
+    assert!(to.exists());
+    assert!(!l.proj.join("a.fk").exists());
+    assert_eq!(l.f.s.buffer(b).unwrap().path.as_deref(), Some(to.as_path()));
+    let out = l.f.s.take_lsp_outbox();
+    assert_eq!(
+        methods(&out),
+        ["workspace/willRenameFiles", "workspace/didRenameFiles"]
+    );
+    let rid = request_id(&out, "workspace/willRenameFiles");
+    // The edit names the old URI; it lands in the moved buffer.
+    let old = super::uri::path_to_uri(&l.proj.join("a.fk"));
+    let e = json!({"changes": {old: [{"range": {"start": {"line": 0, "character": 4},
+        "end": {"line": 0, "character": 5}}, "newText": "b"}]}});
+    l.input(id, Message::reply(rid, e));
+    assert_eq!(l.f.s.buffer(b).unwrap().text.to_string(), "use b\n");
+    let out = l.tick();
+    assert_eq!(
+        methods(&out)[..2],
+        ["textDocument/didClose", "textDocument/didOpen"]
+    );
+}

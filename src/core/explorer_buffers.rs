@@ -1203,6 +1203,7 @@ impl Session {
                 .map(|p| follow(p).unwrap_or_else(|| p.clone()))
                 .collect();
         }
+        self.lsp_files_renamed(w, &moved);
         self.explorer_drop_walk(c.buf);
         self.explorer_render(c.buf);
         self.explorer_render_clean();

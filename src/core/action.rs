@@ -46,6 +46,8 @@ pub enum Action {
     /// Grows the focused pane along the axis by `count × n` cells.
     ResizePane(Axis, i32),
     EqualizePanes,
+    /// `:move`: moves the focused buffer's file (servers told).
+    MoveFile(PathBuf),
     /// `] ]` / `[ [`: the next or previous highlighted LSP reference.
     GotoReference(bool),
     /// Clears the window's toasts.
@@ -542,6 +544,7 @@ impl Session {
             }
             Action::TogglePin => self.toggle_pin(w),
             Action::DismissToasts => self.dismiss_toasts(w),
+            Action::MoveFile(to) => self.move_file(w, &to).map_err(ActionError::Failed)?,
             Action::GotoReference(fwd) => {
                 self.goto_reference(w, fwd).map_err(ActionError::Failed)?
             }

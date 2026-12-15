@@ -30,6 +30,7 @@ pub const COMMANDS: &[&str] = &[
     "lsp-restart",
     "lsp-stop",
     "lua",
+    "move",
     "noh",
     "nohlsearch",
     "o",
@@ -85,6 +86,7 @@ pub fn takes_path(name: &str) -> bool {
             | "workspace"
             | "suda-read"
             | "suda-write"
+            | "move"
     )
 }
 
@@ -134,6 +136,10 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "write-raw" => Ok(vec![Action::WriteRaw { path: path() }]),
         "enew" => Ok(vec![Action::NewBuffer { force }]),
         "suda-read" => Ok(vec![Action::SudaRead { path: path() }]),
+        "move" => match path() {
+            Some(to) => Ok(vec![Action::MoveFile(to)]),
+            None => Err("usage: :move <path>".to_string()),
+        },
         "suda-write" => Ok(vec![Action::SudaWrite { path: path() }]),
         "wa" | "write-all" => Ok(vec![Action::WriteAll]),
         "wq" | "x" | "write-quit" => Ok(vec![Action::WriteQuit { force }]),

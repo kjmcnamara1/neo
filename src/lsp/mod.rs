@@ -7,6 +7,7 @@ pub mod completion;
 pub mod config;
 pub mod decorate;
 mod edit;
+mod files;
 pub mod jsonrpc;
 pub mod pick;
 pub mod position;
@@ -160,6 +161,11 @@ pub enum Pending {
         list: BufferId,
         doc: BufferId,
         kind: pick::ItemsKind,
+    },
+    /// A `willRenameFiles` edit, its moved URIs (old, new) followed.
+    WillRename {
+        w: WindowId,
+        moved: Vec<(String, String)>,
     },
     /// Semantic tokens for `buf`, applied if still at `version`.
     SemanticTokens {

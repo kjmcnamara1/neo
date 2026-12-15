@@ -123,6 +123,7 @@ pub(super) fn initialize_params(c: &Client) -> Value {
                 "configuration": true,
                 "workspaceFolders": true,
                 "applyEdit": true,
+                "fileOperations": { "dynamicRegistration": false, "willRename": true, "didRename": true },
                 "workspaceEdit": { "documentChanges": true, "resourceOperations": [] },
                 "didChangeConfiguration": { "dynamicRegistration": false },
             },
@@ -522,6 +523,10 @@ impl Session {
                 }
             },
             Pending::Shutdown => {}
+            Pending::WillRename { w, moved } => match result {
+                Ok(v) => self.will_rename_reply(id, w, &moved, v),
+                Err(e) => self.lsp_error(w, &name, "rename files", &e),
+            },
             Pending::SemanticTokens { buf, version } => {
                 let v = result.unwrap_or(Value::Null);
                 self.semantic_tokens_reply(id, buf, version, &v);
