@@ -133,6 +133,7 @@ impl Client {
     /// `initialized`, push settings, then release the queue.
     pub fn initialized(&mut self, result: &Value) {
         self.caps = result.get("capabilities").cloned().unwrap_or(Value::Null);
+        self.config.capabilities.apply(&mut self.caps);
         self.encoding =
             Encoding::from_name(self.caps.get("positionEncoding").and_then(Value::as_str));
         self.state = State::Running;

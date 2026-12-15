@@ -18,6 +18,32 @@ pub struct ServerLayer {
     pub init_options: Option<Value>,
     pub format_on_save: Option<bool>,
     pub enabled: Option<bool>,
+    /// Server capabilities neo uses from this server: `allow` keeps only
+    /// the listed providers, `deny` drops the listed ones.
+    pub capabilities: Option<CapFilter>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapFilter {
+    pub allow: Option<Vec<String>>,
+    pub deny: Option<Vec<String>>,
+}
+
+impl CapFilter {
+    /// `caps` (a `ServerCapabilities` object) with the filter applied;
+    /// `positionEncoding` and sync settings always stay.
+    pub fn apply(&self, caps: &mut Value) {
+        let Some(o) = caps.as_object_mut() else {
+            return;
+        };
+        const KEEP: &[&str] = &["positionEncoding", "textDocumentSync"];
+        o.retain(|k, _| {
+            KEEP.contains(&k.as_str())
+                || (self.allow.as_ref().is_none_or(|a| a.contains(k))
+                    && self.deny.as_ref().is_none_or(|d| !d.contains(k)))
+        });
+    }
 }
 
 /// A server ready to start.
@@ -30,6 +56,7 @@ pub struct ServerConfig {
     pub settings: Value,
     pub init_options: Option<Value>,
     pub format_on_save: bool,
+    pub capabilities: CapFilter,
     /// Set by `config.toml` or Lua, not only the built-in defaults: its
     /// failure to start is shown, not just logged.
     pub user: bool,
@@ -74,6 +101,7 @@ impl ServerLayer {
         merge(&mut self.init_options, &top.init_options);
         set(&mut self.format_on_save, &top.format_on_save);
         set(&mut self.enabled, &top.enabled);
+        set(&mut self.capabilities, &top.capabilities);
     }
 
     /// Checks what one layer can check alone.
@@ -141,6 +169,7 @@ pub fn resolve(
                         .unwrap_or_else(|| Value::Object(Default::default())),
                     init_options: l.init_options,
                     format_on_save: l.format_on_save.unwrap_or(false),
+                    capabilities: l.capabilities.unwrap_or_default(),
                     user,
                 },
             ))
@@ -254,6 +283,42 @@ mod tests {
         assert!(l.validate("ok").is_err());
         assert!(ServerLayer::default().validate("a b").is_err());
         assert!(ServerLayer::default().validate("a.b-c_1").is_ok());
+    }
+
+    #[test]
+    fn capability_filter_allows_and_denies() {
+        let caps = || json!({"hoverProvider": true, "foldingRangeProvider": true, "positionEncoding": "utf-8"});
+        let allow = CapFilter {
+            allow: Some(vec!["foldingRangeProvider".into()]),
+            deny: None,
+        };
+        let mut c = caps();
+        allow.apply(&mut c);
+        assert_eq!(
+            c,
+            json!({"foldingRangeProvider": true, "positionEncoding": "utf-8"})
+        );
+        let deny = CapFilter {
+            allow: None,
+            deny: Some(vec!["hoverProvider".into()]),
+        };
+        let mut c = caps();
+        deny.apply(&mut c);
+        assert_eq!(
+            c,
+            json!({"foldingRangeProvider": true, "positionEncoding": "utf-8"})
+        );
+        let all = resolve(
+            &layer("[ty]\ncommand = [\"ty\"]\ncapabilities = { allow = [\"hoverProvider\"] }\n"),
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            all["ty"].capabilities,
+            CapFilter {
+                allow: Some(vec!["hoverProvider".into()]),
+                deny: None
+            }
+        );
     }
 
     #[test]
