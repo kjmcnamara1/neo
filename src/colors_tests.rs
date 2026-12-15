@@ -1,4 +1,4 @@
-//! Colour swatches (`runtime/lua/neo/colors.lua`) and the `\` visual
+//! Colour swatches (`runtime/lua/neo/colors.lua`) and the alt visual
 //! toggles (`runtime/lua/neo/visual.lua`), driven through a session that
 //! loads the repo's system runtime.
 
@@ -72,23 +72,23 @@ fn swatch_extmark_renders_tinted() {
 }
 
 #[test]
-fn backslash_toggles_clear_and_restore_marks_and_options() {
+fn visual_toggles_clear_and_restore_marks_and_options() {
     let mut f = bx("x = #00ff00\n");
-    keys(&mut f, "\\ H");
+    keys(&mut f, "alt-H");
     lua(
         &mut f,
         "local ns = neo.api.create_namespace('colors')\n\
          assert(#neo.buf.get_extmarks(0, ns) == 0)",
     );
-    keys(&mut f, "\\ H");
+    keys(&mut f, "alt-H");
     lua(
         &mut f,
         "local ns = neo.api.create_namespace('colors')\n\
          assert(#neo.buf.get_extmarks(0, ns) == 1)",
     );
     assert!(f.win().options.indent_guides);
-    keys(&mut f, "\\ I");
+    keys(&mut f, "alt-I");
     assert!(!f.win().options.indent_guides);
-    keys(&mut f, "\\ D");
+    keys(&mut f, "alt-D");
     assert!(f.win().options.dim_scope);
 }

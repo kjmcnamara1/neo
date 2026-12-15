@@ -133,6 +133,9 @@ pub struct Buffer {
     pub fold_tab_width: usize,
     pub indent_folds: Vec<(usize, usize)>,
     pub syntax_folds: Vec<(usize, usize)>,
+    /// Cached `indents.scm` captures (`(start_line, end_line, name,
+    /// start_col)`), refreshed with the fold caches in `update_syntax`.
+    pub syntax_indents: Vec<(usize, usize, String, usize)>,
 }
 
 /// File modification time & byte length, if readable.
@@ -180,6 +183,7 @@ impl Buffer {
             fold_tab_width: 0,
             indent_folds: Vec::new(),
             syntax_folds: Vec::new(),
+            syntax_indents: Vec::new(),
         }
     }
 
@@ -228,6 +232,7 @@ impl Buffer {
             fold_tab_width: 0,
             indent_folds: Vec::new(),
             syntax_folds: Vec::new(),
+            syntax_indents: Vec::new(),
         })
     }
 

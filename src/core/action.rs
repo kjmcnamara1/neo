@@ -287,6 +287,12 @@ pub enum Action {
     GotoDiagnostic(crate::core::diagnostic::DiagJump),
     /// `:lsp-info`
     LspInfo,
+    /// `:inspect`: highlight captures at the cursor, in a popup.
+    Inspect {
+        tree: bool,
+    },
+    /// `:edit-query`: open the buffer language's `highlights.scm`.
+    EditQuery,
     /// `:lsp-stop [name]`
     LspStop(Option<String>),
     /// `:lsp-restart [name]`
@@ -1101,7 +1107,18 @@ impl Session {
                     "\t".to_string()
                 };
                 let pair_indent = self.autopairs_on(w).then_some(unit.as_str());
-                let (cs, after) = edit::insert_newline(&v.text, &sel, v.le, pair_indent);
+                let head_line = v
+                    .text
+                    .char_to_line(sel.primary().head.min(v.text.len_chars()));
+                let override_indent =
+                    self.indents_override(self.focused_buffer(w), head_line, &unit);
+                let (cs, after) = edit::insert_newline(
+                    &v.text,
+                    &sel,
+                    v.le,
+                    pair_indent,
+                    override_indent.as_deref(),
+                );
                 self.edit(w, cs, after, Some(w));
             }
             Action::DeleteBackward => {
@@ -1376,6 +1393,11 @@ impl Session {
             Action::LspGoto(kind) => self.lsp_goto(w, kind).map_err(failed)?,
             Action::Hover => self.lsp_hover(w).map_err(failed)?,
             Action::LspInfo => self.lsp_info(w),
+            Action::Inspect { tree } => self.do_inspect(w, tree),
+            Action::EditQuery => match self.edit_query_path(w) {
+                Ok(path) => self.apply(w, Action::OpenFile { path, force: false })?,
+                Err(e) => self.set_message(w, e, true),
+            },
             Action::LspStop(name) => self.lsp_stop_cmd(w, name.as_deref()).map_err(failed)?,
             Action::LspRestart(name) => self.lsp_restart_cmd(w, name.as_deref()).map_err(failed)?,
             Action::OpenTerminal { cmd, force } => {

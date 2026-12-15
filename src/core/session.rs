@@ -930,6 +930,113 @@ impl Session {
             .and_then(|p| ft.detect(p, Some(&b.line(0))))
     }
 
+    /// The `indents.scm` indent override for an Enter split at
+    /// `head_line` of `buf`, if a capture covers it.
+    pub fn indents_override(&self, buf: BufferId, head_line: usize, unit: &str) -> Option<String> {
+        let b = self.buffers.get(&buf)?;
+        if b.syntax_indents.is_empty() {
+            return None;
+        }
+        crate::core::fold::indents_indent(
+            &b.syntax_indents,
+            head_line,
+            &|l| {
+                b.line(l)
+                    .chars()
+                    .take_while(|&c| c == ' ' || c == '\t')
+                    .collect()
+            },
+            unit,
+        )
+    }
+
+    /// `:inspect` / `:inspect-tree`: the highlight captures (or the node
+    /// path) at the cursor, in the window's popup.
+    pub fn do_inspect(&mut self, w: WindowId, tree: bool) {
+        let buf = self.focused_buffer(w);
+        let (byte, row, path) = {
+            let Some(b) = self.buffer(buf) else {
+                return;
+            };
+            let Some(syntax) = &b.syntax else {
+                self.set_message(w, "inspect: no syntax for this buffer", true);
+                return;
+            };
+            let win = self.window(w);
+            let pane = win.and_then(|win| self.pane(win.focus));
+            let pos = pane.map_or(0, |p| p.selection.primary().head.min(b.text.len_chars()));
+            let byte = b.text.char_to_byte(pos);
+            let row = b.text.char_to_line(pos);
+            let path = syntax.node_path(byte);
+            (byte, row, path)
+        };
+        let lines = if tree {
+            if path.is_empty() {
+                self.set_message(w, "inspect: no node at cursor", true);
+                return;
+            }
+            path.iter()
+                .enumerate()
+                .map(|(i, (kind, lang, (sr, sc, er, ec)))| {
+                    format!("{}{kind} ({lang}) {sr}:{sc}-{er}:{ec}", "  ".repeat(i))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            let text = self.buffer(buf).map(|b| b.text.clone()).unwrap_or_default();
+            let pos_of = |byte: usize| {
+                let l = text.byte_to_line(byte.min(text.len_bytes()));
+                let c = text.byte_to_char(byte.min(text.len_bytes())) - text.line_to_char(l);
+                (l, c)
+            };
+            match self.buffer_matches(buf, "highlights", row..row + 1) {
+                Ok(Some(matches)) => {
+                    let mut out = Vec::new();
+                    for m in &matches {
+                        for (name, r) in &m.captures {
+                            if r.start <= byte && byte < r.end.max(r.start + 1) {
+                                let (sr, sc) = pos_of(r.start);
+                                let (er, ec) = pos_of(r.end);
+                                out.push(format!("@{name}.{} {sr}:{sc}-{er}:{ec}", m.lang));
+                            }
+                        }
+                    }
+                    if out.is_empty() {
+                        out.push("no highlights at cursor".to_string());
+                    }
+                    out
+                }
+                Ok(None) => {
+                    self.set_message(w, "inspect: query timed out", true);
+                    return;
+                }
+                Err(e) => {
+                    self.set_message(w, format!("inspect: {e}"), true);
+                    return;
+                }
+            }
+        };
+        if let Some(win) = self.window_mut(w) {
+            win.popup = Some(Popup::new(lines));
+        }
+    }
+
+    /// The `highlights.scm` `:edit-query` would open for `w`'s buffer.
+    pub fn edit_query_path(&self, w: WindowId) -> Result<std::path::PathBuf, String> {
+        let buf = self.focused_buffer(w);
+        let lang = self
+            .buffer_language(buf)
+            .ok_or("edit-query: no language for this buffer")?;
+        for dir in self.runtime_dirs() {
+            let p = dir.join("queries").join(&lang).join("highlights.scm");
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+        Err(format!(
+            "edit-query: no highlights.scm for {lang} in the runtime path"
+        ))
+    }
+
     /// Effective options for `buf` viewed from `w`:
     /// `default < config < init.lua < [filetype.options.<lang>] < buffer.options < env/cli/:set`.
     /// Preserves direct `win.options` mutations when neither filetype nor
@@ -1355,6 +1462,10 @@ impl Session {
                 b.fold_tab_width = tab;
                 b.syntax_folds = match &b.syntax {
                     Some(s) => s.fold_ranges(&b.text, &self.syntax),
+                    None => Vec::new(),
+                };
+                b.syntax_indents = match &b.syntax {
+                    Some(s) => s.indent_captures(&b.text, &self.syntax),
                     None => Vec::new(),
                 };
                 b.fold_cache_version = b.version;

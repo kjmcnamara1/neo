@@ -494,7 +494,90 @@ impl Syntax {
         }
         crate::core::fold::normalize(out)
     }
+
+    /// The `indents.scm` captures of every layer as
+    /// `(start_line, end_line, name, start_col)` with `name` one of
+    /// `indent`/`auto`/`stop` (byte columns become char columns), for
+    /// smart auto-indent. Cached queries only, no predicate evaluation.
+    pub fn indent_captures(
+        &self,
+        text: &Rope,
+        loader: &SyntaxLoader,
+    ) -> Vec<(usize, usize, String, usize)> {
+        let mut out = Vec::new();
+        for layer in &self.layers {
+            let Some(q) = loader.cached_query(&layer.lang, "indents") else {
+                continue;
+            };
+            let names = q.query.capture_names();
+            let mut cursor = QueryCursor::new();
+            cursor.set_match_limit(QUERY_MATCH_LIMIT);
+            let provider = |node: Node| bytes_of(text, node.byte_range());
+            let mut matches = cursor.matches_with_options(
+                &q.query,
+                layer.tree.root_node(),
+                provider,
+                QueryCursorOptions::default(),
+            );
+            while let Some(m) = matches.next() {
+                for cap in m.captures() {
+                    let name = names[cap.index as usize];
+                    if !matches!(name, "indent" | "auto" | "stop") {
+                        continue;
+                    }
+                    let r = cap.node.byte_range();
+                    let end = r.end.min(text.len_bytes());
+                    let start_line = text.byte_to_line(r.start.min(text.len_bytes()));
+                    let mut end_line = text.byte_to_line(end);
+                    if end_line > start_line && text.line_to_byte(end_line) == end {
+                        end_line -= 1;
+                    }
+                    let start_col = text.byte_to_char(r.start.min(text.len_bytes()))
+                        - text.line_to_char(start_line);
+                    out.push((start_line, end_line, name.to_string(), start_col));
+                }
+            }
+        }
+        out
+    }
+
+    /// The node path at `byte`: `(kind, lang, (start_row, start_col,
+    /// end_row, end_col))` per node, outermost first, from the deepest
+    /// layer holding a node there. Empty when nothing covers it.
+    pub fn node_path(&self, byte: usize) -> Vec<NodePathEntry> {
+        let mut best: Option<(usize, &Layer, Node)> = None;
+        for layer in &self.layers {
+            let Some(node) = layer.tree.root_node().descendant_for_byte_range(byte, byte) else {
+                continue;
+            };
+            let span = node.end_byte() - node.start_byte();
+            if best.as_ref().is_none_or(|(s, _, _)| span < *s) {
+                best = Some((span, layer, node));
+            }
+        }
+        let Some((_, layer, node)) = best else {
+            return Vec::new();
+        };
+        let mut path = Vec::new();
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            let s = n.start_position();
+            let e = n.end_position();
+            path.push((
+                n.kind().to_string(),
+                layer.lang.clone(),
+                (s.row, s.column, e.row, e.column),
+            ));
+            cur = n.parent();
+        }
+        path.reverse();
+        path
+    }
 }
+
+/// One entry of [`Syntax::node_path`]: node kind, layer language, and
+/// `(start_row, start_col, end_row, end_col)` in bytes.
+pub type NodePathEntry = (String, String, (usize, usize, usize, usize));
 
 /// One query match: the layer's language and its captures by name (no
 /// `@`), as byte ranges. All ranges one capture got in the match (several
@@ -845,6 +928,7 @@ fn warm(loader: &mut SyntaxLoader, lang: &str) {
     loader.query(lang, "highlights");
     loader.query(lang, "injections");
     loader.query(lang, "folds");
+    loader.query(lang, "indents");
 }
 
 /// `Some(value)` when the match `set!` `key`.
@@ -1042,6 +1126,108 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn node_path_and_indent_captures() {
+        let Some(rt) = fixture_runtime() else { return };
+        let mut l = loader(vec![rt, fixture_dir()]);
+        let text = Rope::from_str("((a) b)\n");
+        let s = parsed(&text, &mut l);
+        // Byte 2 is `a`: document > list > list > word, outermost first.
+        let path = s.node_path(2);
+        let kinds: Vec<&str> = path.iter().map(|(k, _, _)| k.as_str()).collect();
+        assert_eq!(kinds, ["document", "list", "list", "word"], "{path:?}");
+        assert!(path.iter().all(|(_, lang, _)| lang == "neotest"));
+        let (sr, sc, er, ec) = path.last().unwrap().2;
+        assert_eq!((sr, sc, er, ec), (0, 2, 0, 3));
+        // `indents.scm` @indent on both lists.
+        let caps = s.indent_captures(&text, &l);
+        assert!(caps.contains(&(0, 0, "indent".to_string(), 0)), "{caps:?}");
+        assert!(caps.contains(&(0, 0, "indent".to_string(), 1)), "{caps:?}");
+    }
+
+    #[test]
+    fn inspect_popup_edit_query_and_indents_enter() {
+        use crate::core::action::tests::fx;
+        let Some(rt) = fixture_runtime() else { return };
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime");
+        let mut f = fx(80, 24);
+        f.s.set_system_runtime(runtime);
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            format!(
+                "runtimepath = [{:?}, {:?}]\n[filetype.extension]\nnt = \"neotest\"\n",
+                rt.display().to_string(),
+                fixture_dir().display().to_string()
+            ),
+        )
+        .unwrap();
+        f.s.load_config(dir);
+        let p = f._tmp.path().join("f.nt");
+        std::fs::write(&p, "(a\nb)\n").unwrap();
+        f.s.apply(
+            f.w,
+            crate::core::action::Action::OpenFile {
+                path: p,
+                force: false,
+            },
+        )
+        .unwrap();
+        f.s.update_syntax();
+        use crate::core::selection::{Range, Selection};
+        let set_cursor = |f: &mut crate::core::action::tests::Fx, c: usize| {
+            let focus = f.s.window(f.w).unwrap().focus;
+            f.s.pane_mut(focus).unwrap().selection = Selection::new(vec![Range::new(c, c)], 0);
+        };
+        // :inspect at `a` (char 1): the @variable capture, in a popup.
+        set_cursor(&mut f, 1);
+        f.s.apply(f.w, crate::core::action::Action::Inspect { tree: false })
+            .unwrap();
+        let lines =
+            f.s.window(f.w)
+                .unwrap()
+                .popup
+                .as_ref()
+                .unwrap()
+                .lines
+                .clone();
+        assert!(
+            lines.iter().any(|l| l.contains("@variable.neotest")),
+            "{lines:?}"
+        );
+        // :inspect-tree: the node path ends at the word node.
+        f.s.apply(f.w, crate::core::action::Action::Inspect { tree: true })
+            .unwrap();
+        let lines =
+            f.s.window(f.w)
+                .unwrap()
+                .popup
+                .as_ref()
+                .unwrap()
+                .lines
+                .clone();
+        assert!(lines.last().unwrap().contains("word"), "{lines:?}");
+        // Enter at the end of line 0 (`(a`): indents.scm @indent on the
+        // list adds one unit (4 spaces, expandtab default).
+        set_cursor(&mut f, 2);
+        f.s.apply(f.w, crate::core::action::Action::InsertNewline)
+            .unwrap();
+        let buf = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        let text = f.s.buffer(buf).unwrap().text.to_string();
+        assert_eq!(text, "(a\n    \nb)\n", "{text:?}");
+        // :edit-query opens the fixture's highlights.scm.
+        f.s.apply(f.w, crate::core::action::Action::EditQuery)
+            .unwrap();
+        let buf = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        let path = f.s.buffer(buf).unwrap().path.clone().unwrap();
+        assert!(
+            path.ends_with("queries/neotest/highlights.scm"),
+            "{}",
+            path.display()
+        );
     }
 
     #[test]

@@ -108,6 +108,7 @@ pub fn insert_newline(
     sel: &Selection,
     le: LineEnding,
     pair_indent: Option<&str>,
+    indent_override: Option<&str>,
 ) -> (ChangeSet, Selection) {
     let mut offsets = Vec::with_capacity(sel.ranges().len());
     let edits: Vec<Edit> = sel
@@ -115,9 +116,19 @@ pub fn insert_newline(
         .iter()
         .map(|r| {
             let pos = r.head;
-            let indent = indent_of(text, text.char_to_line(pos), pos);
+            let pair = pair_indent.filter(|_| pair_around(text, pos, true));
+            // A bracket-pair split ({|}) keeps its own indent; an
+            // `indents.scm` override (computed from the primary range)
+            // replaces the copied indent everywhere else.
+            let indent = match pair {
+                Some(_) => indent_of(text, text.char_to_line(pos), pos),
+                None => indent_override.map_or_else(
+                    || indent_of(text, text.char_to_line(pos), pos),
+                    str::to_string,
+                ),
+            };
             let first = format!("{}{}", le.as_str(), indent);
-            match pair_indent.filter(|_| pair_around(text, pos, true)) {
+            match pair {
                 Some(unit) => {
                     let open = format!("{first}{unit}");
                     offsets.push(Some(open.chars().count()));
@@ -927,10 +938,10 @@ mod tests {
     #[test]
     fn newline_copies_indent() {
         let t = Rope::from("    ab");
-        let (cs, s) = insert_newline(&t, &gaps(&[6]), LineEnding::Lf, None);
+        let (cs, s) = insert_newline(&t, &gaps(&[6]), LineEnding::Lf, None, None);
         assert_eq!(apply(&t, &cs), "    ab\n    ");
         assert_eq!(s.primary(), Range::new(11, 11));
-        let (cs2, _) = insert_newline(&t, &gaps(&[2]), LineEnding::Crlf, None);
+        let (cs2, _) = insert_newline(&t, &gaps(&[2]), LineEnding::Crlf, None, None);
         assert_eq!(apply(&t, &cs2), "  \r\n    ab");
     }
     #[test]
@@ -963,11 +974,11 @@ mod tests {
         );
 
         let t = Rope::from("  f{}");
-        let (cs, s) = insert_newline(&t, &gaps(&[4]), LineEnding::Lf, Some("  "));
+        let (cs, s) = insert_newline(&t, &gaps(&[4]), LineEnding::Lf, Some("  "), None);
         assert_eq!(apply(&t, &cs), "  f{\n    \n  }");
         assert_eq!(s.primary(), Range::new(9, 9));
         let t = Rope::from("\"\"");
-        let (cs, _) = insert_newline(&t, &gaps(&[1]), LineEnding::Lf, Some("  "));
+        let (cs, _) = insert_newline(&t, &gaps(&[1]), LineEnding::Lf, Some("  "), None);
         assert_eq!(apply(&t, &cs), "\"\n\"");
     }
     #[test]

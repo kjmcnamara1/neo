@@ -1291,7 +1291,7 @@ mod tests {
     fn command_completion_fuzzy_set_and_bool() {
         let mut f = with_text("x");
         assert!(f.win().options.relativenumber);
-        k(&mut f.s, f.w, ":set rnb");
+        k(&mut f.s, f.w, ":set reln");
         press(&mut f.s, f.w, KeyCode::Tab);
         assert_eq!(f.win().prompt.as_ref().unwrap().line, "set relativenumber");
         k(&mut f.s, f.w, " f");

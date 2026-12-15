@@ -16,7 +16,7 @@
 - **Bigfile (`3.13`):** a buffer whose byte length exceeds the threshold gets no `Syntax` in `update_syntax` (threshold = minimum over attached windows) and, in render, no syntax spans, guides, rainbow, scrollbar markers or dim. Parse budgets already exist; this is the size gate in front of them.
 - **Rainbow delimiters (`3.8`):** inside `syntax_styles`, spans captured `@punctuation.bracket` are recoloured `RainbowDelimiter{Red,Yellow,Blue,Orange,Green,Violet,Cyan}` by nesting depth (stack scan over sorted spans, `()[]{}` only). Depth is relative to the visible range (v1).
 - **Scrollbar (`3.12`):** overlay on the pane's last text column (no chrome change): `ScrollbarThumb` where the visible window sits, markers by priority — diagnostics `●` in `DiagnosticSign<Sev>`, extmark signs (todo etc.) in their sign group, search matches in `Search`, trailing-whitespace lines in `NonText`. Markers scan the whole buffer per render (bigfile guard covers the pathological case).
-- **Colour swatches (`3.10`):** Lua, following `todo.lua`: `runtime/lua/neo/colors.lua` scans on `BufOpen`/`TextChanged` for `#rgb`/`#rrggbb`/`#rrggbbaa`, `rgb()`/`rgba()`, `hsl()`/`hsla()`, mints one `ColorSwatch<RRGGBB>` group per colour via `neo.api.set_hl`, and sets an inline `■` extmark (`virt_text_pos = "inline"`). Toggles are `\ I` (indent guides), `\ D` (dim), `\ H` (swatches) in `runtime/plugin/visual.lua` — neo has no `<localleader>` token, `\` is the localleader, and `space D` is already the diagnostics-workspace picker.
+- **Colour swatches (`3.10`):** Lua, following `todo.lua`: `runtime/lua/neo/colors.lua` scans on `BufOpen`/`TextChanged` for `#rgb`/`#rrggbb`/`#rrggbbaa`, `rgb()`/`rgba()`, `hsl()`/`hsla()`, mints one `ColorSwatch<RRGGBB>` group per colour via `neo.api.set_hl`, and sets an inline `■` extmark (`virt_text_pos = "inline"`). Toggles are `alt-I` (indent guides), `alt-D` (dim), `alt-H` (swatches) in `runtime/plugin/visual.lua` — neo has no `<localleader>` token, `\` is already flash's fuzzy key, and `space D` is the diagnostics-workspace picker.
 - **Directives (`3.14`):** `Pred::CustomDirective{name, args}` for any unknown `name!` (parsed before the silent-swallow, no-op at eval when unregistered). Built-in `set-tera-host-lang!` pushes an `injection.language` prop; custom Lua directives (`neo.api.add_directive`, `neo.directives` registry) return a props table merged into `MatchMeta.props`. Filetypes: a trailing `.tera` segment ⇒ `tera`; a trailing `.tmpl` segment is stripped and the rest re-detected (`foo.toml.tmpl` ⇒ `toml`); shebang detection (env-aware) as the last fallback in `Filetypes::detect(path, first_line)`.
 - **Inspection (`3.15`):** Rust `:inspect` / `:inspect-tree` / `:edit-query` actions (no Lua command registry exists) filling `Window.popup` from on-demand `highlights` matches at the cursor and a new `Syntax::node_path`; keys `space u i` / `space u t` / `space u T`.
 - **Indents (`3.15`):** `indents.scm` warmed like `folds`; `@indent`/`@auto`/`@stop` captures cached on the buffer in `update_syntax` (no predicate eval, same as folds) and consulted by `Enter` (`Action::InsertNewline`) to override the copied indent.
@@ -58,10 +58,10 @@
 
 ### Task 7: Inspection and `indents.scm` (`3.15`)
 
-- [ ] `Syntax::node_path` + `indent_captures`; warm `indents`; cache on buffer in `update_syntax`.
-- [ ] `:inspect`, `:inspect-tree`, `:edit-query` actions + `typed.rs` + `space u i/t/T` keys.
-- [ ] `Enter` indent override from indents captures; tests.
-- [ ] Commit `feat: tree-sitter inspection and indents.scm auto-indent`.
+- [x] `Syntax::node_path` + `indent_captures`; warm `indents`; cache on buffer in `update_syntax`.
+- [x] `:inspect`, `:inspect-tree`, `:edit-query` actions + `typed.rs` + `space u i/t/T` keys.
+- [x] `Enter` indent override from indents captures; tests.
+- [x] Commit `feat: tree-sitter inspection and indents.scm auto-indent`.
 
 ### Task 8: Docs
 

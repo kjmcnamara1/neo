@@ -150,9 +150,75 @@ pub fn ancestors(ranges: &[(usize, usize)], line: usize) -> Vec<usize> {
     starts
 }
 
+/// The indent `indents.scm` captures imply for a new line created by
+/// splitting `head_line` (Enter): the deepest capture with
+/// `start <= head_line < end` wins. `@indent` adds one `unit` to the
+/// capture start line's indent, `@auto` aligns to the capture's start
+/// column, `@stop` resets to empty. `indent_of` returns a line's
+/// leading whitespace. `None` when no capture covers the split.
+pub fn indents_indent(
+    captures: &[(usize, usize, String, usize)],
+    head_line: usize,
+    indent_of: &dyn Fn(usize) -> String,
+    unit: &str,
+) -> Option<String> {
+    let best = captures
+        .iter()
+        .filter(|(s, e, _, _)| *s <= head_line && head_line < *e)
+        .min_by_key(|(s, e, _, _)| (e - s, std::cmp::Reverse(*s)))?;
+    let (start, _, name, start_col) = best;
+    match name.as_str() {
+        "indent" => Some(format!("{}{unit}", indent_of(*start))),
+        "auto" => Some(" ".repeat(*start_col)),
+        "stop" => Some(String::new()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indents_indent_picks_deepest_covering_capture() {
+        let caps = vec![
+            (0, 5, "indent".to_string(), 0),
+            (2, 4, "auto".to_string(), 3),
+            (6, 8, "stop".to_string(), 0),
+        ];
+        let indent_of = |l: usize| {
+            match l {
+                0 => "",
+                2 => "  ",
+                _ => "    ",
+            }
+            .to_string()
+        };
+        // Split inside the outer @indent node.
+        assert_eq!(
+            indents_indent(&caps, 1, &indent_of, "    ").as_deref(),
+            Some("    ")
+        );
+        // Deepest (auto, span 2) beats outer indent (span 5).
+        assert_eq!(
+            indents_indent(&caps, 3, &indent_of, "    ").as_deref(),
+            Some("   ")
+        );
+        // @stop resets.
+        assert_eq!(
+            indents_indent(&caps, 7, &indent_of, "    ").as_deref(),
+            Some("")
+        );
+        // On/after the end line, and outside every node: no override.
+        assert_eq!(indents_indent(&caps, 5, &indent_of, "    "), None);
+        assert_eq!(indents_indent(&caps, 9, &indent_of, "    "), None);
+        // @indent under an indented start line adds one unit to it.
+        let caps2 = vec![(2, 4, "indent".to_string(), 2)];
+        assert_eq!(
+            indents_indent(&caps2, 2, &indent_of, "    ").as_deref(),
+            Some("      ")
+        );
+    }
 
     fn folds(src: &str) -> Vec<(usize, usize)> {
         indent_folds(&Rope::from_str(src), 4)
