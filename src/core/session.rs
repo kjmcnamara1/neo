@@ -160,6 +160,10 @@ pub struct Window {
     pub last_key_at: Option<std::time::Instant>,
     /// The client terminal answered the Kitty graphics query.
     pub graphics: bool,
+    /// The client terminal supports DECLRMM / DECSLRM left/right scroll margins.
+    pub scroll_margins: bool,
+    /// The client runs inside tmux or GNU screen (scroll ops suppressed).
+    pub nested_mux: bool,
     /// Placed images (Kitty graphics), drawn over the cells.
     pub images: Vec<crate::graphics::ImagePlacement>,
     /// Preview pane -> image id placed over it (picker/explorer).
@@ -275,6 +279,7 @@ pub struct Pane {
     /// shows `fold_init_for`'s buffer.
     pub folded: Vec<(usize, usize)>,
     pub fold_init_for: Option<crate::core::ids::BufferId>,
+    pub(crate) row_cache: std::cell::RefCell<crate::render::PaneRowCache>,
 }
 
 impl Pane {
@@ -310,15 +315,47 @@ pub(crate) struct Timer {
     pub id: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobOut {
+    Write { id: u64, bytes: Vec<u8> },
+    CloseStdin(u64),
+}
+
 #[derive(Clone, Debug)]
 pub struct JobRequest {
     pub id: u64,
     pub cmd: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub stdin: Option<Vec<u8>>,
+    pub stdin_open: bool,
+    pub stream_stdout: bool,
+    pub stream_stderr: bool,
     pub env: Vec<(String, String)>,
     pub timeout: Option<std::time::Duration>,
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingWrite {
+    pub(crate) buf: BufferId,
+    pub(crate) w: WindowId,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) close: Option<bool>,
+    pub(crate) parked: bool,
+}
+
+pub(crate) struct JobEntry {
+    pub(crate) w: WindowId,
+    pub(crate) on_exit: Option<u32>,
+    pub(crate) on_stdout: Option<u32>,
+    pub(crate) on_stderr: Option<u32>,
+    pub(crate) cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -488,8 +525,14 @@ pub struct Session {
     pub which_key_delay: std::time::Duration,
     pub(crate) pending_events: std::collections::VecDeque<AutocmdEvent>,
     pub(crate) autocmd_depth: usize,
-    pub(crate) jobs: BTreeMap<u64, (WindowId, u32, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    pub(crate) jobs: BTreeMap<u64, JobEntry>,
     pub(crate) job_spawns: Vec<JobRequest>,
+    pub(crate) job_outbox: Vec<JobOut>,
+    pub(crate) write_in_progress: Option<PendingWrite>,
+    /// Minimum buffer byte length whose cold initial syntax parse runs off the server thread.
+    pub async_parse_threshold: usize,
+    pub(crate) parsing: BTreeMap<BufferId, (i32, String)>,
+    pub(crate) parse_spawns: Vec<crate::syntax::ParseRequest>,
     next_id: u64,
     detach_seq: u64,
     finished: bool,
@@ -561,6 +604,11 @@ impl Session {
             autocmd_depth: 0,
             jobs: BTreeMap::new(),
             job_spawns: Vec::new(),
+            job_outbox: Vec::new(),
+            write_in_progress: None,
+            async_parse_threshold: 32 * 1024,
+            parsing: BTreeMap::new(),
+            parse_spawns: Vec::new(),
             next_id: 1,
             detach_seq: 0,
             finished: false,
@@ -601,9 +649,17 @@ impl Session {
                 frozen: None,
                 folded: Vec::new(),
                 fold_init_for: None,
+                row_cache: std::cell::RefCell::new(crate::render::PaneRowCache::default()),
             },
         );
         id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_render_caches(&self) {
+        for pane in self.panes.values() {
+            pane.row_cache.borrow_mut().clear();
+        }
     }
 
     /// Adds a panel to the window and focuses `focus`; closing it later
@@ -884,6 +940,8 @@ impl Session {
                 term_escape_pending: false,
                 last_key_at: None,
                 graphics: false,
+                scroll_margins: false,
+                nested_mux: false,
                 images: Vec::new(),
                 image_previews: BTreeMap::new(),
                 image_wanted: BTreeMap::new(),
@@ -937,6 +995,9 @@ impl Session {
     pub(crate) fn rebuild_config_raw(&mut self) -> Result<(), String> {
         let highlights = self.build_highlights(&self.config, &self.lua_layer)?;
         self.highlights = highlights;
+        for d in self.lsp.deco.values_mut() {
+            d.semantic.version = None;
+        }
         let mut keymaps = Keymaps::defaults();
         for (scope, keys, binding) in self.config.keys.iter().chain(&self.lua_layer.keys) {
             keymaps.bind(*scope, keys, binding.clone());
@@ -1673,10 +1734,77 @@ impl Session {
     /// from its path (so `:w <newpath>` and filetype changes apply), then
     /// reparses the dirty ones. New syntax errors are logged and shown once
     /// on every attached window. Called before rendering.
+    pub fn take_parse_spawns(&mut self) -> Vec<crate::syntax::ParseRequest> {
+        std::mem::take(&mut self.parse_spawns)
+    }
+
+    pub fn parse_finished(&mut self, outcome: crate::syntax::ParseOutcome) {
+        if self
+            .parsing
+            .get(&outcome.buf)
+            .is_some_and(|(v, l)| *v == outcome.version && l == &outcome.lang)
+        {
+            self.parsing.remove(&outcome.buf);
+        }
+        let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
+        let big_threshold = self.bigfile_threshold();
+        let tab = self.window_for_buffer(outcome.buf).map_or_else(
+            || Options::resolve(&[&self.config.options]).tab_width,
+            |w| self.buffer_options(w, outcome.buf).tab_width,
+        );
+        let mut wants = Vec::new();
+        let Some(b) = self.buffers.get_mut(&outcome.buf) else {
+            return;
+        };
+        if b.version != outcome.version
+            || b.last_filetype.as_deref() != Some(&outcome.lang)
+            || b.text.len_bytes() > big_threshold
+        {
+            return;
+        }
+        if let Some(err) = outcome.error {
+            self.syntax.report(err);
+            return;
+        }
+        if outcome.timed_out {
+            self.syntax.report_timeout(&outcome.lang, b.path.as_deref());
+            b.syntax = Some(Syntax::timed_out(outcome.lang, b.text.len_bytes()));
+        } else if let Some(tree) = outcome.tree {
+            let mut syn = Syntax::new(outcome.lang);
+            if let Err(e) = syn.finish_root_update(
+                tree,
+                &b.text,
+                b.path.as_deref(),
+                &mut self.syntax,
+                self.lua.as_ref(),
+                &filetypes,
+            ) {
+                self.syntax.report(e);
+            }
+            wants.extend(self.syntax.take_resolved().into_iter().map(|l| (b.id, l)));
+            b.syntax = Some(syn);
+        }
+        b.indent_folds = crate::core::fold::indent_folds(&b.text, tab);
+        b.fold_tab_width = tab;
+        b.syntax_folds = match &b.syntax {
+            Some(s) => s.fold_ranges(&b.text, &self.syntax),
+            None => Vec::new(),
+        };
+        b.syntax_indents = match &b.syntax {
+            Some(s) => s.indent_captures(&b.text, &self.syntax),
+            None => Vec::new(),
+        };
+        b.fold_cache_version = b.version;
+        if !wants.is_empty() {
+            self.queue_installs(wants);
+        }
+    }
+
     pub fn update_syntax(&mut self) {
         if self.syntax.set_dirs(self.runtime_dirs()) {
             // The caches were cleared: re-detect and reparse every buffer,
             // which also re-warms the queries rendering relies on.
+            self.parsing.clear();
             for b in self.buffers.values_mut() {
                 b.syntax = None;
             }
@@ -1688,6 +1816,7 @@ impl Session {
         }
         let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
         let big_threshold = self.bigfile_threshold();
+        let async_threshold = self.async_parse_threshold;
         // (buffer, language) pairs that may need an install.
         let mut wants = Vec::new();
         let mut ft_events = Vec::new();
@@ -1713,6 +1842,7 @@ impl Session {
                 &self.installing,
                 &mut wants,
                 b.text.len_bytes() > big_threshold,
+                Some((async_threshold, &mut self.parsing, &mut self.parse_spawns)),
             ) {
                 ft_events.push((b.id, lang));
             }
@@ -1776,6 +1906,7 @@ impl Session {
             .unwrap_or(1_500_000)
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn refresh_syntax(
         b: &mut Buffer,
         loader: &mut SyntaxLoader,
@@ -1784,6 +1915,11 @@ impl Session {
         installing: &BTreeSet<String>,
         wants: &mut Vec<(BufferId, String)>,
         big: bool,
+        async_ctx: Option<(
+            usize,
+            &mut BTreeMap<BufferId, (i32, String)>,
+            &mut Vec<crate::syntax::ParseRequest>,
+        )>,
     ) -> Option<String> {
         let lang = b.filetype_override.clone().or_else(|| {
             b.path
@@ -1800,6 +1936,42 @@ impl Session {
             // Bigfile: language still detected (FileType fires), but no
             // parse is kept.
             b.syntax = None;
+            if let Some((_, parsing, _)) = async_ctx {
+                parsing.remove(&b.id);
+            }
+            return changed_ft;
+        }
+        let needs_cold = match (&b.syntax, &lang) {
+            (Some(s), Some(l)) if &s.lang == l => false,
+            (_, Some(_)) => true,
+            (_, None) => false,
+        };
+        if needs_cold
+            && async_ctx
+                .as_ref()
+                .is_some_and(|(threshold, _, _)| b.text.len_bytes() >= *threshold)
+            && let Some(lang) = lang
+        {
+            let (_, parsing, spawns) = async_ctx.expect("checked");
+            b.syntax = None;
+            if installing.contains(&lang) {
+                wants.push((b.id, lang.clone()));
+            }
+            let language = loader.language(&lang);
+            wants.extend(loader.take_resolved().into_iter().map(|l| (b.id, l)));
+            if let Some(language) = language
+                && parsing.get(&b.id) != Some(&(b.version, lang.clone()))
+            {
+                parsing.insert(b.id, (b.version, lang.clone()));
+                spawns.push(crate::syntax::ParseRequest {
+                    buf: b.id,
+                    version: b.version,
+                    lang,
+                    text: b.text.clone(),
+                    language,
+                    budget: loader.parse_budget(),
+                });
+            }
             return changed_ft;
         }
         match (&b.syntax, lang) {
@@ -1811,7 +1983,12 @@ impl Session {
                 }
                 b.syntax = Some(Syntax::new(lang));
             }
-            (_, None) => b.syntax = None,
+            (_, None) => {
+                b.syntax = None;
+                if let Some((_, parsing, _)) = async_ctx {
+                    parsing.remove(&b.id);
+                }
+            }
         }
         if let Some(syntax) = b.syntax.as_mut()
             && let Err(e) = syntax.update(&b.text, b.path.as_deref(), loader, lua, filetypes)
@@ -1849,6 +2026,7 @@ impl Session {
             &self.installing,
             &mut wants,
             b.text.len_bytes() > big_threshold,
+            None,
         );
         if !wants.is_empty() {
             self.queue_installs(wants);
@@ -2555,6 +2733,8 @@ impl Session {
     /// empty.
     pub(crate) fn lua_state_replaced(&mut self) {
         self.timers.clear();
+        self.write_in_progress = None;
+        self.lsp.parked.retain(|_, p| p.client != crate::lsp::LOCAL);
         let ws: Vec<WindowId> = self.windows.keys().copied().collect();
         for w in ws {
             if let Some(win) = self.windows.get_mut(&w) {
@@ -2578,8 +2758,10 @@ impl Session {
         for b in ids {
             self.drop_if_orphan(b);
         }
-        for (_, _, cancel) in std::mem::take(&mut self.jobs).into_values() {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        for entry in std::mem::take(&mut self.jobs).into_values() {
+            entry
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -2588,21 +2770,36 @@ impl Session {
     pub(crate) fn start_job(
         &mut self,
         w: WindowId,
-        cb_id: u32,
+        on_exit: Option<u32>,
+        on_stdout: Option<u32>,
+        on_stderr: Option<u32>,
         cmd: Vec<String>,
         cwd: Option<PathBuf>,
         stdin: Option<Vec<u8>>,
+        stdin_open: bool,
         env: Vec<(String, String)>,
         timeout: Option<std::time::Duration>,
     ) -> u64 {
         let id = self.alloc();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.jobs.insert(id, (w, cb_id, cancel.clone()));
+        self.jobs.insert(
+            id,
+            JobEntry {
+                w,
+                on_exit,
+                on_stdout,
+                on_stderr,
+                cancel: cancel.clone(),
+            },
+        );
         self.job_spawns.push(JobRequest {
             id,
             cmd,
             cwd,
             stdin,
+            stdin_open,
+            stream_stdout: on_stdout.is_some(),
+            stream_stderr: on_stderr.is_some(),
             env,
             timeout,
             cancel,
@@ -2614,29 +2811,133 @@ impl Session {
         std::mem::take(&mut self.job_spawns)
     }
 
-    pub fn cancel_job(&mut self, id: u64) -> bool {
-        let Some((_, cb_id, cancel)) = self.jobs.remove(&id) else {
+    pub fn take_job_outbox(&mut self) -> Vec<JobOut> {
+        std::mem::take(&mut self.job_outbox)
+    }
+
+    pub fn job_write(&mut self, id: u64, bytes: Vec<u8>) -> bool {
+        if !self.jobs.contains_key(&id) {
             return false;
-        };
-        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.drop_pending(cb_id);
+        }
+        self.job_outbox.push(JobOut::Write { id, bytes });
         true
     }
 
-    pub fn job_done(&mut self, id: u64, result: JobResult) {
-        let Some((w, cb_id, _)) = self.jobs.remove(&id) else {
+    pub fn job_close_stdin(&mut self, id: u64) -> bool {
+        if !self.jobs.contains_key(&id) {
+            return false;
+        }
+        self.job_outbox.push(JobOut::CloseStdin(id));
+        true
+    }
+
+    pub fn cancel_job(&mut self, id: u64) -> bool {
+        let Some(entry) = self.jobs.remove(&id) else {
+            return false;
+        };
+        entry
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.job_outbox.push(JobOut::CloseStdin(id));
+        for cb in [entry.on_exit, entry.on_stdout, entry.on_stderr]
+            .into_iter()
+            .flatten()
+        {
+            self.drop_pending(cb);
+        }
+        true
+    }
+
+    pub fn job_output(&mut self, id: u64, stream: JobStream, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(entry) = self.jobs.get(&id) else {
+            return;
+        };
+        let Some(cb_id) = (match stream {
+            JobStream::Stdout => entry.on_stdout,
+            JobStream::Stderr => entry.on_stderr,
+        }) else {
             return;
         };
         let Some(w) = self
             .windows
-            .contains_key(&w)
-            .then_some(w)
+            .contains_key(&entry.w)
+            .then_some(entry.w)
+            .or_else(|| self.windows.keys().next().copied())
+        else {
+            return;
+        };
+        crate::lua::deliver_job_output(self, w, cb_id, bytes);
+    }
+
+    pub fn job_done(&mut self, id: u64, result: JobResult) {
+        let Some(entry) = self.jobs.remove(&id) else {
+            return;
+        };
+        for cb in [entry.on_stdout, entry.on_stderr].into_iter().flatten() {
+            self.drop_pending(cb);
+        }
+        let Some(cb_id) = entry.on_exit else {
+            return;
+        };
+        let Some(w) = self
+            .windows
+            .contains_key(&entry.w)
+            .then_some(entry.w)
             .or_else(|| self.windows.keys().next().copied())
         else {
             self.drop_pending(cb_id);
             return;
         };
         crate::lua::finish_job(self, w, cb_id, result);
+    }
+
+    pub(crate) fn lua_park_write(&mut self, buf: BufferId) -> bool {
+        let Some(pw) = self.write_in_progress.as_mut().filter(|p| p.buf == buf) else {
+            return false;
+        };
+        if self.lsp.parked.contains_key(&buf) {
+            return false;
+        }
+        pw.parked = true;
+        let w = pw.w;
+        self.lsp.parked.insert(
+            buf,
+            crate::lsp::ParkedWrite {
+                w,
+                path: pw.path.clone(),
+                close: pw.close,
+                client: crate::lsp::LOCAL,
+            },
+        );
+        self.set_message(w, "formatting…", false);
+        true
+    }
+
+    pub(crate) fn lua_finish_write(&mut self, buf: BufferId) -> bool {
+        let Some(p) = self.lsp.parked.get(&buf) else {
+            return false;
+        };
+        if p.client != crate::lsp::LOCAL {
+            return false;
+        }
+        let p = self.lsp.parked.remove(&buf).expect("checked");
+        let w = self.window(p.w).map(|_| p.w);
+        if let Err(e) = self.write_buffer_inner(w, buf, p.path, None, false, false) {
+            if let Some(w) = w {
+                self.push_error(w, e.to_string());
+            }
+            return true;
+        }
+        if let (Some(w), Some(force)) = (w, p.close)
+            && self.focused_buffer(w) == buf
+            && let Err(e) = self.apply(w, crate::core::action::Action::ClosePane { force })
+        {
+            self.push_error(w, e.to_string());
+        }
+        true
     }
 
     pub(crate) fn has_file_buffers(&self) -> bool {

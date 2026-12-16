@@ -397,6 +397,18 @@ impl Session {
         }
     }
 
+    pub(crate) fn set_window_scroll_caps(
+        &mut self,
+        w: WindowId,
+        scroll_margins: bool,
+        nested_mux: bool,
+    ) {
+        if let Some(win) = self.window_mut(w) {
+            win.scroll_margins = scroll_margins;
+            win.nested_mux = nested_mux;
+        }
+    }
+
     /// Places `path` over `pane`'s text rect, remembering it as the
     /// pane's preview image. An image not converted yet is queued for
     /// the server's threads and placed when it arrives (`Ok(None)`

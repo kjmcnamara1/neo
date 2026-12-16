@@ -58,11 +58,16 @@ impl VirtTextPos {
 pub struct Extmarks {
     marks: Vec<Extmark>,
     next: u32,
+    rev: u64,
 }
 
 impl Extmarks {
     pub fn all(&self) -> &[Extmark] {
         &self.marks
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.rev
     }
 
     /// Adds `mark`, or replaces the one with its (`ns`, `id`) when `id`
@@ -79,23 +84,34 @@ impl Extmarks {
         let at = self.marks.partition_point(|m| m.start <= mark.start);
         let id = mark.id;
         self.marks.insert(at, mark);
+        self.rev = self.rev.wrapping_add(1);
         id
     }
 
     pub fn del(&mut self, ns: u32, id: u32) -> bool {
         let before = self.marks.len();
         self.marks.retain(|m| !(m.ns == ns && m.id == id));
-        self.marks.len() != before
+        let removed = self.marks.len() != before;
+        if removed {
+            self.rev = self.rev.wrapping_add(1);
+        }
+        removed
     }
 
     /// Drops `ns`'s marks (every namespace's for 0) starting in `chars`.
     pub fn clear(&mut self, ns: u32, chars: std::ops::Range<usize>) {
+        let before = self.marks.len();
         self.marks
             .retain(|m| !((ns == 0 || m.ns == ns) && chars.contains(&m.start)));
+        if self.marks.len() != before {
+            self.rev = self.rev.wrapping_add(1);
+        }
     }
 
     /// Replaces namespace `ns`'s marks with `marks` (ids assigned).
     pub fn replace_ns(&mut self, ns: u32, marks: Vec<Extmark>) {
+        let had = self.marks.iter().any(|m| m.ns == ns);
+        let added = !marks.is_empty();
         self.marks.retain(|m| m.ns != ns);
         for mut m in marks {
             self.next += 1;
@@ -105,10 +121,16 @@ impl Extmarks {
             self.marks.push(m);
         }
         self.marks.sort_by_key(|m| m.start);
+        if had || added {
+            self.rev = self.rev.wrapping_add(1);
+        }
     }
 
     pub fn clear_all(&mut self) {
-        self.marks.clear();
+        if !self.marks.is_empty() {
+            self.marks.clear();
+            self.rev = self.rev.wrapping_add(1);
+        }
     }
 
     pub fn has_sign(&self) -> bool {
@@ -126,11 +148,15 @@ impl Extmarks {
     /// Moves every mark through `cs`, about to be applied: a start stays
     /// after text inserted at it, an end before.
     pub fn map(&mut self, cs: &ChangeSet) {
+        if self.marks.is_empty() {
+            return;
+        }
         for m in &mut self.marks {
             m.start = cs.map_pos(m.start, Assoc::After);
             m.end = cs.map_pos(m.end, Assoc::Before).max(m.start);
         }
         self.marks.sort_by_key(|m| m.start);
+        self.rev = self.rev.wrapping_add(1);
     }
 }
 

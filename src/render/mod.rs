@@ -2,7 +2,7 @@ pub mod grid;
 pub mod statusline;
 pub mod style;
 
-pub use grid::{Cell, CellUpdate, Grid};
+pub use grid::{Cell, CellUpdate, Grid, ScrollOp, ScrollRegion, detect_scroll_ops};
 pub use style::{Color, Style};
 
 use crate::core::buffer::Buffer;
@@ -45,6 +45,8 @@ pub struct Frame {
     /// Kitty placements, clipped to the window (empty when the client
     /// terminal has no graphics support).
     pub images: Vec<crate::graphics::ImagePlacement>,
+    /// Unoccluded tiled pane body regions eligible for terminal scroll ops.
+    pub scroll_regions: Vec<ScrollRegion>,
 }
 
 fn empty_frame() -> Frame {
@@ -55,6 +57,7 @@ fn empty_frame() -> Frame {
         cursor_color: Color::Reset,
         cursor_blink: false,
         images: Vec::new(),
+        scroll_regions: Vec::new(),
     }
 }
 
@@ -112,13 +115,11 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             .and_then(|id| win.layout.panel(id))
             .is_some_and(|p| p.is_float())
     };
-    let mut draw_pane = |grid: &mut Grid, pane_id: PaneId, rect: Rect| {
+    let mut draw_pane = |grid: &mut Grid, pane_id: PaneId, rect: Rect| -> Option<ScrollRegion> {
         let (Some(pane), true) = (session.pane(pane_id), rect.width > 0 && rect.height > 0) else {
-            return;
+            return None;
         };
-        let Some(buffer) = session.buffer(pane.buffer) else {
-            return;
-        };
+        let buffer = session.buffer(pane.buffer)?;
         if session.pane_has_statusline(w, pane_id)
             && rect.height > 1
             && let Some(info) = session.status_info(w, pane_id)
@@ -148,6 +149,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         } else {
             Vec::new()
         };
+        let bigfile = buffer.text.len_bytes() > opts.bigfile_threshold;
         let pane_ctx = PaneCtx {
             tab_width: opts.tab_width,
             cursorline: opts.cursorline,
@@ -168,7 +170,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             dim_scope: opts.dim_scope,
             rainbow_delimiters: opts.rainbow_delimiters,
             scrollbar: opts.scrollbar,
-            bigfile: buffer.text.len_bytes() > opts.bigfile_threshold,
+            bigfile,
             diagnostics: opts.diagnostics,
             treesitter: opts.treesitter,
             ..ctx
@@ -189,18 +191,53 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         if chrome.1 > 0 {
             draw_explorer_box(grid, session, win, pane_id, rect);
         }
+        let left = chrome.0.min(rect.width);
+        let top = chrome.1.min(rect.height);
+        let body_scroll = Rect {
+            x: rect.x,
+            y: rect.y + top,
+            width: rect.width,
+            height: rect.height - top,
+        };
+        if body_scroll.height < 3 || body_scroll.width == 0 {
+            return None;
+        }
+        let has_bar = opts.scrollbar
+            && !bigfile
+            && buffer.term.is_none()
+            && buffer.items.is_none()
+            && buffer.explorer.is_none()
+            && buffer.multi.is_none();
+        let text_w = body_scroll
+            .width
+            .saturating_sub(left)
+            .saturating_sub(u16::from(has_bar && body_scroll.width > left + 1));
+        Some(ScrollRegion {
+            rect: body_scroll,
+            text_rect: Rect {
+                x: body_scroll.x + left,
+                y: body_scroll.y,
+                width: text_w,
+                height: body_scroll.height,
+            },
+        })
     };
+    let mut scroll_candidates: Vec<(Rect, ScrollRegion)> = Vec::new();
     for (pane_id, rect) in win.layout.rects(area) {
-        if !in_float(pane_id) {
-            draw_pane(&mut grid, pane_id, rect);
+        if !in_float(pane_id)
+            && let Some(reg) = draw_pane(&mut grid, pane_id, rect)
+        {
+            scroll_candidates.push((rect, reg));
         }
     }
     let sep_style = session.highlights.ui("WinSeparator");
     draw_separators(&mut grid, &win.layout.separators(area), sep_style);
+    let mut occluders: Vec<Rect> = Vec::new();
     for f in &floats {
+        occluders.push(f.outer);
         draw_float_frame(&mut grid, session, win, f);
         for (pane_id, rect) in win.layout.panel_rects(f) {
-            draw_pane(&mut grid, pane_id, rect);
+            let _ = draw_pane(&mut grid, pane_id, rect);
         }
         let border = session.highlights.ui("FloatBorder");
         draw_separators(&mut grid, &win.layout.panel_separators(f), border);
@@ -213,20 +250,23 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             height: bottom.saturating_sub(area.y),
             ..area
         };
+        occluders.push(area);
         draw_subst_preview(&mut grid, session, area, p, tab_width);
     }
 
     // Hover wins over signature help while both are open.
     if let (Some(popup), Some((cx, cy))) = (win.popup.as_ref().or(win.signature.as_ref()), cursor) {
         let float = session.highlights.ui("NormalFloat");
-        render_popup(
+        if let Some(r) = render_popup(
             &mut grid,
             (win.width, win.height),
             (cx, cy),
             popup,
             (float, float.overlaid(session.highlights.ui("PmenuSel"))),
             |g| float.overlaid(session.highlights.ui(g)),
-        );
+        ) {
+            occluders.push(r);
+        }
     }
     if let (Some(menu), Some((cx, cy))) = (&win.menu, cursor) {
         // A completion menu lines up with the word being completed.
@@ -251,14 +291,24 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
                 session.highlights.ui("PmenuSel"),
             ),
         );
-        if let (Some(doc), Some(rect)) = (&menu.doc, placed) {
-            render_menu_doc(
+        if let Some((mx, top, mw, rows)) = placed {
+            occluders.push(Rect {
+                x: mx as u16,
+                y: top as u16,
+                width: mw as u16,
+                height: rows as u16,
+            });
+        }
+        if let (Some(doc), Some(rect)) = (&menu.doc, placed)
+            && let Some(r) = render_menu_doc(
                 &mut grid,
                 (win.width, win.height),
                 rect,
                 doc,
                 session.highlights.ui("NormalFloat"),
-            );
+            )
+        {
+            occluders.push(r);
         }
     }
 
@@ -405,16 +455,24 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         render_bufferline(&mut grid, session, w, tab_width);
     }
 
-    render_lsp_progress(&mut grid, session, w, area);
-    render_toasts(&mut grid, win, area, &session.highlights);
+    render_lsp_progress(&mut grid, session, w, area, &mut occluders);
+    render_toasts(&mut grid, win, area, &session.highlights, &mut occluders);
 
-    if let Some(c) = &win.confirm {
-        render_confirm(&mut grid, win.width, win.height, c, &session.highlights);
+    if let Some(c) = &win.confirm
+        && let Some(r) = render_confirm(&mut grid, win.width, win.height, c, &session.highlights)
+    {
+        occluders.push(r);
     }
 
     if let Some(p) = session.which_key_popup(w) {
-        render_which_key(&mut grid, win, &p, &session.highlights);
+        occluders.push(render_which_key(&mut grid, win, &p, &session.highlights));
     }
+
+    let scroll_regions = scroll_candidates
+        .into_iter()
+        .filter(|(pane_rect, _)| !occluders.iter().any(|o| pane_rect.intersects(*o)))
+        .map(|(_, reg)| reg)
+        .collect();
 
     let images = if win.graphics {
         win.images
@@ -437,6 +495,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         cursor_color,
         cursor_blink: win.options.cursorblink,
         images,
+        scroll_regions,
     }
 }
 
@@ -469,10 +528,10 @@ fn render_confirm(
     height: u16,
     c: &crate::core::session::Confirm,
     hl: &Highlights,
-) {
+) -> Option<Rect> {
     let avail = height.saturating_sub(1);
     if width < 6 || avail < 3 {
-        return;
+        return None;
     }
     let (title, mut rows) = match c {
         crate::core::session::Confirm::Explorer(c) => (
@@ -515,6 +574,7 @@ fn render_confirm(
     for (i, row) in rows.iter().enumerate() {
         grid.put_line(x + 2, y + 1 + i as u16, w.saturating_sub(4), row, normal, 1);
     }
+    Some(r)
 }
 
 /// Draws a rounded border around `r` (at least 2×2), its inside cleared to `fill`.
@@ -696,10 +756,10 @@ fn render_popup(
     popup: &Popup,
     (style, emphasis_style): (Style, Style),
     group_style: impl Fn(&str) -> Style,
-) {
+) -> Option<Rect> {
     let rows_avail = height.saturating_sub(1) as usize;
     if rows_avail == 0 || width < 3 {
-        return;
+        return None;
     }
     let cell_width = |l: &str| layout_line(l, 1).iter().map(|g| g.width).sum::<usize>();
     let inner = (width as usize - 2).min(POPUP_MAX_WIDTH);
@@ -736,7 +796,7 @@ fn render_popup(
         (cy + 1, below)
     };
     if h == 0 {
-        return;
+        return None;
     }
     if rows.len() > h {
         rows.truncate(h);
@@ -769,6 +829,12 @@ fn render_popup(
             }
         }
     }
+    Some(Rect {
+        x: x as u16,
+        y: top as u16,
+        width: box_w as u16,
+        height: h as u16,
+    })
 }
 
 /// A menu next to `(cx, cy)`: below the cursor when its rows fit above
@@ -849,7 +915,7 @@ fn render_menu_doc(
     (mx, top, mw, _rows): (usize, usize, usize, usize),
     doc: &Popup,
     style: Style,
-) {
+) -> Option<Rect> {
     let width = width as usize;
     let right = width.saturating_sub(mx + mw);
     let (x, w) = if right >= MENU_DOC_MIN {
@@ -858,13 +924,13 @@ fn render_menu_doc(
         let w = mx.min(MENU_DOC_MAX);
         (mx - w, w)
     } else {
-        return;
+        return None;
     };
     let mut lines: Vec<String> = doc.lines.iter().flat_map(|l| wrap(l, w - 2)).collect();
     let rows_avail = (height as usize).saturating_sub(1).saturating_sub(top);
     let h = lines.len().min(rows_avail);
     if h == 0 {
-        return;
+        return None;
     }
     if lines.len() > h {
         lines.truncate(h);
@@ -880,6 +946,12 @@ fn render_menu_doc(
             1,
         );
     }
+    Some(Rect {
+        x: x as u16,
+        y: top as u16,
+        width: w as u16,
+        height: h as u16,
+    })
 }
 
 /// `s` cut to `width` cells, ending in `…` when cut.
@@ -940,20 +1012,39 @@ fn draw_winbar(grid: &mut Grid, session: &Session, w: WindowId, pane: PaneId, ba
 
 /// LSP `$/progress` lines (fidget style), right-aligned at the bottom of
 /// the panes' area, newest work last.
-fn render_lsp_progress(grid: &mut Grid, session: &Session, w: WindowId, area: Rect) {
+fn render_lsp_progress(
+    grid: &mut Grid,
+    session: &Session,
+    w: WindowId,
+    area: Rect,
+    occluders: &mut Vec<Rect>,
+) {
     let lines = session.lsp_progress(w);
     let style = session.highlights.ui("Comment");
     let bottom = area.y + area.height;
     for (i, l) in lines.iter().rev().take(area.height as usize).enumerate() {
         let width = (l.chars().count() as u16).min(area.width);
         let x = area.x + area.width - width;
-        grid.put_line(x, bottom - 1 - i as u16, width, l, style, 1);
+        let y = bottom - 1 - i as u16;
+        grid.put_line(x, y, width, l, style, 1);
+        occluders.push(Rect {
+            x,
+            y,
+            width,
+            height: 1,
+        });
     }
 }
 
 /// Toasts as bordered boxes stacked down the top-right corner of the
 /// panes' area, newest first, each at most 60 cells wide.
-fn render_toasts(grid: &mut Grid, win: &Window, area: Rect, hl: &Highlights) {
+fn render_toasts(
+    grid: &mut Grid,
+    win: &Window,
+    area: Rect,
+    hl: &Highlights,
+    occluders: &mut Vec<Rect>,
+) {
     let fill = hl.ui("NormalFloat");
     let mut y = area.y;
     for t in &win.toasts {
@@ -977,6 +1068,7 @@ fn render_toasts(grid: &mut Grid, win: &Window, area: Rect, hl: &Highlights) {
             width,
             height,
         };
+        occluders.push(r);
         let border = fill.overlaid(hl.ui(t.level.group()));
         draw_box(grid, r, border, fill);
         if !title.is_empty() {
@@ -996,7 +1088,7 @@ fn render_which_key(
     win: &Window,
     p: &crate::core::which_key::Popup,
     hl: &Highlights,
-) {
+) -> Rect {
     let style = hl.ui("Pmenu");
     let title = Style {
         bold: true,
@@ -1025,6 +1117,12 @@ fn render_which_key(
             title,
             1,
         );
+    }
+    Rect {
+        x,
+        y: top,
+        width: w,
+        height: h,
     }
 }
 
@@ -1528,44 +1626,6 @@ fn render_pane(
     // them so their syntax paints too.
     let vis_first = sticky_lines.first().copied().unwrap_or(first);
     let visible = buffer.text.line_to_char(vis_first)..buffer.text.line_to_char(last);
-    let base_zero = Style::default();
-    let syntax = match (&buffer.items, &buffer.multi, &buffer.term) {
-        (Some(layer), _, _) => item_styles(buffer, layer, first..last, pane.hl_ns, base_zero, hl),
-        (None, Some(_), None) if !treesitter => vec![Style::default(); visible.len()],
-        (None, Some(multi), _) => multi_styles(
-            session,
-            multi,
-            visible.clone(),
-            pane.hl_ns,
-            base_zero,
-            hl,
-            rainbow_delimiters,
-        ),
-        (None, None, Some(term)) => {
-            term_styles(buffer, term, first..last, visible.clone(), base_zero)
-        }
-        (None, None, None) if bigfile || !treesitter => {
-            vec![Style::default(); visible.len()]
-        }
-        (None, None, None) => syntax_styles(
-            buffer,
-            visible.clone(),
-            pane.hl_ns,
-            base_zero,
-            hl,
-            loader,
-            user_lua,
-            rainbow_delimiters,
-        ),
-    };
-    let mut ext = extmark_layers(buffer, first..last, visible.clone(), pane.hl_ns, hl);
-    let mark_style = hl.resolve(pane.hl_ns, "MarkSign");
-    for (name, at) in session.buffer_marks(buffer.id) {
-        let row = buffer.text.char_to_line(at.min(buffer.text.len_chars()));
-        if (first..last).contains(&row) {
-            ext.signs.insert(row, (name.to_string(), mark_style));
-        }
-    }
     let multi_diags;
     let diagnostics: &[Diagnostic] = if !diagnostics {
         &[]
@@ -1578,12 +1638,59 @@ fn render_pane(
             None => &buffer.diagnostics[..],
         }
     };
-    let diags = diagnostic_marks(&buffer.text, diagnostics, first..last, visible.clone());
-    let multi_rows = buffer.multi.as_ref().map(|m| {
-        m.rows(&buffer.text, first..last, |b| {
-            session.buffer(b).map(|x| &x.text)
-        })
-    });
+    let mut mark_signs: HashMap<usize, (String, Style)> = HashMap::new();
+    let buf_marks = session.buffer_marks(buffer.id);
+    if !buf_marks.is_empty() {
+        let mark_style = hl.resolve(pane.hl_ns, "MarkSign");
+        for (name, at) in buf_marks {
+            let row = buffer.text.char_to_line(at.min(buffer.text.len_chars()));
+            if (first..last).contains(&row) {
+                mark_signs.insert(row, (name.to_string(), mark_style));
+            }
+        }
+    }
+    let special_layers = if special {
+        let base_zero = Style::default();
+        let syntax = match (&buffer.items, &buffer.multi, &buffer.term) {
+            (Some(layer), _, _) => {
+                item_styles(buffer, layer, first..last, pane.hl_ns, base_zero, hl)
+            }
+            (None, Some(_), None) if !treesitter => vec![Style::default(); visible.len()],
+            (None, Some(multi), _) => multi_styles(
+                session,
+                multi,
+                visible.clone(),
+                pane.hl_ns,
+                base_zero,
+                hl,
+                rainbow_delimiters,
+            ),
+            (None, None, Some(term)) => {
+                term_styles(buffer, term, first..last, visible.clone(), base_zero)
+            }
+            (None, None, None) if bigfile || !treesitter => vec![Style::default(); visible.len()],
+            (None, None, None) => syntax_styles(
+                buffer,
+                visible.clone(),
+                pane.hl_ns,
+                base_zero,
+                hl,
+                loader,
+                user_lua,
+                rainbow_delimiters,
+            ),
+        };
+        let ext = extmark_layers(buffer, first..last, visible.clone(), pane.hl_ns, hl);
+        let diags = diagnostic_marks(&buffer.text, diagnostics, first..last, visible.clone());
+        let multi_rows = buffer.multi.as_ref().map(|m| {
+            m.rows(&buffer.text, first..last, |b| {
+                session.buffer(b).map(|x| &x.text)
+            })
+        });
+        Some((syntax, ext, diags, multi_rows))
+    } else {
+        None
+    };
     let line_nr = normal.overlaid(hl.resolve(pane.hl_ns, "LineNr"));
     let sign_col = normal.overlaid(hl.resolve(pane.hl_ns, "SignColumn"));
     let separator = normal.overlaid(hl.resolve(pane.hl_ns, "MultiSeparator"));
@@ -1749,194 +1856,829 @@ fn render_pane(
 
     let folded_style = hl.resolve(pane.hl_ns, "Folded");
     let context_style = hl.resolve(pane.hl_ns, "Context");
-    for (i, &sline) in sticky_lines.iter().enumerate() {
-        let y = rect.y + i as u16;
-        let sbase = normal.overlaid(context_style);
-        grid.put_line(full.x, y, full.width, "", sbase, tab_width);
-        let sline_text = buffer.line(sline);
-        let sls = buffer.text.line_to_char(sline);
-        for g in layout_line(&sline_text, tab_width) {
-            if g.col + g.width <= hscroll {
-                continue;
+    let main_h = rect.height.saturating_sub(sticky_rows as u16);
+    if !special {
+        let diag_hash = if !ctx.diagnostics || diagnostics.is_empty() {
+            0
+        } else {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for d in diagnostics {
+                d.range.start.hash(&mut hasher);
+                d.range.end.hash(&mut hasher);
+                d.severity.hash(&mut hasher);
+                d.message.hash(&mut hasher);
             }
-            let off = g.col - hscroll;
-            if off + g.width > width {
-                break;
-            }
-            let rel = (sls + g.char_start).checked_sub(visible.start);
-            let st = sbase.overlaid(rel.and_then(|i| syntax.get(i)).copied().unwrap_or_default());
-            let blank = g.symbol.chars().all(|c| c == ' ');
-            for c in 0..g.width {
-                let sym = if blank {
-                    " "
-                } else if c == 0 {
-                    g.symbol.as_str()
-                } else {
-                    ""
-                };
-                grid.put(rect.x + (off + c) as u16, y, sym, st);
+            hasher.finish()
+        };
+        let cache_key = CacheKey {
+            buf_id: buffer.id,
+            buf_version: buffer.version,
+            syntax_rev: buffer.syntax.as_ref().map_or(0, |s| s.rev()),
+            extmarks_rev: buffer.extmarks.revision(),
+            diag_hash,
+            hl_gen: hl.generation(),
+            hl_ns: pane.hl_ns,
+            focused,
+            width: rect.width,
+            hscroll,
+            tab_width,
+            indent_width,
+            indent_guides,
+            dim_scope,
+            rainbow_delimiters,
+            rainbow_vis: (rainbow_delimiters && !bigfile && treesitter && buffer.syntax.is_some())
+                .then_some((visible.start, visible.end)),
+            bigfile,
+            treesitter,
+            diagnostics_on: ctx.diagnostics,
+            wrap: wrap_active,
+            linebreak,
+            breakindent,
+            list: pane_list,
+        };
+        let mut cache = pane.row_cache.borrow_mut();
+        if cache.key.as_ref() != Some(&cache_key) {
+            cache.rows.clear();
+            cache.key = Some(cache_key);
+        }
+        let mut misses = Vec::new();
+        let mut has_virt = false;
+        for &drow in &drows {
+            if matches!(drow, crate::core::display::Row::Virt { .. }) {
+                has_virt = true;
+            } else if !cache.rows.contains_key(&drow) && !misses.contains(&drow) {
+                misses.push(drow);
             }
         }
-    }
-    let main_h = rect.height.saturating_sub(sticky_rows as u16);
-    for row in 0..main_h {
-        let y = rect.y + sticky_rows as u16 + row;
-        let Some(drow) = drows.get(row as usize).copied() else {
-            grid.put_line(full.x, y, full.width, "", normal, tab_width);
-            if sign_w > 0 {
-                grid.put_line(full.x, y, sign_w, "", sign_col, tab_width);
-            }
-            continue;
+        #[cfg(test)]
+        let miss_count = misses.len();
+        let rainbow_syntax = if rainbow_delimiters
+            && !bigfile
+            && treesitter
+            && buffer.syntax.is_some()
+            && (!misses.is_empty() || !sticky_lines.is_empty())
+        {
+            Some(syntax_styles(
+                buffer,
+                visible.clone(),
+                pane.hl_ns,
+                Style::default(),
+                hl,
+                loader,
+                user_lua,
+                true,
+            ))
+        } else {
+            None
         };
-        if let crate::core::display::Row::Virt { line: vline, k } = drow {
-            grid.put_line(full.x, y, full.width, "", normal, tab_width);
-            if sign_w > 0 {
-                grid.put_line(full.x, y, sign_w, "", sign_col, tab_width);
+
+        for (i, &sline) in sticky_lines.iter().enumerate() {
+            let y = rect.y + i as u16;
+            let sbase = normal.overlaid(context_style);
+            grid.put_line(full.x, y, full.width, "", sbase, tab_width);
+            let sline_text = buffer.line(sline);
+            let sls = buffer.text.line_to_char(sline);
+            let local_syn;
+            let (syn_start, syn_slice): (usize, &[Style]) = if let Some(ref rs) = rainbow_syntax {
+                (visible.start, rs.as_slice())
+            } else if !bigfile && treesitter && buffer.syntax.is_some() {
+                let sle = buffer.text.line_to_char(sline + 1);
+                local_syn = syntax_styles(
+                    buffer,
+                    sls..sle,
+                    pane.hl_ns,
+                    Style::default(),
+                    hl,
+                    loader,
+                    user_lua,
+                    false,
+                );
+                (sls, local_syn.as_slice())
+            } else {
+                (sls, &[])
+            };
+            for g in layout_line(&sline_text, tab_width) {
+                if g.col + g.width <= hscroll {
+                    continue;
+                }
+                let off = g.col - hscroll;
+                if off + g.width > width {
+                    break;
+                }
+                let rel = (sls + g.char_start).checked_sub(syn_start);
+                let st = sbase.overlaid(
+                    rel.and_then(|j| syn_slice.get(j))
+                        .copied()
+                        .unwrap_or_default(),
+                );
+                let blank = g.symbol.chars().all(|c| c == ' ');
+                for c in 0..g.width {
+                    let sym = if blank {
+                        " "
+                    } else if c == 0 {
+                        g.symbol.as_str()
+                    } else {
+                        ""
+                    };
+                    grid.put(rect.x + (off + c) as u16, y, sym, st);
+                }
             }
-            if let Some(chunks) = ext.virt_rows.get(&vline).and_then(|rows| rows.get(k)) {
-                let mut col = 0usize;
-                for (text, st) in chunks {
-                    col = draw_eol_span(
-                        grid,
-                        (rect, y),
-                        0,
-                        col,
-                        text,
-                        normal.overlaid(*st),
-                        tab_width,
+        }
+
+        if !misses.is_empty() {
+            let miss_line_first = misses.iter().map(|r| r.line()).min().unwrap();
+            let miss_line_last = misses.iter().map(|r| r.line()).max().unwrap() + 1;
+            let miss_chars =
+                buffer.text.line_to_char(miss_line_first)..buffer.text.line_to_char(miss_line_last);
+            let owned_syn;
+            let (styles_start, syntax_slice): (usize, &[Style]) =
+                if let Some(ref rs) = rainbow_syntax {
+                    (visible.start, rs.as_slice())
+                } else if !bigfile && treesitter && buffer.syntax.is_some() {
+                    owned_syn = syntax_styles(
+                        buffer,
+                        miss_chars.clone(),
+                        pane.hl_ns,
+                        Style::default(),
+                        hl,
+                        loader,
+                        user_lua,
+                        false,
+                    );
+                    (miss_chars.start, owned_syn.as_slice())
+                } else {
+                    (miss_chars.start, &[])
+                };
+            let ext_miss = extmark_layers(
+                buffer,
+                miss_line_first..miss_line_last,
+                miss_chars.clone(),
+                pane.hl_ns,
+                hl,
+            );
+            let diags_miss = diagnostic_marks(
+                &buffer.text,
+                diagnostics,
+                miss_line_first..miss_line_last,
+                miss_chars.clone(),
+            );
+            let base_ctx = BaseRowCtx {
+                buffer,
+                tab_width,
+                indent_w,
+                width,
+                hscroll,
+                normal,
+                folded_style,
+                whitespace_style,
+                nontext_style,
+                indent_styles: &indent_styles,
+                virtual_text: &virtual_text,
+                underline: &underline,
+                guides_ok,
+                dim_ok: dim_scope && !bigfile,
+                wrap_active,
+                breakindent,
+                pane_list,
+                styles_start,
+                syntax: syntax_slice,
+                ext: &ext_miss,
+                diags: &diags_miss,
+            };
+            for drow in misses {
+                let built = build_base_row(&base_ctx, drow);
+                cache.rows.insert(drow, built);
+            }
+        }
+        #[cfg(test)]
+        {
+            cache.last_rendered_rows = miss_count;
+        }
+        let virt_ext = if has_virt {
+            extmark_layers(
+                buffer,
+                first..last,
+                buffer.text.line_to_char(first)..buffer.text.line_to_char(last),
+                pane.hl_ns,
+                hl,
+            )
+        } else {
+            ExtMarks::default()
+        };
+
+        let flash_rainbow_styles: [Style; 6] =
+            std::array::from_fn(|n| hl.resolve(pane.hl_ns, &format!("FlashRainbow{}", n + 1)));
+        let flash_label_plain = hl.resolve(pane.hl_ns, "FlashLabel");
+        let over_ctx = OverlayCtx {
+            buffer,
+            full,
+            rect,
+            sign_w,
+            num_w,
+            tab_width,
+            hscroll,
+            indent_w,
+            number,
+            relativenumber,
+            num_cursor,
+            mode,
+            focused,
+            live_term,
+            sign_col,
+            line_nr,
+            cursorline_style,
+            dim_style,
+            search_style,
+            flash_match_style,
+            flash_current_style,
+            backdrop_style,
+            paren_style,
+            selection,
+            yank_style,
+            primary_style,
+            secondary_style,
+            inactive_style,
+            indent_scope_styles: &indent_scope_styles,
+            diag_sign: &diag_sign,
+            flash_rainbow_styles: &flash_rainbow_styles,
+            flash_label_plain,
+            cursor_row,
+            dim_range,
+            scope_level,
+            scope_lo,
+            scope_hi,
+            vis_start: visible.start,
+            searched: &searched,
+            flashed: &flashed,
+            flashed_current: &flashed_current,
+            backdrop,
+            flash_labels: &flash_labels,
+            parens: &parens,
+            yanked,
+            ranges,
+            primary,
+            mark_signs: &mark_signs,
+        };
+        for row in 0..main_h {
+            let y = rect.y + sticky_rows as u16 + row;
+            let Some(drow) = drows.get(row as usize).copied() else {
+                grid.put_line(full.x, y, full.width, "", normal, tab_width);
+                if sign_w > 0 {
+                    grid.put_line(full.x, y, sign_w, "", sign_col, tab_width);
+                }
+                continue;
+            };
+            if let crate::core::display::Row::Virt { line: vline, k } = drow {
+                grid.put_line(full.x, y, full.width, "", normal, tab_width);
+                if sign_w > 0 {
+                    grid.put_line(full.x, y, sign_w, "", sign_col, tab_width);
+                }
+                if let Some(chunks) = virt_ext.virt_rows.get(&vline).and_then(|rows| rows.get(k)) {
+                    let mut col = 0usize;
+                    for (text, st) in chunks {
+                        col = draw_eol_span(
+                            grid,
+                            (rect, y),
+                            0,
+                            col,
+                            text,
+                            normal.overlaid(*st),
+                            tab_width,
+                        );
+                    }
+                }
+                continue;
+            }
+            let base = &cache.rows[&drow];
+            if let Some(pos) = paint_base_row_with_overlays(grid, base, drow, y, &over_ctx) {
+                terminal_cursor = Some(pos);
+            }
+        }
+        cache.rows.retain(|k, _| drows.contains(k));
+    } else {
+        let (syntax, ext, diags, multi_rows) = special_layers.expect("special");
+        for row in 0..main_h {
+            let y = rect.y + sticky_rows as u16 + row;
+            let Some(drow) = drows.get(row as usize).copied() else {
+                grid.put_line(full.x, y, full.width, "", normal, tab_width);
+                if sign_w > 0 {
+                    grid.put_line(full.x, y, sign_w, "", sign_col, tab_width);
+                }
+                continue;
+            };
+            if let crate::core::display::Row::Virt { line: vline, k } = drow {
+                grid.put_line(full.x, y, full.width, "", normal, tab_width);
+                if sign_w > 0 {
+                    grid.put_line(full.x, y, sign_w, "", sign_col, tab_width);
+                }
+                if let Some(chunks) = ext.virt_rows.get(&vline).and_then(|rows| rows.get(k)) {
+                    let mut col = 0usize;
+                    for (text, st) in chunks {
+                        col = draw_eol_span(
+                            grid,
+                            (rect, y),
+                            0,
+                            col,
+                            text,
+                            normal.overlaid(*st),
+                            tab_width,
+                        );
+                    }
+                }
+                continue;
+            }
+            let (idx, seg, is_fold, fold_end) = match drow {
+                crate::core::display::Row::Text { line, seg } => (line, seg, false, line),
+                crate::core::display::Row::Fold { start, end } => (
+                    start,
+                    crate::core::display::Seg {
+                        char_start: 0,
+                        char_end: usize::MAX,
+                        col: 0,
+                    },
+                    true,
+                    end,
+                ),
+                crate::core::display::Row::Virt { .. } => unreachable!(),
+            };
+            let first_seg = seg.char_start == 0;
+            let line = buffer.line(idx);
+            let line_start = buffer.text.line_to_char(idx);
+            let line_end = line_start + line.chars().count();
+            let glyphs = layout_line(&line, tab_width);
+            let is_last_seg = seg.char_end >= line_end - line_start;
+            // Paint-column shift for this segment: terminal continuation lines
+            // align after the prompt, and wrapped lines align at breakindent.
+            let term_indent = buffer
+                .term
+                .as_ref()
+                .map_or(0, |t| t.continuation_indent(idx));
+            let indent = if term_indent > 0 {
+                term_indent
+            } else if wrap_active && breakindent && !first_seg {
+                crate::core::display::line_indent(&line, tab_width)
+            } else {
+                0
+            };
+            let shift: isize = indent as isize - seg.col as isize;
+            let decor = decors.as_ref().and_then(|d| d.get(idx - first));
+            let on_cursor = cursor_row == Some(idx);
+            let dimmed = dim_range.is_some_and(|(a, b)| !(a <= idx && idx <= b));
+            let leading_chars = line.chars().take_while(|&c| c == ' ' || c == '\t').count();
+            let guide_row = guides_ok && !is_fold && first_seg;
+            let is_multi_header = matches!(
+                multi_rows.as_ref().and_then(|r| r.get(idx - first)),
+                Some(Row::Header { .. })
+            );
+            // listchars paint whole lines; while wrapping they are off (v1).
+            let row_list = pane_list.filter(|_| !is_multi_header && !wrap_active);
+            let trail_from = if row_list.is_some_and(|lc| lc.trail.is_some()) {
+                line.chars().count()
+                    - line
+                        .chars()
+                        .rev()
+                        .take_while(|&c| c == ' ' || c == '\t')
+                        .count()
+            } else {
+                usize::MAX
+            };
+            let row_base = ext
+                .line_hl
+                .get(&idx)
+                .copied()
+                .map_or(normal, |lh| normal.overlaid(lh));
+            let row_normal = if on_cursor {
+                row_base.overlaid(cursorline_style)
+            } else {
+                row_base
+            };
+            grid.put_line(full.x, y, full.width, "", row_normal, tab_width);
+            // The selected ranges touching this row (ranges are sorted and
+            // disjoint), so each glyph checks only those.
+            let first_range = ranges.partition_point(|r| r.to() <= line_start);
+            let row_ranges: Vec<_> = ranges[first_range..]
+                .iter()
+                .take_while(|r| r.from() <= line_end)
+                .filter(|r| !r.is_empty())
+                .collect();
+
+            // Inline/overlay virtual text starting on this row, by
+            // absolute char (fold rows show none).
+            let chunks_width = |chunks: &[(String, Style)]| -> usize {
+                chunks
+                    .iter()
+                    .map(|(t, _)| {
+                        layout_line(t, tab_width)
+                            .last()
+                            .map_or(0, |g| g.col + g.width)
+                    })
+                    .sum()
+            };
+            type Chunks<'a> = &'a Vec<(String, Style)>;
+            let mut row_inline: Vec<(usize, usize, Chunks)> = Vec::new();
+            let mut row_overlay: Vec<(usize, Chunks)> = Vec::new();
+            if !is_fold {
+                for (k, chunks) in &ext.inline {
+                    if *k >= line_start && *k < line_end {
+                        row_inline.push((*k, chunks_width(chunks), chunks));
+                    }
+                }
+                for (k, chunks) in &ext.overlay {
+                    if *k >= line_start && *k < line_end {
+                        row_overlay.push((*k, chunks));
+                    }
+                }
+                row_inline.sort_by_key(|(k, _, _)| *k);
+                row_overlay.sort_by_key(|(k, _)| *k);
+            }
+            let inline_before = |rel: usize| -> usize {
+                row_inline
+                    .iter()
+                    .filter(|(k, _, _)| *k - line_start <= rel)
+                    .map(|(_, w, _)| *w)
+                    .sum()
+            };
+            let mut shift_acc = 0usize;
+            let mut overlay_cells: Vec<(String, Style)> = Vec::new();
+            let mut overlay_idx = 0usize;
+            for g in &glyphs {
+                if decor.is_some_and(|d| g.char_start >= d.visible) {
+                    break;
+                }
+                if g.char_start < seg.char_start || g.char_start >= seg.char_end {
+                    continue;
+                }
+                let gcol = (g.col as isize + shift).max(0) as usize;
+                let (abs_start, abs_end) = (line_start + g.char_start, line_start + g.char_end);
+                // Inline virtual text at this glyph paints before it and
+                // pushes it and everything after right.
+                for &(k, _, chunks) in &row_inline {
+                    if k == abs_start {
+                        let mut col = gcol + shift_acc;
+                        for (text, st) in chunks {
+                            col = draw_eol_span(
+                                grid,
+                                (rect, y),
+                                hscroll,
+                                col,
+                                text,
+                                row_normal.overlaid(*st),
+                                tab_width,
+                            );
+                        }
+                        shift_acc = col.saturating_sub(gcol);
+                    }
+                }
+                if let Some(&(_, chunks)) = row_overlay.iter().find(|(k, _)| *k == abs_start) {
+                    overlay_cells.clear();
+                    overlay_idx = 0;
+                    for (text, st) in chunks {
+                        let style = row_normal.overlaid(*st);
+                        for og in layout_line(text, tab_width) {
+                            overlay_cells.push((og.symbol.clone(), style));
+                            for _ in 1..og.width {
+                                overlay_cells.push((String::new(), style));
+                            }
+                        }
+                    }
+                }
+                let pcol = gcol + shift_acc;
+                if pcol + g.width <= hscroll {
+                    continue;
+                }
+                let selected = row_ranges
+                    .iter()
+                    .any(|r| r.from() < abs_end && abs_start < r.to());
+                let rel = abs_start.checked_sub(visible.start);
+                let mut base =
+                    row_base.overlaid(rel.and_then(|i| syntax.get(i)).copied().unwrap_or_default());
+                if dimmed {
+                    base = base.overlaid(dim_style);
+                }
+                // Indent guide: a space in the leading whitespace at the
+                // left edge of an indent step (left-aligned in its block).
+                let guide_glyph = guide_row
+                    && g.char_start < leading_chars
+                    && buffer.text.char(abs_start) == ' '
+                    && gcol.is_multiple_of(indent_w);
+                if guide_glyph {
+                    let st = if scope_level > 0
+                        && scope_lo <= idx
+                        && idx < scope_hi
+                        && gcol == (scope_level - 1) * indent_w
+                    {
+                        indent_scope_styles[(scope_level - 1) % 8]
+                    } else {
+                        indent_styles[(gcol / indent_w) % 8]
+                    };
+                    base = base.overlaid(st);
+                }
+                if let Some(&st) = rel.and_then(|i| ext.hl.get(i)) {
+                    base = base.overlaid(st);
+                }
+                let list_glyph = row_list.and_then(|lc| {
+                    if g.char_end - g.char_start == 1
+                        && (g.symbol.starts_with(' ') || g.symbol == "\u{00a0}")
+                    {
+                        match buffer.text.char(abs_start) {
+                            '\t' => lc.tab.map(ListGlyph::Tab),
+                            ' ' if g.char_start >= trail_from => lc.trail.map(ListGlyph::One),
+                            '\u{00a0}' => lc.nbsp.map(ListGlyph::One),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                });
+                if list_glyph.is_some() {
+                    base = base.overlaid(whitespace_style);
+                }
+                if let Some(sev) = rel.and_then(|i| diags.under.get(i)).copied().flatten() {
+                    base = base.overlaid(underline[sev as usize - 1]);
+                }
+                if let Some(d) = decor.filter(|d| d.name.contains(&g.char_start)) {
+                    for p in &d.name_paint {
+                        base = base.overlaid(paint_style(*p));
+                    }
+                    if d.hits.contains(&g.char_start) {
+                        base = base.overlaid(match_style);
+                    }
+                }
+                if on_cursor {
+                    base = base.overlaid(cursorline_style);
+                }
+                if rel.and_then(|i| searched.get(i)).copied().unwrap_or(false) {
+                    base = base.overlaid(search_style);
+                }
+                if rel
+                    .and_then(|i| flashed_current.get(i))
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    base = base.overlaid(flash_current_style);
+                } else if rel.and_then(|i| flashed.get(i)).copied().unwrap_or(false) {
+                    base = base.overlaid(flash_match_style);
+                } else if backdrop {
+                    base = base.overlaid(backdrop_style);
+                }
+                if parens.contains(&abs_start) {
+                    base = base.overlaid(paren_style);
+                }
+                let label = flash_labels.get(&abs_start).copied();
+                let style = if selected {
+                    base.overlaid(selection)
+                } else {
+                    base
+                };
+                // Over Selection: a yank keeps the selection, so it would hide it.
+                let style = if yanked.iter().any(|&(a, b)| a < abs_end && abs_start < b) {
+                    style.overlaid(yank_style)
+                } else {
+                    style
+                };
+                let style = match label {
+                    Some((_, rainbow)) => style.overlaid(flash_label_style(rainbow)),
+                    None => style,
+                };
+                if let Some(ListGlyph::Tab((a, b, c_opt))) = list_glyph {
+                    let end_col = (pcol + g.width).min(hscroll + width);
+                    for col in pcol.max(hscroll)..end_col {
+                        let k = col - pcol;
+                        let ch = if k == 0 {
+                            label.map_or(a, |(l, _)| l)
+                        } else if let Some(c) = c_opt.filter(|_| k + 1 == g.width) {
+                            c
+                        } else {
+                            b
+                        };
+                        let mut buf = [0u8; 4];
+                        grid.put(
+                            rect.x + (col - hscroll) as u16,
+                            y,
+                            ch.encode_utf8(&mut buf),
+                            style,
+                        );
+                    }
+                    if pcol + g.width > hscroll + width {
+                        break;
+                    }
+                    continue;
+                }
+                if pcol < hscroll {
+                    // Cut by the left edge: the visible part is blank.
+                    for c in hscroll..(pcol + g.width).min(hscroll + width) {
+                        grid.put(rect.x + (c - hscroll) as u16, y, " ", style);
+                    }
+                    continue;
+                }
+                let off = pcol - hscroll;
+                if off + g.width > width {
+                    break;
+                }
+                let list_text;
+                let label_text;
+                let symbol = match (label, list_glyph) {
+                    (Some((l, _)), _) => {
+                        label_text = l.to_string();
+                        label_text.as_str()
+                    }
+                    (None, Some(ListGlyph::One(ch))) => {
+                        list_text = ch.to_string();
+                        list_text.as_str()
+                    }
+                    (None, _) if guide_glyph => "│",
+                    (None, _) => g.symbol.as_str(),
+                };
+                let blank = label.is_none() && symbol.chars().all(|c| c == ' ');
+                for c in 0..g.width {
+                    let (sym, cstyle) = if overlay_idx < overlay_cells.len() {
+                        let (s, st) = overlay_cells[overlay_idx].clone();
+                        overlay_idx += 1;
+                        (s, st)
+                    } else {
+                        (
+                            if blank {
+                                " ".to_string()
+                            } else if c == 0 {
+                                symbol.to_string()
+                            } else {
+                                String::new()
+                            },
+                            style,
+                        )
+                    };
+                    grid.put(rect.x + (off + c) as u16, y, &sym, cstyle);
+                }
+            }
+
+            // A label after a match that ends the line goes in the virtual
+            // cell just past the last glyph.
+            if is_last_seg
+                && !is_fold
+                && let Some(&(l, rainbow)) = flash_labels.get(&line_end)
+            {
+                let col = glyphs
+                    .last()
+                    .map_or(0, |g| (g.col + g.width) as isize + shift)
+                    .max(0) as usize
+                    + inline_before(line_end - line_start);
+                if col >= hscroll && col - hscroll < width {
+                    grid.put(
+                        rect.x + (col - hscroll) as u16,
+                        y,
+                        &l.to_string(),
+                        flash_label_style(rainbow),
                     );
                 }
             }
-            continue;
-        }
-        let (idx, seg, is_fold, fold_end) = match drow {
-            crate::core::display::Row::Text { line, seg } => (line, seg, false, line),
-            crate::core::display::Row::Fold { start, end } => (
-                start,
-                crate::core::display::Seg {
-                    char_start: 0,
-                    char_end: usize::MAX,
-                    col: 0,
-                },
-                true,
-                end,
-            ),
-            crate::core::display::Row::Virt { .. } => unreachable!(),
-        };
-        let first_seg = seg.char_start == 0;
-        let line = buffer.line(idx);
-        let line_start = buffer.text.line_to_char(idx);
-        let line_end = line_start + line.chars().count();
-        let glyphs = layout_line(&line, tab_width);
-        let is_last_seg = seg.char_end >= line_end - line_start;
-        // Paint-column shift for this segment: terminal continuation lines
-        // align after the prompt, and wrapped lines align at breakindent.
-        let term_indent = buffer
-            .term
-            .as_ref()
-            .map_or(0, |t| t.continuation_indent(idx));
-        let indent = if term_indent > 0 {
-            term_indent
-        } else if wrap_active && breakindent && !first_seg {
-            crate::core::display::line_indent(&line, tab_width)
-        } else {
-            0
-        };
-        let shift: isize = indent as isize - seg.col as isize;
-        let decor = decors.as_ref().and_then(|d| d.get(idx - first));
-        let on_cursor = cursor_row == Some(idx);
-        let dimmed = dim_range.is_some_and(|(a, b)| !(a <= idx && idx <= b));
-        let leading_chars = line.chars().take_while(|&c| c == ' ' || c == '\t').count();
-        let guide_row = guides_ok && !is_fold && first_seg;
-        let is_multi_header = matches!(
-            multi_rows.as_ref().and_then(|r| r.get(idx - first)),
-            Some(Row::Header { .. })
-        );
-        // listchars paint whole lines; while wrapping they are off (v1).
-        let row_list = pane_list.filter(|_| !is_multi_header && !wrap_active);
-        let trail_from = if row_list.is_some_and(|lc| lc.trail.is_some()) {
-            line.chars().count()
-                - line
-                    .chars()
-                    .rev()
-                    .take_while(|&c| c == ' ' || c == '\t')
-                    .count()
-        } else {
-            usize::MAX
-        };
-        let row_base = ext
-            .line_hl
-            .get(&idx)
-            .copied()
-            .map_or(normal, |lh| normal.overlaid(lh));
-        let row_normal = if on_cursor {
-            row_base.overlaid(cursorline_style)
-        } else {
-            row_base
-        };
-        grid.put_line(full.x, y, full.width, "", row_normal, tab_width);
-        // The selected ranges touching this row (ranges are sorted and
-        // disjoint), so each glyph checks only those.
-        let first_range = ranges.partition_point(|r| r.to() <= line_start);
-        let row_ranges: Vec<_> = ranges[first_range..]
-            .iter()
-            .take_while(|r| r.from() <= line_end)
-            .filter(|r| !r.is_empty())
-            .collect();
 
-        // Inline/overlay virtual text starting on this row, by
-        // absolute char (fold rows show none).
-        let chunks_width = |chunks: &[(String, Style)]| -> usize {
-            chunks
-                .iter()
-                .map(|(t, _)| {
-                    layout_line(t, tab_width)
+            if is_fold {
+                // The fold row: the start line, then how much it hides.
+                let total = glyphs.last().map_or(0, |g| g.col + g.width);
+                let start_col = total.min(hscroll + width);
+                let suffix = format!(" ⋯ +{}", fold_end - idx);
+                for (k, ch) in suffix.chars().enumerate() {
+                    let col = start_col + k;
+                    if col < hscroll || col - hscroll >= width {
+                        break;
+                    }
+                    let mut buf = [0u8; 4];
+                    grid.put(
+                        rect.x + (col - hscroll) as u16,
+                        y,
+                        ch.encode_utf8(&mut buf),
+                        row_normal.overlaid(folded_style),
+                    );
+                }
+            }
+
+            if let Some(d) = decor {
+                let shift = |col: usize| (col + left as usize).checked_sub(hscroll);
+                if let Some((mark, paint)) = d.mark {
+                    let col = glyphs
+                        .iter()
+                        .take_while(|g| g.char_start < d.visible)
                         .last()
-                        .map_or(0, |g| g.col + g.width)
-                })
-                .sum()
-        };
-        type Chunks<'a> = &'a Vec<(String, Style)>;
-        let mut row_inline: Vec<(usize, usize, Chunks)> = Vec::new();
-        let mut row_overlay: Vec<(usize, Chunks)> = Vec::new();
-        if !is_fold {
-            for (k, chunks) in &ext.inline {
-                if *k >= line_start && *k < line_end {
-                    row_inline.push((*k, chunks_width(chunks), chunks));
+                        .map_or(0, |g| g.col + g.width);
+                    if let Some(x) = shift(col).filter(|x| *x < full.width as usize) {
+                        let (x, style) = (full.x + x as u16, grid.get(full.x + x as u16, y).style);
+                        grid.put(x, y, &mark.to_string(), style.overlaid(paint_style(paint)));
+                    }
+                }
+                if let Some((icon, paint)) = d.right.filter(|_| full.width >= 4) {
+                    // One cell in from the edge.
+                    let x = full.x + full.width - 2;
+                    let style = grid.get(x, y).style.overlaid(paint_style(paint));
+                    grid.put(x, y, &icon.to_string(), style);
+                }
+                for (i, (ch, paint)) in d.prefix.iter().enumerate() {
+                    let Some(x) = i.checked_sub(hscroll).filter(|x| *x < full.width as usize)
+                    else {
+                        continue;
+                    };
+                    let x = full.x + x as u16;
+                    // The tree is chrome: a selection of the indentation under
+                    // it doesn't show.
+                    let mut style = row_normal;
+                    if let Some(p) = paint {
+                        style = style.overlaid(paint_style(*p));
+                    }
+                    grid.put(x, y, &ch.to_string(), style);
                 }
             }
-            for (k, chunks) in &ext.overlay {
-                if *k >= line_start && *k < line_end {
-                    row_overlay.push((*k, chunks));
+
+            if sign_w > 0 && (first_seg || is_fold) {
+                let sign_base = if on_cursor {
+                    sign_col.overlaid(cursorline_style)
+                } else {
+                    sign_col
+                };
+                if let Some((text, st)) = mark_signs.get(&idx).or_else(|| ext.signs.get(&idx)) {
+                    grid.put_line(full.x, y, sign_w, text, sign_base.overlaid(*st), tab_width);
+                } else if let Some(d) = diags.eol.get(&idx) {
+                    grid.put_line(
+                        full.x,
+                        y,
+                        sign_w,
+                        "●",
+                        sign_base.overlaid(diag_sign[d.severity as usize - 1]),
+                        tab_width,
+                    );
+                } else {
+                    grid.put_line(full.x, y, sign_w, "", sign_base, tab_width);
                 }
             }
-            row_inline.sort_by_key(|(k, _, _)| *k);
-            row_overlay.sort_by_key(|(k, _)| *k);
-        }
-        let inline_before = |rel: usize| -> usize {
-            row_inline
-                .iter()
-                .filter(|(k, _, _)| *k - line_start <= rel)
-                .map(|(_, w, _)| *w)
-                .sum()
-        };
-        let mut shift_acc = 0usize;
-        let mut overlay_cells: Vec<(String, Style)> = Vec::new();
-        let mut overlay_idx = 0usize;
-        for g in &glyphs {
-            if decor.is_some_and(|d| g.char_start >= d.visible) {
-                break;
+
+            match multi_rows.as_ref().and_then(|r| r.get(idx - first)) {
+                Some(Row::Line(n)) if left > 0 => {
+                    let w = left as usize - 1;
+                    let style = line_nr.overlaid(if on_cursor {
+                        cursorline_style
+                    } else {
+                        Style::default()
+                    });
+                    grid.put_line(full.x, y, left, &format!("{n:>w$} "), style, tab_width);
+                }
+                Some(Row::Header { separator: true }) => {
+                    let rule = "╌".repeat(rect.width as usize);
+                    grid.put_line(rect.x, y, rect.width, &rule, separator, tab_width);
+                }
+                _ if num_w > 0
+                    && (first_seg || is_fold)
+                    && buffer.multi.is_none()
+                    && buffer.explorer.is_none()
+                    && buffer.items.is_none() =>
+                {
+                    let n = if relativenumber && idx != num_cursor {
+                        idx.abs_diff(num_cursor)
+                    } else if number {
+                        idx + 1
+                    } else {
+                        0
+                    };
+                    let w = num_w as usize - 1;
+                    let mut style = ext
+                        .number_hl
+                        .get(&idx)
+                        .copied()
+                        .map_or(line_nr, |nhl| line_nr.overlaid(nhl));
+                    if on_cursor {
+                        style = style.overlaid(cursorline_style);
+                    }
+                    grid.put_line(
+                        full.x + sign_w,
+                        y,
+                        num_w,
+                        &format!("{n:>w$} "),
+                        style,
+                        tab_width,
+                    );
+                }
+                _ => {}
             }
-            if g.char_start < seg.char_start || g.char_start >= seg.char_end {
-                continue;
-            }
-            let gcol = (g.col as isize + shift).max(0) as usize;
-            let (abs_start, abs_end) = (line_start + g.char_start, line_start + g.char_end);
-            // Inline virtual text at this glyph paints before it and
-            // pushes it and everything after right.
-            for &(k, _, chunks) in &row_inline {
-                if k == abs_start {
-                    let mut col = gcol + shift_acc;
+
+            let mut eol_col = glyphs
+                .last()
+                .map_or(0, |g| ((g.col + g.width) as isize + shift).max(0) as usize)
+                + inline_before(line_end - line_start);
+            // End-of-line virtual text belongs to the line's last row.
+            if !is_fold && is_last_seg {
+                if let Some(d) = diags.eol.get(&idx) {
+                    // One cell after the line's last cell.
+                    let first = d.message.lines().next().unwrap_or("");
+                    eol_col = draw_eol_span(
+                        grid,
+                        (rect, y),
+                        hscroll,
+                        eol_col + 1,
+                        &format!("■ {first}"),
+                        row_normal.overlaid(virtual_text[d.severity as usize - 1]),
+                        tab_width,
+                    );
+                }
+                if let Some(chunks) = ext.virt_text.get(&idx) {
+                    let mut col = eol_col + 1;
                     for (text, st) in chunks {
                         col = draw_eol_span(
                             grid,
@@ -1948,459 +2690,98 @@ fn render_pane(
                             tab_width,
                         );
                     }
-                    shift_acc = col.saturating_sub(gcol);
                 }
             }
-            if let Some(&(_, chunks)) = row_overlay.iter().find(|(k, _)| *k == abs_start) {
-                overlay_cells.clear();
-                overlay_idx = 0;
-                for (text, st) in chunks {
-                    let style = row_normal.overlaid(*st);
-                    for og in layout_line(text, tab_width) {
-                        overlay_cells.push((og.symbol.clone(), style));
-                        for _ in 1..og.width {
-                            overlay_cells.push((String::new(), style));
+            if let Some(lc) = row_list
+                && width > 0
+            {
+                let line_cols = glyphs.last().map_or(0, |g| g.col + g.width);
+                let nt = row_normal.overlaid(nontext_style);
+                let mut buf = [0u8; 4];
+                if hscroll > 0
+                    && line_cols > 0
+                    && let Some(pc) = lc.precedes
+                {
+                    if rect.width > 1 && grid.get(rect.x + 1, y).symbol.is_empty() {
+                        let st = grid.get(rect.x + 1, y).style;
+                        grid.put(rect.x + 1, y, " ", st);
+                    }
+                    grid.put(rect.x, y, pc.encode_utf8(&mut buf), nt);
+                }
+                if line_cols > hscroll + width
+                    && let Some(ec) = lc.extends
+                {
+                    let ex = rect.x + rect.width - 1;
+                    if rect.width > 1 && grid.get(ex, y).symbol.is_empty() {
+                        let st = grid.get(ex - 1, y).style;
+                        grid.put(ex - 1, y, " ", st);
+                    }
+                    grid.put(ex, y, ec.encode_utf8(&mut buf), nt);
+                }
+            }
+
+            let mut row_cursors = Vec::new();
+            for (i, r) in ranges.iter().enumerate() {
+                let mut pos = if mode == Mode::Insert {
+                    r.head
+                } else {
+                    r.cursor()
+                };
+                if inside_crlf(&buffer.text, pos) {
+                    pos -= 1;
+                }
+                if pos < line_start || pos > line_end {
+                    continue;
+                }
+                // In an explorer the hidden suffix takes no cells: a cursor in
+                // it (or on the line break) sits just after the name.
+                let rel = decor.map_or(pos - line_start, |d| (pos - line_start).min(d.visible));
+                let found = glyphs
+                    .iter()
+                    .find(|g| g.char_start <= rel && rel < g.char_end);
+                let (col, cw) = match found {
+                    Some(g) if g.char_start >= seg.char_start && g.char_start < seg.char_end => (
+                        ((g.col as isize + shift).max(0) as usize) + inline_before(g.char_start),
+                        g.width,
+                    ),
+                    Some(_) => continue,
+                    None if is_last_seg => (
+                        ((char_col(&line, rel, tab_width) as isize + shift).max(0) as usize)
+                            + inline_before(rel),
+                        1,
+                    ),
+                    None => continue,
+                };
+                if col < hscroll || col - hscroll >= width {
+                    continue;
+                }
+                let x = rect.x + (col - hscroll) as u16;
+                row_cursors.push((i, x, cw));
+            }
+
+            let paint_block = |grid: &mut Grid, x: u16, cw: usize, over: Style| {
+                for c in 0..cw {
+                    let cx = x + c as u16;
+                    if cx >= rect.x + rect.width {
+                        break;
+                    }
+                    let style = grid.get(cx, y).style.overlaid(over);
+                    grid.set_style(cx, y, style);
+                }
+            };
+            for &(i, x, cw) in &row_cursors {
+                match (focused, i == primary) {
+                    (true, true) => {
+                        terminal_cursor = Some((x, y));
+                        if !live_term {
+                            paint_block(grid, x, cw, primary_style);
                         }
                     }
+                    (false, _) => paint_block(grid, x, cw, inactive_style),
+                    // Secondary cursors are blocks in every mode; only the
+                    // primary takes the mode's shape and colour.
+                    (true, false) => paint_block(grid, x, cw, secondary_style),
                 }
-            }
-            let pcol = gcol + shift_acc;
-            if pcol + g.width <= hscroll {
-                continue;
-            }
-            let selected = row_ranges
-                .iter()
-                .any(|r| r.from() < abs_end && abs_start < r.to());
-            let rel = abs_start.checked_sub(visible.start);
-            let mut base =
-                row_base.overlaid(rel.and_then(|i| syntax.get(i)).copied().unwrap_or_default());
-            if dimmed {
-                base = base.overlaid(dim_style);
-            }
-            // Indent guide: a space in the leading whitespace at the
-            // left edge of an indent step (left-aligned in its block).
-            let guide_glyph = guide_row
-                && g.char_start < leading_chars
-                && buffer.text.char(abs_start) == ' '
-                && gcol.is_multiple_of(indent_w);
-            if guide_glyph {
-                let st = if scope_level > 0
-                    && scope_lo <= idx
-                    && idx < scope_hi
-                    && gcol == (scope_level - 1) * indent_w
-                {
-                    indent_scope_styles[(scope_level - 1) % 8]
-                } else {
-                    indent_styles[(gcol / indent_w) % 8]
-                };
-                base = base.overlaid(st);
-            }
-            if let Some(&st) = rel.and_then(|i| ext.hl.get(i)) {
-                base = base.overlaid(st);
-            }
-            let list_glyph = row_list.and_then(|lc| {
-                if g.char_end - g.char_start == 1
-                    && (g.symbol.starts_with(' ') || g.symbol == "\u{00a0}")
-                {
-                    match buffer.text.char(abs_start) {
-                        '\t' => lc.tab.map(ListGlyph::Tab),
-                        ' ' if g.char_start >= trail_from => lc.trail.map(ListGlyph::One),
-                        '\u{00a0}' => lc.nbsp.map(ListGlyph::One),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            });
-            if list_glyph.is_some() {
-                base = base.overlaid(whitespace_style);
-            }
-            if let Some(sev) = rel.and_then(|i| diags.under.get(i)).copied().flatten() {
-                base = base.overlaid(underline[sev as usize - 1]);
-            }
-            if let Some(d) = decor.filter(|d| d.name.contains(&g.char_start)) {
-                for p in &d.name_paint {
-                    base = base.overlaid(paint_style(*p));
-                }
-                if d.hits.contains(&g.char_start) {
-                    base = base.overlaid(match_style);
-                }
-            }
-            if on_cursor {
-                base = base.overlaid(cursorline_style);
-            }
-            if rel.and_then(|i| searched.get(i)).copied().unwrap_or(false) {
-                base = base.overlaid(search_style);
-            }
-            if rel
-                .and_then(|i| flashed_current.get(i))
-                .copied()
-                .unwrap_or(false)
-            {
-                base = base.overlaid(flash_current_style);
-            } else if rel.and_then(|i| flashed.get(i)).copied().unwrap_or(false) {
-                base = base.overlaid(flash_match_style);
-            } else if backdrop {
-                base = base.overlaid(backdrop_style);
-            }
-            if parens.contains(&abs_start) {
-                base = base.overlaid(paren_style);
-            }
-            let label = flash_labels.get(&abs_start).copied();
-            let style = if selected {
-                base.overlaid(selection)
-            } else {
-                base
-            };
-            // Over Selection: a yank keeps the selection, so it would hide it.
-            let style = if yanked.iter().any(|&(a, b)| a < abs_end && abs_start < b) {
-                style.overlaid(yank_style)
-            } else {
-                style
-            };
-            let style = match label {
-                Some((_, rainbow)) => style.overlaid(flash_label_style(rainbow)),
-                None => style,
-            };
-            if let Some(ListGlyph::Tab((a, b, c_opt))) = list_glyph {
-                let end_col = (pcol + g.width).min(hscroll + width);
-                for col in pcol.max(hscroll)..end_col {
-                    let k = col - pcol;
-                    let ch = if k == 0 {
-                        label.map_or(a, |(l, _)| l)
-                    } else if let Some(c) = c_opt.filter(|_| k + 1 == g.width) {
-                        c
-                    } else {
-                        b
-                    };
-                    let mut buf = [0u8; 4];
-                    grid.put(
-                        rect.x + (col - hscroll) as u16,
-                        y,
-                        ch.encode_utf8(&mut buf),
-                        style,
-                    );
-                }
-                if pcol + g.width > hscroll + width {
-                    break;
-                }
-                continue;
-            }
-            if pcol < hscroll {
-                // Cut by the left edge: the visible part is blank.
-                for c in hscroll..(pcol + g.width).min(hscroll + width) {
-                    grid.put(rect.x + (c - hscroll) as u16, y, " ", style);
-                }
-                continue;
-            }
-            let off = pcol - hscroll;
-            if off + g.width > width {
-                break;
-            }
-            let list_text;
-            let label_text;
-            let symbol = match (label, list_glyph) {
-                (Some((l, _)), _) => {
-                    label_text = l.to_string();
-                    label_text.as_str()
-                }
-                (None, Some(ListGlyph::One(ch))) => {
-                    list_text = ch.to_string();
-                    list_text.as_str()
-                }
-                (None, _) if guide_glyph => "│",
-                (None, _) => g.symbol.as_str(),
-            };
-            let blank = label.is_none() && symbol.chars().all(|c| c == ' ');
-            for c in 0..g.width {
-                let (sym, cstyle) = if overlay_idx < overlay_cells.len() {
-                    let (s, st) = overlay_cells[overlay_idx].clone();
-                    overlay_idx += 1;
-                    (s, st)
-                } else {
-                    (
-                        if blank {
-                            " ".to_string()
-                        } else if c == 0 {
-                            symbol.to_string()
-                        } else {
-                            String::new()
-                        },
-                        style,
-                    )
-                };
-                grid.put(rect.x + (off + c) as u16, y, &sym, cstyle);
-            }
-        }
-
-        // A label after a match that ends the line goes in the virtual
-        // cell just past the last glyph.
-        if is_last_seg
-            && !is_fold
-            && let Some(&(l, rainbow)) = flash_labels.get(&line_end)
-        {
-            let col = glyphs
-                .last()
-                .map_or(0, |g| (g.col + g.width) as isize + shift)
-                .max(0) as usize
-                + inline_before(line_end - line_start);
-            if col >= hscroll && col - hscroll < width {
-                grid.put(
-                    rect.x + (col - hscroll) as u16,
-                    y,
-                    &l.to_string(),
-                    flash_label_style(rainbow),
-                );
-            }
-        }
-
-        if is_fold {
-            // The fold row: the start line, then how much it hides.
-            let total = glyphs.last().map_or(0, |g| g.col + g.width);
-            let start_col = total.min(hscroll + width);
-            let suffix = format!(" ⋯ +{}", fold_end - idx);
-            for (k, ch) in suffix.chars().enumerate() {
-                let col = start_col + k;
-                if col < hscroll || col - hscroll >= width {
-                    break;
-                }
-                let mut buf = [0u8; 4];
-                grid.put(
-                    rect.x + (col - hscroll) as u16,
-                    y,
-                    ch.encode_utf8(&mut buf),
-                    row_normal.overlaid(folded_style),
-                );
-            }
-        }
-
-        if let Some(d) = decor {
-            let shift = |col: usize| (col + left as usize).checked_sub(hscroll);
-            if let Some((mark, paint)) = d.mark {
-                let col = glyphs
-                    .iter()
-                    .take_while(|g| g.char_start < d.visible)
-                    .last()
-                    .map_or(0, |g| g.col + g.width);
-                if let Some(x) = shift(col).filter(|x| *x < full.width as usize) {
-                    let (x, style) = (full.x + x as u16, grid.get(full.x + x as u16, y).style);
-                    grid.put(x, y, &mark.to_string(), style.overlaid(paint_style(paint)));
-                }
-            }
-            if let Some((icon, paint)) = d.right.filter(|_| full.width >= 4) {
-                // One cell in from the edge.
-                let x = full.x + full.width - 2;
-                let style = grid.get(x, y).style.overlaid(paint_style(paint));
-                grid.put(x, y, &icon.to_string(), style);
-            }
-            for (i, (ch, paint)) in d.prefix.iter().enumerate() {
-                let Some(x) = i.checked_sub(hscroll).filter(|x| *x < full.width as usize) else {
-                    continue;
-                };
-                let x = full.x + x as u16;
-                // The tree is chrome: a selection of the indentation under
-                // it doesn't show.
-                let mut style = row_normal;
-                if let Some(p) = paint {
-                    style = style.overlaid(paint_style(*p));
-                }
-                grid.put(x, y, &ch.to_string(), style);
-            }
-        }
-
-        if sign_w > 0 && (first_seg || is_fold) {
-            let sign_base = if on_cursor {
-                sign_col.overlaid(cursorline_style)
-            } else {
-                sign_col
-            };
-            if let Some((text, st)) = ext.signs.get(&idx) {
-                grid.put_line(full.x, y, sign_w, text, sign_base.overlaid(*st), tab_width);
-            } else if let Some(d) = diags.eol.get(&idx) {
-                grid.put_line(
-                    full.x,
-                    y,
-                    sign_w,
-                    "●",
-                    sign_base.overlaid(diag_sign[d.severity as usize - 1]),
-                    tab_width,
-                );
-            } else {
-                grid.put_line(full.x, y, sign_w, "", sign_base, tab_width);
-            }
-        }
-
-        match multi_rows.as_ref().and_then(|r| r.get(idx - first)) {
-            Some(Row::Line(n)) if left > 0 => {
-                let w = left as usize - 1;
-                let style = line_nr.overlaid(if on_cursor {
-                    cursorline_style
-                } else {
-                    Style::default()
-                });
-                grid.put_line(full.x, y, left, &format!("{n:>w$} "), style, tab_width);
-            }
-            Some(Row::Header { separator: true }) => {
-                let rule = "╌".repeat(rect.width as usize);
-                grid.put_line(rect.x, y, rect.width, &rule, separator, tab_width);
-            }
-            _ if num_w > 0
-                && (first_seg || is_fold)
-                && buffer.multi.is_none()
-                && buffer.explorer.is_none()
-                && buffer.items.is_none() =>
-            {
-                let n = if relativenumber && idx != num_cursor {
-                    idx.abs_diff(num_cursor)
-                } else if number {
-                    idx + 1
-                } else {
-                    0
-                };
-                let w = num_w as usize - 1;
-                let mut style = ext
-                    .number_hl
-                    .get(&idx)
-                    .copied()
-                    .map_or(line_nr, |nhl| line_nr.overlaid(nhl));
-                if on_cursor {
-                    style = style.overlaid(cursorline_style);
-                }
-                grid.put_line(
-                    full.x + sign_w,
-                    y,
-                    num_w,
-                    &format!("{n:>w$} "),
-                    style,
-                    tab_width,
-                );
-            }
-            _ => {}
-        }
-
-        let mut eol_col = glyphs
-            .last()
-            .map_or(0, |g| ((g.col + g.width) as isize + shift).max(0) as usize)
-            + inline_before(line_end - line_start);
-        // End-of-line virtual text belongs to the line's last row.
-        if !is_fold && is_last_seg {
-            if let Some(d) = diags.eol.get(&idx) {
-                // One cell after the line's last cell.
-                let first = d.message.lines().next().unwrap_or("");
-                eol_col = draw_eol_span(
-                    grid,
-                    (rect, y),
-                    hscroll,
-                    eol_col + 1,
-                    &format!("■ {first}"),
-                    row_normal.overlaid(virtual_text[d.severity as usize - 1]),
-                    tab_width,
-                );
-            }
-            if let Some(chunks) = ext.virt_text.get(&idx) {
-                let mut col = eol_col + 1;
-                for (text, st) in chunks {
-                    col = draw_eol_span(
-                        grid,
-                        (rect, y),
-                        hscroll,
-                        col,
-                        text,
-                        row_normal.overlaid(*st),
-                        tab_width,
-                    );
-                }
-            }
-        }
-        if let Some(lc) = row_list
-            && width > 0
-        {
-            let line_cols = glyphs.last().map_or(0, |g| g.col + g.width);
-            let nt = row_normal.overlaid(nontext_style);
-            let mut buf = [0u8; 4];
-            if hscroll > 0
-                && line_cols > 0
-                && let Some(pc) = lc.precedes
-            {
-                if rect.width > 1 && grid.get(rect.x + 1, y).symbol.is_empty() {
-                    let st = grid.get(rect.x + 1, y).style;
-                    grid.put(rect.x + 1, y, " ", st);
-                }
-                grid.put(rect.x, y, pc.encode_utf8(&mut buf), nt);
-            }
-            if line_cols > hscroll + width
-                && let Some(ec) = lc.extends
-            {
-                let ex = rect.x + rect.width - 1;
-                if rect.width > 1 && grid.get(ex, y).symbol.is_empty() {
-                    let st = grid.get(ex - 1, y).style;
-                    grid.put(ex - 1, y, " ", st);
-                }
-                grid.put(ex, y, ec.encode_utf8(&mut buf), nt);
-            }
-        }
-
-        let mut row_cursors = Vec::new();
-        for (i, r) in ranges.iter().enumerate() {
-            let mut pos = if mode == Mode::Insert {
-                r.head
-            } else {
-                r.cursor()
-            };
-            if inside_crlf(&buffer.text, pos) {
-                pos -= 1;
-            }
-            if pos < line_start || pos > line_end {
-                continue;
-            }
-            // In an explorer the hidden suffix takes no cells: a cursor in
-            // it (or on the line break) sits just after the name.
-            let rel = decor.map_or(pos - line_start, |d| (pos - line_start).min(d.visible));
-            let found = glyphs
-                .iter()
-                .find(|g| g.char_start <= rel && rel < g.char_end);
-            let (col, cw) = match found {
-                Some(g) if g.char_start >= seg.char_start && g.char_start < seg.char_end => (
-                    ((g.col as isize + shift).max(0) as usize) + inline_before(g.char_start),
-                    g.width,
-                ),
-                Some(_) => continue,
-                None if is_last_seg => (
-                    ((char_col(&line, rel, tab_width) as isize + shift).max(0) as usize)
-                        + inline_before(rel),
-                    1,
-                ),
-                None => continue,
-            };
-            if col < hscroll || col - hscroll >= width {
-                continue;
-            }
-            let x = rect.x + (col - hscroll) as u16;
-            row_cursors.push((i, x, cw));
-        }
-
-        let paint_block = |grid: &mut Grid, x: u16, cw: usize, over: Style| {
-            for c in 0..cw {
-                let cx = x + c as u16;
-                if cx >= rect.x + rect.width {
-                    break;
-                }
-                let style = grid.get(cx, y).style.overlaid(over);
-                grid.set_style(cx, y, style);
-            }
-        };
-        for &(i, x, cw) in &row_cursors {
-            match (focused, i == primary) {
-                (true, true) => {
-                    terminal_cursor = Some((x, y));
-                    if !live_term {
-                        paint_block(grid, x, cw, primary_style);
-                    }
-                }
-                (false, _) => paint_block(grid, x, cw, inactive_style),
-                // Secondary cursors are blocks in every mode; only the
-                // primary takes the mode's shape and colour.
-                (true, false) => paint_block(grid, x, cw, secondary_style),
             }
         }
     }
@@ -2419,6 +2800,966 @@ fn render_pane(
             let y = rect.y + sticky_rows as u16 + r as u16;
             let style = grid.get(x, y).style.overlaid(thumb_style);
             grid.put(x, y, "█", style);
+        }
+    }
+    terminal_cursor
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CacheKey {
+    buf_id: crate::core::ids::BufferId,
+    buf_version: i32,
+    syntax_rev: u64,
+    extmarks_rev: u64,
+    diag_hash: u64,
+    hl_gen: u64,
+    hl_ns: u32,
+    focused: bool,
+    width: u16,
+    hscroll: usize,
+    tab_width: usize,
+    indent_width: usize,
+    indent_guides: bool,
+    dim_scope: bool,
+    rainbow_delimiters: bool,
+    rainbow_vis: Option<(usize, usize)>,
+    bigfile: bool,
+    treesitter: bool,
+    diagnostics_on: bool,
+    wrap: bool,
+    linebreak: bool,
+    breakindent: bool,
+    list: Option<crate::core::options::ListChars>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PaneRowCache {
+    key: Option<CacheKey>,
+    rows: HashMap<crate::core::display::Row, BaseRow>,
+    #[cfg(test)]
+    pub(crate) last_rendered_rows: usize,
+}
+
+impl PaneRowCache {
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.key = None;
+        self.rows.clear();
+        #[cfg(test)]
+        {
+            self.last_rendered_rows = 0;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CellMeta {
+    Empty,
+    Decor {
+        raw: Style,
+    },
+    Glyph {
+        abs_start: usize,
+        abs_end: usize,
+        col_in_glyph: u16,
+        is_list_tab: bool,
+        cut_left: bool,
+        guide_gcol: Option<usize>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GuideInfo {
+    col: u16,
+    pre_guide: Style,
+    post_guide: Style,
+}
+
+#[derive(Clone, Debug)]
+struct BaseRow {
+    cells: Vec<Cell>,
+    meta: Vec<CellMeta>,
+    /// Populated only when `dim_scope` is active: `(pre_dim, post_dim)` per cell.
+    dim_layers: Option<Vec<(Style, Style)>>,
+    guides: Vec<GuideInfo>,
+    row_base: Style,
+    line_start: usize,
+    line_end: usize,
+    shift: isize,
+    is_fold: bool,
+    is_last_seg: bool,
+    first_seg: bool,
+    eol_col: usize,
+    has_precedes: bool,
+    has_extends: bool,
+    inline_offsets: Vec<(usize, usize)>,
+    ext_sign: Option<(String, Style)>,
+    ext_number_hl: Option<Style>,
+    diag_sign_sev: Option<Severity>,
+}
+
+struct BaseRowCtx<'a> {
+    buffer: &'a Buffer,
+    tab_width: usize,
+    indent_w: usize,
+    width: usize,
+    hscroll: usize,
+    normal: Style,
+    folded_style: Style,
+    whitespace_style: Style,
+    nontext_style: Style,
+    indent_styles: &'a [Style; 8],
+    virtual_text: &'a [Style; 4],
+    underline: &'a [Style; 4],
+    guides_ok: bool,
+    dim_ok: bool,
+    wrap_active: bool,
+    breakindent: bool,
+    pane_list: Option<crate::core::options::ListChars>,
+    styles_start: usize,
+    syntax: &'a [Style],
+    ext: &'a ExtMarks,
+    diags: &'a DiagMarks<'a>,
+}
+
+struct OverlayCtx<'a> {
+    buffer: &'a Buffer,
+    full: Rect,
+    rect: Rect,
+    sign_w: u16,
+    num_w: u16,
+    tab_width: usize,
+    hscroll: usize,
+    indent_w: usize,
+    number: bool,
+    relativenumber: bool,
+    num_cursor: usize,
+    mode: Mode,
+    focused: bool,
+    live_term: bool,
+    sign_col: Style,
+    line_nr: Style,
+    cursorline_style: Style,
+    dim_style: Style,
+    search_style: Style,
+    flash_match_style: Style,
+    flash_current_style: Style,
+    backdrop_style: Style,
+    paren_style: Style,
+    selection: Style,
+    yank_style: Style,
+    primary_style: Style,
+    secondary_style: Style,
+    inactive_style: Style,
+    indent_scope_styles: &'a [Style; 8],
+    diag_sign: &'a [Style; 4],
+    flash_rainbow_styles: &'a [Style; 6],
+    flash_label_plain: Style,
+    cursor_row: Option<usize>,
+    dim_range: Option<(usize, usize)>,
+    scope_level: usize,
+    scope_lo: usize,
+    scope_hi: usize,
+    vis_start: usize,
+    searched: &'a [bool],
+    flashed: &'a [bool],
+    flashed_current: &'a [bool],
+    backdrop: bool,
+    flash_labels: &'a HashMap<usize, (char, Option<u8>)>,
+    parens: &'a [usize],
+    yanked: &'a [(usize, usize)],
+    ranges: &'a [crate::core::selection::Range],
+    primary: usize,
+    mark_signs: &'a HashMap<usize, (String, Style)>,
+}
+
+fn put_decor_cell(
+    cells: &mut [Cell],
+    meta: &mut [CellMeta],
+    off: usize,
+    sym: &str,
+    base: Style,
+    raw: Style,
+) {
+    if let (Some(c), Some(m)) = (cells.get_mut(off), meta.get_mut(off)) {
+        c.symbol.clear();
+        c.symbol.push_str(sym);
+        c.style = base.overlaid(raw);
+        *m = CellMeta::Decor { raw };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn put_decor_span(
+    cells: &mut [Cell],
+    meta: &mut [CellMeta],
+    hscroll: usize,
+    col: usize,
+    text: &str,
+    row_base: Style,
+    raw: Style,
+    tab_width: usize,
+) -> usize {
+    let width = cells.len();
+    let glyphs = layout_line(text, tab_width);
+    let end = col + glyphs.last().map_or(0, |g| g.col + g.width);
+    for g in glyphs {
+        let g_col = col + g.col;
+        if g_col + g.width <= hscroll || g_col < hscroll {
+            continue;
+        }
+        let off = g_col - hscroll;
+        if off + g.width > width {
+            break;
+        }
+        if g.symbol.chars().all(|c| c == ' ') {
+            for c in 0..g.width {
+                put_decor_cell(cells, meta, off + c, " ", row_base, raw);
+            }
+        } else {
+            put_decor_cell(cells, meta, off, &g.symbol, row_base, raw);
+            for c in 1..g.width {
+                put_decor_cell(cells, meta, off + c, "", row_base, raw);
+            }
+        }
+    }
+    end
+}
+
+fn build_base_row(ctx: &BaseRowCtx<'_>, drow: crate::core::display::Row) -> BaseRow {
+    let (idx, seg, is_fold, fold_end) = match drow {
+        crate::core::display::Row::Text { line, seg } => (line, seg, false, line),
+        crate::core::display::Row::Fold { start, end } => (
+            start,
+            crate::core::display::Seg {
+                char_start: 0,
+                char_end: usize::MAX,
+                col: 0,
+            },
+            true,
+            end,
+        ),
+        crate::core::display::Row::Virt { .. } => unreachable!(),
+    };
+    let first_seg = seg.char_start == 0;
+    let line = ctx.buffer.line(idx);
+    let line_start = ctx.buffer.text.line_to_char(idx);
+    let line_end = line_start + line.chars().count();
+    let glyphs = layout_line(&line, ctx.tab_width);
+    let is_last_seg = seg.char_end >= line_end - line_start;
+    let indent = if ctx.wrap_active && ctx.breakindent && !first_seg {
+        crate::core::display::line_indent(&line, ctx.tab_width)
+    } else {
+        0
+    };
+    let shift: isize = indent as isize - seg.col as isize;
+    let leading_chars = line.chars().take_while(|&c| c == ' ' || c == '\t').count();
+    let guide_row = ctx.guides_ok && !is_fold && first_seg;
+    let row_list = ctx.pane_list.filter(|_| !ctx.wrap_active);
+    let trail_from = if row_list.is_some_and(|lc| lc.trail.is_some()) {
+        line.chars().count()
+            - line
+                .chars()
+                .rev()
+                .take_while(|&c| c == ' ' || c == '\t')
+                .count()
+    } else {
+        usize::MAX
+    };
+    let row_base = ctx
+        .ext
+        .line_hl
+        .get(&idx)
+        .copied()
+        .map_or(ctx.normal, |lh| ctx.normal.overlaid(lh));
+
+    let width = ctx.width;
+    let mut cells = vec![
+        Cell {
+            symbol: " ".into(),
+            style: row_base,
+        };
+        width
+    ];
+    let mut meta = vec![CellMeta::Empty; width];
+    let mut dim_layers = ctx
+        .dim_ok
+        .then(|| vec![(row_base, Style::default()); width]);
+    let mut guides = Vec::new();
+
+    let chunks_width = |chunks: &[(String, Style)]| -> usize {
+        chunks
+            .iter()
+            .map(|(t, _)| {
+                layout_line(t, ctx.tab_width)
+                    .last()
+                    .map_or(0, |g| g.col + g.width)
+            })
+            .sum()
+    };
+    type Chunks<'a> = &'a Vec<(String, Style)>;
+    let mut row_inline: Vec<(usize, usize, Chunks)> = Vec::new();
+    let mut row_overlay: Vec<(usize, Chunks)> = Vec::new();
+    if !is_fold {
+        for (k, chunks) in &ctx.ext.inline {
+            if *k >= line_start && *k < line_end {
+                row_inline.push((*k, chunks_width(chunks), chunks));
+            }
+        }
+        for (k, chunks) in &ctx.ext.overlay {
+            if *k >= line_start && *k < line_end {
+                row_overlay.push((*k, chunks));
+            }
+        }
+        row_inline.sort_by_key(|(k, _, _)| *k);
+        row_overlay.sort_by_key(|(k, _)| *k);
+    }
+    let inline_offsets: Vec<(usize, usize)> = row_inline
+        .iter()
+        .map(|(k, w, _)| (*k - line_start, *w))
+        .collect();
+    let inline_before = |rel: usize| -> usize {
+        inline_offsets
+            .iter()
+            .filter(|(k, _)| *k <= rel)
+            .map(|(_, w)| *w)
+            .sum()
+    };
+
+    let mut shift_acc = 0usize;
+    let mut overlay_cells: Vec<(String, Style)> = Vec::new();
+    let mut overlay_idx = 0usize;
+    for g in &glyphs {
+        if g.char_start < seg.char_start || g.char_start >= seg.char_end {
+            continue;
+        }
+        let gcol = (g.col as isize + shift).max(0) as usize;
+        let (abs_start, abs_end) = (line_start + g.char_start, line_start + g.char_end);
+        for &(k, _, chunks) in &row_inline {
+            if k == abs_start {
+                let mut col = gcol + shift_acc;
+                for (text, st) in chunks {
+                    col = put_decor_span(
+                        &mut cells,
+                        &mut meta,
+                        ctx.hscroll,
+                        col,
+                        text,
+                        row_base,
+                        *st,
+                        ctx.tab_width,
+                    );
+                }
+                shift_acc = col.saturating_sub(gcol);
+            }
+        }
+        if let Some(&(_, chunks)) = row_overlay.iter().find(|(k, _)| *k == abs_start) {
+            overlay_cells.clear();
+            overlay_idx = 0;
+            for (text, st) in chunks {
+                for og in layout_line(text, ctx.tab_width) {
+                    overlay_cells.push((og.symbol.clone(), *st));
+                    for _ in 1..og.width {
+                        overlay_cells.push((String::new(), *st));
+                    }
+                }
+            }
+        }
+        let pcol = gcol + shift_acc;
+        if pcol + g.width <= ctx.hscroll {
+            continue;
+        }
+        let rel = abs_start.checked_sub(ctx.styles_start);
+        let pre_dim = row_base.overlaid(
+            rel.and_then(|i| ctx.syntax.get(i))
+                .copied()
+                .unwrap_or_default(),
+        );
+        let guide_glyph = guide_row
+            && g.char_start < leading_chars
+            && ctx.buffer.text.char(abs_start) == ' '
+            && gcol.is_multiple_of(ctx.indent_w);
+        let guide_style = if guide_glyph {
+            ctx.indent_styles[(gcol / ctx.indent_w) % 8]
+        } else {
+            Style::default()
+        };
+        let mut post_guide = Style::default();
+        if let Some(&st) = rel.and_then(|i| ctx.ext.hl.get(i)) {
+            post_guide = post_guide.overlaid(st);
+        }
+        let list_glyph = row_list.and_then(|lc| {
+            if g.char_end - g.char_start == 1
+                && (g.symbol.starts_with(' ') || g.symbol == "\u{00a0}")
+            {
+                match ctx.buffer.text.char(abs_start) {
+                    '\t' => lc.tab.map(ListGlyph::Tab),
+                    ' ' if g.char_start >= trail_from => lc.trail.map(ListGlyph::One),
+                    '\u{00a0}' => lc.nbsp.map(ListGlyph::One),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+        if list_glyph.is_some() {
+            post_guide = post_guide.overlaid(ctx.whitespace_style);
+        }
+        if let Some(sev) = rel.and_then(|i| ctx.diags.under.get(i)).copied().flatten() {
+            post_guide = post_guide.overlaid(ctx.underline[sev as usize - 1]);
+        }
+        let post_dim = guide_style.overlaid(post_guide);
+        let base_st = pre_dim.overlaid(post_dim);
+
+        if let Some(ListGlyph::Tab((a, b, c_opt))) = list_glyph {
+            let end_col = (pcol + g.width).min(ctx.hscroll + width);
+            for col in pcol.max(ctx.hscroll)..end_col {
+                let k = col - pcol;
+                let ch = if k == 0 {
+                    a
+                } else if let Some(c) = c_opt.filter(|_| k + 1 == g.width) {
+                    c
+                } else {
+                    b
+                };
+                let mut buf = [0u8; 4];
+                let off = col - ctx.hscroll;
+                cells[off] = Cell {
+                    symbol: ch.encode_utf8(&mut buf).into(),
+                    style: base_st,
+                };
+                meta[off] = CellMeta::Glyph {
+                    abs_start,
+                    abs_end,
+                    col_in_glyph: k as u16,
+                    is_list_tab: true,
+                    cut_left: false,
+                    guide_gcol: None,
+                };
+                if let Some(dl) = dim_layers.as_mut() {
+                    dl[off] = (pre_dim, post_dim);
+                }
+            }
+            if pcol + g.width > ctx.hscroll + width {
+                break;
+            }
+            continue;
+        }
+        if pcol < ctx.hscroll {
+            for col in ctx.hscroll..(pcol + g.width).min(ctx.hscroll + width) {
+                let off = col - ctx.hscroll;
+                cells[off] = Cell {
+                    symbol: " ".into(),
+                    style: base_st,
+                };
+                meta[off] = CellMeta::Glyph {
+                    abs_start,
+                    abs_end,
+                    col_in_glyph: (col - pcol) as u16,
+                    is_list_tab: false,
+                    cut_left: true,
+                    guide_gcol: None,
+                };
+                if let Some(dl) = dim_layers.as_mut() {
+                    dl[off] = (pre_dim, post_dim);
+                }
+            }
+            continue;
+        }
+        let off = pcol - ctx.hscroll;
+        if off + g.width > width {
+            break;
+        }
+        let mut list_buf = [0u8; 4];
+        let symbol: &str = match list_glyph {
+            Some(ListGlyph::One(ch)) => ch.encode_utf8(&mut list_buf),
+            _ if guide_glyph => "│",
+            _ => g.symbol.as_str(),
+        };
+        let blank = symbol.chars().all(|c| c == ' ');
+        for c in 0..g.width {
+            let x = off + c;
+            if overlay_idx < overlay_cells.len() {
+                let (s, raw_st) = overlay_cells[overlay_idx].clone();
+                overlay_idx += 1;
+                cells[x] = Cell {
+                    symbol: s,
+                    style: row_base.overlaid(raw_st),
+                };
+                meta[x] = CellMeta::Decor { raw: raw_st };
+            } else {
+                let sym = if blank {
+                    " ".into()
+                } else if c == 0 {
+                    symbol.into()
+                } else {
+                    String::new()
+                };
+                cells[x] = Cell {
+                    symbol: sym,
+                    style: base_st,
+                };
+                let guide_gcol = guide_glyph.then_some(gcol);
+                meta[x] = CellMeta::Glyph {
+                    abs_start,
+                    abs_end,
+                    col_in_glyph: c as u16,
+                    is_list_tab: false,
+                    cut_left: false,
+                    guide_gcol,
+                };
+                if let Some(dl) = dim_layers.as_mut() {
+                    dl[x] = (pre_dim, post_dim);
+                }
+                if guide_glyph {
+                    guides.push(GuideInfo {
+                        col: x as u16,
+                        pre_guide: pre_dim,
+                        post_guide,
+                    });
+                }
+            }
+        }
+    }
+
+    if is_fold {
+        let total = glyphs.last().map_or(0, |g| g.col + g.width);
+        let start_col = total.min(ctx.hscroll + width);
+        let suffix = format!(" ⋯ +{}", fold_end - idx);
+        for (k, ch) in suffix.chars().enumerate() {
+            let col = start_col + k;
+            if col < ctx.hscroll || col - ctx.hscroll >= width {
+                break;
+            }
+            let mut buf = [0u8; 4];
+            put_decor_cell(
+                &mut cells,
+                &mut meta,
+                col - ctx.hscroll,
+                ch.encode_utf8(&mut buf),
+                row_base,
+                ctx.folded_style,
+            );
+        }
+    }
+
+    let mut eol_col = glyphs
+        .last()
+        .map_or(0, |g| ((g.col + g.width) as isize + shift).max(0) as usize)
+        + inline_before(line_end - line_start);
+    let eol_base = eol_col;
+    if !is_fold && is_last_seg {
+        if let Some(d) = ctx.diags.eol.get(&idx) {
+            let first = d.message.lines().next().unwrap_or("");
+            let raw = ctx.virtual_text[d.severity as usize - 1];
+            eol_col = put_decor_span(
+                &mut cells,
+                &mut meta,
+                ctx.hscroll,
+                eol_col + 1,
+                &format!("■ {first}"),
+                row_base,
+                raw,
+                ctx.tab_width,
+            );
+        }
+        if let Some(chunks) = ctx.ext.virt_text.get(&idx) {
+            let mut col = eol_col + 1;
+            for (text, st) in chunks {
+                col = put_decor_span(
+                    &mut cells,
+                    &mut meta,
+                    ctx.hscroll,
+                    col,
+                    text,
+                    row_base,
+                    *st,
+                    ctx.tab_width,
+                );
+            }
+        }
+    }
+
+    let mut has_precedes = false;
+    let mut has_extends = false;
+    if let Some(lc) = row_list
+        && width > 0
+    {
+        let line_cols = glyphs.last().map_or(0, |g| g.col + g.width);
+        let mut buf = [0u8; 4];
+        if ctx.hscroll > 0
+            && line_cols > 0
+            && let Some(pc) = lc.precedes
+        {
+            if width > 1 && cells[1].symbol.is_empty() {
+                cells[1].symbol = " ".into();
+            }
+            put_decor_cell(
+                &mut cells,
+                &mut meta,
+                0,
+                pc.encode_utf8(&mut buf),
+                row_base,
+                ctx.nontext_style,
+            );
+            has_precedes = true;
+        }
+        if line_cols > ctx.hscroll + width
+            && let Some(ec) = lc.extends
+        {
+            let ex = width - 1;
+            if width > 1 && cells[ex].symbol.is_empty() {
+                cells[ex - 1].symbol = " ".into();
+            }
+            put_decor_cell(
+                &mut cells,
+                &mut meta,
+                ex,
+                ec.encode_utf8(&mut buf),
+                row_base,
+                ctx.nontext_style,
+            );
+            has_extends = true;
+        }
+    }
+
+    BaseRow {
+        cells,
+        meta,
+        dim_layers,
+        guides,
+        row_base,
+        line_start,
+        line_end,
+        shift,
+        is_fold,
+        is_last_seg,
+        first_seg,
+        eol_col: eol_base,
+        has_precedes,
+        has_extends,
+        inline_offsets,
+        ext_sign: ctx.ext.signs.get(&idx).cloned(),
+        ext_number_hl: ctx.ext.number_hl.get(&idx).copied(),
+        diag_sign_sev: ctx.diags.eol.get(&idx).map(|d| d.severity),
+    }
+}
+
+fn paint_base_row_with_overlays(
+    grid: &mut Grid,
+    base: &BaseRow,
+    drow: crate::core::display::Row,
+    y: u16,
+    ctx: &OverlayCtx<'_>,
+) -> Option<(u16, u16)> {
+    let idx = drow.line();
+    let on_cursor = ctx.cursor_row == Some(idx);
+    let dimmed = ctx.dim_range.is_some_and(|(a, b)| !(a <= idx && idx <= b));
+    let row_normal = if on_cursor {
+        base.row_base.overlaid(ctx.cursorline_style)
+    } else {
+        base.row_base
+    };
+    grid.put_line(ctx.full.x, y, ctx.full.width, "", row_normal, ctx.tab_width);
+
+    let first_range = ctx.ranges.partition_point(|r| r.to() <= base.line_start);
+    let row_ranges: Vec<_> = ctx.ranges[first_range..]
+        .iter()
+        .take_while(|r| r.from() <= base.line_end)
+        .filter(|r| !r.is_empty())
+        .collect();
+    let in_scope_row = ctx.scope_level > 0 && ctx.scope_lo <= idx && idx < ctx.scope_hi;
+    let scope_gcol = (ctx.scope_level > 0).then(|| (ctx.scope_level - 1) * ctx.indent_w);
+    let flash_label_style = |rainbow: Option<u8>| match rainbow {
+        Some(n) => ctx.flash_rainbow_styles[n as usize % 6],
+        None => ctx.flash_label_plain,
+    };
+
+    let row_yanked = ctx
+        .yanked
+        .iter()
+        .any(|&(a, b)| a < base.line_end && base.line_start < b);
+    let clean_row = !on_cursor
+        && !dimmed
+        && !in_scope_row
+        && row_ranges.is_empty()
+        && ctx.searched.is_empty()
+        && ctx.flashed.is_empty()
+        && ctx.flashed_current.is_empty()
+        && !ctx.backdrop
+        && ctx.flash_labels.is_empty()
+        && ctx.parens.is_empty()
+        && !row_yanked;
+
+    let width = base.cells.len();
+    if clean_row {
+        for (x, cell) in base.cells.iter().enumerate() {
+            grid.put(ctx.rect.x + x as u16, y, &cell.symbol, cell.style);
+        }
+    } else {
+        for x in 0..width {
+            let cell = &base.cells[x];
+            match base.meta[x] {
+                CellMeta::Empty => {
+                    grid.put(ctx.rect.x + x as u16, y, " ", row_normal);
+                }
+                CellMeta::Decor { raw } => {
+                    let st = if on_cursor {
+                        row_normal.overlaid(raw)
+                    } else {
+                        cell.style
+                    };
+                    grid.put(ctx.rect.x + x as u16, y, &cell.symbol, st);
+                }
+                CellMeta::Glyph {
+                    abs_start,
+                    abs_end,
+                    col_in_glyph,
+                    is_list_tab,
+                    cut_left,
+                    guide_gcol,
+                } => {
+                    let mut st = if in_scope_row && guide_gcol == scope_gcol {
+                        let g = base
+                            .guides
+                            .iter()
+                            .find(|gi| gi.col as usize == x)
+                            .expect("guide info matches meta");
+                        let mut s = g.pre_guide;
+                        if dimmed {
+                            s = s.overlaid(ctx.dim_style);
+                        }
+                        s.overlaid(ctx.indent_scope_styles[(ctx.scope_level - 1) % 8])
+                            .overlaid(g.post_guide)
+                    } else if dimmed {
+                        let (pre, post) =
+                            base.dim_layers.as_ref().expect("dim_layers when dim_scope")[x];
+                        pre.overlaid(ctx.dim_style).overlaid(post)
+                    } else {
+                        cell.style
+                    };
+
+                    if on_cursor {
+                        st = st.overlaid(ctx.cursorline_style);
+                    }
+                    let rel = abs_start.checked_sub(ctx.vis_start);
+                    if rel
+                        .and_then(|i| ctx.searched.get(i))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        st = st.overlaid(ctx.search_style);
+                    }
+                    if rel
+                        .and_then(|i| ctx.flashed_current.get(i))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        st = st.overlaid(ctx.flash_current_style);
+                    } else if rel
+                        .and_then(|i| ctx.flashed.get(i))
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        st = st.overlaid(ctx.flash_match_style);
+                    } else if ctx.backdrop {
+                        st = st.overlaid(ctx.backdrop_style);
+                    }
+                    if ctx.parens.contains(&abs_start) {
+                        st = st.overlaid(ctx.paren_style);
+                    }
+                    if row_ranges
+                        .iter()
+                        .any(|r| r.from() < abs_end && abs_start < r.to())
+                    {
+                        st = st.overlaid(ctx.selection);
+                    }
+                    if row_yanked
+                        && ctx
+                            .yanked
+                            .iter()
+                            .any(|&(a, b)| a < abs_end && abs_start < b)
+                    {
+                        st = st.overlaid(ctx.yank_style);
+                    }
+                    let label = ctx.flash_labels.get(&abs_start).copied();
+                    if let Some((_, rainbow)) = label {
+                        st = st.overlaid(flash_label_style(rainbow));
+                    }
+
+                    let label_buf;
+                    let sym = match label {
+                        Some(_) if cut_left => cell.symbol.as_str(),
+                        Some((l, _)) if col_in_glyph == 0 => {
+                            label_buf = l.to_string();
+                            label_buf.as_str()
+                        }
+                        Some(_) if is_list_tab => cell.symbol.as_str(),
+                        Some(_) => "",
+                        None => cell.symbol.as_str(),
+                    };
+                    grid.put(ctx.rect.x + x as u16, y, sym, st);
+                }
+            }
+        }
+    }
+
+    if base.is_last_seg
+        && !base.is_fold
+        && let Some(&(l, rainbow)) = ctx.flash_labels.get(&base.line_end)
+        && base.eol_col >= ctx.hscroll
+        && base.eol_col - ctx.hscroll < width
+    {
+        let off = base.eol_col - ctx.hscroll;
+        let occluded_by_listchar =
+            (off == 0 && base.has_precedes) || (off + 1 == width && base.has_extends);
+        if !occluded_by_listchar {
+            grid.put(
+                ctx.rect.x + off as u16,
+                y,
+                &l.to_string(),
+                flash_label_style(rainbow),
+            );
+        }
+    }
+
+    if ctx.sign_w > 0 && (base.first_seg || base.is_fold) {
+        let sign_base = if on_cursor {
+            ctx.sign_col.overlaid(ctx.cursorline_style)
+        } else {
+            ctx.sign_col
+        };
+        if let Some((text, st)) = ctx.mark_signs.get(&idx).or(base.ext_sign.as_ref()) {
+            grid.put_line(
+                ctx.full.x,
+                y,
+                ctx.sign_w,
+                text,
+                sign_base.overlaid(*st),
+                ctx.tab_width,
+            );
+        } else if let Some(sev) = base.diag_sign_sev {
+            grid.put_line(
+                ctx.full.x,
+                y,
+                ctx.sign_w,
+                "●",
+                sign_base.overlaid(ctx.diag_sign[sev as usize - 1]),
+                ctx.tab_width,
+            );
+        } else {
+            grid.put_line(ctx.full.x, y, ctx.sign_w, "", sign_base, ctx.tab_width);
+        }
+    }
+
+    if ctx.num_w > 0 && (base.first_seg || base.is_fold) {
+        let n = if ctx.relativenumber && idx != ctx.num_cursor {
+            idx.abs_diff(ctx.num_cursor)
+        } else if ctx.number {
+            idx + 1
+        } else {
+            0
+        };
+        let w = ctx.num_w as usize - 1;
+        let mut style = base
+            .ext_number_hl
+            .map_or(ctx.line_nr, |nhl| ctx.line_nr.overlaid(nhl));
+        if on_cursor {
+            style = style.overlaid(ctx.cursorline_style);
+        }
+        grid.put_line(
+            ctx.full.x + ctx.sign_w,
+            y,
+            ctx.num_w,
+            &format!("{n:>w$} "),
+            style,
+            ctx.tab_width,
+        );
+    }
+
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    for (i, r) in ctx.ranges.iter().enumerate() {
+        let mut pos = if ctx.mode == Mode::Insert {
+            r.head
+        } else {
+            r.cursor()
+        };
+        if inside_crlf(&ctx.buffer.text, pos) {
+            pos -= 1;
+        }
+        if pos >= base.line_start && pos <= base.line_end {
+            hits.push((i, pos));
+        }
+    }
+    if hits.is_empty() {
+        return None;
+    }
+
+    let seg = match drow {
+        crate::core::display::Row::Text { seg, .. } => seg,
+        crate::core::display::Row::Fold { .. } => crate::core::display::Seg {
+            char_start: 0,
+            char_end: usize::MAX,
+            col: 0,
+        },
+        crate::core::display::Row::Virt { .. } => unreachable!(),
+    };
+    let line = ctx.buffer.line(idx);
+    let glyphs = layout_line(&line, ctx.tab_width);
+    let inline_before = |rel: usize| -> usize {
+        base.inline_offsets
+            .iter()
+            .filter(|(k, _)| *k <= rel)
+            .map(|(_, w)| *w)
+            .sum()
+    };
+    let mut row_cursors = Vec::with_capacity(hits.len());
+    for (i, pos) in hits {
+        let rel = pos - base.line_start;
+        let found = glyphs
+            .iter()
+            .find(|g| g.char_start <= rel && rel < g.char_end);
+        let (col, cw) = match found {
+            Some(g) if g.char_start >= seg.char_start && g.char_start < seg.char_end => (
+                ((g.col as isize + base.shift).max(0) as usize) + inline_before(g.char_start),
+                g.width,
+            ),
+            Some(_) => continue,
+            None if base.is_last_seg => (
+                ((char_col(&line, rel, ctx.tab_width) as isize + base.shift).max(0) as usize)
+                    + inline_before(rel),
+                1,
+            ),
+            None => continue,
+        };
+        if col < ctx.hscroll || col - ctx.hscroll >= width {
+            continue;
+        }
+        let x = ctx.rect.x + (col - ctx.hscroll) as u16;
+        row_cursors.push((i, x, cw));
+    }
+
+    let paint_block = |grid: &mut Grid, x: u16, cw: usize, over: Style| {
+        for c in 0..cw {
+            let cx = x + c as u16;
+            if cx >= ctx.rect.x + ctx.rect.width {
+                break;
+            }
+            let style = grid.get(cx, y).style.overlaid(over);
+            grid.set_style(cx, y, style);
+        }
+    };
+    let mut terminal_cursor = None;
+    for &(i, x, cw) in &row_cursors {
+        match (ctx.focused, i == ctx.primary) {
+            (true, true) => {
+                terminal_cursor = Some((x, y));
+                if !ctx.live_term {
+                    paint_block(grid, x, cw, ctx.primary_style);
+                }
+            }
+            (false, _) => paint_block(grid, x, cw, ctx.inactive_style),
+            (true, false) => paint_block(grid, x, cw, ctx.secondary_style),
         }
     }
     terminal_cursor
@@ -2843,7 +4184,23 @@ mod tests {
     }
 
     fn frame(f: &Fx) -> Frame {
-        render_window(&f.s, f.w)
+        let warm = render_window(&f.s, f.w);
+        f.s.clear_render_caches();
+        let cold = render_window(&f.s, f.w);
+        let warm2 = render_window(&f.s, f.w);
+        assert_eq!(
+            warm.grid, cold.grid,
+            "stale cache differed from cold render"
+        );
+        assert_eq!(warm.cursor, cold.cursor);
+        assert_eq!(warm.scroll_regions, cold.scroll_regions);
+        assert_eq!(
+            warm2.grid, cold.grid,
+            "warm cache differed from cold render"
+        );
+        assert_eq!(warm2.cursor, cold.cursor);
+        assert_eq!(warm2.scroll_regions, cold.scroll_regions);
+        cold
     }
 
     fn diag(start: usize, end: usize, severity: Severity, message: &str) -> Diagnostic {
@@ -5184,5 +6541,194 @@ mod tests {
             },
         );
         assert!(f.s.window(f.w).unwrap().subst_preview.is_none());
+    }
+
+    #[test]
+    fn scroll_regions_exclude_occluded_panes() {
+        let mut f = fx(60, 12, "a\nb\nc\nd\ne\nf\n");
+        let left_frame = render_window(&f.s, f.w);
+        assert_eq!(left_frame.scroll_regions.len(), 1);
+
+        // Vsplit: two unoccluded panes -> 2 scroll regions.
+        f.s.apply(
+            f.w,
+            crate::core::action::Action::SplitPane(crate::core::layout::Axis::Row),
+        )
+        .unwrap();
+        let split_frame = render_window(&f.s, f.w);
+        assert_eq!(split_frame.scroll_regions.len(), 2);
+
+        // A popup over the focused right pane disqualifies ONLY that pane.
+        f.s.window_mut(f.w).unwrap().popup = Some(Popup::new(vec!["doc".into()]));
+        let occluded_frame = render_window(&f.s, f.w);
+        assert_eq!(occluded_frame.scroll_regions.len(), 1);
+        assert!(occluded_frame.scroll_regions[0].rect.x < 30);
+    }
+
+    #[test]
+    fn row_cache_scroll_by_one_renders_exactly_one_row() {
+        let text: String = (1..=60).map(|i| format!("line_{i:02}\n")).collect();
+        let mut f = fx(40, 10, &text);
+        let focus = f.s.window(f.w).unwrap().focus;
+
+        let _ = render_window(&f.s, f.w);
+        assert_eq!(
+            f.s.pane(focus)
+                .unwrap()
+                .row_cache
+                .borrow()
+                .last_rendered_rows,
+            10
+        );
+
+        // Warm re-render with no changes renders zero rows.
+        let _ = render_window(&f.s, f.w);
+        assert_eq!(
+            f.s.pane(focus)
+                .unwrap()
+                .row_cache
+                .borrow()
+                .last_rendered_rows,
+            0
+        );
+
+        // Scrolling down by 1 renders only the newly exposed row (and matches cold render).
+        f.s.apply(f.w, Action::ScrollLines(1)).unwrap();
+        let warm = render_window(&f.s, f.w);
+        assert_eq!(
+            f.s.pane(focus)
+                .unwrap()
+                .row_cache
+                .borrow()
+                .last_rendered_rows,
+            1
+        );
+        f.s.clear_render_caches();
+        let cold = render_window(&f.s, f.w);
+        assert_eq!(warm.grid, cold.grid);
+        assert_eq!(warm.cursor, cold.cursor);
+
+        // Scrolling again when scrolloff pushes cursor onto line 2 also renders only 1 row.
+        f.s.apply(f.w, Action::ScrollLines(1)).unwrap();
+        let warm = render_window(&f.s, f.w);
+        assert_eq!(
+            f.s.pane(focus)
+                .unwrap()
+                .row_cache
+                .borrow()
+                .last_rendered_rows,
+            1
+        );
+        f.s.clear_render_caches();
+        let cold = render_window(&f.s, f.w);
+        assert_eq!(warm.grid, cold.grid);
+        assert_eq!(warm.cursor, cold.cursor);
+    }
+
+    #[test]
+    fn row_cache_invalidates_on_edit_theme_extmark_diagnostic_and_option() {
+        let mut f = fx(40, 6, "alpha\nbeta\ngamma\n");
+        let focus = f.s.window(f.w).unwrap().focus;
+        let buf = f.s.pane(focus).unwrap().buffer;
+
+        // Prime cache.
+        let fr0 = render_window(&f.s, f.w);
+        assert_eq!(row_of(&fr0, 0).trim_end(), "alpha");
+
+        // 1. Text edit invalidates.
+        f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
+            .unwrap();
+        f.s.apply(f.w, Action::InsertChar('X')).unwrap();
+        let fr1 = render_window(&f.s, f.w);
+        assert_eq!(row_of(&fr1, 0).trim_end(), "Xalpha");
+
+        // 2. Highlight rebuild invalidates (`Normal` bg changes).
+        f.s.config.highlight.insert(
+            "Normal".into(),
+            crate::highlight::HlAttrs {
+                bg: Some(Color::Rgb(12, 34, 56)),
+                ..Default::default()
+            },
+        );
+        f.s.highlights =
+            f.s.build_highlights(&f.s.config, &Default::default())
+                .unwrap();
+        let fr2 = render_window(&f.s, f.w);
+        assert_eq!(fr2.grid.get(20, 0).style.bg, Color::Rgb(12, 34, 56));
+
+        // 3. New extmark invalidates.
+        f.s.buffer_mut(buf)
+            .unwrap()
+            .extmarks
+            .set(crate::core::extmark::Extmark {
+                ns: 1,
+                start: 12,
+                end: 12,
+                virt_text: vec![("HINT".into(), Some("Search".into()))],
+                ..Default::default()
+            });
+        let fr3 = render_window(&f.s, f.w);
+        assert!(row_of(&fr3, 2).contains("HINT"), "{}", row_of(&fr3, 2));
+
+        // 4. New diagnostic invalidates.
+        f.s.buffer_mut(buf)
+            .unwrap()
+            .diagnostics
+            .push(diag(7, 11, Severity::Error, "boom"));
+        let fr4 = render_window(&f.s, f.w);
+        assert!(row_of(&fr4, 1).contains("boom"), "{}", row_of(&fr4, 1));
+
+        // 5. Window option change invalidates (`list` renders trailing/tab markers).
+        f.s.apply(f.w, Action::InsertChar('\t')).unwrap();
+        let _ = render_window(&f.s, f.w);
+        set_opt(&mut f, "list", "true");
+        let fr5 = render_window(&f.s, f.w);
+        assert!(row_of(&fr5, 0).contains('>'), "{}", row_of(&fr5, 0));
+    }
+
+    #[test]
+    fn scroll_render_perf_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let mut s = Session::new("t");
+        s.which_key_delay = std::time::Duration::ZERO;
+        let w = s.attach(&root, &SpaceRequest::Auto, 120, 40);
+        let session_rs =
+            std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/core/session.rs"));
+        s.apply(
+            w,
+            Action::OpenFile {
+                path: session_rs,
+                force: false,
+            },
+        )
+        .unwrap();
+        s.update_syntax();
+        let focus = s.window(w).unwrap().focus;
+
+        // Cold render.
+        let _ = render_window(&s, w);
+
+        let steps = 200usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..steps {
+            s.apply(w, Action::ScrollLines(1)).unwrap();
+            let _ = render_window(&s, w);
+            assert!(
+                s.pane(focus).unwrap().row_cache.borrow().last_rendered_rows <= 1,
+                "expected at most 1 missed row on 1-line scroll"
+            );
+        }
+        let per_frame = t0.elapsed() / steps as u32;
+        eprintln!(
+            "scroll_render_perf_probe: avg {:?} / frame over {steps} single-line scrolls",
+            per_frame
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            per_frame < std::time::Duration::from_micros(500),
+            "expected < 500us/frame in release, got {per_frame:?}"
+        );
     }
 }

@@ -188,6 +188,12 @@ fn take_pending(lua: &Lua, id: u32) -> mlua::Result<Option<Function>> {
     Ok(f)
 }
 
+/// Returns a pending callback without removing it (used for streaming job chunks).
+fn get_pending(lua: &Lua, id: u32) -> mlua::Result<Option<Function>> {
+    let pending: Table = lua.named_registry_value(PENDING)?;
+    pending.raw_get(id)
+}
+
 fn rt(msg: impl Into<String>) -> mlua::Error {
     mlua::Error::runtime(msg.into())
 }
@@ -1899,6 +1905,40 @@ pub(crate) fn finish_job(
     }
 }
 
+/// Delivers one streamed stdout or stderr chunk of a running `neo.job`.
+pub(crate) fn deliver_job_output(session: &mut Session, w: WindowId, cb_id: u32, bytes: Vec<u8>) {
+    let Some(lua) = session.lua.clone() else {
+        return;
+    };
+    let Ok(Some(f)) = get_pending(&lua, cb_id) else {
+        return;
+    };
+    let Ok(chunk) = lua.create_string(&bytes) else {
+        return;
+    };
+    let was_in_lua = session.in_lua;
+    session.in_lua = true;
+    let switch_pos = session.window_switches.len();
+    let res = with_host(
+        &lua,
+        Host::Run {
+            session,
+            w,
+            switch_pos,
+        },
+        || f.call::<()>(chunk),
+    );
+    session.in_lua = was_in_lua;
+    if !session.in_lua {
+        flush_events(session);
+    }
+    if let Err(e) = res {
+        let msg = format!("lua: job output: {}", flatten(&e, INIT));
+        eprintln!("{msg}");
+        session.push_error(w, msg);
+    }
+}
+
 /// Fires due `neo.defer_fn` callbacks (at most 64 per reconcile; the
 /// rest are pushed 16 ms out so a 0 ms self-rescheduling callback can
 /// not spin the server loop). Run before rendering.
@@ -2982,7 +3022,7 @@ mod tests {
             &mut f,
             r#"
             local opts = neo.options()
-            assert(#opts == 49)
+            assert(#opts == 50)
             local by = {}
             for _, o in ipairs(opts) do
                 by[o.name] = o
@@ -3359,5 +3399,140 @@ mod tests {
             &[crate::core::keyparse::parse_keys("enter").unwrap()[0]],
         );
         assert!(f._tmp.path().join("proj/from_lua.txt").exists());
+    }
+
+    #[test]
+    fn async_coroutines_resume_across_job_timer_getkey_prompt_and_wrap() {
+        let mut f = fx(80, 24);
+        f.s.set_system_runtime(std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+        f.s.load_config(f._tmp.path().join("cfg"));
+        f.open_text("hello\n");
+
+        // Awaitable outside async.run errors cleanly.
+        assert!(
+            lua(&mut f, "require('neo.async').sleep(1)")
+                .unwrap_err()
+                .contains("async.run")
+        );
+
+        // Drive one coroutine across yield_now (defer_fn(0)), sleep, system (job), getkey, prompt,
+        // and sync + async wrap (with double-resume ignored).
+        lua(
+            &mut f,
+            r#"
+            local async = require("neo.async")
+            _G.trace = {}
+            local sync_fn = async.wrap(function(a, b, cb)
+                cb(a + b, "ok")
+                cb(999, "ignored")
+            end)
+            local async_multi = async.wrap(function(x, cb)
+                neo.defer_fn(1, function()
+                    cb(x, nil, "end")
+                    cb("dup", nil, "ignored")
+                end)
+            end)
+            async.run(function(start)
+                table.insert(_G.trace, "start:" .. start)
+                local s1, s2 = sync_fn(2, 3)
+                table.insert(_G.trace, "sync:" .. s1 .. ":" .. s2)
+                local m1, m2, m3 = async_multi(7)
+                table.insert(_G.trace, "multi:" .. m1 .. ":" .. tostring(m2) .. ":" .. m3)
+                async.yield_now()
+                table.insert(_G.trace, "yielded:" .. neo.line_count())
+                local r = async.system({ "echo", "ok" })
+                table.insert(_G.trace, "job:" .. r.status .. ":" .. r.stdout)
+                local k = async.getkey()
+                table.insert(_G.trace, "key:" .. k)
+                local p = async.prompt("Ask: ")
+                table.insert(_G.trace, "prompt:" .. tostring(p))
+            end, "go")
+            "#,
+        )
+        .unwrap();
+
+        // Next due timer is the async_multi defer_fn(1).
+        for t in f.s.timers.iter_mut() {
+            t.at = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        }
+        crate::lua::fire_timers(&mut f.s);
+
+        // Now coroutine is suspended in `async.yield_now()` -> `defer_fn(0)` must make next_wake() Some!
+        assert!(!f.s.timers.is_empty());
+        assert!(f.s.next_wake().is_some());
+        crate::lua::fire_timers(&mut f.s);
+
+        // Now suspended in `async.system` -> finish job.
+        let spawns = f.s.take_job_spawns();
+        assert_eq!(spawns.len(), 1);
+        f.s.job_done(
+            spawns[0].id,
+            crate::core::session::JobResult {
+                status: 0,
+                stdout: b"out".to_vec(),
+                stderr: Vec::new(),
+                timed_out: false,
+                error: None,
+            },
+        );
+
+        // Now suspended in `async.getkey()` -> press 'x'.
+        press(&mut f, &[Key::char('x')]);
+
+        // Now suspended in `async.prompt("Ask: ")` -> submit "yes".
+        assert!(f.win().prompt.is_some());
+        for c in "yes".chars() {
+            press(&mut f, &[Key::char(c)]);
+        }
+        press(
+            &mut f,
+            &[crate::core::keyparse::parse_keys("enter").unwrap()[0]],
+        );
+
+        lua(
+            &mut f,
+            r#"
+            assert(#_G.trace == 7, "got " .. #_G.trace)
+            assert(_G.trace[1] == "start:go")
+            assert(_G.trace[2] == "sync:5:ok")
+            assert(_G.trace[3] == "multi:7:nil:end")
+            assert(_G.trace[4] == "yielded:2")
+            assert(_G.trace[5] == "job:0:out")
+            assert(_G.trace[6] == "key:x")
+            assert(_G.trace[7] == "prompt:yes")
+            "#,
+        )
+        .unwrap();
+
+        // Caching a `neo.*` function in a local across a yield reports a clean error via `neo.notify`.
+        lua(
+            &mut f,
+            r#"
+            local async = require("neo.async")
+            async.run(function()
+                local cached = neo.line_count
+                async.yield_now()
+                cached()
+            end)
+            "#,
+        )
+        .unwrap();
+        for t in f.s.timers.iter_mut() {
+            t.at = std::time::Instant::now() - std::time::Duration::from_millis(1);
+        }
+        crate::lua::fire_timers(&mut f.s);
+        let msg = f.win().message.as_ref().expect("error toast/message");
+        assert!(msg.error, "{msg:?}");
+        assert!(!msg.text.contains("global 'debug'"), "{}", msg.text);
+        assert!(
+            msg.text.contains("destroyed")
+                || msg.text.contains("destructed")
+                || msg.text.contains("Callback"),
+            "unexpected error msg: {}",
+            msg.text
+        );
     }
 }

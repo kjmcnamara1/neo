@@ -2,6 +2,8 @@
 //! that act on selections (join, case, trim, replace). Pure functions
 //! over a rope and a selection, like `edit.rs`.
 
+use std::collections::HashMap;
+
 use regex::Regex;
 use ropey::Rope;
 
@@ -9,6 +11,7 @@ use crate::core::changeset::ChangeSet;
 use crate::core::edit::{Edit, build};
 use crate::core::selection::{Range, Selection};
 use crate::core::text::{first_non_ws, last_line, line_end, line_start};
+use crate::core::visual::char_col;
 
 fn regex(pattern: &str) -> Result<Regex, String> {
     Regex::new(pattern).map_err(|e| crate::config::one_line(&e.to_string()))
@@ -257,6 +260,153 @@ pub fn replace_with(text: &Rope, sel: &Selection, values: &[String]) -> (ChangeS
     (cs, Selection::new(out, sel.primary_index()))
 }
 
+/// `&`: lines up the cursors of each column of selections (the nth selection
+/// on each line) by inserting the fewest spaces before each selection. Cursors
+/// on the left left-align the selected text; cursors on the right right-align it.
+pub fn align_selections(text: &Rope, sel: &Selection, tab_width: usize) -> (ChangeSet, Selection) {
+    let ranges = sel.ranges();
+    if ranges.len() <= 1 {
+        let (cs, _) = build(text.len_chars(), &[]);
+        return (cs, sel.clone());
+    }
+
+    let mut columns: Vec<Vec<usize>> = Vec::new();
+    let mut prev_line = usize::MAX;
+    let mut col_idx = 0;
+    for (idx, r) in ranges.iter().enumerate() {
+        let line = text.char_to_line(r.from().min(text.len_chars()));
+        if line == prev_line {
+            col_idx += 1;
+        } else {
+            col_idx = 0;
+            prev_line = line;
+        }
+        if columns.len() <= col_idx {
+            columns.push(Vec::new());
+        }
+        columns[col_idx].push(idx);
+    }
+
+    struct LineState {
+        text: String,
+        added: usize,
+    }
+
+    let mut line_states: HashMap<usize, LineState> = HashMap::new();
+    let mut insertions: Vec<(usize, usize)> = Vec::new();
+    let tab_width = tab_width.max(1);
+
+    for col in columns {
+        if col.len() <= 1 {
+            continue;
+        }
+        let mut positions = Vec::with_capacity(col.len());
+        let mut max_visual_col = 0;
+        for &idx in &col {
+            let from = ranges[idx].from().min(text.len_chars());
+            let line = text.char_to_line(from);
+            let line_start_char = text.line_to_char(line);
+            let state = line_states.entry(line).or_insert_with(|| LineState {
+                text: text.line(line).to_string(),
+                added: 0,
+            });
+            let line_char = (from - line_start_char) + state.added;
+            // A cursor on another line (multi-line selection) can't move; measure `from` then.
+            let cursor = ranges[idx].cursor().min(text.len_chars());
+            let at = if text.char_to_line(cursor) == line {
+                cursor
+            } else {
+                from
+            };
+            let visual_col = char_col(&state.text, (at - line_start_char) + state.added, tab_width);
+            max_visual_col = max_visual_col.max(visual_col);
+            positions.push((from, line, line_char, visual_col));
+        }
+
+        for (from, line, line_char, visual_col) in positions {
+            let pad = max_visual_col - visual_col;
+            if pad == 0 {
+                continue;
+            }
+            let state = line_states.get_mut(&line).expect("line seeded");
+            let byte_idx = state
+                .text
+                .char_indices()
+                .nth(line_char)
+                .map_or(state.text.len(), |(b, _)| b);
+            let spaces = " ".repeat(pad);
+            state.text.insert_str(byte_idx, &spaces);
+            state.added += pad;
+            insertions.push((from, pad));
+        }
+    }
+
+    if insertions.is_empty() {
+        let (cs, _) = build(text.len_chars(), &[]);
+        return (cs, sel.clone());
+    }
+
+    insertions.sort_by_key(|&(pos, _)| pos);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(insertions.len());
+    for (pos, pad) in insertions {
+        if let Some(last) = merged.last_mut()
+            && last.0 == pos
+        {
+            last.1 += pad;
+        } else {
+            merged.push((pos, pad));
+        }
+    }
+
+    let edits: Vec<Edit> = merged
+        .iter()
+        .map(|&(pos, pad)| (pos, pos, " ".repeat(pad)))
+        .collect();
+    let (cs, _) = build(text.len_chars(), &edits);
+
+    let shift_after = |p: usize| -> usize {
+        let mut delta = 0;
+        for &(pos, pad) in &merged {
+            if pos <= p {
+                delta += pad;
+            } else {
+                break;
+            }
+        }
+        p + delta
+    };
+    let shift_before = |p: usize| -> usize {
+        let mut delta = 0;
+        for &(pos, pad) in &merged {
+            if pos < p {
+                delta += pad;
+            } else {
+                break;
+            }
+        }
+        p + delta
+    };
+    let out: Vec<Range> = ranges
+        .iter()
+        .map(|r| {
+            if r.anchor == r.head {
+                let p = shift_after(r.anchor);
+                Range::new(p, p)
+            } else {
+                let a = shift_after(r.from());
+                let b = shift_before(r.to());
+                if r.anchor <= r.head {
+                    Range::new(a, b)
+                } else {
+                    Range::new(b, a)
+                }
+            }
+        })
+        .collect();
+
+    (cs, Selection::new(out, sel.primary_index()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +507,80 @@ mod tests {
         let mut n = t.clone();
         cs.apply(&mut n);
         assert_eq!(texts(&n, &after), ["1", "2", "2"]);
+    }
+
+    #[test]
+    fn align_selections_columns_tabs_wide_and_direction() {
+        // Basic single-column alignment across lines + selection preservation.
+        let t = Rope::from("a = 1\nfoobar = 2\n");
+        let s = sel(&[(2, 3), (13, 14)], 1);
+        let (cs, after) = align_selections(&t, &s, 4);
+        assert_eq!(applied(&t, &cs), "a      = 1\nfoobar = 2\n");
+        let mut n = t.clone();
+        cs.apply(&mut n);
+        assert_eq!(texts(&n, &after), ["=", "="]);
+        assert_eq!(after.primary_index(), 1);
+
+        // Multiple columns per line with a tab between column 0 and column 1:
+        // padding column 0 on line 1 shifts `=` on line 1 across the tab stop cleanly.
+        let t = Rope::from("  a\t= 1\nb\t= 2\n");
+        // col 0: 'a' at 2..3 (vis 2) and 'b' at 8..9 (vis 0) -> 'b' padded with 2 spaces -> "  b\t= 2\n"
+        // col 1: '=' at 4..5 (after "  a\t", vis 4) and '=' at 10..11 (after "  b\t", vis 4) -> already aligned!
+        let s = sel(&[(2, 3), (4, 5), (8, 9), (10, 11)], 0);
+        let (cs, after) = align_selections(&t, &s, 4);
+        assert_eq!(applied(&t, &cs), "  a\t= 1\n  b\t= 2\n");
+        let mut n = t.clone();
+        cs.apply(&mut n);
+        assert_eq!(texts(&n, &after), ["a", "=", "b", "="]);
+
+        // Cursor on the right of "bb" (col 1) lines up with 'a' (col 2): one space.
+        // Column 1 then sits after a tab on both lines (col 4) and needs nothing.
+        let t = Rope::from("  a\t= 1\nbb\t= 2\n");
+        let s = sel(&[(2, 3), (4, 5), (8, 10), (11, 12)], 0);
+        let (cs, after) = align_selections(&t, &s, 4);
+        assert_eq!(applied(&t, &cs), "  a\t= 1\n bb\t= 2\n");
+        let mut n = t.clone();
+        cs.apply(&mut n);
+        assert_eq!(texts(&n, &after), ["a", "=", "bb", "="]);
+
+        // Wide CJK chars (width 2) + backward selection preserved.
+        let t = Rope::from("界a\nbb\n");
+        // 'a' at char 1 (vis col 2), second 'b' backward (5, 4) -> from()=4 (vis col 1)
+        let s = sel(&[(1, 2), (5, 4)], 0);
+        let (cs, after) = align_selections(&t, &s, 4);
+        assert_eq!(applied(&t, &cs), "界a\nb b\n");
+        assert_eq!(after.ranges()[1], Range::new(6, 5));
+
+        // Adjacent selections on the same line: inserting spaces before column 1
+        // must not expand column 0's exclusive end into the newly inserted spaces.
+        let t = Rope::from("foo=1\nlongbar=2\n");
+        let s = sel(&[(0, 3), (3, 4), (6, 13), (13, 14)], 0);
+        let (cs, after) = align_selections(&t, &s, 4);
+        assert_eq!(applied(&t, &cs), "    foo=1\nlongbar=2\n");
+        let mut n = t.clone();
+        cs.apply(&mut n);
+        assert_eq!(texts(&n, &after), ["foo", "=", "longbar", "="]);
+        assert_eq!(after.ranges()[0], Range::new(4, 7));
+
+        // Cursors on the left left-align the words; on the right, right-align them.
+        let t = Rope::from("x ab\ny abcd\n");
+        let fwd = sel(&[(2, 4), (7, 11)], 0);
+        assert_eq!(
+            applied(&t, &align_selections(&t, &fwd, 4).0),
+            "x   ab\ny abcd\n"
+        );
+        let back = sel(&[(4, 2), (11, 7)], 0);
+        assert!(align_selections(&t, &back, 4).0.is_identity());
+        let t = Rope::from("x ab\nyy abcd\n");
+        let back = sel(&[(4, 2), (12, 8)], 0);
+        assert_eq!(
+            applied(&t, &align_selections(&t, &back, 4).0),
+            "x  ab\nyy abcd\n"
+        );
+
+        // Single selection or already aligned returns identity.
+        let (cs, after) = align_selections(&t, &sel(&[(1, 2)], 0), 4);
+        assert!(cs.is_identity());
+        assert_eq!(after, sel(&[(1, 2)], 0));
     }
 }

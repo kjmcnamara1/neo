@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::ids::{PaneId, PanelId};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Rect {
     pub x: u16,
     pub y: u16,
@@ -13,16 +13,25 @@ pub struct Rect {
 }
 
 impl Rect {
-    fn right(&self) -> u32 {
+    pub fn right(&self) -> u32 {
         self.x as u32 + self.width as u32
     }
 
-    fn bottom(&self) -> u32 {
+    pub fn bottom(&self) -> u32 {
         self.y as u32 + self.height as u32
     }
 
-    fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.width == 0 || self.height == 0
+    }
+
+    pub fn intersects(self, other: Rect) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && (self.x as u32) < other.right()
+            && (other.x as u32) < self.right()
+            && (self.y as u32) < other.bottom()
+            && (other.y as u32) < self.bottom()
     }
 }
 

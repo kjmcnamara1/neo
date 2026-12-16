@@ -290,6 +290,8 @@ pub enum Action {
     ChangeCase(Case),
     /// `_`: selections without surrounding whitespace.
     TrimSelections,
+    /// `&`: align selections vertically by inserting spaces.
+    AlignSelections,
     /// `R`: selections replaced by the register's values.
     ReplaceWithYanked,
     /// `=`: a language server formats the selection.
@@ -1011,6 +1013,15 @@ impl Session {
             Action::TrimSelections => {
                 let v = self.view(w);
                 self.set_selection(w, select::trim(&v.text, &v.sel));
+            }
+            Action::AlignSelections => {
+                let b = self.focused_buffer(w);
+                let tab_width = self.buffer_options(w, b).tab_width;
+                let v = self.view(w);
+                let (cs, after) = select::align_selections(&v.text, &v.sel, tab_width);
+                if !cs.is_identity() {
+                    self.edit(w, cs, after, None);
+                }
             }
             Action::ReplaceWithYanked => {
                 let values = match self.read_register(w, ctx.register) {
@@ -1748,11 +1759,13 @@ impl Session {
             return Ok(false);
         }
         let path = self.write_path(w, buf, path)?;
+        if self.lsp.parked.remove(&buf).is_some() {
+            return self.write_buffer_inner(Some(w), buf, path, close, false, false);
+        }
         if !no_format && self.park_write(w, buf, path.clone(), close) {
             return Ok(true);
         }
-        self.write_buffer(Some(w), buf, path)?;
-        Ok(false)
+        self.write_buffer_inner(Some(w), buf, path, close, true, !no_format)
     }
 
     /// Writes every modified file buffer `which` accepts, and says how
@@ -1803,12 +1816,42 @@ impl Session {
         buf: BufferId,
         path: Option<PathBuf>,
     ) -> Result<(), ActionError> {
+        self.write_buffer_inner(w, buf, path, None, true, false)?;
+        Ok(())
+    }
+
+    pub(crate) fn write_buffer_inner(
+        &mut self,
+        w: Option<WindowId>,
+        buf: BufferId,
+        path: Option<PathBuf>,
+        close: Option<bool>,
+        run_pre: bool,
+        allow_park: bool,
+    ) -> Result<bool, ActionError> {
         let target = {
             let b = self.buffer(buf).ok_or_else(|| failed("buffer is gone"))?;
             path.clone().or_else(|| b.path.clone())
         };
         let detail = target.as_ref().map(|p| p.display().to_string());
-        self.emit_event("BufWritePre", w, Some(buf), detail.clone());
+        if run_pre {
+            let track = if allow_park && let Some(win) = w {
+                self.write_in_progress = Some(crate::core::session::PendingWrite {
+                    buf,
+                    w: win,
+                    path: path.clone(),
+                    close,
+                    parked: false,
+                });
+                true
+            } else {
+                false
+            };
+            self.emit_event("BufWritePre", w, Some(buf), detail.clone());
+            if track && self.write_in_progress.take().is_some_and(|p| p.parked) {
+                return Ok(true);
+            }
+        }
         // A file this process can't write saves through sudo.
         if let (Some(w), Some(p)) = (w, &target)
             && !crate::core::sudo::writable(&crate::core::buffer::write_target(p))
@@ -1818,7 +1861,7 @@ impl Session {
                 path: crate::core::buffer::write_target(p),
             };
             self.sudo_start(w, op).map_err(failed)?;
-            return Ok(());
+            return Ok(false);
         }
         let b = self
             .buffer_mut(buf)
@@ -1839,7 +1882,7 @@ impl Session {
         }
         self.save_buffer_undo(w, buf);
         self.emit_event("BufWritePost", w, Some(buf), detail);
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn focused_pane_id(&self, w: WindowId) -> PaneId {
@@ -2197,8 +2240,8 @@ impl Session {
     }
 
     /// Moves the primary cursor into the scrolloff band of the focused
-    /// pane's view; the band reaches the view's edge only at the file's
-    /// first or last line.
+    /// pane's view; the band reaches the view's top edge only at the
+    /// file's first line.
     fn cursor_into_band(&mut self, w: WindowId) {
         let h = self.focused_height(w);
         if h == 0 {
@@ -2215,11 +2258,9 @@ impl Session {
         } else {
             (scroll + so).min(last)
         };
-        let hi = if scroll + h > last {
-            last
-        } else {
-            scroll + h - 1 - so
-        };
+        // Same band as `ensure_cursor_visible`, which keeps `so` rows below the
+        // cursor even past EOF; exempting the last line made it scroll back.
+        let hi = (scroll + h - 1 - so).min(last);
         let target = cursor_line.clamp(lo, hi.max(lo));
         match target.cmp(&cursor_line) {
             std::cmp::Ordering::Greater => self.do_move(w, Motion::LineDown, target - cursor_line),
@@ -4615,5 +4656,19 @@ pub(crate) mod tests {
             "S"
         );
         assert_eq!(f.text(), "");
+    }
+
+    #[test]
+    fn align_selections_key_and_undo() {
+        let mut f = fx(80, 24);
+        f.open_text("x = 1\nlongname = 2\n");
+        f.s.set_selection(
+            f.w,
+            crate::core::selection::Selection::new(vec![Range::new(2, 3), Range::new(15, 16)], 0),
+        );
+        f.s.handle_key(f.w, Key::char('&'));
+        assert_eq!(f.text(), "x        = 1\nlongname = 2\n");
+        f.s.handle_key(f.w, Key::char('u'));
+        assert_eq!(f.text(), "x = 1\nlongname = 2\n");
     }
 }

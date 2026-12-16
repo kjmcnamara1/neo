@@ -22,6 +22,7 @@ use tree_sitter::{
 };
 
 use crate::core::changeset::ChangeSet;
+use crate::core::ids::BufferId;
 use filetype::{Filetypes, lang_for_injection};
 use language::{LangResult, Languages};
 use predicates::{CompiledQuery, MatchEnv, MatchMeta, eval, text_of};
@@ -195,6 +196,20 @@ impl SyntaxLoader {
         out
     }
 
+    pub fn parse_budget(&self) -> Duration {
+        self.budget
+    }
+
+    pub fn report_timeout(&mut self, lang: &str, path: Option<&Path>) {
+        let what = path.map_or_else(|| "[scratch]".to_string(), |p| p.display().to_string());
+        if self.logged.insert(format!("timeout {what}")) {
+            eprintln!(
+                "treesitter: {lang}: parsing {what} took over {}ms; shown unhighlighted",
+                self.budget.as_millis()
+            );
+        }
+    }
+
     #[cfg(test)]
     pub fn set_budget(&mut self, budget: Duration) {
         self.budget = budget;
@@ -233,10 +248,81 @@ pub struct HlSpan {
     pub order: u32,
 }
 
+#[derive(Clone, Debug)]
+pub struct ParseRequest {
+    pub buf: BufferId,
+    pub version: i32,
+    pub lang: String,
+    pub text: Rope,
+    pub language: Language,
+    pub budget: Duration,
+}
+
+#[derive(Debug)]
+pub struct ParseOutcome {
+    pub buf: BufferId,
+    pub version: i32,
+    pub lang: String,
+    pub tree: Option<Tree>,
+    pub timed_out: bool,
+    pub error: Option<String>,
+}
+
+/// Parses a cloned buffer off the server thread without touching `Session` or `SyntaxLoader`.
+pub fn parse_async(req: ParseRequest) -> ParseOutcome {
+    let mut parser = Parser::new();
+    let deadline = Instant::now().checked_add(req.budget);
+    match parse_tree(&mut parser, &req.text, &req.language, &[], None, deadline) {
+        Ok(Some(tree)) => ParseOutcome {
+            buf: req.buf,
+            version: req.version,
+            lang: req.lang,
+            tree: Some(tree),
+            timed_out: false,
+            error: None,
+        },
+        Ok(None) => {
+            let err = format!("treesitter: {}: parser rejected the language", req.lang);
+            ParseOutcome {
+                buf: req.buf,
+                version: req.version,
+                lang: req.lang,
+                tree: None,
+                timed_out: false,
+                error: Some(err),
+            }
+        }
+        Err(Stop::Timeout) => ParseOutcome {
+            buf: req.buf,
+            version: req.version,
+            lang: req.lang,
+            tree: None,
+            timed_out: true,
+            error: None,
+        },
+        Err(Stop::Error(e)) => ParseOutcome {
+            buf: req.buf,
+            version: req.version,
+            lang: req.lang,
+            tree: None,
+            timed_out: false,
+            error: Some(e),
+        },
+    }
+}
+
 /// A buffer's syntax: its root tree plus injection layers, ordered by depth.
+static NEXT_SYNTAX_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_syntax_rev() -> u64 {
+    NEXT_SYNTAX_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Syntax {
     pub lang: String,
     pub layers: Vec<Layer>,
+    /// Incremented whenever the parse tree changes (used by render caches).
+    pub rev: u64,
     /// The text changed since the last [`Syntax::update`].
     pub dirty: bool,
     /// An update ran out of time; layers stay empty. Edits don't retry
@@ -254,10 +340,26 @@ impl Syntax {
         Syntax {
             lang,
             layers: Vec::new(),
+            rev: next_syntax_rev(),
             dirty: true,
             failed: false,
             failed_len: 0,
         }
+    }
+
+    pub fn timed_out(lang: String, failed_len: usize) -> Syntax {
+        Syntax {
+            lang,
+            layers: Vec::new(),
+            rev: next_syntax_rev(),
+            dirty: false,
+            failed: true,
+            failed_len,
+        }
+    }
+
+    pub fn rev(&self) -> u64 {
+        self.rev
     }
 
     /// Tells every tree about `cs` before it is applied to `old`, and marks
@@ -316,24 +418,56 @@ impl Syntax {
             deadline: Instant::now().checked_add(loader.budget),
             old: old.into_iter().map(Some).collect(),
         };
-        match run.layers(loader, &self.lang, &language) {
+        match run.layers(loader, &self.lang, &language, None) {
             Ok(layers) => {
                 self.layers = layers;
                 self.failed = false;
+                self.rev = next_syntax_rev();
                 Ok(())
             }
             Err(Stop::Timeout) => {
                 self.failed = true;
                 self.failed_len = text.len_bytes();
-                let what =
-                    path.map_or_else(|| "[scratch]".to_string(), |p| p.display().to_string());
-                if loader.logged.insert(format!("timeout {what}")) {
-                    eprintln!(
-                        "treesitter: {}: parsing {what} took over {}ms; shown unhighlighted",
-                        self.lang,
-                        loader.budget.as_millis()
-                    );
-                }
+                loader.report_timeout(&self.lang, path);
+                Ok(())
+            }
+            Err(Stop::Error(e)) => Err(e),
+        }
+    }
+
+    /// Installs a root `Tree` parsed off-thread, warms queries, runs injection layers, and bumps `gen`.
+    pub fn finish_root_update(
+        &mut self,
+        tree: Tree,
+        text: &Rope,
+        path: Option<&Path>,
+        loader: &mut SyntaxLoader,
+        user_lua: Option<&mlua::Lua>,
+        filetypes: &Filetypes,
+    ) -> Result<(), String> {
+        let Some(language) = loader.language(&self.lang) else {
+            return Ok(());
+        };
+        self.dirty = false;
+        self.failed = false;
+        let mut run = Run {
+            text,
+            path,
+            user_lua,
+            filetypes,
+            deadline: Instant::now().checked_add(loader.budget),
+            old: Vec::new(),
+        };
+        match run.layers(loader, &self.lang, &language, Some(tree)) {
+            Ok(layers) => {
+                self.layers = layers;
+                self.rev = next_syntax_rev();
+                Ok(())
+            }
+            Err(Stop::Timeout) => {
+                self.failed = true;
+                self.failed_len = text.len_bytes();
+                loader.report_timeout(&self.lang, path);
                 Ok(())
             }
             Err(Stop::Error(e)) => Err(e),
@@ -722,23 +856,28 @@ impl Run<'_> {
         loader: &mut SyntaxLoader,
         lang: &str,
         language: &Language,
+        prefetched_root: Option<Tree>,
     ) -> Result<Vec<Layer>, Stop> {
         self.warm(loader, lang);
-        let old_root = match self.old.first_mut() {
-            Some(slot)
-                if slot
-                    .as_ref()
-                    .is_some_and(|l| l.depth == 0 && l.lang == lang) =>
-            {
-                slot.take()
+        let tree = match prefetched_root {
+            Some(t) => t,
+            None => {
+                let old_root = match self.old.first_mut() {
+                    Some(slot)
+                        if slot
+                            .as_ref()
+                            .is_some_and(|l| l.depth == 0 && l.lang == lang) =>
+                    {
+                        slot.take()
+                    }
+                    _ => None,
+                };
+                self.parse(loader, language, &[], old_root.as_ref().map(|l| &l.tree))?
+                    .ok_or_else(|| {
+                        Stop::Error(format!("treesitter: {lang}: parser rejected the language"))
+                    })?
             }
-            _ => None,
         };
-        let tree = self
-            .parse(loader, language, &[], old_root.as_ref().map(|l| &l.tree))?
-            .ok_or_else(|| {
-                Stop::Error(format!("treesitter: {lang}: parser rejected the language"))
-            })?;
         let mut layers = vec![Layer {
             lang: lang.to_string(),
             tree,
@@ -809,38 +948,14 @@ impl Run<'_> {
         ranges: &[TsRange],
         old: Option<&Tree>,
     ) -> Result<Option<Tree>, Stop> {
-        let parser = &mut loader.parser;
-        if parser.set_language(language).is_err() || parser.set_included_ranges(ranges).is_err() {
-            return Ok(None);
-        }
-        let timed_out = Cell::new(false);
-        let mut progress = |_: &ParseState| {
-            if self.expired() {
-                timed_out.set(true);
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        };
-        let text = self.text;
-        let mut read = |byte: usize, _: Point| read_at(text, byte);
-        let tree = parser.parse_with_options(
-            &mut read,
+        parse_tree(
+            &mut loader.parser,
+            self.text,
+            language,
+            ranges,
             old,
-            Some(ParseOptions::new().progress_callback(&mut progress)),
-        );
-        match tree {
-            Some(t) => Ok(Some(t)),
-            None => {
-                // A cancelled parse would otherwise resume on the next call.
-                parser.reset();
-                if timed_out.get() {
-                    Err(Stop::Timeout)
-                } else {
-                    Ok(None)
-                }
-            }
-        }
+            self.deadline,
+        )
     }
 
     /// What `layer`'s `injections` query asks for.
@@ -920,6 +1035,46 @@ impl Run<'_> {
             return Err(Stop::Timeout);
         }
         Ok(found)
+    }
+}
+
+fn parse_tree(
+    parser: &mut Parser,
+    text: &Rope,
+    language: &Language,
+    ranges: &[TsRange],
+    old: Option<&Tree>,
+    deadline: Option<Instant>,
+) -> Result<Option<Tree>, Stop> {
+    if parser.set_language(language).is_err() || parser.set_included_ranges(ranges).is_err() {
+        return Ok(None);
+    }
+    let timed_out = Cell::new(false);
+    let mut progress = |_: &ParseState| {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            timed_out.set(true);
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let mut read = |byte: usize, _: Point| read_at(text, byte);
+    let tree = parser.parse_with_options(
+        &mut read,
+        old,
+        Some(ParseOptions::new().progress_callback(&mut progress)),
+    );
+    match tree {
+        Some(t) => Ok(Some(t)),
+        None => {
+            // A cancelled parse would otherwise resume on the next call.
+            parser.reset();
+            if timed_out.get() {
+                Err(Stop::Timeout)
+            } else {
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -1673,5 +1828,55 @@ mod tests {
         fn assert_send<T: Send>() {}
         assert_send::<SyntaxLoader>();
         assert_send::<Syntax>();
+        assert_send::<ParseRequest>();
+        assert_send::<ParseOutcome>();
+    }
+
+    #[test]
+    fn session_off_thread_first_parse_installs_and_drops_stale() {
+        let Some(rt) = fixture_runtime() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let file_path = root.join("big.neotest");
+        let body = "(a b)\n".repeat(40);
+        std::fs::write(&file_path, &body).unwrap();
+
+        let mut s = crate::core::session::Session::new("t");
+        s.async_parse_threshold = 20;
+        s.config.runtimepath.push(rt);
+        s.config.runtimepath.push(fixture_dir());
+        s.config
+            .filetype
+            .extension
+            .insert("neotest".into(), "neotest".into());
+        let w = s.attach(&root, &crate::core::session::SpaceRequest::Auto, 80, 24);
+        s.open_file(w, &file_path).unwrap();
+        s.update_syntax();
+
+        let spawns = s.take_parse_spawns();
+        assert_eq!(spawns.len(), 1);
+        let b = s.focused_buffer(w);
+        assert!(
+            s.buffer(b).unwrap().syntax.is_none(),
+            "pending while parsing"
+        );
+
+        // Stale edit before completion drops the first parse outcome cleanly.
+        let v0 = s.buffer(b).unwrap().version;
+        let outcome0 = parse_async(spawns.into_iter().next().unwrap());
+        assert_eq!(outcome0.version, v0);
+        let len = s.buffer(b).unwrap().text.len_chars();
+        s.edit_buffer(b, ChangeSet::from_changes(len, [(0, 0, Some(" ".into()))]));
+        s.parse_finished(outcome0);
+        assert!(s.buffer(b).unwrap().syntax.is_none());
+
+        // Subsequent update_syntax queues parse at new version -> parse_finished installs Syntax.
+        s.update_syntax();
+        let spawns2 = s.take_parse_spawns();
+        assert_eq!(spawns2.len(), 1);
+        let outcome1 = parse_async(spawns2.into_iter().next().unwrap());
+        s.parse_finished(outcome1);
+        assert!(s.buffer(b).unwrap().syntax.is_some());
     }
 }

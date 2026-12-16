@@ -297,11 +297,12 @@ type Palette = [Option<(u8, u8, u8)>; 16];
 /// we keep reading a grace window for the graphics reply; if it never
 /// comes, a strong env hint (not inside tmux/screen, which may eat
 /// the APC) still counts as support.
-fn query_terminal() -> (Palette, bool) {
+fn query_terminal() -> (Palette, bool, bool) {
     use std::io::IsTerminal;
     use std::os::fd::AsFd;
     let mut out = io::stdout();
-    let mut q = String::from(crate::graphics::QUERY_SEQUENCE);
+    let mut q = String::from("\x1b[?69$p");
+    q.push_str(crate::graphics::QUERY_SEQUENCE);
     q.push_str(
         &(0..16)
             .map(|i| format!("\x1b]4;{i};?\x1b\\"))
@@ -314,7 +315,7 @@ fn query_terminal() -> (Palette, bool) {
             .and_then(|()| out.flush())
             .is_err()
     {
-        return ([None; 16], false);
+        return ([None; 16], false, false);
     }
     let stdin = io::stdin();
     let fd = stdin.as_fd();
@@ -349,7 +350,18 @@ fn query_terminal() -> (Palette, bool) {
         }
     }
     let graphics = parse_kitty(&buf) || (da1_at.is_some() && env_graphics_hint());
-    (parse_palette(&buf), graphics)
+    (parse_palette(&buf), graphics, parse_scroll_margins(&buf))
+}
+
+fn in_multiplexer() -> bool {
+    let non_empty = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    non_empty("TMUX") || non_empty("STY")
+}
+
+/// Whether `buf` holds a DECRQM `?69` reply supporting DECLRMM (`;1$y` or `;2$y`).
+fn parse_scroll_margins(buf: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(buf);
+    text.contains("\x1b[?69;1$y") || text.contains("\x1b[?69;2$y")
 }
 
 /// Whether the environment says this is a Kitty-graphics terminal
@@ -465,6 +477,8 @@ fn fit_images(images: &[crate::graphics::ImagePlacement]) -> Vec<crate::graphics
 pub(crate) fn paint(
     out: &mut impl Write,
     cells: &[CellUpdate],
+    scrolls: &[crate::render::ScrollOp],
+    term_width: u16,
     clear: bool,
     cursor: Option<(u16, u16)>,
     (shape, color, blink): (CursorShape, Option<(u8, u8, u8)>, bool),
@@ -475,6 +489,36 @@ pub(crate) fn paint(
 ) -> io::Result<()> {
     if clear {
         queue!(out, Clear(ClearType::All))?;
+    }
+    if !scrolls.is_empty() {
+        // Reset SGR/BCE before scrolling so newly exposed lines don't smear an old background.
+        queue!(out, SetAttribute(Attribute::Reset))?;
+        for op in scrolls {
+            if op.by == 0 || op.rect.width == 0 || op.rect.height == 0 {
+                continue;
+            }
+            let n = op.by.unsigned_abs();
+            let top = op.rect.y + 1;
+            let bot = op.rect.y + op.rect.height;
+            let scroll_cmd = if op.by > 0 { 'S' } else { 'T' };
+            if op.rect.x == 0 && op.rect.width >= term_width {
+                queue!(
+                    out,
+                    Print(format!("\x1b[{top};{bot}r\x1b[{n}{scroll_cmd}\x1b[r"))
+                )?;
+            } else {
+                let left = op.rect.x + 1;
+                let right = op.rect.x + op.rect.width;
+                // Always reset DECSLRM (`\x1b[s`) while `?69h` is still active; once
+                // `?69l` is sent, `\x1b[s` means SCOSC (save cursor) instead.
+                queue!(
+                    out,
+                    Print(format!(
+                        "\x1b[?69h\x1b[{left};{right}s\x1b[{top};{bot}r\x1b[{n}{scroll_cmd}\x1b[r\x1b[s\x1b[?69l"
+                    ))
+                )?;
+            }
+        }
     }
     let mut current: Option<Style> = None;
     // Column just after the last printed cell, with its row.
@@ -500,6 +544,17 @@ pub(crate) fn paint(
         if clear && !placed.is_empty() {
             queue!(out, Print(crate::graphics::DELETE_ALL_SEQUENCE))?;
             placed.clear();
+        }
+        if !scrolls.is_empty() {
+            placed.retain(|old| {
+                let r = crate::core::layout::Rect {
+                    x: old.x,
+                    y: old.y,
+                    width: old.cols,
+                    height: old.rows,
+                };
+                !scrolls.iter().any(|op| op.rect.intersects(r))
+            });
         }
         for up in uploads {
             // Delete by image first: clears any stale placements of it
@@ -630,8 +685,9 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
     // Query before Hello: the server needs the graphics answer, and the
     // query reads stdin directly, so no event thread may run yet.
     let _guard = TerminalGuard::enter()?;
-    let (palette, graphics) = query_terminal();
+    let (palette, graphics, scroll_margins) = query_terminal();
     GRAPHICS.store(graphics, Ordering::SeqCst);
+    let nested_mux = in_multiplexer();
     write_msg(
         &mut stream,
         &ClientMsg::Hello {
@@ -643,6 +699,8 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
             env,
             cli,
             graphics,
+            scroll_margins,
+            nested_mux,
         },
     )?;
     let default_hook = std::panic::take_hook();
@@ -694,6 +752,7 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
     });
 
     let mut placed: Vec<crate::graphics::ImagePlacement> = Vec::new();
+    let mut grid_width = width;
     loop {
         match read_msg::<ServerMsg>(&mut stream) {
             Ok(Some(ServerMsg::Draw {
@@ -705,7 +764,11 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 cursor_blink,
                 images,
                 uploads,
+                scrolls,
             })) => {
+                if clear {
+                    grid_width = cells.iter().map(|c| c.x + 1).max().unwrap_or(grid_width);
+                }
                 // Lock only for this frame; never hold it across a blocking read.
                 let images = fit_images(&images);
                 let mut out = BufWriter::new(io::stdout().lock());
@@ -717,6 +780,8 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 paint(
                     &mut out,
                     &cells,
+                    &scrolls,
+                    grid_width,
                     clear,
                     cursor,
                     look,
@@ -799,6 +864,8 @@ mod tests {
         paint(
             out,
             cells,
+            &[],
+            80,
             clear,
             cursor,
             look,
@@ -845,6 +912,8 @@ mod tests {
         paint(
             &mut out,
             &[],
+            &[],
+            80,
             false,
             None,
             look,
@@ -862,6 +931,8 @@ mod tests {
         paint(
             &mut out,
             &[],
+            &[],
+            80,
             false,
             None,
             look,
@@ -878,6 +949,8 @@ mod tests {
         paint(
             &mut out,
             &[],
+            &[],
+            80,
             false,
             None,
             look,
@@ -895,6 +968,8 @@ mod tests {
         paint(
             &mut out,
             &[],
+            &[],
+            80,
             false,
             None,
             look,
@@ -1151,5 +1226,291 @@ mod tests {
     fn unmapped_code_is_none() {
         let ev = KeyEvent::new(C::CapsLock, KeyModifiers::NONE);
         assert_eq!(key_from_crossterm(ev), None);
+    }
+
+    #[test]
+    fn parse_scroll_margins_replies() {
+        assert!(parse_scroll_margins(b"\x1b[?69;1$y"));
+        assert!(parse_scroll_margins(b"\x1b[?69;2$y\x1b_Gi=31;OK\x1b\\"));
+        assert!(!parse_scroll_margins(b"\x1b[?69;0$y"));
+        assert!(!parse_scroll_margins(b"\x1b[?69;4$y"));
+        assert!(!parse_scroll_margins(b""));
+    }
+
+    #[test]
+    fn paint_emits_decstbm_and_decslrm_with_safe_reset_order() {
+        use crate::core::layout::Rect;
+        use crate::render::ScrollOp;
+        let look = (CursorShape::Block, None, false);
+        let mut placed = Vec::new();
+
+        // Full-width op uses DECSTBM + SU + `CSI r` without DECLRMM.
+        let mut out_full = Vec::new();
+        paint(
+            &mut out_full,
+            &[cell(0, 19, "X", Style::default())],
+            &[ScrollOp {
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 80,
+                    height: 20,
+                },
+                by: 2,
+            }],
+            80,
+            false,
+            None,
+            look,
+            &[],
+            &[],
+            &mut placed,
+            false,
+        )
+        .unwrap();
+        let s = String::from_utf8(out_full).unwrap();
+        let decstbm = s.find("\x1b[1;20r\x1b[2S\x1b[r").expect("DECSTBM+SU+reset");
+        let x_pos = s.find('X').expect("exposed cell after scroll");
+        assert!(decstbm < x_pos, "{s:?}");
+        assert!(!s.contains("?69h"), "{s:?}");
+
+        // Narrow op uses `?69h`, DECSLRM, DECSTBM, SD, then `CSI r`, `CSI s`, `?69l` (in that exact order!).
+        let mut out_narrow = Vec::new();
+        paint(
+            &mut out_narrow,
+            &[cell(41, 1, "Y", Style::default())],
+            &[ScrollOp {
+                rect: Rect {
+                    x: 41,
+                    y: 1,
+                    width: 39,
+                    height: 18,
+                },
+                by: -3,
+            }],
+            80,
+            false,
+            None,
+            look,
+            &[],
+            &[],
+            &mut placed,
+            false,
+        )
+        .unwrap();
+        let s = String::from_utf8(out_narrow).unwrap();
+        let decslrm = s
+            .find("\x1b[?69h\x1b[42;80s\x1b[2;19r\x1b[3T\x1b[r\x1b[s\x1b[?69l")
+            .expect("DECSLRM+DECSTBM+SD+ordered reset");
+        let y_pos = s.find('Y').expect("exposed cell after scroll");
+        assert!(decslrm < y_pos, "{s:?}");
+    }
+
+    #[test]
+    fn paint_scroll_ops_vt_roundtrip_random_vsplits() {
+        use crate::core::layout::Rect;
+        use crate::render::{Grid, ScrollRegion, detect_scroll_ops};
+        use crate::term::screen::Screen;
+
+        let mut seed: u64 = 0x5EED_C0DE_1610_0001;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let make_row = |w: usize, label: usize, style: Style, g: &mut Grid, x0: u16, y: u16| {
+            let text = format!("L{label:04}_abcdefghijklmnop");
+            g.put_line(x0, y, w as u16, &text, style, 4);
+        };
+
+        for case in 0..30u32 {
+            let width = 40 + (next() % 45) as u16;
+            let height = 12 + (next() % 18) as u16;
+            let single = case % 3 == 0;
+            let allow_margins = !single || (case % 2 == 0);
+
+            let (regions, shift_targets): (Vec<ScrollRegion>, Vec<(usize, isize)>) = if single {
+                let r = Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height: height - 1,
+                };
+                let by = match (next() % 5) as isize {
+                    0 => 1,
+                    1 => -1,
+                    2 => 2,
+                    3 => -3,
+                    _ => 4,
+                };
+                (
+                    vec![ScrollRegion {
+                        rect: r,
+                        text_rect: Rect {
+                            x: r.x + 3,
+                            width: r.width - 3,
+                            ..r
+                        },
+                    }],
+                    vec![(0, by)],
+                )
+            } else {
+                let split = (width / 3) + (next() % (width as u64 / 3)) as u16;
+                let h_top = height - 1;
+                let r1 = Rect {
+                    x: 0,
+                    y: 0,
+                    width: split,
+                    height: h_top,
+                };
+                let r2 = Rect {
+                    x: split + 1,
+                    y: 0,
+                    width: width - split - 1,
+                    height: h_top,
+                };
+                let mut shifts = Vec::new();
+                if (next() % 2) == 0 {
+                    shifts.push((0, if next() % 2 == 0 { 1 } else { -2 }));
+                }
+                if shifts.is_empty() || (next() % 2) == 0 {
+                    shifts.push((1, if next() % 2 == 0 { -1 } else { 3 }));
+                }
+                (
+                    vec![
+                        ScrollRegion {
+                            rect: r1,
+                            text_rect: Rect {
+                                x: r1.x + 3,
+                                width: r1.width - 3,
+                                ..r1
+                            },
+                        },
+                        ScrollRegion {
+                            rect: r2,
+                            text_rect: Rect {
+                                x: r2.x + 3,
+                                width: r2.width - 3,
+                                ..r2
+                            },
+                        },
+                    ],
+                    shifts,
+                )
+            };
+
+            let st_a = Style {
+                fg: Color::Indexed(2),
+                ..Default::default()
+            };
+            let st_b = Style {
+                fg: Color::Rgb(120, 180, 240),
+                italic: true,
+                ..Default::default()
+            };
+
+            let mut old = Grid::new(width, height);
+            let mut base_offsets = vec![100isize; regions.len()];
+            for (idx, reg) in regions.iter().enumerate() {
+                for y in 0..reg.rect.height {
+                    let row_id = (base_offsets[idx] + y as isize) as usize;
+                    make_row(
+                        reg.rect.width as usize,
+                        row_id,
+                        if row_id.is_multiple_of(2) { st_a } else { st_b },
+                        &mut old,
+                        reg.rect.x,
+                        reg.rect.y + y,
+                    );
+                }
+            }
+            if !single {
+                let sep_x = regions[0].rect.width;
+                for y in 0..(height - 1) {
+                    old.put(sep_x, y, "│", Style::default());
+                }
+            }
+            old.put_line(0, height - 1, width, " STATUS ", st_a, 4);
+
+            let mut new = old.clone();
+            for &(pane_idx, by) in &shift_targets {
+                base_offsets[pane_idx] += by;
+                let reg = &regions[pane_idx];
+                for y in 0..reg.rect.height {
+                    let row_id = (base_offsets[pane_idx] + y as isize) as usize;
+                    make_row(
+                        reg.rect.width as usize,
+                        row_id,
+                        if row_id.is_multiple_of(2) { st_a } else { st_b },
+                        &mut new,
+                        reg.rect.x,
+                        reg.rect.y + y,
+                    );
+                }
+            }
+
+            let scrolls = detect_scroll_ops(&old, &new, &regions, allow_margins);
+            assert!(!scrolls.is_empty(), "case {case} expected scroll ops");
+            let mut shifted = old.clone();
+            for op in &scrolls {
+                shifted.shift(op.rect, op.by);
+            }
+            let diff = new.diff(&shifted);
+
+            // Feed initial full frame + scrolled delta frame into our VT Screen model.
+            let mut screen = Screen::new(width, height);
+            let mut vt = Vec::new();
+            vt.extend_from_slice(b"\x1b[?1049h");
+            let mut placed = Vec::new();
+            let look = (CursorShape::Block, None, false);
+            paint(
+                &mut vt,
+                &old.diff(&Grid::new(0, 0)),
+                &[],
+                width,
+                true,
+                None,
+                look,
+                &[],
+                &[],
+                &mut placed,
+                false,
+            )
+            .unwrap();
+            paint(
+                &mut vt,
+                &diff,
+                &scrolls,
+                width,
+                false,
+                None,
+                look,
+                &[],
+                &[],
+                &mut placed,
+                false,
+            )
+            .unwrap();
+            screen.feed(&vt);
+
+            for y in 0..height {
+                let srow = screen.row_at(y as usize).expect("vt row");
+                for x in 0..width {
+                    let expected = new.get(x, y);
+                    let got = &srow.cells[x as usize];
+                    assert_eq!(
+                        got.ch.to_string(),
+                        expected.symbol,
+                        "case {case} mismatch at ({x},{y}) scrolls={scrolls:?}"
+                    );
+                    assert_eq!(
+                        got.style, expected.style,
+                        "case {case} style mismatch at ({x},{y}) scrolls={scrolls:?}"
+                    );
+                }
+            }
+        }
     }
 }

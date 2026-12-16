@@ -56,6 +56,9 @@ impl Session {
                     .map(|p| format!("{p}\n").into_bytes())
                     .unwrap_or_default(),
             ),
+            stdin_open: false,
+            stream_stdout: false,
+            stream_stderr: false,
             env: Vec::new(),
             timeout: Some(SUDO_TIMEOUT),
             cancel: Default::default(),

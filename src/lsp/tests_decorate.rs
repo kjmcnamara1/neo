@@ -198,3 +198,86 @@ fn alt_k_asks_for_signature_help_then_hides_it() {
     l.f.do_(Action::ToggleSignature);
     assert!(l.f.win().signature.is_none());
 }
+
+#[test]
+fn off_thread_decoded_reply_swaps_marks_and_drops_stale() {
+    let mut l = lfx("[highlight.\"@lsp.type.keyword\"]\nfg = \"red\"\n");
+    let c = r#"{
+        "textDocumentSync": 2,
+        "semanticTokensProvider": {
+            "full": true,
+            "legend": { "tokenTypes": ["keyword"], "tokenModifiers": [] }
+        },
+        "inlayHintProvider": true
+    }"#;
+    let (id, b) = l.running("a.fk", "let x = 1\n", caps(c));
+    l.f.do_(Action::SetOption {
+        name: "inlay_hints".into(),
+        value: "true".into(),
+    });
+    l.f.s.update_lsp();
+    let regs = l.f.s.take_lsp_decoders();
+    let _out = l.f.s.take_lsp_outbox();
+    assert_eq!(regs.len(), 2);
+
+    // Decode on a background thread style via decode_job -> apply via LspIn::Decoded.
+    for (cid, req_id, job) in regs {
+        let payload = match &job {
+            super::decorate::DecodeJob::SemanticTokens { .. } => {
+                json!({ "data": [0, 0, 3, 0, 0] })
+            }
+            super::decorate::DecodeJob::InlayHints { .. } => {
+                json!([{ "position": { "line": 0, "character": 5 }, "label": ": int" }])
+            }
+        };
+        let decoded = super::decorate::decode_job(&job, &payload);
+        l.f.s.lsp_input(
+            cid,
+            super::LspIn::Decoded {
+                req_id,
+                result: decoded,
+            },
+        );
+    }
+
+    let sem = marks(&mut l, b, super::decorate::NS_SEMANTIC);
+    assert_eq!(sem.len(), 1);
+    assert_eq!(sem[0].hl.as_deref(), Some("@lsp.type.keyword.fakelang"));
+    let inl = marks(&mut l, b, super::decorate::NS_INLAY);
+    assert_eq!(inl.len(), 1);
+
+    // Edit to request a fresh round, then edit again before reply so the reply is stale.
+    let len0 = l.f.s.buffer(b).unwrap().text.len_chars();
+    l.f.s.edit_buffer(
+        b,
+        crate::core::changeset::ChangeSet::from_changes(len0, [(0, 0, Some(" ".into()))]),
+    );
+    l.f.s.update_lsp();
+    let regs2 = l.f.s.take_lsp_decoders();
+    let _out2 = l.f.s.take_lsp_outbox();
+    let (cid2, rid2, job2) = regs2
+        .into_iter()
+        .find(|(_, _, j)| matches!(j, super::decorate::DecodeJob::SemanticTokens { .. }))
+        .unwrap();
+    let len = l.f.s.buffer(b).unwrap().text.len_chars();
+    l.f.s.edit_buffer(
+        b,
+        crate::core::changeset::ChangeSet::from_changes(len, [(0, 0, Some("z".into()))]),
+    );
+    let decoded2 = super::decorate::decode_job(&job2, &json!({ "data": [0, 0, 1, 0, 0] }));
+    l.f.s.lsp_input(
+        cid2,
+        super::LspIn::Decoded {
+            req_id: rid2,
+            result: decoded2,
+        },
+    );
+    // Still holds previous mark shifted by both edits (start == 2), not the stale decoded [0, 1).
+    assert_eq!(marks(&mut l, b, super::decorate::NS_SEMANTIC)[0].start, 2);
+
+    // Highlight rebuild resets `semantic.version` so semantic tokens re-request cleanly.
+    l.f.do_(Action::ReloadConfig);
+    l.f.s.update_lsp();
+    assert!(!l.f.s.take_lsp_decoders().is_empty());
+    let _ = id;
+}

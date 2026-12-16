@@ -48,8 +48,12 @@ enum Event {
     Finder(crate::finder::FinderId, crate::finder::FinderMsg),
     /// A git query ended.
     Git(u64, crate::git::GitReply),
+    /// An async `neo.job` child process produced a stdout or stderr chunk.
+    JobOutput(u64, crate::core::session::JobStream, Vec<u8>),
     /// An async `neo.job` child process finished.
     Job(u64, crate::core::session::JobResult),
+    /// A large file's cold initial syntax parse finished off-thread.
+    ParseDone(crate::syntax::ParseOutcome),
     /// A PTY terminal sent output, exited, or failed to spawn.
     Term(crate::core::ids::BufferId, crate::term::TermIn),
     /// An image conversion ended.
@@ -223,7 +227,12 @@ impl Server {
                 .send(Event::Term(id, input));
         }));
 
+        let slow_ms = std::env::var("NEO_TRACE_SLOW")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(Duration::from_millis);
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
+        let mut job_stdins: HashMap<u64, mpsc::Sender<Vec<u8>>> = HashMap::new();
         let mut installs =
             InstallQueue::new(move |req: &InstallRequest| spawn_install(req, installs_tx.clone()));
         let mut disk_check_due = session
@@ -254,25 +263,69 @@ impl Server {
             // Everything already queued is handled before one render, so a
             // burst (a server's progress and diagnostics, pasted keys)
             // costs one draw.
+            let mut job_out: Vec<(u64, crate::core::session::JobStream, Vec<u8>)> = Vec::new();
+            let flush_job_out =
+                |out: &mut Vec<(u64, crate::core::session::JobStream, Vec<u8>)>,
+                 session: &mut Session,
+                 clients: &mut HashMap<ClientId, Client>| {
+                    if out.is_empty() {
+                        return;
+                    }
+                    for (jid, stream, bytes) in out.drain(..) {
+                        session.job_output(jid, stream, bytes);
+                    }
+                    apply_window_switches(session, clients);
+                };
             let mut finished = Vec::new();
             let mut next = first;
             let mut handled = 0;
             while let Some(event) = next.take() {
-                if let Event::InstallDone(lang, _) = &event {
-                    finished.push(lang.clone());
+                if let Event::JobOutput(id, stream, bytes) = event {
+                    if let Some((_, _s, buf)) = job_out
+                        .last_mut()
+                        .filter(|(last_id, s, _)| *last_id == id && *s == stream)
+                    {
+                        buf.extend_from_slice(&bytes);
+                    } else {
+                        job_out.push((id, stream, bytes));
+                    }
+                } else {
+                    flush_job_out(&mut job_out, &mut session, &mut clients);
+                    if let Event::Job(id, _) = &event {
+                        job_stdins.remove(id);
+                    }
+                    if let Event::InstallDone(lang, _) = &event {
+                        finished.push(lang.clone());
+                    }
+                    let t0 = slow_ms.map(|_| Instant::now());
+                    handle_event(&mut session, &mut clients, event);
+                    if let (Some(limit), Some(t0)) = (slow_ms, t0) {
+                        let d = t0.elapsed();
+                        if d >= limit {
+                            eprintln!("slow handle_event: {:.1}ms", d.as_secs_f64() * 1000.0);
+                        }
+                    }
+                    apply_window_switches(&mut session, &mut clients);
                 }
-                handle_event(&mut session, &mut clients, event);
-                apply_window_switches(&mut session, &mut clients);
                 handled += 1;
                 if handled < MAX_BATCH && !session.is_finished() {
                     next = events.try_recv().ok();
                 }
             }
+            flush_job_out(&mut job_out, &mut session, &mut clients);
             if disk_check_due.is_some_and(|d| d <= Instant::now()) {
                 session.check_disk_changes();
                 disk_check_due = None;
             }
-            if reconcile(&mut session, &mut clients) {
+            let t0 = slow_ms.map(|_| Instant::now());
+            let quit = reconcile(&mut session, &mut clients);
+            if let (Some(limit), Some(t0)) = (slow_ms, t0) {
+                let d = t0.elapsed();
+                if d >= limit {
+                    eprintln!("slow reconcile: {:.1}ms", d.as_secs_f64() * 1000.0);
+                }
+            }
+            if quit {
                 break;
             }
             if session.has_file_buffers() {
@@ -303,10 +356,29 @@ impl Server {
                 });
             }
             for job in session.take_job_spawns() {
+                let id = job.id;
+                if let Some(stdin_tx) = spawn_job(job, finders_tx.clone()) {
+                    job_stdins.insert(id, stdin_tx);
+                }
+            }
+            for out in session.take_job_outbox() {
+                match out {
+                    crate::core::session::JobOut::Write { id, bytes } => {
+                        if let Some(tx) = job_stdins.get(&id)
+                            && tx.send(bytes).is_err()
+                        {
+                            job_stdins.remove(&id);
+                        }
+                    }
+                    crate::core::session::JobOut::CloseStdin(id) => {
+                        job_stdins.remove(&id);
+                    }
+                }
+            }
+            for req in session.take_parse_spawns() {
                 let tx = finders_tx.clone();
                 thread::spawn(move || {
-                    let id = job.id;
-                    let _ = tx.send(Event::Job(id, run_job(job)));
+                    let _ = tx.send(Event::ParseDone(crate::syntax::parse_async(req)));
                 });
             }
             drain_lsp(&mut session, &mut procs);
@@ -365,7 +437,76 @@ fn read_capped(mut r: impl Read) -> Vec<u8> {
 
 /// Executes an external command directly (without a shell) with optional stdin and timeout.
 pub(crate) fn run_job(req: crate::core::session::JobRequest) -> crate::core::session::JobResult {
-    use crate::core::session::JobResult;
+    run_job_with(req, None, None)
+}
+
+fn spawn_job(
+    req: crate::core::session::JobRequest,
+    tx: mpsc::Sender<Event>,
+) -> Option<mpsc::Sender<Vec<u8>>> {
+    let (stdin_tx, stdin_rx) = if req.stdin_open {
+        let (stx, srx) = mpsc::channel();
+        (Some(stx), Some(srx))
+    } else {
+        (None, None)
+    };
+    thread::spawn(move || {
+        let id = req.id;
+        let result = run_job_with(req, stdin_rx, Some(tx.clone()));
+        let _ = tx.send(Event::Job(id, result));
+    });
+    stdin_tx
+}
+
+fn stream_pipe(
+    mut r: impl Read,
+    id: u64,
+    stream: crate::core::session::JobStream,
+    tx: &mpsc::Sender<Event>,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if tx
+                    .send(Event::JobOutput(id, stream, buf[..n].to_vec()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn spawn_job_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    stream_flag: bool,
+    stream: crate::core::session::JobStream,
+    id: u64,
+    tx: Option<&mpsc::Sender<Event>>,
+) -> Option<thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|r| {
+        if stream_flag && let Some(tx) = tx.cloned() {
+            thread::spawn(move || {
+                stream_pipe(r, id, stream, &tx);
+                Vec::new()
+            })
+        } else {
+            thread::spawn(|| read_capped(r))
+        }
+    })
+}
+
+fn run_job_with(
+    req: crate::core::session::JobRequest,
+    stdin_rx: Option<mpsc::Receiver<Vec<u8>>>,
+    stream_tx: Option<mpsc::Sender<Event>>,
+) -> crate::core::session::JobResult {
+    use crate::core::session::{JobResult, JobStream};
     let Some((prog, args)) = req.cmd.split_first() else {
         return JobResult {
             status: -1,
@@ -378,7 +519,7 @@ pub(crate) fn run_job(req: crate::core::session::JobRequest) -> crate::core::ses
     let mut cmd = Command::new(prog);
     cmd.args(args)
         .envs(req.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .stdin(if req.stdin.is_some() {
+        .stdin(if req.stdin.is_some() || stdin_rx.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -400,19 +541,49 @@ pub(crate) fn run_job(req: crate::core::session::JobRequest) -> crate::core::ses
             };
         }
     };
-    let stdin_handle = req.stdin.zip(child.stdin.take()).map(|(bytes, mut pipe)| {
-        thread::spawn(move || {
-            let _ = pipe.write_all(&bytes);
-        })
-    });
-    let out_handle = child
-        .stdout
-        .take()
-        .map(|r| thread::spawn(|| read_capped(r)));
-    let err_handle = child
-        .stderr
-        .take()
-        .map(|r| thread::spawn(|| read_capped(r)));
+    let stdin_handle = if let Some(mut pipe) = child.stdin.take() {
+        if let Some(rx) = stdin_rx {
+            let initial = req.stdin;
+            // Detached: `Server` keeps `stdin_tx` until `Event::Job` arrives, so
+            // joining here while the server waits on `Event::Job` would deadlock.
+            thread::spawn(move || {
+                if let Some(bytes) = initial
+                    && pipe.write_all(&bytes).is_err()
+                {
+                    return;
+                }
+                while let Ok(chunk) = rx.recv() {
+                    if pipe.write_all(&chunk).is_err() {
+                        break;
+                    }
+                }
+                let _ = pipe.flush();
+            });
+            None
+        } else {
+            req.stdin.map(|bytes| {
+                thread::spawn(move || {
+                    let _ = pipe.write_all(&bytes);
+                })
+            })
+        }
+    } else {
+        None
+    };
+    let out_handle = spawn_job_reader(
+        child.stdout.take(),
+        req.stream_stdout,
+        JobStream::Stdout,
+        req.id,
+        stream_tx.as_ref(),
+    );
+    let err_handle = spawn_job_reader(
+        child.stderr.take(),
+        req.stream_stderr,
+        JobStream::Stderr,
+        req.id,
+        stream_tx.as_ref(),
+    );
     let deadline = req.timeout.map(|d| Instant::now() + d);
     let mut timed_out = false;
     let mut cancelled = false;
@@ -450,6 +621,9 @@ pub(crate) fn run_job(req: crate::core::session::JobRequest) -> crate::core::ses
 fn drain_lsp(session: &mut Session, procs: &mut lsp::LspProcs) {
     for req in session.take_lsp_spawns() {
         procs.spawn(req);
+    }
+    for (id, req_id, job) in session.take_lsp_decoders() {
+        procs.register_decoder(id, req_id, job);
     }
     for (id, m) in session.take_lsp_outbox() {
         procs.send(id, m);
@@ -542,7 +716,9 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
         Event::Lsp(id, input) => session.lsp_input(id, input),
         Event::Finder(id, msg) => session.finder_input(id, msg),
         Event::Git(id, result) => session.git_done(id, result),
+        Event::JobOutput(id, stream, bytes) => session.job_output(id, stream, bytes),
         Event::Job(id, result) => session.job_done(id, result),
+        Event::ParseDone(outcome) => session.parse_finished(outcome),
         Event::Image(load, result) => session.image_loaded(load, result),
         Event::Term(buf, input) => session.term_input(buf, input),
         Event::Msg(id, msg) => {
@@ -559,12 +735,15 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     env,
                     cli,
                     graphics,
+                    scroll_margins,
+                    nested_mux,
                 } => {
                     if client.window.is_some() {
                         return;
                     }
                     let w = session.attach(&cwd, &space, width.min(MAX_DIM), height.min(MAX_DIM));
                     session.set_window_graphics(w, graphics);
+                    session.set_window_scroll_caps(w, scroll_margins, nested_mux);
                     client.window = Some(w);
                     // Errors are shown on the window by set_overrides.
                     session.set_overrides(w, &env, &cli);
@@ -664,9 +843,36 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         let Some(w) = client.window else { continue };
         let frame = render_window(session, w);
         let clear = client.last.is_none();
-        let cells = match &client.last {
-            Some(prev) => frame.grid.diff(prev),
-            None => frame.grid.diff(&Grid::new(0, 0)),
+        let win_caps = session
+            .window(w)
+            .map(|win| (win.scroll_margins, win.nested_mux, win.options.scroll_ops))
+            .unwrap_or((false, false, false));
+        let (scrolls, cells) = match &client.last {
+            Some(prev)
+                if !clear && prev.width == frame.grid.width && prev.height == frame.grid.height =>
+            {
+                let scrolls = if !win_caps.1 && win_caps.2 {
+                    crate::render::detect_scroll_ops(
+                        prev,
+                        &frame.grid,
+                        &frame.scroll_regions,
+                        win_caps.0,
+                    )
+                } else {
+                    Vec::new()
+                };
+                if scrolls.is_empty() {
+                    (scrolls, frame.grid.diff(prev))
+                } else {
+                    let mut shifted = prev.clone();
+                    for op in &scrolls {
+                        shifted.shift(op.rect, op.by);
+                    }
+                    (scrolls, frame.grid.diff(&shifted))
+                }
+            }
+            Some(prev) => (Vec::new(), frame.grid.diff(prev)),
+            None => (Vec::new(), frame.grid.diff(&Grid::new(0, 0))),
         };
         let look = (frame.cursor_shape, frame.cursor_color, frame.cursor_blink);
         // The client deletes by image before re-placing, so an image is
@@ -676,6 +882,15 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         let mut uploads = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for p in &frame.images {
+            let p_rect = crate::core::layout::Rect {
+                x: p.x,
+                y: p.y,
+                width: p.cols,
+                height: p.rows,
+            };
+            if scrolls.iter().any(|op| op.rect.intersects(p_rect)) {
+                client.sent_images.remove(&p.id);
+            }
             let changed = !client
                 .last_images
                 .iter()
@@ -695,6 +910,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
             .retain(|id| frame.images.iter().any(|p| p.id == *id));
         if clear
             || !cells.is_empty()
+            || !scrolls.is_empty()
             || frame.cursor != client.last_cursor
             || look != client.last_cursor_look
             || frame.images != client.last_images
@@ -710,6 +926,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
                 cursor_blink: frame.cursor_blink,
                 images: frame.images.clone(),
                 uploads,
+                scrolls,
             });
             client.sent_images.extend(upload_ids);
         }
@@ -1070,6 +1287,9 @@ mod tests {
             cmd: vec!["/bin/sh".into(), "-c".into(), "cat; echo err >&2".into()],
             cwd: None,
             stdin: Some(b"hello stdin\n".to_vec()),
+            stdin_open: false,
+            stream_stdout: false,
+            stream_stderr: false,
             env: vec![],
             timeout: Some(Duration::from_secs(5)),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -1084,6 +1304,9 @@ mod tests {
             cmd: vec!["/bin/sleep".into(), "5".into()],
             cwd: None,
             stdin: None,
+            stdin_open: false,
+            stream_stdout: false,
+            stream_stderr: false,
             env: vec![],
             timeout: Some(Duration::from_millis(30)),
             cancel: Arc::new(AtomicBool::new(false)),

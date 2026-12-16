@@ -2394,7 +2394,6 @@ impl Session {
                 self.windows_iter()
                     .flat_map(|w| w.toasts.iter().map(|t| t.until)),
             )
-            .chain(self.timers.iter().map(|t| t.at))
             .chain(self.windows_iter().filter_map(|w| {
                 let waiting = !w.keys.pending.is_empty() || w.keys.awaiting.is_some();
                 let due = w.last_key_at? + self.which_key_delay;
@@ -2407,6 +2406,9 @@ impl Session {
                     .then(|| now + std::time::Duration::from_millis(15)),
             )
             .filter(|&t| t > now)
+            // Include all scheduled `defer_fn` timers (even `defer_fn(0)` whose
+            // `at <= now`) so the server wakes on the next loop pass.
+            .chain(self.timers.iter().map(|t| t.at))
             .min()
     }
 

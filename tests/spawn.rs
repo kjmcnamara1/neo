@@ -89,6 +89,8 @@ fn binary_server_mode_serves_and_quits() {
             env: vec![],
             cli: vec![],
             graphics: false,
+            scroll_margins: false,
+            nested_mux: false,
         },
     )
     .unwrap();
@@ -129,6 +131,8 @@ fn second_server_exits_quietly() {
             env: vec![],
             cli: vec![],
             graphics: false,
+            scroll_margins: false,
+            nested_mux: false,
         },
     )
     .unwrap();
@@ -193,6 +197,8 @@ fn session_round(env: &Env, cwd: &Path, keys: &str) {
             env: vec![],
             cli: vec![],
             graphics: false,
+            scroll_margins: false,
+            nested_mux: false,
         },
     )
     .unwrap();

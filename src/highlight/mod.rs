@@ -122,10 +122,13 @@ impl HlAttrs {
     }
 }
 
+static NEXT_HL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// The merged highlight stack: global groups plus per-namespace Lua groups.
 pub struct Highlights {
     global: Groups,
     namespaces: BTreeMap<u32, Groups>,
+    generation: u64,
 }
 
 impl Highlights {
@@ -156,10 +159,18 @@ impl Highlights {
                 namespaces.insert(*ns, g.clone());
             }
         }
-        let mut h = Highlights { global, namespaces };
+        let mut h = Highlights {
+            global,
+            namespaces,
+            generation: NEXT_HL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
         h.check_cycles()?;
         h.derive_staged();
         Ok(h)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Like gitsigns, each unset `GitSignsStaged*` group is its unstaged

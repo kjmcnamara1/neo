@@ -14,7 +14,7 @@ use crate::core::visual::layout_line;
 /// One wrapped piece of a buffer line: char offsets relative to the
 /// line (line ending excluded) and the display column the piece starts
 /// at in the whole line. Paint column is `indent + col - seg.col`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Seg {
     pub char_start: usize,
     pub char_end: usize,
@@ -43,7 +43,7 @@ impl<'a> Cfg<'a> {
 }
 
 /// One screen row: a text segment, a closed fold, or a virtual line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Row {
     /// `seg` of buffer line `line` (chars rel. to the line's start).
     Text { line: usize, seg: Seg },
@@ -76,9 +76,16 @@ pub fn line_segments(
     wrap: bool,
     linebreak: bool,
 ) -> Vec<Seg> {
+    if !wrap || width == 0 {
+        return vec![Seg {
+            char_start: 0,
+            char_end: line.chars().count(),
+            col: 0,
+        }];
+    }
     let glyphs = layout_line(line, tab_width);
     let total = glyphs.last().map_or(0, |g| g.col + g.width);
-    if !wrap || width == 0 || total <= width {
+    if total <= width {
         return vec![Seg {
             char_start: 0,
             char_end: line.chars().count(),

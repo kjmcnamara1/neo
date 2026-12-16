@@ -261,21 +261,90 @@ fn external_formatter_runs_on_save_and_space_f() {
            require("neo.format").config.formatters.missing_tool = { cmd = { "/nonexistent/fmt" } }"#,
     );
     f.do_(crate::core::action::Action::Write { path: None });
+    // Parked while async format jobs run; disk file has not changed yet.
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "keep\nb\na\nkeep2\n");
+    run_jobs(&mut f);
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\nb\nkeep\nkeep2\n");
+
     let b = f.buffer_of(f.focus()).0;
     lua(
         &mut f,
         &format!("neo.buf.set_lines({b}, {{ 'z', 'y', '' }})"),
     );
     keys(&mut f, "space F");
+    run_jobs(&mut f);
     assert_eq!(f.text(), "y\nz\n");
 }
 
+#[test]
+fn external_formatter_edge_cases_abort_no_format_second_write_and_wq() {
+    let mut f = ux("");
+    let p = f.root().join("b.sh");
+    std::fs::write(&p, "b\na\n").unwrap();
+    f.do_(crate::core::action::Action::OpenFile {
+        path: p.clone(),
+        force: false,
+    });
+    lua(
+        &mut f,
+        r#"require("neo.format").setup {
+             formatters = { sorter = { cmd = { "sort" } } },
+             formatters_by_ft = { bash = { "sorter" } },
+           }"#,
+    );
+
+    // 1. Mid-save edit rejects stale formatted result and writes unformatted with message.
+    f.do_(crate::core::action::Action::Write { path: None });
+    keys(&mut f, "g g i z esc");
+    run_jobs(&mut f);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "zb\na\n");
+    let msg = f.win().message.as_ref().expect("message").text.clone();
+    // Either finished write message or format abort error was shown; toast/error exists or was recorded.
+    assert!(
+        msg.contains("written") || msg.contains("changed"),
+        "unexpected message: {msg}"
+    );
+
+    // 2. `:w --no-format` skips external formatter completely.
+    f.do_(crate::core::action::Action::WriteRaw { path: None });
+    assert!(f.s.take_job_spawns().is_empty());
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "zb\na\n");
+
+    // 3. Second `:w` while parked writes unformatted at once without re-parking.
+    f.do_(crate::core::action::Action::Write { path: None });
+    assert_eq!(f.s.take_job_spawns().len(), 1);
+    f.do_(crate::core::action::Action::Write { path: None });
+    assert!(f.s.take_job_spawns().is_empty());
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "zb\na\n");
+
+    // 4. `:wq` keeps split pane open while formatting, then writes and closes pane on completion.
+    f.do_(crate::core::action::Action::SplitPane(
+        crate::core::layout::Axis::Row,
+    ));
+    f.do_(crate::core::action::Action::OpenFile {
+        path: p.clone(),
+        force: false,
+    });
+    let before_panes = f.win().layout.tiled_panes().len();
+    assert_eq!(before_panes, 2);
+    f.do_(crate::core::action::Action::WriteQuit { force: false });
+    assert_eq!(f.win().layout.tiled_panes().len(), 2);
+    run_jobs(&mut f);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\nzb\n");
+    assert_eq!(f.win().layout.tiled_panes().len(), 1);
+}
+
 fn run_jobs(f: &mut Fx) {
-    for job in f.s.take_job_spawns() {
-        let id = job.id;
-        let r = crate::server::run_job(job);
-        f.s.job_done(id, r);
+    loop {
+        let spawns = f.s.take_job_spawns();
+        if spawns.is_empty() {
+            break;
+        }
+        for job in spawns {
+            let id = job.id;
+            let r = crate::server::run_job(job);
+            f.s.job_done(id, r);
+        }
     }
 }
 
@@ -320,10 +389,15 @@ fn venv_selector_finds_venvs_and_configures_servers() {
     lua(
         &mut f,
         r#"local v = require("neo.venv")
-           local found = v.find()
-           assert(#found >= 1 and found[1]:match("/%.venv$"), found[1])
-           v.activate(found[1])"#,
+           _G.found_venvs = nil
+           v.find(function(found)
+               _G.found_venvs = found
+               assert(#found >= 1 and found[1]:match("/%.venv$"), found[1])
+               v.activate(found[1])
+           end)"#,
     );
+    run_jobs(&mut f);
+    lua(&mut f, "assert(_G.found_venvs ~= nil)");
     let ty = &f.s.lsp_servers()["pyright"];
     let py = ty.settings["python"]["pythonPath"].as_str().unwrap();
     assert!(py.ends_with("/.venv/bin/python"), "{py}");

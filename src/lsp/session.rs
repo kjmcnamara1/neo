@@ -374,6 +374,7 @@ impl Session {
                 self.client_gone(id);
             }
             LspIn::Message(m) => self.lsp_handle(id, m),
+            LspIn::Decoded { req_id, result } => self.apply_decoded_reply(id, req_id, result),
         }
     }
 

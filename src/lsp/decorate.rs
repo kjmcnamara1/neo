@@ -37,6 +37,235 @@ pub struct Deco {
     pub inlay: Req,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum DecodeJob {
+    SemanticTokens {
+        buf: BufferId,
+        version: i32,
+        text: ropey::Rope,
+        encoding: super::position::Encoding,
+        ns: u32,
+        type_groups: Vec<Option<String>>,
+        mod_groups: Vec<Option<String>>,
+        typemod_groups: Vec<Vec<Option<String>>>,
+    },
+    InlayHints {
+        buf: BufferId,
+        version: i32,
+        text: ropey::Rope,
+        encoding: super::position::Encoding,
+        ns: u32,
+    },
+}
+
+#[derive(Debug)]
+pub enum DecodedReply {
+    SemanticTokens {
+        buf: BufferId,
+        version: i32,
+        ns: u32,
+        marks: Vec<Extmark>,
+    },
+    InlayHints {
+        buf: BufferId,
+        version: i32,
+        ns: u32,
+        marks: Vec<Extmark>,
+    },
+}
+
+struct LegendGroups {
+    type_groups: Vec<Option<String>>,
+    mod_groups: Vec<Option<String>>,
+    typemod_groups: Vec<Vec<Option<String>>>,
+}
+
+fn resolve_legend_groups(
+    legend: &Value,
+    lang: &str,
+    hl: &crate::highlight::Highlights,
+) -> LegendGroups {
+    let names = |k: &str| -> Vec<&str> {
+        legend[k]
+            .as_array()
+            .map(|a| a.iter().map(|t| t.as_str().unwrap_or("")).collect())
+            .unwrap_or_default()
+    };
+    let (types, mods) = (names("tokenTypes"), names("tokenModifiers"));
+    let mut styled: std::collections::HashMap<String, bool> = Default::default();
+    let mut want = |name: String| -> Option<String> {
+        let on = *styled
+            .entry(name.clone())
+            .or_insert_with(|| hl.resolve(0, &name) != Default::default());
+        on.then_some(name)
+    };
+    let type_groups = types
+        .iter()
+        .map(|ty| want(format!("@lsp.type.{ty}.{lang}")))
+        .collect();
+    let mod_groups = mods
+        .iter()
+        .map(|m| want(format!("@lsp.mod.{m}.{lang}")))
+        .collect();
+    let typemod_groups = types
+        .iter()
+        .map(|ty| {
+            mods.iter()
+                .map(|m| want(format!("@lsp.typemod.{ty}.{m}.{lang}")))
+                .collect()
+        })
+        .collect();
+    LegendGroups {
+        type_groups,
+        mod_groups,
+        typemod_groups,
+    }
+}
+
+pub(crate) fn decode_semantic_marks(
+    text: &ropey::Rope,
+    encoding: super::position::Encoding,
+    ns: u32,
+    type_groups: &[Option<String>],
+    mod_groups: &[Option<String>],
+    typemod_groups: &[Vec<Option<String>>],
+    v: &Value,
+) -> Vec<Extmark> {
+    let data: Vec<u64> = v["data"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let mut marks = Vec::new();
+    for (line, start, len, ty, bits) in decode_tokens(&data) {
+        let ty = ty as usize;
+        if ty >= type_groups.len() {
+            continue;
+        }
+        let at = |character| position_to_char(text, Position { line, character }, encoding);
+        let (s, e) = (at(start), at(start + len));
+        if let Some(g) = &type_groups[ty] {
+            marks.push(Extmark {
+                ns,
+                start: s,
+                end: e,
+                priority: 125,
+                hl: Some(g.clone()),
+                ..Default::default()
+            });
+        }
+        for (i, mod_g) in mod_groups.iter().enumerate() {
+            if bits & (1 << i) != 0 {
+                if let Some(g) = mod_g {
+                    marks.push(Extmark {
+                        ns,
+                        start: s,
+                        end: e,
+                        priority: 126,
+                        hl: Some(g.clone()),
+                        ..Default::default()
+                    });
+                }
+                if let Some(g) = typemod_groups
+                    .get(ty)
+                    .and_then(|row| row.get(i))
+                    .and_then(|g| g.as_ref())
+                {
+                    marks.push(Extmark {
+                        ns,
+                        start: s,
+                        end: e,
+                        priority: 127,
+                        hl: Some(g.clone()),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+    marks
+}
+
+pub(crate) fn decode_inlay_marks(
+    text: &ropey::Rope,
+    encoding: super::position::Encoding,
+    ns: u32,
+    v: &Value,
+) -> Vec<Extmark> {
+    let mut marks = Vec::new();
+    for h in v.as_array().into_iter().flatten() {
+        let Some(pos) = h
+            .get("position")
+            .and_then(|p| serde_json::from_value::<Position>(p.clone()).ok())
+        else {
+            continue;
+        };
+        let mut label = match &h["label"] {
+            Value::String(s) => s.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| p.get("value").and_then(Value::as_str))
+                .collect(),
+            _ => continue,
+        };
+        if h["paddingLeft"].as_bool() == Some(true) {
+            label.insert(0, ' ');
+        }
+        if h["paddingRight"].as_bool() == Some(true) {
+            label.push(' ');
+        }
+        let at = position_to_char(text, pos, encoding);
+        marks.push(Extmark {
+            ns,
+            start: at,
+            end: at,
+            virt_text: vec![(label, Some("LspInlayHint".to_string()))],
+            virt_text_pos: VirtTextPos::Inline,
+            ..Default::default()
+        });
+    }
+    marks
+}
+
+pub(crate) fn decode_job(job: &DecodeJob, v: &Value) -> DecodedReply {
+    match job {
+        DecodeJob::SemanticTokens {
+            buf,
+            version,
+            text,
+            encoding,
+            ns,
+            type_groups,
+            mod_groups,
+            typemod_groups,
+        } => DecodedReply::SemanticTokens {
+            buf: *buf,
+            version: *version,
+            ns: *ns,
+            marks: decode_semantic_marks(
+                text,
+                *encoding,
+                *ns,
+                type_groups,
+                mod_groups,
+                typemod_groups,
+                v,
+            ),
+        },
+        DecodeJob::InlayHints {
+            buf,
+            version,
+            text,
+            encoding,
+            ns,
+        } => DecodedReply::InlayHints {
+            buf: *buf,
+            version: *version,
+            ns: *ns,
+            marks: decode_inlay_marks(text, *encoding, *ns, v),
+        },
+    }
+}
+
 /// Semantic tokens `data` (5-tuples of line delta, start delta, length,
 /// type, modifier bits) as `(line, start, length, type, mods)`, absolute.
 pub fn decode_tokens(data: &[u64]) -> Vec<(u32, u32, u32, u32, u32)> {
@@ -126,12 +355,37 @@ impl Session {
                 && deco.semantic.version != Some(version)
             {
                 let params = self.uri_params(id, buf);
+                let ns = self.namespace_id(NS_SEMANTIC);
+                let text = self.buffer(buf).expect("shown").text.clone();
+                let (enc, legend, lang) = {
+                    let c = &self.lsp.clients[&id];
+                    (
+                        c.encoding,
+                        c.caps["semanticTokensProvider"]["legend"].clone(),
+                        c.docs.get(&buf).map(|d| d.lang.clone()).unwrap_or_default(),
+                    )
+                };
+                let groups = resolve_legend_groups(&legend, &lang, &self.highlights);
                 let c = self.lsp.clients.get_mut(&id).expect("found");
-                c.request(
+                let req_id = c.request(
                     "textDocument/semanticTokens/full",
                     params,
                     Pending::SemanticTokens { buf, version },
                 );
+                self.lsp.decode_regs.push((
+                    id,
+                    req_id,
+                    DecodeJob::SemanticTokens {
+                        buf,
+                        version,
+                        text,
+                        encoding: enc,
+                        ns,
+                        type_groups: groups.type_groups,
+                        mod_groups: groups.mod_groups,
+                        typemod_groups: groups.typemod_groups,
+                    },
+                ));
                 let d = self.lsp.deco.entry(buf).or_default();
                 d.semantic = Req {
                     version: Some(version),
@@ -152,18 +406,32 @@ impl Session {
                 && !deco.inlay.inflight
                 && deco.inlay.version != Some(version)
             {
-                let lines = self.buffer(buf).expect("shown").text.len_lines() as u32;
+                let text = self.buffer(buf).expect("shown").text.clone();
+                let lines = text.len_lines() as u32;
+                let ns = self.namespace_id(NS_INLAY);
                 let mut params = self.uri_params(id, buf);
                 params["range"] = json!({
                     "start": { "line": 0, "character": 0 },
                     "end": { "line": lines, "character": 0 },
                 });
                 let c = self.lsp.clients.get_mut(&id).expect("found");
-                c.request(
+                let enc = c.encoding;
+                let req_id = c.request(
                     "textDocument/inlayHint",
                     params,
                     Pending::InlayHints { buf, version },
                 );
+                self.lsp.decode_regs.push((
+                    id,
+                    req_id,
+                    DecodeJob::InlayHints {
+                        buf,
+                        version,
+                        text,
+                        encoding: enc,
+                        ns,
+                    },
+                ));
                 self.lsp.deco.entry(buf).or_default().inlay = Req {
                     version: Some(version),
                     inflight: true,
@@ -403,63 +671,21 @@ impl Session {
         if self.buffer(buf).is_none_or(|b| b.version != version) {
             return;
         }
-        let legend = &c.caps["semanticTokensProvider"]["legend"];
-        let names = |k: &str| -> Vec<String> {
-            legend[k]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .map(|t| t.as_str().unwrap_or("").to_string())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let (types, mods) = (names("tokenTypes"), names("tokenModifiers"));
+        let legend = c.caps["semanticTokensProvider"]["legend"].clone();
         let enc = c.encoding;
         let lang = c.docs.get(&buf).map(|d| d.lang.clone()).unwrap_or_default();
-        let data: Vec<u64> = v["data"]
-            .as_array()
-            .map(|a| a.iter().filter_map(Value::as_u64).collect())
-            .unwrap_or_default();
         let ns = self.namespace_id(NS_SEMANTIC);
-        // Only groups the theme styles become marks (most tokens restyle
-        // nothing); `name → styled` is cached for this reply.
-        let mut styled: std::collections::HashMap<String, bool> = Default::default();
-        let hl = &self.highlights;
-        let mut want = |name: String| -> Option<String> {
-            let on = *styled
-                .entry(name.clone())
-                .or_insert_with(|| hl.resolve(0, &name) != Default::default());
-            on.then_some(name)
-        };
+        let groups = resolve_legend_groups(&legend, &lang, &self.highlights);
         let text = &self.buffer(buf).expect("checked").text;
-        let mut marks = Vec::new();
-        for (line, start, len, ty, bits) in decode_tokens(&data) {
-            let Some(ty) = types.get(ty as usize) else {
-                continue;
-            };
-            let at = |character| position_to_char(text, Position { line, character }, enc);
-            let (s, e) = (at(start), at(start + len));
-            let mut groups = vec![(125, format!("@lsp.type.{ty}.{lang}"))];
-            for (i, m) in mods.iter().enumerate() {
-                if bits & (1 << i) != 0 {
-                    groups.push((126, format!("@lsp.mod.{m}.{lang}")));
-                    groups.push((127, format!("@lsp.typemod.{ty}.{m}.{lang}")));
-                }
-            }
-            for (priority, g) in groups {
-                if let Some(g) = want(g) {
-                    marks.push(Extmark {
-                        ns,
-                        start: s,
-                        end: e,
-                        priority,
-                        hl: Some(g),
-                        ..Default::default()
-                    });
-                }
-            }
-        }
+        let marks = decode_semantic_marks(
+            text,
+            enc,
+            ns,
+            &groups.type_groups,
+            &groups.mod_groups,
+            &groups.typemod_groups,
+            v,
+        );
         let b = self.buffer_mut(buf).expect("checked");
         b.extmarks.replace_ns(ns, marks);
     }
@@ -489,39 +715,49 @@ impl Session {
         let Some(b) = self.buffer_mut(buf).filter(|b| b.version == version) else {
             return;
         };
-        let mut marks = Vec::new();
-        for h in v.as_array().into_iter().flatten() {
-            let Some(pos) = h
-                .get("position")
-                .and_then(|p| serde_json::from_value::<Position>(p.clone()).ok())
-            else {
-                continue;
-            };
-            let mut label = match &h["label"] {
-                Value::String(s) => s.clone(),
-                Value::Array(parts) => parts
-                    .iter()
-                    .filter_map(|p| p.get("value").and_then(Value::as_str))
-                    .collect(),
-                _ => continue,
-            };
-            if h["paddingLeft"].as_bool() == Some(true) {
-                label.insert(0, ' ');
-            }
-            if h["paddingRight"].as_bool() == Some(true) {
-                label.push(' ');
-            }
-            let at = position_to_char(&b.text, pos, enc);
-            marks.push(Extmark {
-                ns,
-                start: at,
-                end: at,
-                virt_text: vec![(label, Some("LspInlayHint".to_string()))],
-                virt_text_pos: VirtTextPos::Inline,
-                ..Default::default()
-            });
-        }
+        let marks = decode_inlay_marks(&b.text, enc, ns, v);
         b.extmarks.replace_ns(ns, marks);
+    }
+
+    pub(crate) fn apply_decoded_reply(&mut self, id: ClientId, req_id: i64, decoded: DecodedReply) {
+        let Some(c) = self.lsp.clients.get_mut(&id) else {
+            return;
+        };
+        if c.pending.remove(&req_id).is_none() {
+            return;
+        }
+        match decoded {
+            DecodedReply::SemanticTokens {
+                buf,
+                version,
+                ns,
+                marks,
+            } => {
+                if let Some(d) = self.lsp.deco.get_mut(&buf) {
+                    d.semantic.inflight = false;
+                }
+                if let Some(b) = self.buffer_mut(buf).filter(|b| b.version == version) {
+                    b.extmarks.replace_ns(ns, marks);
+                }
+            }
+            DecodedReply::InlayHints {
+                buf,
+                version,
+                ns,
+                marks,
+            } => {
+                let Some(d) = self.lsp.deco.get_mut(&buf) else {
+                    return;
+                };
+                d.inlay.inflight = false;
+                if d.inlay.version != Some(version) {
+                    return;
+                }
+                if let Some(b) = self.buffer_mut(buf).filter(|b| b.version == version) {
+                    b.extmarks.replace_ns(ns, marks);
+                }
+            }
+        }
     }
 }
 

@@ -6,6 +6,38 @@ All notable changes to neo are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- `&` aligns the cursors: pads before each selection so the cursors line up
+  (left cursors left-align the text, right cursors right-align it; tabs and
+  wide characters counted).
+- Streaming jobs: `neo.job` takes `on_stdout`/`on_stderr` callbacks (output
+  chunks as they arrive) and
+  `stdin = true` (feed it with `neo.job_write(id, data)`, end it with
+  `neo.job_close_stdin(id)`).
+- `require("neo.async")`: coroutine helpers (`run`, `wrap`, `system`, `sleep`,
+  `yield_now`, `getkey`, `prompt`) so plugins can wait without blocking the
+  server.
+- `neo.buf.version`, `neo.buf.park_write`/`finish_write` for writes that wait on
+  async work.
+- `scroll_ops` option (default on): pane scrolls reach the terminal as scroll
+  region operations instead of repainting every cell.
+- `NEO_TRACE_SLOW=<ms>` logs server events slower than that.
+
+### Fixed
+
+- Scrolling up (mouse wheel, `z k`, `ctrl-u`) from the bottom of a file no
+  longer snaps straight back to the bottom.
+
+### Changed
+
+- External formatters and the venv selector run asynchronously: format-on-save
+  no longer freezes the editor while the formatter runs.
+- Semantic tokens, inlay hints and large-file parses decode off the server
+  thread.
+- Pane rendering caches unchanged rows, so scrolling redraws only the new
+  lines.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

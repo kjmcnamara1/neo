@@ -8,6 +8,8 @@
 --     formatters = { mine = { cmd = { "fmt-it", "-" } } },
 --     format_on_save = { timeout_ms = 800 },  -- or false
 --   }
+local async = require("neo.async")
+
 local M = {}
 
 M.config = {
@@ -116,22 +118,23 @@ local function apply(buf, new)
   return true
 end
 
--- Formats buffer `buf` (0: focused) with its filetype's formatters, each
--- fed the previous one's output. Returns the names that ran, or nil and an
--- error. `opts.timeout_ms` bounds each formatter.
-function M.format_buf(buf, opts)
-  opts = opts or {}
-  local path
+local function resolve_buf_id(buf)
   for _, b in ipairs(neo.buffers()) do
-    if b.id == buf or (buf == 0 and b.current) then
-      path = b.path
+    if b.id == buf or ((not buf or buf == 0) and b.current) then
+      return b.id, b.path
     end
   end
-  local list = formatters_for(neo.buf.option(buf, "filetype") or "")
+  return buf, nil
+end
+
+local function format_coro(buf_id, path, opts)
+  opts = opts or {}
+  local list = formatters_for(neo.buf.option(buf_id, "filetype") or "")
   if #list == 0 then
     return nil, "no formatter"
   end
-  local text = table.concat(neo.buf.lines(buf), "\n")
+  local v0 = neo.buf.version(buf_id)
+  local text = table.concat(neo.buf.lines(buf_id), "\n")
   local ran = {}
   for _, f in ipairs(list) do
     local name, spec = f[1], f[2]
@@ -141,7 +144,7 @@ function M.format_buf(buf, opts)
         return path or ""
       end))
     end
-    local res = neo.system(cmd, { stdin = text, cwd = spec.cwd, timeout_ms = opts.timeout_ms })
+    local res = async.system(cmd, { stdin = text, cwd = spec.cwd, timeout_ms = opts.timeout_ms })
     if res.error then
       -- Not installed: try the next one.
     elseif res.timed_out then
@@ -156,38 +159,66 @@ function M.format_buf(buf, opts)
   if #ran == 0 then
     return nil, "no formatter installed"
   end
-  apply(buf, text)
+  local ok_ver, cur_ver = pcall(neo.buf.version, buf_id)
+  if not ok_ver then
+    return nil, "buffer closed"
+  end
+  if cur_ver ~= v0 then
+    return nil, "buffer changed, not applied"
+  end
+  apply(buf_id, text)
   return ran
+end
+
+-- Formats buffer `buf` (0: focused) asynchronously via `neo.async`. When called
+-- inside an `async.run` coroutine without `cb`, yields and returns `ran, err`.
+function M.format_buf(buf, opts, cb)
+  local buf_id, path = resolve_buf_id(buf)
+  local co, is_main = coroutine.running()
+  if co and not is_main and not cb then
+    return format_coro(buf_id, path, opts)
+  end
+  async.run(function()
+    local ran, err = format_coro(buf_id, path, opts)
+    if cb then
+      cb(ran, err)
+    end
+  end)
 end
 
 -- `space F`: external formatters, else the language server.
 function M.format()
-  local ran, err = M.format_buf(0)
-  if ran then
-    neo.notify("formatted: " .. table.concat(ran, ", "))
-  elseif err == "no formatter" or err == "no formatter installed" then
-    neo.cmd("format")
-  else
-    neo.notify("format: " .. err, true)
-  end
+  local buf_id, path = resolve_buf_id(0)
+  async.run(function()
+    local ran, err = format_coro(buf_id, path)
+    if ran then
+      neo.notify("formatted: " .. table.concat(ran, ", "))
+    elseif err == "no formatter" or err == "no formatter installed" then
+      neo.cmd("format")
+    else
+      neo.notify("format: " .. err, true)
+    end
+  end)
 end
 
 -- What would format the focused buffer.
 function M.info()
   local ft = neo.bo.filetype
-  local lines = { "filetype: " .. (ft ~= "" and ft or "(none)") }
   local list = formatters_for(ft)
-  if #list == 0 then
-    lines[#lines + 1] = "formatters: none (LSP fallback)"
-  end
-  for _, f in ipairs(list) do
-    local res = neo.system({ "sh", "-c", 'command -v "$1"', "sh", f[2].cmd[1] })
-    local where = res.code == 0 and res.stdout:gsub("\n$", "") or "not installed"
-    lines[#lines + 1] = ("%s: %s (%s)"):format(f[1], table.concat(f[2].cmd, " "), where)
-  end
   local fos = M.config.format_on_save
-  lines[#lines + 1] = "format on save: " .. (fos and ((fos.timeout_ms or 1000) .. "ms") or "off")
-  neo.notify(table.concat(lines, "\n"))
+  async.run(function()
+    local lines = { "filetype: " .. (ft ~= "" and ft or "(none)") }
+    if #list == 0 then
+      lines[#lines + 1] = "formatters: none (LSP fallback)"
+    end
+    for _, f in ipairs(list) do
+      local res = async.system({ "sh", "-c", 'command -v "$1"', "sh", f[2].cmd[1] })
+      local where = res.code == 0 and res.stdout:gsub("\n$", "") or "not installed"
+      lines[#lines + 1] = ("%s: %s (%s)"):format(f[1], table.concat(f[2].cmd, " "), where)
+    end
+    lines[#lines + 1] = "format on save: " .. (fos and ((fos.timeout_ms or 1000) .. "ms") or "off")
+    neo.notify(table.concat(lines, "\n"))
+  end)
 end
 
 function M.setup_plugin()
@@ -196,10 +227,19 @@ function M.setup_plugin()
     if not fos or not ev.buf or #formatters_for(ev.filetype or "") == 0 then
       return
     end
-    local ran, err = M.format_buf(ev.buf, { timeout_ms = fos.timeout_ms })
-    if not ran and err ~= "no formatter installed" then
-      neo.notify("format: " .. err, true)
+    if not neo.buf.park_write(ev.buf) then
+      return
     end
+    local buf_id, path = resolve_buf_id(ev.buf)
+    async.run(function()
+      local ok, ran, err = pcall(format_coro, buf_id, path, { timeout_ms = fos.timeout_ms })
+      if not ok then
+        neo.notify("format: " .. tostring(ran), true)
+      elseif not ran and err ~= "no formatter installed" then
+        neo.notify("format: " .. err, true)
+      end
+      pcall(neo.buf.finish_write, buf_id)
+    end)
   end)
 end
 

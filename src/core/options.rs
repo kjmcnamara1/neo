@@ -94,7 +94,7 @@ impl FoldMethod {
 pub const DEFAULT_LISTCHARS: &str = "tab:> ,trail:-,nbsp:+";
 
 /// Parsed `listchars` characters drawn when `list` is enabled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ListChars {
     pub tab: Option<(char, char, Option<char>)>,
     pub trail: Option<char>,
@@ -191,7 +191,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 49] = [
+pub const OPTION_INFOS: [OptionInfo; 50] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -366,6 +366,11 @@ pub const OPTION_INFOS: [OptionInfo; 49] = [
         description: "show line distances from the cursor line",
     },
     OptionInfo {
+        name: "scroll_ops",
+        kind: OptionKind::Bool,
+        description: "use terminal scroll regions when scrolling panes",
+    },
+    OptionInfo {
         name: "scrollbar",
         kind: OptionKind::Bool,
         description: "show a scrollbar on the pane's right edge",
@@ -446,8 +451,8 @@ pub const OPTION_INFOS: [OptionInfo; 49] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 49] = {
-    let mut out = [""; 49];
+pub const OPTION_NAMES: [&str; 50] = {
+    let mut out = [""; 50];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -531,6 +536,8 @@ pub struct Options {
     pub dim_scope: bool,
     /// Colour brackets by nesting depth.
     pub rainbow_delimiters: bool,
+    /// Use terminal scroll regions when scrolling panes.
+    pub scroll_ops: bool,
     /// Show a scrollbar on the pane's right edge.
     pub scrollbar: bool,
     /// A breadcrumbs row atop each tiled file pane.
@@ -588,6 +595,7 @@ impl Default for Options {
             bigfile_threshold: 1_500_000,
             dim_scope: false,
             rainbow_delimiters: false,
+            scroll_ops: true,
             scrollbar: true,
             winbar: false,
             diagnostic_lines: false,
@@ -645,6 +653,7 @@ pub struct OptionsLayer {
     pub foldenable: Option<bool>,
     pub dim_scope: Option<bool>,
     pub rainbow_delimiters: Option<bool>,
+    pub scroll_ops: Option<bool>,
     pub scrollbar: Option<bool>,
     pub winbar: Option<bool>,
     pub diagnostic_lines: Option<bool>,
@@ -708,6 +717,7 @@ impl OptionsLayer {
             "foldenable" => Some(&mut self.foldenable),
             "dim_scope" => Some(&mut self.dim_scope),
             "rainbow_delimiters" => Some(&mut self.rainbow_delimiters),
+            "scroll_ops" => Some(&mut self.scroll_ops),
             "scrollbar" => Some(&mut self.scrollbar),
             "winbar" => Some(&mut self.winbar),
             "diagnostic_lines" => Some(&mut self.diagnostic_lines),
@@ -772,6 +782,7 @@ impl OptionsLayer {
         ov!(bigfile_threshold);
         ov!(dim_scope);
         ov!(rainbow_delimiters);
+        ov!(scroll_ops);
         ov!(scrollbar);
         ov!(winbar);
         ov!(diagnostic_lines);
@@ -926,6 +937,7 @@ impl Options {
             "foldenable" => Some(OptionValue::Bool(self.foldenable)),
             "dim_scope" => Some(OptionValue::Bool(self.dim_scope)),
             "rainbow_delimiters" => Some(OptionValue::Bool(self.rainbow_delimiters)),
+            "scroll_ops" => Some(OptionValue::Bool(self.scroll_ops)),
             "scrollbar" => Some(OptionValue::Bool(self.scrollbar)),
             "winbar" => Some(OptionValue::Bool(self.winbar)),
             "diagnostic_lines" => Some(OptionValue::Bool(self.diagnostic_lines)),
@@ -1028,6 +1040,7 @@ impl Options {
         self.foldenable = l.foldenable.unwrap_or(self.foldenable);
         self.dim_scope = l.dim_scope.unwrap_or(self.dim_scope);
         self.rainbow_delimiters = l.rainbow_delimiters.unwrap_or(self.rainbow_delimiters);
+        self.scroll_ops = l.scroll_ops.unwrap_or(self.scroll_ops);
         self.scrollbar = l.scrollbar.unwrap_or(self.scrollbar);
         self.winbar = l.winbar.unwrap_or(self.winbar);
         self.diagnostic_lines = l.diagnostic_lines.unwrap_or(self.diagnostic_lines);

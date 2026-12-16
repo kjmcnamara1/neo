@@ -45,6 +45,11 @@ pub const LOCAL: ClientId = ClientId(0);
 #[derive(Debug)]
 pub enum LspIn {
     Message(Message),
+    /// A large decoration reply pre-decoded off the server thread.
+    Decoded {
+        req_id: i64,
+        result: decorate::DecodedReply,
+    },
     /// The process ended; the text describes its exit status.
     Exited(String),
     /// The process couldn't be started.
@@ -226,6 +231,8 @@ pub struct Lsp {
     roots: HashMap<(PathBuf, String), PathBuf>,
     spawns: Vec<SpawnRequest>,
     stops: Vec<ClientId>,
+    /// Per-request decoders to register on `LspProcs` before sending.
+    pub(crate) decode_regs: Vec<(ClientId, i64, decorate::DecodeJob)>,
     /// Decoration request state per shown buffer.
     pub(crate) deco: HashMap<BufferId, decorate::Deco>,
     /// Buffers holding cursor-line diagnostic marks.
@@ -316,6 +323,10 @@ impl Session {
 
     pub fn take_lsp_spawns(&mut self) -> Vec<SpawnRequest> {
         std::mem::take(&mut self.lsp.spawns)
+    }
+
+    pub(crate) fn take_lsp_decoders(&mut self) -> Vec<(ClientId, i64, decorate::DecodeJob)> {
+        std::mem::take(&mut self.lsp.decode_regs)
     }
 
     /// Clients whose process should be closed once their queued messages

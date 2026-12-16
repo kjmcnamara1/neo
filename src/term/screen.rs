@@ -168,6 +168,9 @@ struct ScreenState {
     saved_alt: Option<SavedCursor>,
     scroll_top: usize,
     scroll_bottom: usize,
+    declrmm: bool,
+    scroll_left: usize,
+    scroll_right: usize,
     app_cursor: bool,
     app_keypad: bool,
     cursor_visible: bool,
@@ -213,6 +216,9 @@ impl Screen {
                 saved_alt: None,
                 scroll_top: 0,
                 scroll_bottom: rows as usize - 1,
+                declrmm: false,
+                scroll_left: 0,
+                scroll_right: cols as usize - 1,
                 app_cursor: false,
                 app_keypad: false,
                 cursor_visible: true,
@@ -472,34 +478,70 @@ impl ScreenState {
     fn scroll_up(&mut self, n: usize) {
         let top = self.scroll_top;
         let bottom = self.scroll_bottom.min(self.rows as usize - 1);
-        if top > bottom || n == 0 {
+        let cols = self.cols as usize;
+        let left = if self.declrmm { self.scroll_left } else { 0 };
+        let right = if self.declrmm {
+            self.scroll_right.min(cols - 1)
+        } else {
+            cols - 1
+        };
+        if top > bottom || left > right || n == 0 {
             return;
         }
         let region_len = bottom - top + 1;
         let n = n.min(region_len);
-        let cols = self.cols as usize;
-        let to_scrollback = !self.in_alt_screen && top == 0;
-        for _ in 0..n {
-            let removed = self.active_grid_mut().remove(top);
-            if to_scrollback {
-                self.push_scrollback(removed);
+        if left == 0 && right + 1 == cols {
+            let to_scrollback = !self.in_alt_screen && top == 0;
+            for _ in 0..n {
+                let removed = self.active_grid_mut().remove(top);
+                if to_scrollback {
+                    self.push_scrollback(removed);
+                }
+                self.active_grid_mut().insert(bottom, Row::blank(cols));
             }
-            self.active_grid_mut().insert(bottom, Row::blank(cols));
+        } else {
+            let grid = self.active_grid_mut();
+            for r in top..=(bottom - n) {
+                for c in left..=right {
+                    grid[r].cells[c] = grid[r + n].cells[c].clone();
+                }
+            }
+            for row in &mut grid[(bottom + 1 - n)..=bottom] {
+                row.cells[left..=right].fill(TermCell::default());
+            }
         }
     }
 
     fn scroll_down(&mut self, n: usize) {
         let top = self.scroll_top;
         let bottom = self.scroll_bottom.min(self.rows as usize - 1);
-        if top > bottom || n == 0 {
+        let cols = self.cols as usize;
+        let left = if self.declrmm { self.scroll_left } else { 0 };
+        let right = if self.declrmm {
+            self.scroll_right.min(cols - 1)
+        } else {
+            cols - 1
+        };
+        if top > bottom || left > right || n == 0 {
             return;
         }
         let region_len = bottom - top + 1;
         let n = n.min(region_len);
-        let cols = self.cols as usize;
-        for _ in 0..n {
-            self.active_grid_mut().remove(bottom);
-            self.active_grid_mut().insert(top, Row::blank(cols));
+        if left == 0 && right + 1 == cols {
+            for _ in 0..n {
+                self.active_grid_mut().remove(bottom);
+                self.active_grid_mut().insert(top, Row::blank(cols));
+            }
+        } else {
+            let grid = self.active_grid_mut();
+            for r in (top + n..=bottom).rev() {
+                for c in left..=right {
+                    grid[r].cells[c] = grid[r - n].cells[c].clone();
+                }
+            }
+            for row in &mut grid[top..(top + n)] {
+                row.cells[left..=right].fill(TermCell::default());
+            }
         }
     }
 
@@ -573,6 +615,9 @@ impl ScreenState {
         self.pending_wrap = false;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows as usize - 1;
+        self.declrmm = false;
+        self.scroll_left = 0;
+        self.scroll_right = self.cols as usize - 1;
     }
 
     fn leave_alt_screen(&mut self) {
@@ -585,6 +630,9 @@ impl ScreenState {
         self.pending_wrap = false;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows as usize - 1;
+        self.declrmm = false;
+        self.scroll_left = 0;
+        self.scroll_right = self.cols as usize - 1;
     }
 
     fn reset(&mut self) {
@@ -605,6 +653,9 @@ impl ScreenState {
         self.saved_alt = None;
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
+        self.declrmm = false;
+        self.scroll_left = 0;
+        self.scroll_right = cols - 1;
         self.app_cursor = false;
         self.app_keypad = false;
         self.cursor_visible = true;
@@ -813,6 +864,9 @@ impl ScreenState {
         self.rows = new_rows as u16;
         self.scroll_top = 0;
         self.scroll_bottom = new_rows - 1;
+        self.declrmm = false;
+        self.scroll_left = 0;
+        self.scroll_right = new_cols - 1;
         self.cur_row = self.cur_row.min(new_rows - 1);
         self.cur_col = self.cur_col.min(new_cols - 1);
         self.pending_wrap = false;
@@ -1536,7 +1590,27 @@ impl Perform for ScreenState {
                 }
                 self.move_cursor(self.top_limit(), 0);
             }
-            (b"", b's') => self.save_cursor(),
+            (b"", b's') => {
+                if self.declrmm {
+                    let left = first_nz(0, 1).saturating_sub(1);
+                    let right = first_nz(1, cols).saturating_sub(1).min(cols - 1);
+                    if left < right {
+                        self.scroll_left = left;
+                        self.scroll_right = right;
+                    } else {
+                        self.scroll_left = 0;
+                        self.scroll_right = cols - 1;
+                    }
+                    let col = if self.origin_mode {
+                        self.scroll_left
+                    } else {
+                        0
+                    };
+                    self.move_cursor(self.top_limit(), col);
+                } else {
+                    self.save_cursor();
+                }
+            }
             (b"", b'u') => self.restore_cursor(),
             (b"", b'c') if first_z(0, 0) == 0 => {
                 self.replies.push(b"\x1b[?62;22c".to_vec());
@@ -1552,6 +1626,10 @@ impl Perform for ScreenState {
                 _ => {}
             },
             (b"?", b'u') => self.replies.push(b"\x1b[?0u".to_vec()),
+            (b"?$", b'p') if first_z(0, 0) == 69 => {
+                let pm = if self.declrmm { 1 } else { 2 };
+                self.replies.push(format!("\x1b[?69;{pm}$y").into_bytes());
+            }
             (b">", b'q') if first_z(0, 0) == 0 => {
                 self.replies.push(b"\x1bP>|neo 0.1\x1b\\".to_vec());
             }
@@ -1586,6 +1664,13 @@ impl Perform for ScreenState {
                         }
                         7 => self.auto_wrap = set,
                         25 => self.cursor_visible = set,
+                        69 => {
+                            self.declrmm = set;
+                            if !set {
+                                self.scroll_left = 0;
+                                self.scroll_right = cols - 1;
+                            }
+                        }
                         47 | 1047 => {
                             if set {
                                 self.enter_alt_screen(false);
@@ -1891,5 +1976,25 @@ mod tests {
         assert_eq!(s.scrollback_len(), 0);
         let txt = s.project_text(false);
         assert_eq!(txt, "a\nb\nc\nd\ne");
+    }
+
+    #[test]
+    fn declrmm_and_decslrm_scroll_only_margin_band_and_reply_to_decrqm() {
+        let mut s = Screen::new(8, 4);
+        s.feed(b"\x1b[?69$p");
+        assert_eq!(s.take_replies(), vec![b"\x1b[?69;2$y".to_vec()]);
+
+        s.feed(b"\x1b[1;1H00AAAA11\r\n00BBBB11\r\n00CCCC11\r\n00DDDD11");
+        s.feed(b"\x1b[?69h\x1b[?69$p");
+        assert_eq!(s.take_replies(), vec![b"\x1b[?69;1$y".to_vec()]);
+
+        s.feed(b"\x1b[3;6s\x1b[1;4r\x1b[1S\x1b[r\x1b[s\x1b[?69l");
+        assert_eq!(
+            s.project_text(false),
+            "00BBBB11\n00CCCC11\n00DDDD11\n00    11"
+        );
+        // Save/restore cursor still works once `?69l` turned off DECLRMM.
+        s.feed(b"\x1b[2;3H\x1b[s\x1b[4;1H\x1b[uZ");
+        assert_eq!(s.row_at(1).unwrap().cells[2].ch, 'Z');
     }
 }

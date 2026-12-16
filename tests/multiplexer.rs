@@ -96,6 +96,8 @@ impl TestClient {
                 env,
                 cli,
                 graphics,
+                scroll_margins: true,
+                nested_mux: false,
             },
         )
         .unwrap();
@@ -136,11 +138,19 @@ impl TestClient {
 
     fn apply_draw(&mut self, msg: ServerMsg) -> Grid {
         match msg {
-            ServerMsg::Draw { clear, cells, .. } => {
+            ServerMsg::Draw {
+                clear,
+                cells,
+                scrolls,
+                ..
+            } => {
                 if clear {
                     let w = cells.iter().map(|c| c.x + 1).max().unwrap_or(0);
                     let h = cells.iter().map(|c| c.y + 1).max().unwrap_or(0);
                     self.grid = Grid::new(w, h);
+                }
+                for op in scrolls {
+                    self.grid.shift(op.rect, op.by);
                 }
                 for c in cells {
                     self.grid.set(c.x, c.y, &c.cell.symbol);
@@ -820,5 +830,272 @@ fn workspace_picker_switches_client_between_spaces() {
 
     assert_eq!(send_shutdown(&sock, true), ServerMsg::Exit { error: None });
     c1.recv_until_exit().unwrap();
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn streaming_job_cat_streams_and_closes_stdin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("s.sock");
+    let mut server = Server::bind(&sock, "t").unwrap();
+    server
+        .session_mut()
+        .set_system_runtime(PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+    let cfg = tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("init.lua"),
+        r#"
+local out = ""
+local jid = nil
+neo.keys.normal["space 1"] = function()
+    jid = neo.job({ "cat" }, {
+        stdin = true,
+        on_stdout = function(chunk)
+            out = out .. chunk
+            local n = neo.line_count()
+            neo.buf.edit(0, {
+                { start_row = 0, start_col = 0, end_row = n, end_col = 0, text = "OUT:" .. out:gsub("\n", "|") .. "\n" },
+            })
+        end,
+        on_exit = function(res)
+            local n = neo.line_count()
+            neo.buf.edit(0, {
+                { start_row = n, start_col = 0, end_row = n, end_col = 0, text = "EXIT:" .. tostring(res.status) .. "\n" },
+            })
+        end,
+    })
+    neo.job_write(jid, "first\n")
+end
+neo.keys.normal["space 2"] = function()
+    neo.job_write(jid, "second\n")
+    neo.job_close_stdin(jid)
+end
+"#,
+    )
+    .unwrap();
+    server.session_mut().load_config(cfg);
+    let h = std::thread::spawn(move || server.run());
+
+    let p = proj(tmp.path(), "proj");
+    std::fs::write(p.join("f.txt"), "init\n").unwrap();
+    let mut c = TestClient::connect(&sock, &p, SpaceRequest::Auto, &["f.txt"]);
+    c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("init")));
+
+    // Start `cat` and stream the first chunk while stdin stays open (no EXIT yet).
+    c.send_keys(" 1");
+    c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("OUT:first|")));
+    assert!(!c.grid.lines().iter().any(|l| l.contains("EXIT:")));
+
+    // Write the second chunk and close stdin -> stdout finishes and on_exit runs.
+    c.send_keys(" 2");
+    c.expect_draw_until(|g| {
+        g.lines().iter().any(|l| l.contains("OUT:first|second|"))
+            && g.lines().iter().any(|l| l.contains("EXIT:0"))
+    });
+
+    assert_eq!(send_shutdown(&sock, true), ServerMsg::Exit { error: None });
+    c.recv_until_exit().unwrap();
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn streaming_job_delivers_lines_while_keys_stay_responsive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("s.sock");
+    let mut server = Server::bind(&sock, "t").unwrap();
+    server
+        .session_mut()
+        .set_system_runtime(PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+    let cfg = tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let log_file = tmp.path().join("stream.log");
+    std::fs::write(
+        cfg.join("init.lua"),
+        format!(
+            r#"
+local out = ""
+local log = {:?}
+local function append(s)
+    local f = io.open(log, "a")
+    f:write(s)
+    f:close()
+end
+neo.keys.normal["space s"] = function()
+    neo.job({{ "sh", "-c", "for i in 1 2 3 4 5 6 7 8; do echo tick$i; sleep 0.02; done" }}, {{
+        on_stdout = function(chunk)
+            out = out .. chunk
+            append(chunk)
+            neo.notify("STREAM:" .. out:gsub("\n", "|"))
+        end,
+        on_exit = function(res)
+            append("DONE:" .. tostring(res.status) .. "\n")
+            neo.notify("STREAM:" .. out:gsub("\n", "|") .. "DONE:" .. tostring(res.status))
+        end,
+    }})
+end
+"#,
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    server.session_mut().load_config(cfg);
+    let h = std::thread::spawn(move || server.run());
+
+    let p = proj(tmp.path(), "proj");
+    std::fs::write(p.join("f.txt"), "base\n").unwrap();
+    let mut c = TestClient::connect(&sock, &p, SpaceRequest::Auto, &["f.txt"]);
+    c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("base")));
+
+    c.send_keys(" s");
+    // Wait until at least one streamed line has arrived before DONE.
+    c.expect_draw_until(|g| {
+        g.lines()
+            .iter()
+            .any(|l| l.contains("tick1") && !l.contains("DONE:0"))
+    });
+    // Type into the buffer immediately while the streaming job is still running.
+    c.send_keys("iTYPED");
+    c.send_key(esc());
+    c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("TYPEDbase")));
+    // Confirm the job completes and delivers all 8 ticks.
+    c.expect_draw_until(|_| {
+        std::fs::read_to_string(&log_file)
+            .map(|s| s.contains("tick8") && s.contains("DONE:0"))
+            .unwrap_or(false)
+    });
+
+    assert_eq!(send_shutdown(&sock, true), ServerMsg::Exit { error: None });
+    c.recv_until_exit().unwrap();
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn async_formatter_does_not_stall_keys_on_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("s.sock");
+    let mut server = Server::bind(&sock, "t").unwrap();
+    server
+        .session_mut()
+        .set_system_runtime(PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/runtime"
+        )));
+    let cfg = tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("init.lua"),
+        r#"
+neo.api.filetype_add { extension = { slowfmt = "slowfmt" } }
+require("neo.format").setup {
+    formatters = {
+        slow_upper = { cmd = { "sh", "-c", "sleep 0.25; cat | tr a-z A-Z" } },
+    },
+    formatters_by_ft = { slowfmt = { "slow_upper" } },
+    format_on_save = { timeout_ms = 2000 },
+}
+"#,
+    )
+    .unwrap();
+    server.session_mut().load_config(cfg);
+    let h = std::thread::spawn(move || server.run());
+
+    let p = proj(tmp.path(), "proj");
+    let file_path = p.join("main.slowfmt");
+    std::fs::write(&file_path, "hello\n").unwrap();
+    let mut c = TestClient::connect(&sock, &p, SpaceRequest::Auto, &["main.slowfmt"]);
+    c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("hello")));
+
+    // Split a scratch pane below so we can send keys into it while the top pane `:w` formats.
+    let ctrl_w = Key::ctrl('w');
+    c.send_key(ctrl_w);
+    c.send_keys("s:enew\r");
+    c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("[scratch]")));
+    // Focus up to main.slowfmt, trigger `:w` (starts 250ms formatter).
+    c.send_key(ctrl_w);
+    c.send_keys("k:w\r");
+    // Wait until `:w` enters parked formatting, then immediately switch down to scratch & type!
+    c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("formatting")));
+    c.send_key(ctrl_w);
+    c.send_keys("jiFASTKEY");
+    c.send_key(esc());
+    // FASTKEY must appear in the UI BEFORE the 250ms formatter finishes writing "HELLO\n".
+    c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("FASTKEY")));
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "hello\n");
+
+    // Once the slow formatter finishes, disk holds the formatted text!
+    c.expect_draw_until(|_| {
+        std::fs::read_to_string(&file_path)
+            .map(|s| s == "HELLO\n")
+            .unwrap_or(false)
+    });
+
+    assert_eq!(send_shutdown(&sock, true), ServerMsg::Exit { error: None });
+    c.recv_until_exit().unwrap();
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn scroll_down_emits_scroll_op_with_few_cells() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, h) = start(tmp.path());
+    let p = proj(tmp.path(), "proj");
+    let content: String = (1..=60)
+        .map(|i| format!("line_{i:02}_abcdefghij\n"))
+        .collect();
+    std::fs::write(p.join("long.txt"), content).unwrap();
+
+    let mut c = TestClient::connect(&sock, &p, SpaceRequest::Auto, &["long.txt"]);
+    c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("line_01_abcdefghij")));
+
+    // Scroll down 1 line with `z j`.
+    c.send_keys("zj");
+    let dl = Instant::now() + Duration::from_secs(5);
+    loop {
+        let msg = c.recv();
+        match &msg {
+            ServerMsg::Draw {
+                clear: false,
+                scrolls,
+                cells,
+                ..
+            } if !scrolls.is_empty() => {
+                assert_eq!(scrolls.len(), 1, "{scrolls:?}");
+                assert_eq!(scrolls[0].by, 1);
+                // Far fewer cells than a full 80x24 (1920-cell) redraw.
+                assert!(
+                    cells.len() < 400,
+                    "expected small delta after scroll op, got {} cells",
+                    cells.len()
+                );
+                let g = c.apply_draw(msg);
+                assert!(
+                    g.lines()[0].contains("line_02_abcdefghij"),
+                    "{}",
+                    g.lines()[0]
+                );
+                assert!(
+                    !g.lines().iter().any(|l| l.contains("line_01_abcdefghij")),
+                    "{:?}",
+                    g.lines()
+                );
+                break;
+            }
+            ServerMsg::Draw { .. } => {
+                c.apply_draw(msg);
+                assert!(Instant::now() < dl, "timed out waiting for scroll op");
+            }
+            other => panic!("unexpected msg: {other:?}"),
+        }
+    }
+
+    assert_eq!(send_shutdown(&sock, true), ServerMsg::Exit { error: None });
+    c.recv_until_exit().unwrap();
     h.join().unwrap().unwrap();
 }

@@ -101,9 +101,11 @@
 
 ---@class NeoJobOpts
 ---@field cwd? string
----@field stdin? string
 ---@field env? table<string, string>
 ---@field timeout_ms? integer
+---@field stdin? string | boolean `true` keeps stdin open for `neo.job_write`
+---@field on_stdout? fun(chunk: string) stdout as it arrives (chunks, not split into lines)
+---@field on_stderr? fun(chunk: string) stderr as it arrives (chunks, not split into lines)
 
 ---@class NeoJobResult
 ---@field status integer
@@ -629,6 +631,17 @@ function neo.highlight(ranges, ms) end
 ---@param id integer
 ---@return boolean
 function neo.job_cancel(id) end
+
+--- Writes `data` to a `stdin = true` job.
+---@param id integer
+---@param data string
+---@return boolean
+function neo.job_write(id, data) end
+
+--- Closes a `stdin = true` job's stdin.
+---@param id integer
+---@return boolean
+function neo.job_close_stdin(id) end
 
 ---@param values string | string[]
 function neo.replace_selections(values) end

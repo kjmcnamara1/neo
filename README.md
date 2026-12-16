@@ -110,6 +110,7 @@ neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.ne
 | `K` / `alt-K` | keep / remove the selections that match a regex |
 | `alt-s` | split the selections into lines |
 | `_` | trim whitespace from the ends of the selections |
+| `&` | align the cursors: pad before each selection so the cursors line up (cursors on the left left-align the text, on the right right-align it) |
 
 **Editing**
 
@@ -376,7 +377,7 @@ Action names:
 
 **Insert and edit:** `insert_before` `insert_after` `insert_line_start` `insert_line_end` `open_line_below` `open_line_above` `exit_insert` `insert_newline` `insert_tab` `delete_backward` `delete_forward` `delete` `change` `yank` `delete_selection_noyank` `change_selection_noyank` `paste_after` `paste_before` `indent` `unindent` `replace_with_yanked` `join_selections` `switch_case` `switch_to_lowercase` `switch_to_uppercase` `increment` `decrement` `delete_word_backward` `delete_to_line_start` `delete_to_line_end`
 
-**Selection:** `toggle_extend` `select_line` `select_all` `collapse_selection` `flip_selection` `keep_primary` `remove_primary` `copy_selection_below` `rotate_selections_forward` `rotate_selections_backward` `ensure_selections_forward` `extend_to_line_bounds` `shrink_to_line_bounds` `select_regex` `split_selection` `keep_selections` `remove_selections` `split_selection_on_newline` `trim_selections`
+**Selection:** `toggle_extend` `select_line` `select_all` `collapse_selection` `flip_selection` `keep_primary` `remove_primary` `copy_selection_below` `rotate_selections_forward` `rotate_selections_backward` `ensure_selections_forward` `extend_to_line_bounds` `shrink_to_line_bounds` `select_regex` `split_selection` `keep_selections` `remove_selections` `split_selection_on_newline` `trim_selections` `align_selections`
 
 **History:** `undo` `redo` `earlier` `later` (each steps by one)
 

@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::lsp::jsonrpc::{Message, read_message, write_message};
+use crate::lsp::decorate::{DecodeJob, decode_job};
+use crate::lsp::jsonrpc::{Id, Message, read_message, write_message};
 use crate::lsp::{ClientId, LspIn, SpawnRequest};
 
 /// How long a stopped server may take to exit before it is killed.
@@ -29,6 +30,7 @@ type Shared = Arc<Mutex<Child>>;
 struct Proc {
     tx: Sender<Message>,
     child: Shared,
+    decoders: Arc<Mutex<HashMap<i64, DecodeJob>>>,
 }
 
 pub(super) struct LspProcs {
@@ -123,11 +125,43 @@ impl LspProcs {
         });
 
         let (post, reader_child, reader_name) = (self.post.clone(), child.clone(), name.clone());
+        let decoders: Arc<Mutex<HashMap<i64, DecodeJob>>> = Arc::new(Mutex::new(HashMap::new()));
+        let reader_decoders = decoders.clone();
         thread::spawn(move || {
             let mut r = BufReader::new(stdout);
             let grace = loop {
                 match read_message(&mut r) {
-                    Ok(Some(m)) => post(id, LspIn::Message(m)),
+                    Ok(Some(m)) => {
+                        let job = match &m {
+                            Message::Response {
+                                id: Id::Num(req_id),
+                                ..
+                            } => reader_decoders
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(req_id)
+                                .map(|j| (*req_id, j)),
+                            _ => None,
+                        };
+                        if let (
+                            Some((req_id, job)),
+                            Message::Response {
+                                result: Ok(result), ..
+                            },
+                        ) = (job, &m)
+                        {
+                            let decoded = decode_job(&job, result);
+                            post(
+                                id,
+                                LspIn::Decoded {
+                                    req_id,
+                                    result: decoded,
+                                },
+                            );
+                        } else {
+                            post(id, LspIn::Message(m));
+                        }
+                    }
                     Ok(None) => break EXIT_GRACE,
                     Err(e) => {
                         eprintln!("lsp {reader_name}: {e}");
@@ -146,7 +180,23 @@ impl LspProcs {
             }
         });
 
-        self.procs.insert(id, Proc { tx, child });
+        self.procs.insert(
+            id,
+            Proc {
+                tx,
+                child,
+                decoders,
+            },
+        );
+    }
+
+    pub(super) fn register_decoder(&self, id: ClientId, req_id: i64, job: DecodeJob) {
+        if let Some(p) = self.procs.get(&id) {
+            p.decoders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(req_id, job);
+        }
     }
 
     pub(super) fn send(&self, id: ClientId, m: Message) {
@@ -162,7 +212,12 @@ impl LspProcs {
     }
 
     fn stop_within(&mut self, id: ClientId, grace: Duration) {
-        if let Some(Proc { tx, child }) = self.procs.remove(&id) {
+        if let Some(Proc {
+            tx,
+            child,
+            decoders: _,
+        }) = self.procs.remove(&id)
+        {
             drop(tx);
             thread::spawn(move || wait_or_kill(&child, grace));
         }
@@ -174,10 +229,16 @@ impl LspProcs {
         let children: Vec<Shared> = self
             .procs
             .into_values()
-            .map(|Proc { tx, child }| {
-                drop(tx);
-                child
-            })
+            .map(
+                |Proc {
+                     tx,
+                     child,
+                     decoders: _,
+                 }| {
+                    drop(tx);
+                    child
+                },
+            )
             .collect();
         let deadline = Instant::now() + SHUTDOWN_GRACE;
         for c in &children {
@@ -278,6 +339,50 @@ mod tests {
         match next(&rx) {
             (ClientId(5), LspIn::Exited(_)) => {}
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn reader_thread_decodes_registered_decoration_replies() {
+        let (mut p, rx) = procs();
+        p.spawn(req(
+            6,
+            &[
+                "sh",
+                "-c",
+                "read line; body='{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":[{\"position\":{\"line\":0,\"character\":1},\"label\":\": u8\"}]}'; printf \"Content-Length: %d\\r\\n\\r\\n%s\" ${#body} \"$body\"",
+            ],
+        ));
+        p.register_decoder(
+            ClientId(6),
+            42,
+            DecodeJob::InlayHints {
+                buf: crate::core::ids::BufferId(1),
+                version: 7,
+                text: ropey::Rope::from_str("let a = 1\n"),
+                encoding: crate::lsp::position::Encoding::Utf16,
+                ns: 3,
+            },
+        );
+        p.send(ClientId(6), Message::reply(Id::Num(1), json!(null)));
+        match next(&rx) {
+            (
+                ClientId(6),
+                LspIn::Decoded {
+                    req_id: 42,
+                    result:
+                        crate::lsp::decorate::DecodedReply::InlayHints {
+                            version: 7,
+                            ns: 3,
+                            marks,
+                            ..
+                        },
+                },
+            ) => {
+                assert_eq!(marks.len(), 1);
+                assert_eq!(marks[0].start, 1);
+            }
+            other => panic!("expected LspIn::Decoded, got {other:?}"),
         }
     }
 }

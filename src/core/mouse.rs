@@ -278,6 +278,20 @@ mod tests {
     }
 
     #[test]
+    fn wheel_scrolls_up_from_the_bottom_of_a_file() {
+        let mut f = fx(80, 20);
+        f.open_lines(100);
+        f.s.apply(f.w, Action::Move(crate::core::motion::Motion::FileEnd))
+            .unwrap();
+        let bottom = f.scroll();
+        assert!(bottom > 0);
+        f.s.handle_mouse(f.w, click(MouseKind::ScrollUp, 2, 5));
+        assert!(f.scroll() < bottom, "{} !< {bottom}", f.scroll());
+        f.s.handle_mouse(f.w, click(MouseKind::ScrollUp, 2, 5));
+        assert!(f.scroll() < bottom - WHEEL_LINES);
+    }
+
+    #[test]
     fn forwards_mouse_to_apps_reporting_it() {
         use crate::core::action::InsertPos;
         use crate::term::{TermIn, TermOut};

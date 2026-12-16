@@ -144,6 +144,27 @@ pub(super) fn install<'s>(
         }),
     )?;
     buf.set(
+        "version",
+        run_fn!(|_lua, s, w, id: u64| {
+            let b = resolve_buf(s, w, id)?;
+            Ok(s.buffer(b).expect("resolved").version)
+        }),
+    )?;
+    buf.set(
+        "park_write",
+        run_fn!(|_lua, s, w, id: u64| {
+            let b = resolve_buf(s, w, id)?;
+            Ok(s.lua_park_write(b))
+        }),
+    )?;
+    buf.set(
+        "finish_write",
+        run_fn!(|_lua, s, w, id: u64| {
+            let b = resolve_buf(s, w, id)?;
+            Ok(s.lua_finish_write(b))
+        }),
+    )?;
+    buf.set(
         "set_extmark",
         run_fn!(
             |_lua, s, w, (id, ns, row, col, opts): (u64, u32, usize, usize, Option<Table>)| {
@@ -1547,21 +1568,34 @@ pub(super) fn install<'s>(
                 if argv.is_empty() {
                     return Err(rt("neo.job: cmd must not be empty"));
                 }
-                let (opts, callback) = match opts_or_cb {
-                    Value::Function(f) if cb.is_none() => (None, f),
-                    Value::Table(t) => (
-                        Some(t),
-                        cb.ok_or_else(|| rt("neo.job: expected on_exit callback"))?,
-                    ),
-                    Value::Nil => (
-                        None,
-                        cb.ok_or_else(|| rt("neo.job: expected on_exit callback"))?,
-                    ),
+                let (opts, arg_cb) = match opts_or_cb {
+                    Value::Function(f) if cb.is_none() => (None, Some(f)),
+                    Value::Table(t) => (Some(t), cb),
+                    Value::Nil => (None, cb),
                     _ => return Err(rt("neo.job: expected opts table or callback")),
                 };
-                let (cwd, stdin, env, timeout) = parse_job_opts(Some(s), Some(w), opts.as_ref())?;
-                let cb_id = add_pending(lua, callback)?;
-                Ok(s.start_job(w, cb_id, argv, cwd, stdin, env, timeout))
+                let parsed = parse_job_opts(Some(s), Some(w), opts.as_ref())?;
+                let on_exit = arg_cb.or(parsed.on_exit);
+                if on_exit.is_none() && parsed.on_stdout.is_none() && parsed.on_stderr.is_none() {
+                    return Err(rt(
+                        "neo.job: expected on_exit, on_stdout or on_stderr callback",
+                    ));
+                }
+                let exit_id = on_exit.map(|f| add_pending(lua, f)).transpose()?;
+                let out_id = parsed.on_stdout.map(|f| add_pending(lua, f)).transpose()?;
+                let err_id = parsed.on_stderr.map(|f| add_pending(lua, f)).transpose()?;
+                Ok(s.start_job(
+                    w,
+                    exit_id,
+                    out_id,
+                    err_id,
+                    argv,
+                    parsed.cwd,
+                    parsed.stdin,
+                    parsed.stdin_open,
+                    parsed.env,
+                    parsed.timeout,
+                ))
             },
         )?,
     )?;
@@ -1576,20 +1610,26 @@ pub(super) fn install<'s>(
                 // Unlike `neo.job`, `neo.system` also runs while `init.lua`
                 // loads (no window): a relative `cwd` then has nothing to
                 // resolve against and is an error.
-                let (cwd, stdin, env, timeout) = if matches!(&*h, Host::Init { .. }) {
+                let parsed = if matches!(&*h, Host::Init { .. }) {
                     parse_job_opts(None, None, opts.as_ref())?
                 } else {
                     let (s, w) = h.run()?;
                     parse_job_opts(Some(s), Some(w), opts.as_ref())?
                 };
+                if parsed.stdin_open {
+                    return Err(rt("neo.system: stdin = true is only supported by neo.job"));
+                }
                 crate::core::session::JobRequest {
                     id: 0,
                     cmd,
-                    cwd,
-                    stdin,
-                    env,
+                    cwd: parsed.cwd,
+                    stdin: parsed.stdin,
+                    stdin_open: false,
+                    stream_stdout: false,
+                    stream_stderr: false,
+                    env: parsed.env,
                     // Blocks the server: always bounded.
-                    timeout: Some(timeout.unwrap_or(SYSTEM_TIMEOUT)),
+                    timeout: Some(parsed.timeout.unwrap_or(SYSTEM_TIMEOUT)),
                     cancel: Default::default(),
                 }
             };
@@ -1603,6 +1643,16 @@ pub(super) fn install<'s>(
             t.set("error", r.error)?;
             Ok(t)
         })?,
+    )?;
+    neo.set(
+        "job_write",
+        run_fn!(|_lua, s, _w, (id, data): (u64, mlua::LuaString)| {
+            Ok(s.job_write(id, data.as_bytes().to_vec()))
+        }),
+    )?;
+    neo.set(
+        "job_close_stdin",
+        run_fn!(|_lua, s, _w, id: u64| Ok(s.job_close_stdin(id))),
     )?;
     neo.set(
         "job_cancel",
@@ -1764,19 +1814,33 @@ fn lookup_icon(tbl: &Table, name: &str, kind: Option<&str>) -> mlua::Result<(Str
     }
 }
 
-#[allow(clippy::type_complexity)]
+struct JobOpts {
+    cwd: Option<PathBuf>,
+    stdin: Option<Vec<u8>>,
+    stdin_open: bool,
+    env: Vec<(String, String)>,
+    timeout: Option<std::time::Duration>,
+    on_stdout: Option<mlua::Function>,
+    on_stderr: Option<mlua::Function>,
+    on_exit: Option<mlua::Function>,
+}
+
 fn parse_job_opts(
     s: Option<&Session>,
     w: Option<WindowId>,
     opts: Option<&Table>,
-) -> mlua::Result<(
-    Option<PathBuf>,
-    Option<Vec<u8>>,
-    Vec<(String, String)>,
-    Option<std::time::Duration>,
-)> {
+) -> mlua::Result<JobOpts> {
     let Some(opts) = opts else {
-        return Ok((None, None, Vec::new(), None));
+        return Ok(JobOpts {
+            cwd: None,
+            stdin: None,
+            stdin_open: false,
+            env: Vec::new(),
+            timeout: None,
+            on_stdout: None,
+            on_stderr: None,
+            on_exit: None,
+        });
     };
     let cwd = match opts.get::<Option<String>>("cwd")? {
         None => None,
@@ -1792,10 +1856,11 @@ fn parse_job_opts(
             }
         },
     };
-    let stdin = match opts.get::<Value>("stdin")? {
-        Value::Nil => None,
-        Value::String(s) => Some(s.as_bytes().to_vec()),
-        _ => return Err(rt("neo.job: stdin must be a string")),
+    let (stdin, stdin_open) = match opts.get::<Value>("stdin")? {
+        Value::Nil => (None, false),
+        Value::Boolean(b) => (None, b),
+        Value::String(s) => (Some(s.as_bytes().to_vec()), false),
+        _ => return Err(rt("neo.job: stdin must be a string or boolean")),
     };
     let mut env = Vec::new();
     if let Some(tbl) = opts.get::<Option<Table>>("env")? {
@@ -1806,7 +1871,19 @@ fn parse_job_opts(
     let timeout = opts
         .get::<Option<u64>>("timeout_ms")?
         .map(std::time::Duration::from_millis);
-    Ok((cwd, stdin, env, timeout))
+    let on_stdout = opts.get::<Option<mlua::Function>>("on_stdout")?;
+    let on_stderr = opts.get::<Option<mlua::Function>>("on_stderr")?;
+    let on_exit = opts.get::<Option<mlua::Function>>("on_exit")?;
+    Ok(JobOpts {
+        cwd,
+        stdin,
+        stdin_open,
+        env,
+        timeout,
+        on_stdout,
+        on_stderr,
+        on_exit,
+    })
 }
 
 fn space_root(s: &Session, w: WindowId) -> mlua::Result<PathBuf> {
@@ -2826,5 +2903,96 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn lua_streaming_job_callbacks_and_stdin() {
+        let mut f = fx(80, 24);
+        assert!(lua(&mut f, "neo.system({'true'}, { stdin = true })").is_err());
+        assert!(lua(&mut f, "neo.job({'true'}, {})").is_err());
+
+        lua(
+            &mut f,
+            r#"
+            _G.chunks = { out = {}, err = {} }
+            _G.done = nil
+            _G.sjid = neo.job({'cat'}, {
+                stdin = true,
+                on_stdout = function(chunk) table.insert(_G.chunks.out, chunk) end,
+                on_stderr = function(chunk) table.insert(_G.chunks.err, chunk) end,
+                on_exit = function(res) _G.done = res end,
+            })
+            assert(neo.job_write(_G.sjid, "alpha\n"))
+            assert(neo.job_write(_G.sjid, "beta\n"))
+            assert(neo.job_close_stdin(_G.sjid))
+            "#,
+        )
+        .unwrap();
+
+        let spawns = f.s.take_job_spawns();
+        assert_eq!(spawns.len(), 1);
+        assert!(spawns[0].stdin_open);
+        assert!(spawns[0].stream_stdout);
+        assert!(spawns[0].stream_stderr);
+        let jid = spawns[0].id;
+        assert_eq!(
+            f.s.take_job_outbox(),
+            vec![
+                crate::core::session::JobOut::Write {
+                    id: jid,
+                    bytes: b"alpha\n".to_vec(),
+                },
+                crate::core::session::JobOut::Write {
+                    id: jid,
+                    bytes: b"beta\n".to_vec(),
+                },
+                crate::core::session::JobOut::CloseStdin(jid),
+            ]
+        );
+
+        f.s.job_output(
+            jid,
+            crate::core::session::JobStream::Stdout,
+            b"alpha\n".to_vec(),
+        );
+        f.s.job_output(
+            jid,
+            crate::core::session::JobStream::Stderr,
+            b"warn\n".to_vec(),
+        );
+        f.s.job_output(
+            jid,
+            crate::core::session::JobStream::Stdout,
+            b"beta\n".to_vec(),
+        );
+        lua(
+            &mut f,
+            r#"
+            assert(table.concat(_G.chunks.out) == "alpha\nbeta\n")
+            assert(table.concat(_G.chunks.err) == "warn\n")
+            assert(_G.done == nil)
+            "#,
+        )
+        .unwrap();
+
+        f.s.job_done(
+            jid,
+            crate::core::session::JobResult {
+                status: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+                error: None,
+            },
+        );
+        lua(
+            &mut f,
+            r#"
+            assert(_G.done and _G.done.status == 0)
+            assert(not neo.job_write(_G.sjid, "late\n"))
+            assert(not neo.job_close_stdin(_G.sjid))
+            "#,
+        )
+        .unwrap();
     }
 }
