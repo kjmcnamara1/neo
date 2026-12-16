@@ -18,7 +18,8 @@ const FISH_INIT: &str = r#"
 function __neo_setup --on-event fish_prompt
     functions -e __neo_setup
     function __neo_report_cmd
-        printf "\e]1337;neo_cmd=%s;%s\e\\" (commandline -C) (string escape --style=url -- (commandline))
+        set -l cmd (string join '%0A' -- (string escape --style=url -- (commandline)))
+        printf "\e]1337;neo_cmd=%s;%s\e\\" (commandline -C) "$cmd"
     end
     for m in default insert visual
         bind -M $m ctrl-alt-shift-f12 'commandline -r ""' 2>/dev/null
@@ -54,7 +55,7 @@ __neo_precmd() {
 if declare -p PROMPT_COMMAND 2>/dev/null | grep -q 'declare -a'; then
     PROMPT_COMMAND+=(__neo_precmd)
 elif [ -n "$PROMPT_COMMAND" ]; then
-    PROMPT_COMMAND="${PROMPT_COMMAND}; __neo_precmd"
+    PROMPT_COMMAND="${PROMPT_COMMAND}"$'\n'"__neo_precmd"
 else
     PROMPT_COMMAND="__neo_precmd"
 fi
@@ -65,18 +66,31 @@ bind -m vi-command -x '"\e[24;8~":"READLINE_LINE=; READLINE_POINT=0"' 2>/dev/nul
 "#;
 
 const ZSH_ENV: &str = r#"
+__neo_zdotdir="$ZDOTDIR"
 if [ -n "$NEO_ORIG_ZDOTDIR" ]; then
     ZDOTDIR="$NEO_ORIG_ZDOTDIR"
 else
     unset ZDOTDIR
 fi
 [ -f "${ZDOTDIR:-$HOME}/.zshenv" ] && source "${ZDOTDIR:-$HOME}/.zshenv"
+NEO_USER_ZDOTDIR="${ZDOTDIR-}"
+NEO_HAS_USER_ZDOTDIR="${ZDOTDIR+1}"
+ZDOTDIR="$__neo_zdotdir"
+unset __neo_zdotdir
 "#;
 
 const ZSH_RC: &str = r#"
+if [ -n "$NEO_HAS_USER_ZDOTDIR" ]; then
+    ZDOTDIR="$NEO_USER_ZDOTDIR"
+else
+    unset ZDOTDIR
+fi
+unset NEO_ORIG_ZDOTDIR NEO_USER_ZDOTDIR NEO_HAS_USER_ZDOTDIR
 [ -f "${ZDOTDIR:-$HOME}/.zshrc" ] && source "${ZDOTDIR:-$HOME}/.zshrc"
 autoload -Uz add-zsh-hook
 __neo_ran=
+__neo_ps1_wrapped=
+__neo_ps2_wrapped=
 __neo_precmd() {
     local ec=$?
     if [ -n "$__neo_ran" ]; then
@@ -84,13 +98,20 @@ __neo_precmd() {
     fi
     __neo_ran=1
     printf "\e]133;A\a"
+    if [[ "$PS1" != "$__neo_ps1_wrapped" ]]; then
+        PS1="${PS1}%{$(printf '\e]133;B\a')%}"
+        __neo_ps1_wrapped="$PS1"
+    fi
+    if [[ "$PS2" != "$__neo_ps2_wrapped" ]]; then
+        PS2="${PS2}%{$(printf '\e]133;B\a')%}"
+        __neo_ps2_wrapped="$PS2"
+    fi
 }
 __neo_preexec() {
     printf "\e]133;C\a"
 }
 add-zsh-hook precmd __neo_precmd
 add-zsh-hook preexec __neo_preexec
-PS1="${PS1}%{$(printf '\e]133;B\a')%}"
 __neo_clear() {
     BUFFER=""
     CURSOR=0
@@ -128,12 +149,24 @@ pub fn shell_basename(program: &str) -> &str {
         .unwrap_or(program)
 }
 
+fn interactive_shell_program(cmd: Option<&str>) -> Option<String> {
+    match cmd {
+        None => Some(shell_program()),
+        Some(c) => {
+            let trimmed = c.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                return None;
+            }
+            matches!(shell_basename(trimmed), "fish" | "bash" | "zsh").then(|| trimmed.to_string())
+        }
+    }
+}
+
 /// Pure shell-integration detection before spawning.
 pub fn detect_shell(cmd: Option<&str>) -> (bool, bool) {
-    if cmd.is_some() {
+    let Some(prog) = interactive_shell_program(cmd) else {
         return (false, false);
-    }
-    let prog = shell_program();
+    };
     match shell_basename(&prog) {
         "fish" | "zsh" => (true, true),
         "bash" => (true, false),
@@ -142,17 +175,17 @@ pub fn detect_shell(cmd: Option<&str>) -> (bool, bool) {
 }
 
 pub fn prepare_shell(cmd: Option<&str>) -> ShellLaunch {
-    let program = shell_program();
-    if let Some(c) = cmd {
+    let Some(program) = interactive_shell_program(cmd) else {
+        let c = cmd.unwrap_or_default();
         return ShellLaunch {
-            program,
+            program: shell_program(),
             args: vec!["-c".to_string(), c.to_string()],
             env: Vec::new(),
             integration: false,
             has_cmd_query: false,
             cleanup_dir: None,
         };
-    }
+    };
     match shell_basename(&program) {
         "fish" => ShellLaunch {
             program,
@@ -245,5 +278,31 @@ mod tests {
         let launch = prepare_shell(Some("echo hi"));
         assert!(!launch.integration);
         assert_eq!(launch.args, vec!["-c", "echo hi"]);
+    }
+
+    #[test]
+    fn explicit_shell_enables_integration() {
+        assert_eq!(detect_shell(Some("bash")), (true, false));
+        assert_eq!(detect_shell(Some("zsh")), (true, true));
+        assert_eq!(detect_shell(Some("/usr/bin/fish")), (true, true));
+        assert_eq!(detect_shell(Some("bash -c 'echo hi'")), (false, false));
+
+        let bash = prepare_shell(Some("bash"));
+        assert!(bash.integration);
+        assert!(!bash.has_cmd_query);
+        assert_eq!(bash.program, "bash");
+        assert!(bash.args.contains(&"--rcfile".to_string()));
+        if let Some(dir) = bash.cleanup_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        let zsh = prepare_shell(Some("zsh"));
+        assert!(zsh.integration);
+        assert!(zsh.has_cmd_query);
+        assert_eq!(zsh.program, "zsh");
+        assert!(zsh.env.iter().any(|(k, _)| k == "ZDOTDIR"));
+        if let Some(dir) = zsh.cleanup_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }

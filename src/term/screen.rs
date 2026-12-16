@@ -183,6 +183,7 @@ struct ScreenState {
     phase: Phase,
     zones: Vec<Zone>,
     reported_cmd: Option<(usize, String)>,
+    indent_continuations: bool,
     replies: Vec<Vec<u8>>,
 }
 
@@ -225,9 +226,14 @@ impl Screen {
                 phase: Phase::Plain,
                 zones: Vec::new(),
                 reported_cmd: None,
+                indent_continuations: false,
                 replies: Vec::new(),
             },
         }
+    }
+
+    pub fn set_indent_continuations(&mut self, yes: bool) {
+        self.state.indent_continuations = yes;
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -303,10 +309,18 @@ impl Screen {
     }
 
     pub fn reported_cmd(&self) -> Option<(usize, &str)> {
-        self.state
-            .reported_cmd
-            .as_ref()
-            .map(|(c, s)| (*c, s.as_str()))
+        let (cursor, cmd) = self.state.reported_cmd.as_ref()?;
+        let first = self
+            .state
+            .zones
+            .last()
+            .and_then(|z| z.input_start)
+            .map_or(0, |p| p.col);
+        Some((self.state.wrap_cmd(cmd, first, *cursor).1, cmd.as_str()))
+    }
+
+    pub fn continuation_indent(&self, buf_row: usize) -> usize {
+        self.state.continuation_indent(buf_row)
     }
 
     pub fn clear_reported_cmd(&mut self) {
@@ -334,7 +348,19 @@ impl Screen {
     }
 
     pub fn row_styles(&self, buf_row: usize, line_len_chars: usize, normal: Style) -> Vec<Style> {
-        self.state.row_styles(buf_row, line_len_chars, normal)
+        self.state
+            .row_styles_from(buf_row, 0, line_len_chars, normal)
+    }
+
+    pub fn row_styles_from(
+        &self,
+        buf_row: usize,
+        skip_cols: usize,
+        line_len_chars: usize,
+        normal: Style,
+    ) -> Vec<Style> {
+        self.state
+            .row_styles_from(buf_row, skip_cols, line_len_chars, normal)
     }
 
     pub fn term_pos_to_char(&self, text: &Rope, pos: TermPos) -> Option<usize> {
@@ -868,6 +894,76 @@ impl ScreenState {
         len
     }
 
+    /// Lays the reported command line out the way the shell printed it: a
+    /// buffer line per screen row, wrapping at `cols` from `first_col`.
+    /// When `indent_continuations` is enabled (fish), lines after `\n` start
+    /// at `first_col`. Returns the text, `cursor`'s offset within it, and for
+    /// each line after the first whether it came from `\n` (not a soft wrap).
+    fn wrap_cmd(&self, cmd: &str, first_col: usize, cursor: usize) -> (String, usize, Vec<bool>) {
+        let cols = self.cols as usize;
+        let cont = if self.indent_continuations {
+            first_col.min(cols.saturating_sub(1))
+        } else {
+            0
+        };
+        let mut out = String::new();
+        let mut used = first_col.min(cols);
+        let mut at = 0;
+        let mut mapped = None;
+        let mut explicit = Vec::new();
+        for (i, ch) in cmd.chars().enumerate() {
+            let w = ch.width().unwrap_or(0);
+            if ch != '\n' && w > 0 && used + w > cols {
+                out.push('\n');
+                at += 1;
+                used = 0;
+                explicit.push(false);
+            }
+            if i == cursor {
+                mapped = Some(at);
+            }
+            out.push(ch);
+            at += 1;
+            if ch == '\n' {
+                used = cont;
+                explicit.push(true);
+            } else {
+                used += w;
+            }
+        }
+        (out, mapped.unwrap_or(at), explicit)
+    }
+
+    fn continuation_indent(&self, buf_row: usize) -> usize {
+        if !self.indent_continuations || self.in_alt_screen || self.phase != Phase::Input {
+            return 0;
+        }
+        let Some((_, cmd)) = self.reported_cmd.as_ref() else {
+            return 0;
+        };
+        let Some(pos) = self.zones.last().and_then(|z| z.input_start) else {
+            return 0;
+        };
+        let Some(ir) = pos
+            .row
+            .checked_sub(self.scrollback_dropped)
+            .map(|r| r as usize)
+        else {
+            return 0;
+        };
+        let indent = pos.col.min((self.cols as usize).saturating_sub(1));
+        if buf_row <= ir || indent == 0 {
+            return 0;
+        }
+        let (_, _, explicit) = self.wrap_cmd(cmd, pos.col, 0);
+        let rel = buf_row - ir - 1;
+        if explicit.get(rel).copied().unwrap_or(true) {
+            indent
+        } else {
+            0
+        }
+    }
+
     fn project_text(&self, use_reported_cmd: bool) -> String {
         let total = self.row_count();
         let reported = if use_reported_cmd && !self.in_alt_screen && self.phase == Phase::Input {
@@ -897,7 +993,7 @@ impl ScreenState {
                         c.append_to(&mut out);
                     }
                 }
-                out.push_str(cmd);
+                out.push_str(&self.wrap_cmd(cmd, ic, 0).0);
                 break;
             }
             let Some(row) = self.row_at(r) else { continue };
@@ -909,11 +1005,18 @@ impl ScreenState {
         out
     }
 
-    fn row_styles(&self, buf_row: usize, line_len_chars: usize, normal: Style) -> Vec<Style> {
+    fn row_styles_from(
+        &self,
+        buf_row: usize,
+        skip_cols: usize,
+        line_len_chars: usize,
+        normal: Style,
+    ) -> Vec<Style> {
         let mut out = Vec::with_capacity(line_len_chars);
         if let Some(row) = self.row_at(buf_row) {
             let len = self.effective_cell_len(buf_row);
-            for cell in &row.cells[..len] {
+            let start = skip_cols.min(len);
+            for cell in &row.cells[start..len] {
                 let st = normal.overlaid(cell.style);
                 let count = cell.char_count();
                 for _ in 0..count {
@@ -1747,6 +1850,18 @@ mod tests {
             "echo u"
         );
         assert!(zr[1].output_inner.is_none());
+    }
+
+    #[test]
+    fn reported_cmd_wraps_like_the_screen() {
+        let mut s = Screen::new(10, 6);
+        s.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\echo abcdefghijklmnop");
+        let raw = s.project_text(false);
+        assert_eq!(raw, "$ echo abc\ndefghijklm\nnop");
+        s.feed(b"\x1b]1337;neo_cmd=21;echo%20abcdefghijklmnop\x1b\\");
+        assert_eq!(s.project_text(true), raw);
+        // The reported cursor now counts the command's inserted line breaks.
+        assert_eq!(s.reported_cmd().unwrap().0, 23);
     }
 
     #[test]

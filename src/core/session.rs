@@ -3243,11 +3243,13 @@ impl Session {
             pane.hscroll
         };
         if !(term_live_or_alt && mode == Mode::Insert) && width > 0 {
-            let col = char_col(
-                &buf.line(line),
-                cursor - buf.text.line_to_char(line),
-                options.tab_width,
-            );
+            let indent = buf.term.as_ref().map_or(0, |t| t.continuation_indent(line));
+            let col = indent
+                + char_col(
+                    &buf.line(line),
+                    cursor - buf.text.line_to_char(line),
+                    options.tab_width,
+                );
             let sso = options.sidescrolloff.min((width - 1) / 2);
             if col < hscroll + sso {
                 hscroll = col.saturating_sub(sso);

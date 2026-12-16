@@ -228,7 +228,8 @@ impl Session {
         } else {
             row
         };
-        let col = p.hscroll + x.saturating_sub(rect.x) as usize;
+        let indent = b.term.as_ref().map_or(0, |t| t.continuation_indent(row));
+        let col = (p.hscroll + x.saturating_sub(rect.x) as usize).saturating_sub(indent);
         let start = text.line_to_char(row);
         let end = line_end(text, row);
         let line: String = text.slice(start..end).chars().collect();

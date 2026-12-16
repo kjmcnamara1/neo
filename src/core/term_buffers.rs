@@ -406,6 +406,9 @@ impl Session {
                 b.clear_history();
                 b.apply_untracked(cs);
             }
+            if let Some(term) = b.term.as_mut() {
+                term.using_reported = use_reported;
+            }
             let term = b.term.as_ref().expect("term checked above");
             let cur_pos = term.screen.cursor_char(&b.text);
             let cmd_start = term.editable_start(&b.text);
@@ -576,14 +579,21 @@ impl Session {
             return;
         }
 
-        let text = b.text.clone();
-        let len = text.len_chars();
-        let cur_pty = term.screen.cursor_char(&text);
+        let mut text = b.text.clone();
+        let mut len = text.len_chars();
         let cmd_start = term.editable_start(&text);
         let alt = term.in_alt_screen();
         let draft_dirty = term.draft_dirty;
+        let cur_pty = if !draft_dirty
+            && term.using_reported
+            && let (Some(cs), Some((rep_cur, _))) = (cmd_start, term.screen.reported_cmd())
+        {
+            (cs + rep_cur).min(len)
+        } else {
+            term.screen.cursor_char(&text)
+        };
 
-        let (next_sel, local_insert, jump_live) = match (alt, cmd_start, pos) {
+        let (mut next_sel, local_insert, jump_live) = match (alt, cmd_start, pos) {
             (true, _, _) | (_, None, _) => {
                 (Selection::single(Range::new(cur_pty, cur_pty)), false, true)
             }
@@ -625,10 +635,40 @@ impl Session {
             }
         };
 
-        if let Some(b) = self.buffer_mut(buf)
-            && let Some(t) = b.term.as_mut()
-        {
-            t.local_insert = local_insert;
+        let mut live_sync_cs = None;
+        if let Some(b) = self.buffer_mut(buf) {
+            let cs = if let Some(t) = b.term.as_mut() {
+                t.local_insert = local_insert;
+                if !local_insert && !draft_dirty {
+                    t.using_reported = false;
+                    t.screen.clear_reported_cmd();
+                    let projected = t.screen.project_text(false);
+                    diff_changeset(&b.text, &projected)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(cs) = cs {
+                b.clear_history();
+                b.apply_untracked(&cs);
+                text = b.text.clone();
+                len = text.len_chars();
+                if let Some(t) = b.term.as_ref() {
+                    let cur_live = t.screen.cursor_char(&text);
+                    next_sel = Selection::single(Range::new(cur_live, cur_live));
+                }
+                live_sync_cs = Some(cs);
+            }
+        }
+        if let Some(cs) = live_sync_cs {
+            self.sync_panes(None, buf, &cs);
+            for pid in self.panes_on(buf) {
+                if let Some(pane) = self.pane_mut(pid) {
+                    pane.jumps.map(buf, &cs);
+                }
+            }
         }
         let h = self.text_rect(w, focus).map_or(24, |r| r.height as usize);
         if let Some(pane) = self.pane_mut(focus) {
@@ -1087,6 +1127,7 @@ impl Session {
                     t.screen.resize(cols, rows);
                     if !t.draft_dirty {
                         let use_reported = !any_insert && t.screen.reported_cmd().is_some();
+                        t.using_reported = use_reported;
                         let projected = t.screen.project_text(use_reported);
                         diff_changeset(&b.text, &projected)
                     } else {

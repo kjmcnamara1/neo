@@ -475,4 +475,202 @@ mod tests {
         assert_eq!(screen.phase(), crate::term::screen::Phase::Input);
         p.stop(BufferId(4));
     }
+
+    fn verify_shell_zones(cmd: &str, expect_cmd_query: bool) {
+        if Command::new(cmd).arg("--version").output().is_err() {
+            return;
+        }
+        let (mut p, rx) = procs();
+        p.spawn(spawn_req(5, Some(cmd), 80, 24));
+        let mut screen = crate::term::screen::Screen::new(80, 24);
+        let wait_input = |screen: &mut crate::term::screen::Screen, p: &TermProcs| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok((BufferId(5), TermIn::Output(b))) => {
+                        screen.feed(&b);
+                        for reply in screen.take_replies() {
+                            p.write(BufferId(5), reply);
+                        }
+                        if screen.phase() == crate::term::screen::Phase::Input
+                            && screen
+                                .zones()
+                                .last()
+                                .is_some_and(|z| z.input_start.is_some())
+                        {
+                            return true;
+                        }
+                    }
+                    Ok((BufferId(5), TermIn::Exited(_))) => return false,
+                    _ => {}
+                }
+            }
+            false
+        };
+        assert!(wait_input(&mut screen, &p), "{cmd} never reached Input");
+        p.write(BufferId(5), b"echo NEO_ZONE_OK\r".to_vec());
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_zone2 = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok((BufferId(5), TermIn::Output(b))) => {
+                    screen.feed(&b);
+                    for reply in screen.take_replies() {
+                        p.write(BufferId(5), reply);
+                    }
+                    if screen.zones().len() >= 2
+                        && screen.phase() == crate::term::screen::Phase::Input
+                        && screen
+                            .zones()
+                            .last()
+                            .is_some_and(|z| z.input_start.is_some())
+                    {
+                        saw_zone2 = true;
+                        break;
+                    }
+                }
+                Ok((BufferId(5), TermIn::Exited(_))) => break,
+                _ => {}
+            }
+        }
+        assert!(saw_zone2, "{cmd} zones: {:?}", screen.zones());
+        let text = screen.project_text(false);
+        let text_rope = ropey::Rope::from_str(&text);
+        let zr = screen.zone_ranges(&text_rope);
+        assert!(
+            zr.iter()
+                .any(|z| z.output_inner.as_ref().is_some_and(|r| text_rope
+                    .slice(r.clone())
+                    .to_string()
+                    .contains("NEO_ZONE_OK"))),
+            "{cmd} output zone missing in {text:?}: {zr:?}"
+        );
+        if expect_cmd_query {
+            p.write(BufferId(5), b"hello".to_vec());
+            p.write(BufferId(5), crate::term::QUERY_CMD_SEQ.to_vec());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && screen.reported_cmd().is_none() {
+                if let Ok((BufferId(5), TermIn::Output(b))) =
+                    rx.recv_timeout(Duration::from_millis(100))
+                {
+                    screen.feed(&b);
+                }
+            }
+            assert_eq!(screen.reported_cmd(), Some((5, "hello")), "{cmd} neo_cmd");
+        }
+        p.stop(BufferId(5));
+    }
+
+    #[test]
+    fn explicit_bash_and_zsh_emit_zones_and_support_editing() {
+        verify_shell_zones("bash", false);
+        verify_shell_zones("zsh", true);
+    }
+
+    #[test]
+    fn zsh_multiline_ps2_keeps_all_lines_on_cmd_query() {
+        if Command::new("zsh").arg("--version").output().is_err() {
+            return;
+        }
+        let (mut p, rx) = procs();
+        p.spawn(spawn_req(6, Some("zsh"), 80, 24));
+        let mut screen = crate::term::screen::Screen::new(80, 24);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Ok((BufferId(6), TermIn::Output(b))) =
+                rx.recv_timeout(Duration::from_millis(100))
+            {
+                screen.feed(&b);
+                for reply in screen.take_replies() {
+                    p.write(BufferId(6), reply);
+                }
+                if screen.phase() == crate::term::screen::Phase::Input
+                    && screen
+                        .zones()
+                        .last()
+                        .is_some_and(|z| z.input_start.is_some())
+                {
+                    break;
+                }
+            }
+        }
+        assert_eq!(screen.phase(), crate::term::screen::Phase::Input);
+        p.write(BufferId(6), b"echo \"foo\rbar\rbaz\"".to_vec());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok((BufferId(6), TermIn::Output(b))) =
+                rx.recv_timeout(Duration::from_millis(100))
+            {
+                screen.feed(&b);
+                if screen.project_text(false).contains("baz\"") {
+                    break;
+                }
+            }
+        }
+        p.write(BufferId(6), crate::term::QUERY_CMD_SEQ.to_vec());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && screen.reported_cmd().is_none() {
+            if let Ok((BufferId(6), TermIn::Output(b))) =
+                rx.recv_timeout(Duration::from_millis(100))
+            {
+                screen.feed(&b);
+            }
+        }
+        let projected = screen.project_text(true);
+        assert!(projected.contains("echo \"foo"), "{projected:?}");
+        assert!(projected.contains("bar"), "{projected:?}");
+        assert!(projected.contains("baz\""), "{projected:?}");
+        p.stop(BufferId(6));
+    }
+
+    #[test]
+    fn bash_multiline_prompt_keeps_first_line_editable() {
+        if Command::new("bash").arg("--version").output().is_err() {
+            return;
+        }
+        let (mut p, rx) = procs();
+        p.spawn(spawn_req(7, Some("bash"), 80, 24));
+        let mut screen = crate::term::screen::Screen::new(80, 24);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Ok((BufferId(7), TermIn::Output(b))) =
+                rx.recv_timeout(Duration::from_millis(100))
+            {
+                screen.feed(&b);
+                for reply in screen.take_replies() {
+                    p.write(BufferId(7), reply);
+                }
+                if screen.phase() == crate::term::screen::Phase::Input
+                    && screen
+                        .zones()
+                        .last()
+                        .is_some_and(|z| z.input_start.is_some())
+                {
+                    break;
+                }
+            }
+        }
+        assert_eq!(screen.phase(), crate::term::screen::Phase::Input);
+        p.write(BufferId(7), b"echo \"foo\rbar\rbaz\"".to_vec());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok((BufferId(7), TermIn::Output(b))) =
+                rx.recv_timeout(Duration::from_millis(100))
+            {
+                screen.feed(&b);
+                if screen.project_text(false).contains("baz\"") {
+                    break;
+                }
+            }
+        }
+        let text = screen.project_text(false);
+        let rope = ropey::Rope::from_str(&text);
+        let zr = screen.zone_ranges(&rope);
+        let cmd = zr.last().and_then(|z| z.command.as_ref()).expect("command");
+        let cmd_text = rope.slice(cmd.clone()).to_string();
+        assert!(cmd_text.contains("echo \"foo"), "{cmd_text:?}");
+        assert!(cmd_text.contains("bar"), "{cmd_text:?}");
+        assert!(cmd_text.contains("baz\""), "{cmd_text:?}");
+        p.stop(BufferId(7));
+    }
 }

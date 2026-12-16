@@ -23,6 +23,7 @@ pub struct Terminal {
     pub has_cmd_query: bool,
     pub draft_dirty: bool,
     pub local_insert: bool,
+    pub using_reported: bool,
     pub exited: bool,
     pub exit_code: Option<i32>,
     /// The foreground process's working directory (OSC 7 or the server).
@@ -47,12 +48,15 @@ impl Terminal {
         shell_integration: bool,
         has_cmd_query: bool,
     ) -> Self {
+        let mut screen = Screen::new(cols, rows);
+        screen.set_indent_continuations(program == "fish");
         Terminal {
-            screen: Screen::new(cols, rows),
+            screen,
             shell_integration,
             has_cmd_query,
             draft_dirty: false,
             local_insert: false,
+            using_reported: false,
             exited: false,
             exit_code: None,
             cwd,
@@ -96,6 +100,15 @@ impl Terminal {
 
     pub fn in_alt_screen(&self) -> bool {
         self.screen.in_alt_screen()
+    }
+
+    /// Visual column indent added to continuation lines of the current command
+    /// when `b.text` holds a `reported_cmd` projection (e.g. fish).
+    pub fn continuation_indent(&self, buf_row: usize) -> usize {
+        if !self.using_reported {
+            return 0;
+        }
+        self.screen.continuation_indent(buf_row)
     }
 
     /// Start char index of the editable command line on the primary screen

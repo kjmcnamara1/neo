@@ -933,3 +933,176 @@ fn terminal_readonly_and_editable_act_as_separate_halves() {
     keys(&mut f, "x");
     assert!(f.sel().primary().from() < cs && f.sel().primary().to() > cs);
 }
+
+#[test]
+fn escaped_wrapped_prompt_keeps_all_rows() {
+    let mut f = tx();
+    let buf = create_term(&mut f, true, true);
+    // A command line wider than the 80-column screen wraps to two rows.
+    let cmd = format!("echo {}", "x".repeat(100));
+    f.s.term_input(
+        buf,
+        TermIn::Output(format!("\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\{cmd}").into_bytes()),
+    );
+    let before = f.text();
+    assert_eq!(before.lines().count(), 2, "{before:?}");
+    keys(&mut f, "a");
+    let _ = f.s.take_term_outbox();
+    press(&mut f, KeyCode::Esc);
+    assert!(
+        f.s.take_term_outbox()
+            .contains(&TermOut::Write(buf, QUERY_CMD_SEQ.to_vec()))
+    );
+    // The shell reports its one-line command line; the projection must wrap it
+    // back onto the two screen rows.
+    f.s.term_input(
+        buf,
+        TermIn::Output(format!("\x1b]1337;neo_cmd={};{cmd}\x1b\\", cmd.len()).into_bytes()),
+    );
+    assert_eq!(f.text(), before);
+}
+
+#[test]
+fn multiline_prompt_survives_esc_and_reenter_insert() {
+    let mut f = tx();
+    let buf = create_term(&mut f, true, true);
+    // Enter Insert mode and draw a 3-line fish-style indented command prompt.
+    keys(&mut f, "a");
+    f.s.term_input(
+        buf,
+        TermIn::Output(
+            b"\x1b]133;A\x1b\\>> \x1b]133;B\x1b\\echo \"foo\r\n   bar\r\n   baz\"".to_vec(),
+        ),
+    );
+    let live_screen = f.text();
+    assert_eq!(live_screen, ">> echo \"foo\n   bar\n   baz\"");
+    let _ = f.s.take_term_outbox();
+
+    // Esc exits to Normal and queries the command line; shell reports all 3 lines (%0A).
+    press(&mut f, KeyCode::Esc);
+    assert_eq!(f.mode(), Mode::Normal);
+    assert_eq!(
+        f.s.take_term_outbox(),
+        vec![TermOut::Write(buf, QUERY_CMD_SEQ.to_vec())]
+    );
+    f.s.term_input(
+        buf,
+        TermIn::Output(b"\x1b]1337;neo_cmd=18;echo%20%22foo%0Abar%0Abaz%22\x1b\\".to_vec()),
+    );
+    assert_eq!(f.text(), ">> echo \"foo\nbar\nbaz\"");
+    assert_eq!(f.sel().primary().cursor(), f.text().len());
+
+    // Pressing `A` at the end re-enters live Insert (`TRM`) and immediately
+    // restores the live screen projection and PTY cursor without waiting for Down.
+    keys(&mut f, "A");
+    assert_eq!(f.mode(), Mode::Insert);
+    assert!(!f.s.buffer(buf).unwrap().term.as_ref().unwrap().local_insert);
+    assert_eq!(f.text(), live_screen);
+    assert_eq!(f.sel().primary().cursor(), live_screen.len());
+
+    // Pressing Down forwards directly to the PTY.
+    let _ = f.s.take_term_outbox();
+    press(&mut f, KeyCode::Down);
+    assert_eq!(
+        f.s.take_term_outbox(),
+        vec![TermOut::Write(buf, b"\x1b[B".to_vec())]
+    );
+}
+
+#[test]
+fn multiline_prompt_mid_cursor_enter_insert() {
+    let mut f = tx();
+    let buf = create_term(&mut f, true, true);
+    // PTY cursor is on `b|ar` (1 char into line 2, screen col 4 after 3-space indent).
+    keys(&mut f, "a");
+    f.s.term_input(
+        buf,
+        TermIn::Output(
+            b"\x1b]133;A\x1b\\>> \x1b]133;B\x1b\\echo \"foo\r\n   bar\r\n   baz\"\x1b[A\x1b[3D"
+                .to_vec(),
+        ),
+    );
+    let _ = f.s.take_term_outbox();
+
+    press(&mut f, KeyCode::Esc);
+    f.s.term_input(
+        buf,
+        TermIn::Output(b"\x1b]1337;neo_cmd=11;echo%20%22foo%0Abar%0Abaz%22\x1b\\".to_vec()),
+    );
+    assert_eq!(f.text(), ">> echo \"foo\nbar\nbaz\"");
+    let a_pos = f.text().find("ar\n").unwrap();
+    assert_eq!(f.sel().primary().cursor(), a_pos);
+
+    // `i` at the exact PTY cursor (`b|ar`) enters live PTY Insert (`local_insert = false`).
+    keys(&mut f, "i");
+    assert!(!f.s.buffer(buf).unwrap().term.as_ref().unwrap().local_insert);
+    assert_eq!(f.text(), ">> echo \"foo\n   bar\n   baz\"");
+
+    // `Esc` -> move up to line 1 (`echo "foo`) -> `A` enters local draft mode (`local_insert = true`).
+    press(&mut f, KeyCode::Esc);
+    f.s.term_input(
+        buf,
+        TermIn::Output(b"\x1b]1337;neo_cmd=11;echo%20%22foo%0Abar%0Abaz%22\x1b\\".to_vec()),
+    );
+    keys(&mut f, "k A");
+    assert!(f.s.buffer(buf).unwrap().term.as_ref().unwrap().local_insert);
+    assert_eq!(f.text(), ">> echo \"foo\nbar\nbaz\"");
+    type_str(&mut f, "!");
+    assert_eq!(f.text(), ">> echo \"foo!\nbar\nbaz\"");
+}
+
+#[test]
+fn fish_multiline_prompt_keeps_visual_indent_after_esc() {
+    let mut f = tx();
+    let buf = f.s.create_terminal(
+        f._tmp.path().to_path_buf(),
+        Some("fish".into()),
+        None,
+        80,
+        24,
+    );
+    let _ = f.s.take_term_spawns();
+    f.s.show_buffer(f.w, buf);
+
+    keys(&mut f, "a");
+    f.s.term_input(
+        buf,
+        TermIn::Output(
+            b"\x1b]133;A\x1b\\>> \x1b]133;B\x1b\\echo \"foo\r\n   \x1b[32mbar\x1b[0m\r\n   \x1b[32mbaz\"\x1b[0m"
+                .to_vec(),
+        ),
+    );
+    let _ = f.s.take_term_outbox();
+
+    press(&mut f, KeyCode::Esc);
+    f.s.term_input(
+        buf,
+        TermIn::Output(b"\x1b]1337;neo_cmd=18;echo%20%22foo%0Abar%0Abaz%22\x1b\\".to_vec()),
+    );
+    // The buffer text keeps the clean command (no fake indent spaces), while
+    // rendering preserves fish's 3-column continuation indent and colors.
+    assert_eq!(f.text(), ">> echo \"foo\nbar\nbaz\"");
+    let frame = crate::render::render_window(&f.s, f.w);
+    let lines = frame.grid.lines();
+    assert_eq!(lines[0].trim_end(), ">> echo \"foo");
+    assert_eq!(lines[1].trim_end(), "   bar");
+    assert_eq!(lines[2].trim_end(), "   baz\"");
+    assert_eq!(
+        frame.grid.get(3, 1).style.fg,
+        crate::render::style::Color::Indexed(2)
+    );
+    assert_eq!(frame.cursor, Some((7, 2)));
+
+    // Normal-mode edit on `bar` + Enter flushes without injecting indent spaces.
+    keys(&mut f, "k g h r B");
+    assert_eq!(f.text(), ">> echo \"foo\nBar\nbaz\"");
+    let _ = f.s.take_term_outbox();
+    press(&mut f, KeyCode::Enter);
+    assert_eq!(
+        f.s.take_term_outbox(),
+        vec![TermOut::Write(
+            buf,
+            b"\x1b[24;8~echo \"foo\nBar\nbaz\"\r".to_vec()
+        )]
+    );
+}

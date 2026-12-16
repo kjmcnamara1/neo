@@ -63,3 +63,4 @@ All notable changes to neo are documented here. The format is based on
 - Windowless events (restored buffers' `BufOpen`) run in a window of the buffer's space, so gitsigns signs show after a server restart.
 - `g n`/`g p` (`:bn`/`:bp`) skip unlisted buffers such as the toggle terminal.
 - Git config files (`.gitconfig`, `*.gitconfig`, `.gitmodules`, `.git/config`, `~/.config/git/config`) are detected as `git_config`, so its grammar auto-installs.
+- Multiline and wrapped prompts in `fish`, `zsh`, and `bash` keep all lines on `Esc` (and preserve `fish` continuation indentation visually), re-entering `TRM` immediately restores the live screen, and explicit `:term bash`/`zsh`/`fish` launches enable shell integration (fixing `zsh` `ZDOTDIR` loading and Starship prompt wrapping).

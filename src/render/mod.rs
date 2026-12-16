@@ -1304,7 +1304,8 @@ fn term_styles(
     for row in rows {
         let line_start = buffer.text.line_to_char(row);
         let line_len = buffer.line(row).chars().count();
-        let row_st = term.screen.row_styles(row, line_len, normal);
+        let skip = term.continuation_indent(row);
+        let row_st = term.screen.row_styles_from(row, skip, line_len, normal);
         let rel = line_start.saturating_sub(visible.start);
         for (i, st) in row_st.into_iter().enumerate() {
             let abs = line_start + i;
@@ -1828,9 +1829,15 @@ fn render_pane(
         let line_end = line_start + line.chars().count();
         let glyphs = layout_line(&line, tab_width);
         let is_last_seg = seg.char_end >= line_end - line_start;
-        // Paint-column shift for this segment: continuations start at
-        // the line's indent (breakindent) or column 0.
-        let indent = if wrap_active && breakindent && !first_seg {
+        // Paint-column shift for this segment: terminal continuation lines
+        // align after the prompt, and wrapped lines align at breakindent.
+        let term_indent = buffer
+            .term
+            .as_ref()
+            .map_or(0, |t| t.continuation_indent(idx));
+        let indent = if term_indent > 0 {
+            term_indent
+        } else if wrap_active && breakindent && !first_seg {
             crate::core::display::line_indent(&line, tab_width)
         } else {
             0
