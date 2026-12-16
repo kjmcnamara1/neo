@@ -6,6 +6,8 @@ All notable changes to neo are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
 ### Added
 
 - A lazy.nvim-style plugin manager (`require("neo.plugins").setup{...}` in
