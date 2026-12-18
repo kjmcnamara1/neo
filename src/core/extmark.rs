@@ -184,9 +184,11 @@ impl Extmarks {
         if self.marks.is_empty() {
             return;
         }
+        // Starts are sorted; ends mostly are (a mapper per side).
+        let (mut starts, mut ends) = (cs.map_sorted(), cs.map_sorted());
         for m in &mut self.marks {
-            m.start = cs.map_pos(m.start, Assoc::After);
-            m.end = cs.map_pos(m.end, Assoc::Before).max(m.start);
+            m.start = starts.map(m.start, Assoc::After);
+            m.end = ends.map(m.end, Assoc::Before).max(m.start);
         }
         self.marks.sort_by_key(|m| m.start);
         self.changed();

@@ -8,6 +8,61 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::selection::{Range, Selection};
 
+/// From [`ChangeSet::map_sorted`]: maps positions like `map_pos`,
+/// resuming where the previous position stopped. A position below the
+/// previous one restarts from the first operation (still correct).
+pub struct SortedMapper<'a> {
+    ops: &'a [Operation],
+    /// (op index, old pos, new pos) at the start of that op: the furthest
+    /// point every position at or after `last` passes, whatever its assoc.
+    at: (usize, usize, usize),
+    last: usize,
+}
+
+impl SortedMapper<'_> {
+    pub fn map(&mut self, pos: usize, assoc: Assoc) -> usize {
+        if pos < self.last {
+            self.at = (0, 0, 0);
+        }
+        self.last = pos;
+        let (mut i, mut old, mut new) = self.at;
+        // Saving stops past an insert at `pos` itself: a later `Before`
+        // query at the same position must stop in front of it.
+        let mut save = true;
+        while let Some(op) = self.ops.get(i) {
+            match op {
+                Operation::Retain(n) => {
+                    if pos < old + n {
+                        return new + (pos - old);
+                    }
+                    old += n;
+                    new += n;
+                }
+                Operation::Delete(n) => {
+                    if pos < old + n {
+                        return new;
+                    }
+                    old += n;
+                }
+                Operation::Insert(s) => {
+                    if pos == old {
+                        if assoc == Assoc::Before {
+                            return new;
+                        }
+                        save = false;
+                    }
+                    new += char_len(s);
+                }
+            }
+            i += 1;
+            if save {
+                self.at = (i, old, new);
+            }
+        }
+        new + pos.saturating_sub(old)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
     Retain(usize),
@@ -345,20 +400,31 @@ impl ChangeSet {
         new + pos.saturating_sub(old)
     }
 
+    /// A [`map_pos`](Self::map_pos) for many positions: given them in
+    /// ascending order, it walks the operations once in total.
+    pub fn map_sorted(&self) -> SortedMapper<'_> {
+        SortedMapper {
+            ops: &self.ops,
+            at: (0, 0, 0),
+            last: 0,
+        }
+    }
+
     /// Map every range. A non-collapsed range maps `from()` with `After` and
     /// `to()` with `Before`, so text inserted exactly at a boundary is not
     /// absorbed; direction is preserved. A collapsed range maps with `After`.
     pub fn map_selection(&self, sel: &Selection) -> Selection {
+        let mut map = self.map_sorted();
         let ranges = sel
             .ranges()
             .iter()
             .map(|r| {
                 if r.is_empty() {
-                    let p = self.map_pos(r.head, Assoc::After);
+                    let p = map.map(r.head, Assoc::After);
                     return Range::new(p, p);
                 }
-                let from = self.map_pos(r.from(), Assoc::After);
-                let to = self.map_pos(r.to(), Assoc::Before).max(from);
+                let from = map.map(r.from(), Assoc::After);
+                let to = map.map(r.to(), Assoc::Before).max(from);
                 if r.anchor <= r.head {
                     Range::new(from, to)
                 } else {
@@ -394,6 +460,43 @@ mod tests {
         cs.invert(&orig).apply(&mut t);
         assert_eq!(t, orig);
     }
+    /// `map_sorted` agrees with `map_pos` on random changesets, for
+    /// ascending positions (mixed assoc, repeats) and unsorted ones.
+    #[test]
+    fn map_sorted_matches_map_pos() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..2000 {
+            let len = rnd(30);
+            let mut changes = Vec::new();
+            let mut pos = 0;
+            while pos <= len && rnd(3) > 0 {
+                let from = pos + rnd(len - pos + 1);
+                let to = from + rnd(len - from + 1).min(3);
+                let text = (rnd(2) == 0).then(|| "xy"[..1 + rnd(2)].to_string());
+                changes.push((from, to, text));
+                pos = to + 1;
+            }
+            let cs = ChangeSet::from_changes(len, changes);
+            let assoc = |b: usize| if b == 0 { Assoc::Before } else { Assoc::After };
+            let mut qs: Vec<(usize, Assoc)> = (0..rnd(12))
+                .map(|_| (rnd(len + 2), assoc(rnd(2))))
+                .collect();
+            if rnd(4) > 0 {
+                qs.sort_by_key(|q| q.0);
+            }
+            let mut m = cs.map_sorted();
+            for (p, a) in qs {
+                assert_eq!(m.map(p, a), cs.map_pos(p, a), "{cs:?} at {p} {a:?}");
+            }
+        }
+    }
+
     #[test]
     fn compose_equals_sequential() {
         let mut a = Rope::from("abcdef");
