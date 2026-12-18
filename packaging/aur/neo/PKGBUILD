@@ -1,6 +1,6 @@
 # Maintainer: Kevin McNamara (github.com/kjmcnamara1)
 pkgname=neo
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Helix-style modal terminal editor built like tmux'
 arch=('x86_64' 'aarch64')

@@ -6,6 +6,8 @@ All notable changes to neo are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-18
+
 ### Added
 
 - `&` aligns the cursors: pads before each selection so the cursors line up
