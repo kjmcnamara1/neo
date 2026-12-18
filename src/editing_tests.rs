@@ -146,6 +146,15 @@ fn dial_changes_the_thing_at_or_after_the_cursor() {
         assert_eq!(f.text(), format!("{want}\n"), "{text} {col} {k}");
     }
 
+    // Past 2^53 `tonumber` is inexact: such a number is left alone (and
+    // still the thing at the cursor, so the next number is not changed).
+    for big in ["9007199254740993", "0x20000000000001"] {
+        let mut f = bx(&format!("{big} 5\n"));
+        select(&mut f, &[[0, 0, 0, 1]]);
+        keys(&mut f, "ctrl-a");
+        assert_eq!(f.text(), format!("{big} 5\n"), "{big}");
+    }
+
     let mut f = bx("1\n1\n1\n");
     select(&mut f, &[[0, 0, 0, 1], [1, 0, 1, 1], [2, 0, 2, 1]]);
     keys(&mut f, "g ctrl-a");

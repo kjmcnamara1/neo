@@ -67,11 +67,16 @@ end
 local function decimal(line)
   local out = {}
   for _, m in ipairs(scan(line, "%d+", digit_free, digit_free)) do
-    local n = tonumber(line:sub(m[1], m[2]))
+    local digits = line:sub(m[1], m[2])
+    local n = tonumber(digits)
     out[#out + 1] = {
       m[1],
       m[2],
       function(delta)
+        -- Past 15 digits a double is inexact: leave the number alone.
+        if #digits > 15 then
+          return digits
+        end
         return tostring(math.max(0, n + delta))
       end,
     }
@@ -88,6 +93,10 @@ local function hex(line)
       m[1],
       m[2],
       function(delta)
+        -- Past 13 hex digits a double is inexact: leave the number alone.
+        if #digits > 13 then
+          return line:sub(m[1], m[2])
+        end
         local n = math.max(0, tonumber(digits, 16) + delta)
         local s = string.format(upper and "%X" or "%x", n)
         return line:sub(m[1], m[1] + 1) .. string.rep("0", #digits - #s) .. s
