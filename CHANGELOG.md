@@ -28,8 +28,41 @@ All notable changes to neo are documented here. The format is based on
 
 - Scrolling up (mouse wheel, `z k`, `ctrl-u`) from the bottom of a file no
   longer snaps straight back to the bottom.
+- A terminal program could crash the server with a scroll inside left/right
+  margins; a flood of combining marks no longer freezes it.
+- git runs with `core.fsmonitor=false` (and diffs without external diff or
+  textconv), so opening an untrusted repository cannot run its config's
+  commands.
+- A session file that fails to load is kept as `<name>.json.bad-<secs>`
+  instead of being overwritten.
+- Unsaved buffers that no pane shows are kept in the session file.
+- Saving with sudo writes `<file>.neo-new`, copies owner and mode, then
+  renames it over the target, so a failed or timed-out save never truncates
+  the file; non-UTF-8 paths are refused.
+- A writable file in a read-only directory falls back to the sudo save
+  instead of failing.
+- The plugin manager never overwrites a lockfile it could not parse, writes
+  it atomically, and never deletes a local `dir` plugin or a checkout with
+  changes.
+- `:%s` no longer edits the empty line after a final newline.
+- Incrementing a number too large to represent leaves it unchanged (Rust and
+  `dial`).
+- LSP requests that never get a reply expire after 10 s (`$/cancelRequest`),
+  so semantic tokens and inlay hints keep refreshing.
+- Job timeouts and `--kill-server` kill the job's whole process group.
+- A client that stops reading (suspended) no longer makes the server's
+  memory grow; it gets a full redraw when it resumes.
+- Live grep truncates lines to 500 characters and stops at 100,000 results.
 
 ### Changed
+
+- Typing in large files no longer recomputes folds and indent captures for
+  the whole file on every key (folds are computed on first use; indent
+  captures on Enter); frames no longer hash every diagnostic or scan every
+  extmark.
+- Terminal output and job output arriving together are handled in one batch.
+- Session and undo files are written with mode 0600 and synced.
+- `nucleo-matcher` and `streaming-iterator` dropped as direct dependencies.
 
 - External formatters and the venv selector run asynchronously: format-on-save
   no longer freezes the editor while the formatter runs.

@@ -5,7 +5,10 @@ terminal pane prints or an untrusted folder contains can crash or run code
 in the server, no save path can lose text, and no per-key or per-frame cost
 grows with the whole file when nothing uses the result.
 
-**Status:** planned. Not started.
+**Status:** done (2026-12-18). Deviations are listed at the end under
+"Deviations"; A23 was measured and skipped (1.3 ms per wrapped frame after
+an edit), and `tree-sitter-language` stays (tree-sitter 0.27 has no other
+way to build a `Language` from a dlopen'd pointer).
 
 **Method.** Every fix lands with a regression test that fails before it.
 One commit per numbered item (`fix:`, `perf:`, `chore:`), a line under
@@ -264,3 +267,38 @@ the audit's reproductions (A1 byte sequence, A2 `fsmonitor` repo, A12
 - Not audited, so not planned: most of `render/mod.rs` past line 3450, the
   regex translation in `syntax/predicates.rs`, `syntax/queries.rs`, the
   installer's lock handling, explorer filter/render paths.
+- `:PackUpdate` still `git reset --hard`s a plugin checkout, losing
+  uncommitted edits to tracked files; a lockfile that is valid JSON with
+  non-table entries still errors; a bad lockfile is reported twice at setup.
+- A detaching client whose send queue is full (it stopped reading) misses
+  `Exit` and reports a lost connection instead.
+- Grep hitting `MAX_GREP_ITEMS` finishes like a normal search; the picker
+  does not say the results were cut.
+- The staged sudo write needs GNU `chown`/`chmod --reference`, and `mv`
+  breaks hard links and drops xattrs/SELinux labels.
+- Indent folds still cost one pass per buffer version under the default
+  `foldmethod=indent` (~11 ms per key at 200k lines); incremental folds
+  would fix it.
+
+## Deviations
+
+- 17.1.2: Lua git calls share `neo.text.git(...)`; `git apply` and
+  `git config` use it too.
+- 17.2.2: `hidden` lives on each `SpaceSnap` (restored into its own space's
+  bufferline), restored via `restore_buffer` so it stays modified.
+- 17.2.3: one `sudo -S -- sh -c SUDO_WRITE_SCRIPT sh SRC DST` call; one
+  120 s `SUDO_WRITE_TIMEOUT` for the whole write (safe now that it is
+  staged) instead of a separate password timeout.
+- 17.2.5: no temp clone name; install only removes an empty dir or a clean
+  git checkout, so later removals only touch what that call created.
+- 17.3.2: dial also skips hex over 13 digits.
+- 17.4.1: one `merge_output` helper coalesces job and terminal output.
+- 17.4.4: no clock abstraction; non-decoration requests that expire resolve
+  as a -32800 error so parked format-on-save writes still finish.
+- A24: clamp lives in `Session::image_place` (all callers).
+- 17.5.1: folds are computed lazily and cached by version + tab width (indent)
+  or version + syntax revision (syntax); Enter reads indent captures for a
+  two-line range.
+- 17.5.2: `Buffer.diagnostics` is private behind `diagnostics()` /
+  `diagnostics_mut()`, which bumps `diag_rev`.
+- 17.6: `Buffer::line` also strips a lone CR ending (matches `line_end`).
