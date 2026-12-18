@@ -398,9 +398,32 @@ local function json_decode(text)
   return nil
 end
 
+--- A decoded lockfile: name -> { commit = string?, branch = string? }.
+local function valid_lock(t)
+  if type(t) ~= "table" then
+    return false
+  end
+  for name, e in pairs(t) do
+    if type(name) ~= "string" or type(e) ~= "table" then
+      return false
+    end
+    for _, k in ipairs({ "commit", "branch" }) do
+      if e[k] ~= nil and type(e[k]) ~= "string" then
+        return false
+      end
+    end
+  end
+  return true
+end
+
+-- Set when read_lock reported a bad lockfile and no save has followed:
+-- that save (setup's install) stays quiet, later ones report again.
+local lock_bad_reported = false
+
 local function read_lock()
   lock = {}
   M.lock_bad = false
+  lock_bad_reported = false
   if not lockfile_path then
     return
   end
@@ -409,12 +432,13 @@ local function read_lock()
     return
   end
   local decoded = json_decode(text)
-  if type(decoded) == "table" then
+  if valid_lock(decoded) then
     lock = decoded
   else
     -- Never overwritten while bad: it may hold the only record of the pins.
     M.lock_bad = true
-    report("lockfile " .. lockfile_path .. ": invalid JSON (not updated until fixed)")
+    lock_bad_reported = true
+    report("lockfile " .. lockfile_path .. ": invalid (not updated until fixed)")
   end
 end
 
@@ -423,7 +447,10 @@ local function save_lock()
     return
   end
   if M.lock_bad then
-    report("lockfile " .. lockfile_path .. ": invalid JSON, not saved")
+    if not lock_bad_reported then
+      report("lockfile " .. lockfile_path .. ": invalid, not saved")
+    end
+    lock_bad_reported = false
     return
   end
   local names = {}
@@ -1377,6 +1404,7 @@ function M.setup(specs, opts)
   if M.config.install_missing then
     M.install()
   end
+  lock_bad_reported = false
   finalize()
   install_loader()
   -- `package.path` in reverse load order, so dependencies come first.

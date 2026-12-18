@@ -55,6 +55,9 @@ All notable changes to neo are documented here. The format is based on
 - Live grep truncates lines to 500 characters and stops at 100,000 results.
 - `:PackUpdate` refuses a plugin checkout with uncommitted edits to tracked
   files instead of discarding them.
+- A plugin lockfile whose entries are not objects is treated as invalid (kept,
+  not saved over) instead of raising errors, and an invalid lockfile is
+  reported once at startup.
 
 ### Changed
 
