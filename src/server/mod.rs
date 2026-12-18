@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -38,7 +38,7 @@ type ClientId = u64;
 const MAX_BATCH: usize = 256;
 
 enum Event {
-    Connected(ClientId, Sender<ServerMsg>, JoinHandle<()>, UnixStream),
+    Connected(ClientId, SyncSender<ServerMsg>, JoinHandle<()>, UnixStream),
     Msg(ClientId, ClientMsg),
     Gone(ClientId),
     /// A background grammar install ended.
@@ -63,7 +63,7 @@ enum Event {
 
 struct Client {
     window: Option<WindowId>,
-    tx: Sender<ServerMsg>,
+    tx: SyncSender<ServerMsg>,
     writer: JoinHandle<()>,
     /// A handle on the socket, to unblock a stuck writer at shutdown.
     ctl: UnixStream,
@@ -88,6 +88,10 @@ pub struct Server {
 /// How long after a change the session is saved: one write per burst of
 /// keys, and at most this much lost to a hard kill.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
+
+/// Messages queued per client before frames are dropped (see `reconcile`).
+const CLIENT_QUEUE: usize = 64;
+
 /// How often background disk changes are polled while file buffers are open.
 const DISK_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -755,7 +759,8 @@ fn client_reader(id: ClientId, mut stream: UnixStream, events: Sender<Event>) {
     let (Ok(mut write_stream), Ok(ctl)) = (stream.try_clone(), stream.try_clone()) else {
         return;
     };
-    let (tx, rx): (Sender<ServerMsg>, Receiver<ServerMsg>) = mpsc::channel();
+    // Bounded: a client that stops reading must not grow server memory.
+    let (tx, rx) = mpsc::sync_channel::<ServerMsg>(CLIENT_QUEUE);
     let writer = thread::spawn(move || {
         for msg in rx {
             if write_msg(&mut write_stream, &msg).is_err() {
@@ -858,7 +863,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     // The success reply is flushed by `shutdown`, which joins
                     // every writer before the server exits.
                     let error = session.try_shutdown(force).err();
-                    let _ = client.tx.send(ServerMsg::Exit { error });
+                    let _ = client.tx.try_send(ServerMsg::Exit { error });
                 }
                 ClientMsg::Resize {
                     width,
@@ -902,7 +907,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         // A window that exists but is no longer attached was detached by
         // `:detach`; the window stays in the session.
         Some(w) if session.window(w).is_none_or(|win| !win.is_attached()) => {
-            let _ = c.tx.send(ServerMsg::Exit { error: None });
+            let _ = c.tx.try_send(ServerMsg::Exit { error: None });
             false
         }
         _ => true,
@@ -923,7 +928,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     for (w, primary, text) in session.take_clipboard_outbox() {
         for client in clients.values() {
             if client.window == Some(w) {
-                let _ = client.tx.send(ServerMsg::ClipboardSet {
+                let _ = client.tx.try_send(ServerMsg::ClipboardSet {
                     primary,
                     text: text.clone(),
                 });
@@ -1008,7 +1013,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
             || !uploads.is_empty()
         {
             let upload_ids: Vec<u32> = uploads.iter().map(|u| u.id).collect();
-            let _ = client.tx.send(ServerMsg::Draw {
+            let sent = client.tx.try_send(ServerMsg::Draw {
                 clear,
                 cells,
                 cursor: frame.cursor,
@@ -1019,6 +1024,13 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
                 uploads,
                 scrolls,
             });
+            if let Err(mpsc::TrySendError::Full(_)) = sent {
+                // Dropped: the client is behind, so the next draw is a full one.
+                client.last = None;
+                client.last_cursor = None;
+                client.last_images.clear();
+                continue;
+            }
             client.sent_images.extend(upload_ids);
         }
         client.last_images = frame.images;
@@ -1213,7 +1225,7 @@ impl Drop for InstallGuard {
 fn shutdown(clients: HashMap<ClientId, Client>) {
     let mut writers = Vec::new();
     for (_, c) in clients {
-        let _ = c.tx.send(ServerMsg::Exit { error: None });
+        let _ = c.tx.try_send(ServerMsg::Exit { error: None });
         writers.push((c.writer, c.ctl));
         // c.tx dropped here, which ends the writer once it drains.
     }
@@ -1463,5 +1475,41 @@ mod tests {
         assert_eq!(*id, a);
         assert_eq!(bytes.len(), 4096 * 1000);
         assert_eq!(bytes[4096 * 999], b'9');
+    }
+
+    #[test]
+    fn a_client_that_never_reads_gets_a_bounded_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session = Session::new("t");
+        let w = session.attach(
+            tmp.path(),
+            &crate::core::session::SpaceRequest::Auto,
+            40,
+            10,
+        );
+        let (ctl, _peer) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::sync_channel(CLIENT_QUEUE);
+        let mut clients = HashMap::new();
+        clients.insert(
+            1,
+            Client {
+                window: Some(w),
+                tx,
+                writer: thread::spawn(|| {}),
+                ctl,
+                last: None,
+                last_cursor: None,
+                last_cursor_look: (CursorShape::default(), Color::Reset, false),
+                sent_images: std::collections::HashSet::new(),
+                last_images: Vec::new(),
+            },
+        );
+        for _ in 0..1_000 {
+            clients.get_mut(&1).unwrap().last = None;
+            assert!(!reconcile(&mut session, &mut clients));
+        }
+        assert_eq!(rx.try_iter().count(), CLIENT_QUEUE);
+        // The frame that did not fit forces a full draw next time.
+        assert!(clients[&1].last.is_none());
     }
 }
