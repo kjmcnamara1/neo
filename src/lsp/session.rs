@@ -408,7 +408,7 @@ impl Session {
         let ids: Vec<BufferId> = self.buffers_iter().map(|b| b.id).collect();
         for b in ids {
             if let Some(b) = self.buffer_mut(b) {
-                b.diagnostics.retain(|d| d.client != id);
+                b.diagnostics_mut().retain(|d| d.client != id);
             }
         }
     }
@@ -468,9 +468,10 @@ impl Session {
                 })
             })
             .collect();
-        b.diagnostics.retain(|d| d.client != id);
-        b.diagnostics.append(&mut new);
-        b.diagnostics.sort_by_key(|d| d.range.start);
+        let diags = b.diagnostics_mut();
+        diags.retain(|d| d.client != id);
+        diags.append(&mut new);
+        diags.sort_by_key(|d| d.range.start);
     }
 
     fn lsp_handle(&mut self, id: ClientId, m: Message) {

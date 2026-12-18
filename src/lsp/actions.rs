@@ -350,7 +350,7 @@ impl Session {
             let c = &self.lsp.clients[id];
             let range = chars_to_range(&b.text, span.clone(), c.encoding);
             let diagnostics: Vec<Value> = b
-                .diagnostics
+                .diagnostics()
                 .iter()
                 .filter(|d| {
                     d.client == *id && d.range.start <= span.end && span.start <= d.range.end

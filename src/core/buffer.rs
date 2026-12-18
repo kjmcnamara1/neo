@@ -93,7 +93,10 @@ pub struct Buffer {
     /// taken by `Session::update_lsp`.
     pub lsp_sync: Option<(ropey::Rope, ChangeSet)>,
     /// From language servers, sorted by start; mapped through edits.
-    pub diagnostics: Vec<Diagnostic>,
+    /// Private so every change bumps `diag_rev` (`diagnostics_mut`).
+    diagnostics: Vec<Diagnostic>,
+    /// Bumped on every change to `diagnostics`; render keys on it.
+    diag_rev: u64,
     pub extmarks: crate::core::extmark::Extmarks,
     /// The snippet being filled in (Tab / Shift-Tab jump between stops).
     pub snippet: Option<crate::core::snippet::Active>,
@@ -169,6 +172,7 @@ impl Buffer {
             save_count: 0,
             lsp_sync: None,
             diagnostics: Vec::new(),
+            diag_rev: 0,
             extmarks: Default::default(),
             snippet: None,
             name: None,
@@ -222,6 +226,7 @@ impl Buffer {
             save_count: 0,
             lsp_sync: None,
             diagnostics: Vec::new(),
+            diag_rev: 0,
             extmarks: Default::default(),
             snippet: None,
             name: None,
@@ -284,6 +289,20 @@ impl Buffer {
         s
     }
 
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    /// The diagnostics for changing; counts as a change (`diag_rev`).
+    pub fn diagnostics_mut(&mut self) -> &mut Vec<Diagnostic> {
+        self.diag_rev = self.diag_rev.wrapping_add(1);
+        &mut self.diagnostics
+    }
+
+    pub fn diag_rev(&self) -> u64 {
+        self.diag_rev
+    }
+
     pub fn modified(&self) -> bool {
         if self.nofile {
             return false;
@@ -319,7 +338,7 @@ impl Buffer {
         self.saved_version = self.version;
         self.syntax = None;
         self.lsp_sync = None;
-        self.diagnostics.clear();
+        self.diagnostics_mut().clear();
         self.extmarks.clear_all();
         self.snippet = None;
     }
@@ -386,7 +405,9 @@ impl Buffer {
         if let Some(syntax) = self.syntax.as_mut() {
             syntax.edit(&self.text, cs);
         }
-        diagnostic::map(&mut self.diagnostics, cs);
+        if !self.diagnostics.is_empty() {
+            diagnostic::map(self.diagnostics_mut(), cs);
+        }
         self.extmarks.map(cs);
         if let Some(sn) = self.snippet.as_mut() {
             sn.map(cs);

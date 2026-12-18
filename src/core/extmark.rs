@@ -59,6 +59,12 @@ pub struct Extmarks {
     marks: Vec<Extmark>,
     next: u32,
     rev: u64,
+    /// Marks with `virt_lines`, marks with a `sign`, and the longest
+    /// `end - start`: kept by [`Extmarks::changed`] so render can skip
+    /// work when there are none.
+    virt: usize,
+    signs: usize,
+    max_len: usize,
 }
 
 impl Extmarks {
@@ -68,6 +74,29 @@ impl Extmarks {
 
     pub fn revision(&self) -> u64 {
         self.rev
+    }
+
+    /// Bumps the revision and recounts after any change to `marks`
+    /// (every change is already O(n)).
+    fn changed(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
+        self.virt = self
+            .marks
+            .iter()
+            .filter(|m| !m.virt_lines.is_empty())
+            .count();
+        self.signs = self.marks.iter().filter(|m| m.sign.is_some()).count();
+        self.max_len = self
+            .marks
+            .iter()
+            .map(|m| m.end - m.start)
+            .max()
+            .unwrap_or(0);
+    }
+
+    /// Whether any mark has `virt_lines`.
+    pub fn has_virt_lines(&self) -> bool {
+        self.virt > 0
     }
 
     /// Adds `mark`, or replaces the one with its (`ns`, `id`) when `id`
@@ -84,7 +113,7 @@ impl Extmarks {
         let at = self.marks.partition_point(|m| m.start <= mark.start);
         let id = mark.id;
         self.marks.insert(at, mark);
-        self.rev = self.rev.wrapping_add(1);
+        self.changed();
         id
     }
 
@@ -93,7 +122,7 @@ impl Extmarks {
         self.marks.retain(|m| !(m.ns == ns && m.id == id));
         let removed = self.marks.len() != before;
         if removed {
-            self.rev = self.rev.wrapping_add(1);
+            self.changed();
         }
         removed
     }
@@ -104,7 +133,7 @@ impl Extmarks {
         self.marks
             .retain(|m| !((ns == 0 || m.ns == ns) && chars.contains(&m.start)));
         if self.marks.len() != before {
-            self.rev = self.rev.wrapping_add(1);
+            self.changed();
         }
     }
 
@@ -122,24 +151,28 @@ impl Extmarks {
         }
         self.marks.sort_by_key(|m| m.start);
         if had || added {
-            self.rev = self.rev.wrapping_add(1);
+            self.changed();
         }
     }
 
     pub fn clear_all(&mut self) {
         if !self.marks.is_empty() {
             self.marks.clear();
-            self.rev = self.rev.wrapping_add(1);
+            self.changed();
         }
     }
 
     pub fn has_sign(&self) -> bool {
-        self.marks.iter().any(|m| m.sign.is_some())
+        self.signs > 0
     }
 
     /// Marks that overlap `chars` (or start in it, for empty ones).
     pub fn overlapping(&self, chars: std::ops::Range<usize>) -> impl Iterator<Item = &Extmark> {
-        self.marks
+        // A mark starting more than `max_len` before `chars` ends before it.
+        let skip = self
+            .marks
+            .partition_point(|m| m.start + self.max_len < chars.start);
+        self.marks[skip..]
             .iter()
             .take_while(move |m| m.start < chars.end)
             .filter(move |m| m.end > chars.start || m.start >= chars.start)
@@ -156,7 +189,7 @@ impl Extmarks {
             m.end = cs.map_pos(m.end, Assoc::Before).max(m.start);
         }
         self.marks.sort_by_key(|m| m.start);
-        self.rev = self.rev.wrapping_add(1);
+        self.changed();
     }
 }
 
@@ -217,6 +250,45 @@ mod tests {
         assert_eq!(hit(2..5), [0, 4]);
         assert_eq!(hit(3..4), Vec::<usize>::new());
         assert_eq!(hit(5..20), [6]);
+    }
+
+    /// The virt-line and sign counters and the longest-mark bound follow
+    /// set, delete, map, clear and replace.
+    #[test]
+    fn counters_follow_every_change() {
+        let virt = |s, e| Extmark {
+            virt_lines: vec![vec![("v".into(), None)]],
+            ..mark(1, s, e)
+        };
+        let sign = |s| Extmark {
+            sign: Some("!".into()),
+            ..mark(2, s, s)
+        };
+        let mut m = Extmarks::default();
+        assert!(!m.has_virt_lines() && !m.has_sign());
+        let v = m.set(virt(0, 50));
+        let g = m.set(sign(10));
+        assert!(m.has_virt_lines() && m.has_sign());
+        // The long mark still overlaps a range far past its start.
+        assert_eq!(
+            m.overlapping(40..45).map(|x| x.start).collect::<Vec<_>>(),
+            [0]
+        );
+        assert!(m.del(1, v));
+        assert!(!m.has_virt_lines() && m.has_sign());
+        assert_eq!(m.overlapping(40..45).count(), 0);
+        m.set(virt(5, 6));
+        // Deleting over both marks keeps them (collapsed), counted once.
+        m.map(&ChangeSet::from_changes(60, [(0, 20, None)]));
+        assert!(m.has_virt_lines() && m.has_sign());
+        m.clear(2, 0..usize::MAX);
+        assert!(m.has_virt_lines() && !m.has_sign());
+        m.replace_ns(1, vec![]);
+        assert!(!m.has_virt_lines());
+        m.set(sign(3));
+        m.clear_all();
+        assert!(!m.has_sign());
+        assert!(!m.del(2, g));
     }
 
     #[test]

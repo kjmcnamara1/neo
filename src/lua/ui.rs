@@ -800,7 +800,7 @@ pub(super) fn install<'s>(
             for b in s.buffers_iter() {
                 let Some(path) = &b.path else { continue };
                 let t = &b.text;
-                for d in &b.diagnostics {
+                for d in b.diagnostics() {
                     let (sr, sc) = text::char_to_pos(t, d.range.start);
                     let (er, ec) = text::char_to_pos(t, d.range.end);
                     let e = lua.create_table()?;
@@ -855,11 +855,12 @@ pub(super) fn install<'s>(
                 }
                 // Replaces this source's earlier set; servers' stay.
                 let buf = s.buffer_mut(b).expect("checked");
-                buf.diagnostics.retain(|d| {
+                let diags = buf.diagnostics_mut();
+                diags.retain(|d| {
                     d.client != crate::lsp::LOCAL || d.source.as_deref() != Some(&source)
                 });
-                buf.diagnostics.extend(new);
-                buf.diagnostics.sort_by_key(|d| (d.range.start, d.severity));
+                diags.extend(new);
+                diags.sort_by_key(|d| (d.range.start, d.severity));
                 Ok(())
             }
         ),

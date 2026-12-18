@@ -3542,7 +3542,7 @@ impl Session {
         options.wrap
             || options.sticky_context > 0
             || !pane.folded.is_empty()
-            || buf.extmarks.all().iter().any(|m| !m.virt_lines.is_empty())
+            || buf.extmarks.has_virt_lines()
     }
 
     /// A pane's display inputs: its closed folds and per-line
@@ -4510,8 +4510,8 @@ mod tests {
         let Some(mut f) = syntax_fx() else { return };
         f.s.async_parse_threshold = usize::MAX;
         let body = "(a\n  (b c)\n  d)\n".repeat(200_000 / 3);
-        for (name, ext) in [("syntax", "nt"), ("bigfile", "txt")] {
-            let p = f._tmp.path().join(format!("big.{ext}"));
+        for (name, ext) in [("syntax", "nt"), ("bigfile", "txt"), ("decorated", "nt")] {
+            let p = f._tmp.path().join(format!("{name}.{ext}"));
             let body = if ext == "txt" {
                 body.repeat(2)
             } else {
@@ -4523,6 +4523,33 @@ mod tests {
                 force: false,
             });
             f.s.update_syntax();
+            if name == "decorated" {
+                // 20k diagnostics and 20k highlight extmarks, one per 10 lines.
+                let buf = f.s.buffer_mut(focused_buffer(&f.s, f.w)).unwrap();
+                let starts: Vec<usize> =
+                    (0..20_000).map(|i| buf.text.line_to_char(i * 10)).collect();
+                *buf.diagnostics_mut() = starts
+                    .iter()
+                    .map(|&c| crate::core::diagnostic::Diagnostic {
+                        range: c..c + 2,
+                        severity: crate::core::diagnostic::Severity::Warn,
+                        message: "a fairly long diagnostic message for hashing".into(),
+                        source: None,
+                        code: None,
+                        client: crate::lsp::ClientId(0),
+                    })
+                    .collect();
+                for &c in &starts {
+                    buf.extmarks.set(crate::core::extmark::Extmark {
+                        ns: 1,
+                        id: 0,
+                        start: c,
+                        end: c + 2,
+                        hl: Some("Search".into()),
+                        ..Default::default()
+                    });
+                }
+            }
             let at =
                 f.s.buffer(focused_buffer(&f.s, f.w))
                     .unwrap()
@@ -4548,14 +4575,27 @@ mod tests {
                 draw += t.elapsed();
             }
             f.do_(ExitInsert);
+            // Frames with no edit: the cursor moves within the viewport.
+            let mut idle = std::time::Duration::ZERO;
+            for i in 0..n as usize {
+                let at = f.sel().primary().head;
+                f.set_sel(crate::core::selection::Range::new(
+                    at + i % 2,
+                    at + i % 2 + 1,
+                ));
+                let t = std::time::Instant::now();
+                std::hint::black_box(crate::render::render_window(&f.s, f.w));
+                idle += t.elapsed();
+            }
             let b = f.s.buffer(focused_buffer(&f.s, f.w)).unwrap();
             eprintln!(
-                "perf {name} ({} lines, syntax {}): action {:?}/key, update_syntax {:?}/key, render {:?}/frame",
+                "perf {name} ({} lines, syntax {}): action {:?}/key, update_syntax {:?}/key, render {:?}/frame after an edit, {:?}/frame without",
                 b.line_count(),
                 b.syntax.is_some(),
                 key / n,
                 upd / n,
-                draw / n
+                draw / n,
+                idle / n
             );
         }
     }

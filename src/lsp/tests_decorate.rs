@@ -156,7 +156,7 @@ fn cursor_line_diagnostics_show_below_it() {
         client: super::ClientId(1),
     };
     use crate::core::diagnostic::Severity::{Error, Warn};
-    l.f.s.buffer_mut(b).unwrap().diagnostics = vec![
+    *l.f.s.buffer_mut(b).unwrap().diagnostics_mut() = vec![
         d(0, "w", Warn),
         d(1, "e\nmore", Error),
         d(3, "other", Error),

@@ -391,6 +391,9 @@ pub fn step_display(text: &ropey::Rope, cfg: &Cfg, pos: usize, down: bool) -> us
 /// Virtual-row counts per buffer line from a buffer's extmarks.
 pub fn virt_line_counts(buffer: &Buffer) -> HashMap<usize, usize> {
     let mut out: HashMap<usize, usize> = HashMap::new();
+    if !buffer.extmarks.has_virt_lines() {
+        return out;
+    }
     for m in buffer.extmarks.all() {
         if !m.virt_lines.is_empty() {
             let line = buffer

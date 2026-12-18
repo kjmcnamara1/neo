@@ -330,7 +330,7 @@ impl Session {
             crate::core::options::SignColumn::No => 0,
             crate::core::options::SignColumn::Yes => 2,
             crate::core::options::SignColumn::Auto => {
-                if !buffer.diagnostics.is_empty()
+                if !buffer.diagnostics().is_empty()
                     || buffer.extmarks.has_sign()
                     || !self.buffer_marks(buf).is_empty()
                 {

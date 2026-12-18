@@ -462,7 +462,7 @@ impl Session {
             let t = &b.text;
             let line = t.char_to_line(pane.selection.primary().cursor().min(t.len_chars()));
             let mut ds: Vec<_> = b
-                .diagnostics
+                .diagnostics()
                 .iter()
                 .filter(|d| t.char_to_line(d.range.start.min(t.len_chars())) == line)
                 .collect();

@@ -126,7 +126,7 @@ impl Session {
         let pane = self.pane(focus).expect("focused pane exists");
         let b = self.buffer(buf).expect("pane buffer exists");
         let pos = pane.selection.primary().cursor();
-        let Some(d) = target(&b.diagnostics, pos, jump) else {
+        let Some(d) = target(b.diagnostics(), pos, jump) else {
             return Err(ActionError::Failed("no diagnostics".to_string()));
         };
         let len = b.text.len_chars();

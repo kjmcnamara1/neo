@@ -491,7 +491,7 @@ impl Session {
             let Some(src) = self.buffer(e.buf) else {
                 continue;
             };
-            for d in &src.diagnostics {
+            for d in src.diagnostics() {
                 let r = &d.range;
                 let inside = match r.is_empty() {
                     true => (e.start..e.end).contains(&r.start),

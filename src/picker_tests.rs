@@ -148,7 +148,7 @@ fn diagnostics_picker_jumps_to_the_range() {
     use crate::core::diagnostic::{Diagnostic, Severity};
     let mut f = px();
     let b = f.buffer_of(f.focus());
-    f.s.buffer_mut(b).unwrap().diagnostics = vec![Diagnostic {
+    *f.s.buffer_mut(b).unwrap().diagnostics_mut() = vec![Diagnostic {
         range: 2..4,
         severity: Severity::Warn,
         message: "bad\nthing".into(),
