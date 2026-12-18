@@ -5,10 +5,10 @@ use crate::core::ids::{BufferId, PaneId, WindowId};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::core::items::{Item, ItemLayer, ItemPos, Live, Target, pos_char};
+use crate::core::items::{Item, ItemLayer, ItemPos, Live, Target};
 use crate::core::selection::{Range, Selection};
 use crate::core::session::Session;
-use crate::core::text::last_line;
+use crate::core::text::{last_line, pos_to_char_round_up};
 use crate::finder::{FinderId, FinderJob, FinderMsg, FinderSpec};
 
 impl Session {
@@ -421,8 +421,8 @@ impl Session {
         let b = self.buffer(buf).expect("preview buffer exists");
         let (text, title) = (b.text.clone(), b.display_name());
         let len = text.len_chars();
-        let at = pos.map_or(0, |p| pos_char(&text, p));
-        let range = match end.map(|e| pos_char(&text, e)) {
+        let at = pos.map_or(0, |p| pos_to_char_round_up(&text, p.row, p.col));
+        let range = match end.map(|e| pos_to_char_round_up(&text, e.row, e.col)) {
             Some(e) if pos.is_some() && e > at => Range::new(at, e),
             _ => Range::point(at, len),
         };

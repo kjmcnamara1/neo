@@ -13,7 +13,7 @@ use crate::core::bindings::{Scope, binding_by_name};
 use crate::core::explorer::{Preview, devicon, folder_icon};
 use crate::core::extmark::Extmark;
 use crate::core::ids::{BufferId, PaneId, PanelId, SpaceId, WindowId};
-use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line, pos_char};
+use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line};
 use crate::core::keymap::Binding;
 use crate::core::keyparse::parse_keys;
 use crate::core::layout::{Axis, Dim, Edge, PanelSpec, Place, Tree};
@@ -747,7 +747,7 @@ pub(super) fn install<'s>(
             };
             if let Some(pos) = pos {
                 let t = &s.buffer(buf).expect("shown buffer exists").text;
-                let at = pos_char(t, pos);
+                let at = text::pos_to_char_round_up(t, pos.row, pos.col);
                 let sel = Selection::single(Range::point(at, t.len_chars()));
                 s.go_to(w, buf, sel);
             }

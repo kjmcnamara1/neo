@@ -56,23 +56,6 @@ impl Item {
     }
 }
 
-/// The char index of `pos` in `text`, clamped to the line.
-pub fn pos_char(text: &ropey::Rope, pos: ItemPos) -> usize {
-    let row = pos.row.min(text.len_lines().saturating_sub(1));
-    let start = text.line_to_char(row);
-    let line = crate::core::text::line_end(text, row) - start;
-    let mut bytes = 0;
-    let mut chars = 0;
-    for c in text.slice(start..start + line).chars() {
-        if bytes >= pos.col {
-            break;
-        }
-        bytes += c.len_utf8();
-        chars += 1;
-    }
-    start + chars
-}
-
 /// `text` with line breaks turned into spaces.
 pub fn one_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")

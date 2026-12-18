@@ -278,12 +278,7 @@ pub fn decor_rows(
     if rows.start >= end {
         return Vec::new();
     }
-    let line = |r: usize| {
-        text.line(r)
-            .to_string()
-            .trim_end_matches(['\n', '\r'])
-            .to_string()
-    };
+    let line = |r: usize| crate::core::text::line_without_eol(text, r);
     // `later[k]`: a row after the current one sits at depth `k` before any
     // shallower row. Found for the last row by looking ahead, then carried
     // up a row at a time.
