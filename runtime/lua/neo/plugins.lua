@@ -935,6 +935,13 @@ local function update_one(p)
   if not p.installed then
     return install_one(p)
   end
+  -- checkout() may `reset --hard`: never over edits to tracked files.
+  -- Untracked files (build output) survive a reset, so they don't count.
+  local dirty, se = git(p.dir_path, { "status", "--porcelain", "--untracked-files=no" })
+  if se or dirty ~= "" then
+    report(p.name .. ": " .. (se and ("git status: " .. se) or "uncommitted changes; commit or discard them to update"))
+    return false
+  end
   local before = head_commit(p.dir_path)
   local _, fe = git(p.dir_path, { "fetch", "origin", "--tags", "--force" })
   if fe then

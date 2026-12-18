@@ -53,6 +53,8 @@ All notable changes to neo are documented here. The format is based on
 - A client that stops reading (suspended) no longer makes the server's
   memory grow; it gets a full redraw when it resumes.
 - Live grep truncates lines to 500 characters and stops at 100,000 results.
+- `:PackUpdate` refuses a plugin checkout with uncommitted edits to tracked
+  files instead of discarding them.
 
 ### Changed
 

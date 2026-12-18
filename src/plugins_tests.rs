@@ -612,6 +612,37 @@ fn failed_lockfile_write_leaves_the_old_one() {
 }
 
 #[test]
+fn update_refuses_a_checkout_with_uncommitted_edits() {
+    if !has_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (origin, head1) = repo(&tmp.path().join("origin"), &[("plugin/gp.lua", "")]);
+    let root = tmp.path().join("plugs");
+    let init = format!(
+        "require('neo.plugins').setup({{ {{ url = {}, name = 'gp' }} }}, {{ root = {} }})",
+        q(&origin),
+        q(&root)
+    );
+    let (mut f, _cfg) = bx_with_init(&init);
+    let cloned = root.join("gp");
+    std::fs::write(cloned.join("plugin/gp.lua"), "-- my edit").unwrap();
+    commit_more(&origin, "plugin/gp.lua", "-- v2");
+    lua(
+        &mut f,
+        "local s = require('neo.plugins').update()\
+         assert(#s.updated == 0 and #s.errors == 1, table.concat(s.errors, '\\n'))\
+         assert(s.errors[1]:find('^gp: .*uncommitted'), s.errors[1])",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(cloned.join("plugin/gp.lua")).unwrap(),
+        "-- my edit"
+    );
+    assert_eq!(git(&cloned, &["rev-parse", "HEAD"]), head1);
+}
+
+#[test]
 fn clean_keeps_a_dir_plugin_under_the_root_with_another_name() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("plugs");

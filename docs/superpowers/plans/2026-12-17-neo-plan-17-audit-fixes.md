@@ -267,9 +267,8 @@ the audit's reproductions (A1 byte sequence, A2 `fsmonitor` repo, A12
 - Not audited, so not planned: most of `render/mod.rs` past line 3450, the
   regex translation in `syntax/predicates.rs`, `syntax/queries.rs`, the
   installer's lock handling, explorer filter/render paths.
-- `:PackUpdate` still `git reset --hard`s a plugin checkout, losing
-  uncommitted edits to tracked files; a lockfile that is valid JSON with
-  non-table entries still errors; a bad lockfile is reported twice at setup.
+- A lockfile that is valid JSON with non-table entries still errors; a bad
+  lockfile is reported twice at setup.
 - A detaching client whose send queue is full (it stopped reading) misses
   `Exit` and reports a lost connection instead.
 - Grep hitting `MAX_GREP_ITEMS` finishes like a normal search; the picker
