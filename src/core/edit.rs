@@ -463,7 +463,11 @@ pub fn increment(text: &Rope, sel: &Selection, delta: i64) -> Option<(ChangeSet,
         let neg = a > ls && text.char(a - 1) == '-';
         let start = if neg { a - 1 } else { a };
         let digits: String = text.slice(a..b).chars().collect();
-        let n: i64 = digits.parse::<i64>().unwrap_or(i64::MAX);
+        // Too big for an i64: leave it alone rather than invent a value.
+        let Ok(n) = digits.parse::<i64>() else {
+            which.push(None);
+            continue;
+        };
         let n = if neg { -n } else { n };
         which.push(Some(edits.len()));
         edits.push((start, b, n.saturating_add(delta).to_string()));
@@ -1285,6 +1289,18 @@ mod tests {
         assert_eq!(n.to_string(), "x = 11, y = -1\nnone");
         assert_eq!(after.ranges()[0], Range::new(4, 6));
         assert!(increment(&t, &sel(&[(16, 17)]), 1).is_none());
+        // Too big for an i64: left alone, never replaced by i64::MAX.
+        let t = Rope::from("12345678901234567890123 -9223372036854775809 7");
+        let (cs, after) = increment(&t, &sel(&[(0, 1), (25, 26), (46, 47)]), 1).unwrap();
+        let mut n = t.clone();
+        cs.apply(&mut n);
+        assert_eq!(
+            n.to_string(),
+            "12345678901234567890123 -9223372036854775809 8"
+        );
+        assert_eq!(after.ranges()[0], Range::new(0, 1));
+        let t = Rope::from("12345678901234567890123");
+        assert!(increment(&t, &sel(&[(0, 1)]), 1).is_none());
     }
 
     #[test]

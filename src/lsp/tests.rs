@@ -1011,3 +1011,63 @@ fn write_raw_skips_format_on_save() {
     assert!(l.msg().starts_with("written"), "{}", l.msg());
     assert!(methods(&l.f.s.take_lsp_outbox()).is_empty());
 }
+
+/// Backdates every unanswered request of `id` by `by`, as if that much
+/// time had passed since it went out.
+fn age_requests(l: &mut L, id: ClientId, by: std::time::Duration) {
+    let c = l.f.s.lsp.clients.get_mut(&id).unwrap();
+    for (_, at) in c.pending.values_mut() {
+        *at -= by;
+    }
+    for d in l.f.s.lsp.deco.values_mut() {
+        for r in [&mut d.semantic, &mut d.inlay] {
+            if let Some(at) = r.inflight.as_mut() {
+                *at -= by;
+            }
+        }
+    }
+}
+
+#[test]
+fn unanswered_requests_expire() {
+    use super::decorate::REQUEST_TTL;
+    let mut l = lfx("");
+    let sem = r#"{"textDocumentSync": 2, "semanticTokensProvider": {"full": true,
+        "legend": {"tokenTypes": [], "tokenModifiers": []}}}"#;
+    let (id, _) = l.running("a.fk", "x\n", caps(sem));
+    let pending = |l: &L| l.f.s.lsp.clients[&id].pending.len();
+    assert_eq!(pending(&l), 1);
+    // Still waiting: no second request.
+    assert!(!methods(&l.tick()).contains(&"textDocument/semanticTokens/full".into()));
+    // Past the TTL the buffer is asked about again.
+    age_requests(&mut l, id, REQUEST_TTL);
+    let out = l.tick();
+    assert_eq!(methods(&out), ["textDocument/semanticTokens/full"]);
+    assert_eq!(pending(&l), 2);
+    // Past twice the TTL the first is cancelled and forgotten (and the
+    // second, past the TTL itself, is followed by a third).
+    age_requests(&mut l, id, REQUEST_TTL);
+    let out = l.tick();
+    assert_eq!(
+        methods(&out),
+        ["$/cancelRequest", "textDocument/semanticTokens/full"]
+    );
+    assert_eq!(params(&out, "$/cancelRequest")["id"], 2);
+    let mut ids: Vec<i64> = l.f.s.lsp.clients[&id].pending.keys().copied().collect();
+    ids.sort();
+    assert_eq!(ids, [3, 4]);
+}
+
+#[test]
+fn an_unanswered_format_on_save_still_writes() {
+    let mut l = lfx("format_on_save = true\n");
+    let (id, _) = l.running("a.fk", "a  b\n", caps(FMT_CAPS));
+    l.f.do_(Action::SelectAll);
+    l.f.do_(Action::Delete);
+    l.f.do_(Action::Write { path: None });
+    assert_eq!(on_disk(&l, "a.fk"), "a  b\n");
+    age_requests(&mut l, id, 2 * super::decorate::REQUEST_TTL);
+    l.tick();
+    assert_eq!(on_disk(&l, "a.fk"), "");
+    assert!(l.msg().contains("request timed out"), "{}", l.msg());
+}

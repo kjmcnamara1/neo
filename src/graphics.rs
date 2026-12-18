@@ -88,8 +88,8 @@ pub fn fit(p: &ImagePlacement, cell: Option<(u32, u32)>) -> ImagePlacement {
     let cols = ((iw * scale / cw).round() as u16).clamp(1, p.cols.max(1));
     let rows = ((ih * scale / ch).round() as u16).clamp(1, p.rows.max(1));
     ImagePlacement {
-        x: p.x + (p.cols.saturating_sub(cols)) / 2,
-        y: p.y + (p.rows.saturating_sub(rows)) / 2,
+        x: p.x.saturating_add(p.cols.saturating_sub(cols) / 2),
+        y: p.y.saturating_add(p.rows.saturating_sub(rows) / 2),
         cols,
         rows,
         ..*p
@@ -367,12 +367,15 @@ impl Session {
         if !win.graphics {
             return Err("the terminal has no Kitty graphics support".into());
         }
+        // Kept within the window, so later arithmetic never overflows.
+        let x = x.min(win.width.saturating_sub(1));
+        let y = y.min(win.height.saturating_sub(1));
         let placement = ImagePlacement {
             id,
             x,
             y,
-            cols: cols.max(1),
-            rows: rows.max(1),
+            cols: cols.clamp(1, win.width.saturating_sub(x).max(1)),
+            rows: rows.clamp(1, win.height.saturating_sub(y).max(1)),
             z,
             px,
         };
@@ -560,6 +563,25 @@ mod tests {
         // Unknown cell size: 1:2 cells, fills the box.
         let f = fit(&sq((100, 100)), None);
         assert_eq!((f.cols, f.rows), (20, 10));
+        // A huge box near the u16 limit does not overflow.
+        let huge = ImagePlacement {
+            x: 60000,
+            y: 60000,
+            cols: 60000,
+            rows: 60000,
+            px: (1, 1000),
+            ..p
+        };
+        let f = fit(&huge, None);
+        assert_eq!((f.x, f.cols), (u16::MAX, 120));
+        let f = fit(
+            &ImagePlacement {
+                px: (1000, 1),
+                ..huge
+            },
+            None,
+        );
+        assert_eq!((f.y, f.rows), (u16::MAX, 30));
         assert_eq!(png_size(PNG_1X1), Some((1, 1)));
     }
 
@@ -576,6 +598,14 @@ mod tests {
         let win = f.win();
         assert_eq!(win.images.len(), 1);
         assert_eq!((win.images[0].x, win.images[0].y), (2, 3));
+        // Kept within the window.
+        f.s.image_place(f.w, id, 60000, 60000, 60000, 60000, 0)
+            .unwrap();
+        let i = f.win().images[0];
+        assert_eq!((i.x, i.y, i.cols, i.rows), (79, 23, 1, 1));
+        f.s.image_place(f.w, id, 70, 20, 60000, 60000, 0).unwrap();
+        let i = f.win().images[0];
+        assert_eq!((i.x, i.y, i.cols, i.rows), (70, 20, 10, 4));
         f.s.image_clear(f.w, Some(id));
         assert!(f.win().images.is_empty());
         let _ = SpaceRequest::Auto;

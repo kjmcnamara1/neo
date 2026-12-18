@@ -8,7 +8,7 @@ use ropey::Rope;
 use serde_json::{Value, json};
 
 use super::client::{Client, Doc, State};
-use super::jsonrpc::{Id, METHOD_NOT_FOUND, Message, RpcError};
+use super::jsonrpc::{Id, METHOD_NOT_FOUND, Message, REQUEST_CANCELLED, RpcError};
 use super::pick::ItemsKind;
 use super::position::{
     ContentChange, LspRange, char_to_position, chars_to_range, content_changes, range_to_chars,
@@ -279,7 +279,31 @@ impl Session {
             let win = self.window_for_buffer(buf);
             self.emit_event("LspAttach", win, Some(buf), Some(cname));
         }
+        self.expire_lsp_requests();
         self.update_decorations();
+    }
+
+    /// Ends requests a server never answered as failed ("request timed
+    /// out"), so what waits on them (a parked write, a picker) goes on.
+    /// Decoration requests are only dropped: `update_decorations` asks again.
+    fn expire_lsp_requests(&mut self) {
+        let now = std::time::Instant::now();
+        let ids: Vec<ClientId> = self.lsp.clients.keys().copied().collect();
+        for id in ids {
+            let expired = self.lsp.clients.get_mut(&id).map(|c| c.expire(now));
+            for p in expired.unwrap_or_default() {
+                if !matches!(
+                    p,
+                    Pending::SemanticTokens { .. } | Pending::InlayHints { .. }
+                ) {
+                    let e = RpcError {
+                        code: REQUEST_CANCELLED,
+                        message: "request timed out".into(),
+                    };
+                    self.lsp_reply(id, p, Err(e));
+                }
+            }
+        }
     }
 
     /// The root of a space holding `buf`, else the file's directory.
@@ -482,7 +506,7 @@ impl Session {
                 let Some(c) = self.lsp.clients.get_mut(&id) else {
                     return;
                 };
-                if let Some(p) = c.pending.remove(&n) {
+                if let Some((p, _)) = c.pending.remove(&n) {
                     self.lsp_reply(id, p, result);
                 }
             }

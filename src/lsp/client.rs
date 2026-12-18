@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -63,7 +64,8 @@ pub struct Client {
     pub caps: Value,
     pub encoding: Encoding,
     next_request: i64,
-    pub(crate) pending: HashMap<i64, Pending>,
+    /// Unanswered requests and when each went out.
+    pub(crate) pending: HashMap<i64, (Pending, Instant)>,
     pub docs: BTreeMap<BufferId, Doc>,
     /// Messages held until the initialize reply.
     queue: Vec<Message>,
@@ -114,10 +116,10 @@ impl Client {
         let id = self.next_request;
         self.next_request += 1;
         // `initialize` itself can't wait for the initialize reply.
-        let now = pending == Pending::Initialize;
-        self.pending.insert(id, pending);
+        let first = pending == Pending::Initialize;
+        self.pending.insert(id, (pending, Instant::now()));
         let m = Message::request(id, method, params);
-        if now {
+        if first {
             self.send_now(m)
         } else {
             self.send(m)
@@ -150,12 +152,35 @@ impl Client {
         self.out.extend(queued);
     }
 
+    /// Forgets requests unanswered for twice `REQUEST_TTL`, asking the
+    /// server to cancel each, and returns them. `initialize` and
+    /// `shutdown` wait as long as the server takes.
+    pub(crate) fn expire(&mut self, now: Instant) -> Vec<Pending> {
+        let ttl = 2 * super::decorate::REQUEST_TTL;
+        let mut old: Vec<i64> = self
+            .pending
+            .iter()
+            .filter(|(_, (p, at))| {
+                !matches!(p, Pending::Initialize | Pending::Shutdown)
+                    && now.saturating_duration_since(*at) >= ttl
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        old.sort_unstable();
+        old.into_iter()
+            .filter_map(|id| {
+                self.notify("$/cancelRequest", json!({ "id": id }));
+                self.pending.remove(&id).map(|(p, _)| p)
+            })
+            .collect()
+    }
+
     /// `shutdown` then `exit`; nothing more is sent.
     pub fn stop(&mut self) {
         if self.state == State::Running {
             let id = self.next_request;
             self.next_request += 1;
-            self.pending.insert(id, Pending::Shutdown);
+            self.pending.insert(id, (Pending::Shutdown, Instant::now()));
             self.out.push(Message::request(id, "shutdown", Value::Null));
             self.out.push(Message::notification("exit", Value::Null));
         }
