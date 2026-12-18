@@ -411,21 +411,30 @@ pub(crate) fn save_undo_file(
         return;
     };
     let tmp = target.with_extension(format!("neo-{}.tmp", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &target)
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = write_private(&tmp, &target, &bytes) {
         eprintln!("undo: {}: {e}", target.display());
     }
+}
+
+/// Writes `bytes` to `target` via `tmp` (temp-and-rename) as a 0600 file.
+/// A leftover `tmp` (or a symlink planted there) is removed, never reused:
+/// `mode` only applies to a file this call creates.
+pub(crate) fn write_private(tmp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(tmp);
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(tmp, target)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    res
 }
 
 pub(crate) fn load_undo_file(
@@ -522,6 +531,32 @@ mod tests {
         assert!(s.buffer_for_file(&f.root().join("c.txt")).is_none());
         let w = s.attach(&f.root(), &SpaceRequest::Auto, 80, 24);
         assert!(s.tab_buffers(w).contains(&a), "a is in the bufferline");
+    }
+
+    #[test]
+    fn undo_file_is_private_even_over_a_stale_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f.txt");
+        let target = undo_file_path(tmp.path(), &path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let stale = target.with_extension(format!("neo-{}.tmp", std::process::id()));
+        std::fs::write(&stale, "old").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut buf = crate::core::buffer::Buffer::scratch(BufferId(1));
+        let len = buf.text.len_chars();
+        let sel = Selection::single(Range::point(0, len));
+        buf.edit(
+            ChangeSet::from_changes(len, [(0, len, Some("x".into()))]),
+            &sel,
+            &sel,
+            None,
+        );
+        buf.commit_pending();
+        let (hist, saved) = buf.history_for_save();
+        save_undo_file(tmp.path(), &path, &buf.text, hist, saved);
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     impl Snapshot {
