@@ -190,12 +190,23 @@ local function write_file(path, text)
   if dir then
     sys({ "mkdir", "-p", dir })
   end
-  local f, err = io.open(path, "w")
+  -- Temp file then rename: a failed write never truncates the old file.
+  local tmp = path .. ".tmp"
+  local f, err = io.open(tmp, "w")
   if not f then
     return nil, tostring(err)
   end
-  f:write(text)
-  f:close()
+  local wok, werr = f:write(text)
+  local cok, cerr = f:close()
+  if not wok or not cok then
+    os.remove(tmp)
+    return nil, tostring(werr or cerr)
+  end
+  local rok, rerr = os.rename(tmp, path)
+  if not rok then
+    os.remove(tmp)
+    return nil, tostring(rerr)
+  end
   return true
 end
 
@@ -389,6 +400,7 @@ end
 
 local function read_lock()
   lock = {}
+  M.lock_bad = false
   if not lockfile_path then
     return
   end
@@ -400,12 +412,18 @@ local function read_lock()
   if type(decoded) == "table" then
     lock = decoded
   else
-    report("lockfile " .. lockfile_path .. ": invalid JSON")
+    -- Never overwritten while bad: it may hold the only record of the pins.
+    M.lock_bad = true
+    report("lockfile " .. lockfile_path .. ": invalid JSON (not updated until fixed)")
   end
 end
 
 local function save_lock()
   if not lockfile_path then
+    return
+  end
+  if M.lock_bad then
+    report("lockfile " .. lockfile_path .. ": invalid JSON, not saved")
     return
   end
   local names = {}
@@ -429,7 +447,7 @@ local function save_lock()
   lines[#lines + 1] = "}"
   local ok, err = write_file(lockfile_path, table.concat(lines, "\n") .. "\n")
   if not ok then
-    report("lockfile: " .. tostring(err))
+    report("lockfile " .. lockfile_path .. ": " .. tostring(err))
   end
 end
 
@@ -812,6 +830,30 @@ local function checkout(p)
   return true
 end
 
+--- Whether install may replace `path`: an empty directory, or a git
+--- checkout with nothing uncommitted. Anything else may be the user's.
+local function replaceable(path)
+  local r = sys({ "ls", "-A", path })
+  if r.status ~= 0 then
+    return false, last_line(r.stderr)
+  end
+  local entries = "\n" .. trim(r.stdout) .. "\n"
+  if entries == "\n\n" then
+    return true
+  end
+  if not entries:find("\n.git\n", 1, true) then
+    return false, "not a git checkout"
+  end
+  local st = sys({ M.config.git, "--git-dir=" .. path .. "/.git", "--work-tree=" .. path, "status", "--porcelain" })
+  if st.status ~= 0 then
+    return false, "git status: " .. (st.error or last_line(st.stderr))
+  end
+  if trim(st.stdout) ~= "" then
+    return false, "uncommitted changes"
+  end
+  return true
+end
+
 local function install_one(p)
   if p.disabled or p.dir then
     return false
@@ -824,8 +866,13 @@ local function install_one(p)
   if p.installed then
     return false
   end
-  if is_dir(p.dir_path) then
-    sys({ "rm", "-rf", p.dir_path }) -- a partial/corrupt clone
+  if sys({ "ls", "-Ad", p.dir_path }).status == 0 then
+    local ok, why = replaceable(p.dir_path)
+    if not ok then
+      report(p.name .. ": " .. p.dir_path .. " is in the way (" .. why .. "); move it to reinstall")
+      return false
+    end
+    sys({ "rm", "-rf", p.dir_path }) -- an empty dir or a clean partial clone
   end
   sys({ "mkdir", "-p", M.config.root })
   local argv = { M.config.git, "clone", "-q" }
@@ -1190,9 +1237,17 @@ function M.clean()
   if not is_dir(M.config.root) then
     return { removed = removed }
   end
+  -- A local `dir` plugin may live under the root under another name.
+  local keep = {}
+  for _, p in pairs(by_name) do
+    if p.dir_path then
+      keep[(p.dir_path:gsub("/+$", ""))] = true
+    end
+  end
+  local root = M.config.root:gsub("/+$", "")
   for _, entry in ipairs(ls(M.config.root)) do
-    if valid_name(entry) and not by_name[entry] then
-      local path = M.config.root .. "/" .. entry
+    local path = root .. "/" .. entry
+    if valid_name(entry) and not by_name[entry] and not keep[path] then
       if is_dir(path) then
         local r = sys({ "rm", "-rf", path })
         if r.status == 0 then

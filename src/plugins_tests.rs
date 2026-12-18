@@ -543,3 +543,144 @@ fn runtime_dirs_include_installed_plugin_dirs_sorted() {
     assert!(pos("aaa") < pos("bbb"), "{dirs:?}");
     assert!(!dirs.contains(&root.join("afile")));
 }
+
+/// `bx_with_init("")` plus `setup(spec, { root })` run from Lua, so setup
+/// errors land in `M.errors` instead of failing `bx_with_init`.
+fn bx_setup(specs: &str, root: &Path) -> (Fx, PathBuf) {
+    let (mut f, cfg) = bx_with_init("");
+    let code = format!(
+        "require('neo.plugins').setup({{ {specs} }}, {{ root = {} }})",
+        q(root)
+    );
+    lua(&mut f, &code).unwrap();
+    (f, cfg)
+}
+
+fn errors_mention(f: &mut Fx, needle: &str) {
+    let code = format!(
+        "local e = table.concat(require('neo.plugins').errors, '\\n')\
+         assert(e:find({}, 1, true), e)",
+        q(Path::new(needle))
+    );
+    lua(f, &code).unwrap();
+}
+
+#[test]
+fn corrupt_lockfile_survives_clean_byte_for_byte() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mine = local_plugin(tmp.path(), "mine", &[("plugin/mine.lua", "")]);
+    let root = tmp.path().join("plugs");
+    std::fs::create_dir_all(&root).unwrap();
+    let (mut f, cfg) = bx_with_init("");
+    let lockfile = cfg.join("pack-lock.json");
+    let corrupt = "{ \"gp\": { \"commit\": \"abc\" ,, oops\n";
+    std::fs::write(&lockfile, corrupt).unwrap();
+    let code = format!(
+        "require('neo.plugins').setup({{ {{ dir = {} }} }}, {{ root = {} }})",
+        q(&mine),
+        q(&root)
+    );
+    lua(&mut f, &code).unwrap();
+    lua(&mut f, "require('neo.plugins').command('clean')").unwrap();
+    assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), corrupt);
+    lua(&mut f, "assert(require('neo.plugins').lock_bad)").unwrap();
+    errors_mention(&mut f, &lockfile.display().to_string());
+}
+
+#[test]
+fn failed_lockfile_write_leaves_the_old_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mine = local_plugin(tmp.path(), "mine", &[("plugin/mine.lua", "")]);
+    let root = tmp.path().join("plugs");
+    std::fs::create_dir_all(&root).unwrap();
+    let (mut f, cfg) = bx_with_init("");
+    let lockfile = cfg.join("pack-lock.json");
+    // Not save_lock's own formatting, so any rewrite changes the bytes.
+    let old = "{\"stale\":{\"commit\":\"abc\"}}";
+    std::fs::write(&lockfile, old).unwrap();
+    // The temp file can't be created: the write fails before the rename.
+    std::fs::create_dir_all(cfg.join("pack-lock.json.tmp")).unwrap();
+    let code = format!(
+        "require('neo.plugins').setup({{ {{ dir = {} }} }}, {{ root = {} }})",
+        q(&mine),
+        q(&root)
+    );
+    lua(&mut f, &code).unwrap();
+    lua(&mut f, "require('neo.plugins').clean()").unwrap();
+    assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), old);
+    errors_mention(&mut f, "lockfile");
+}
+
+#[test]
+fn clean_keeps_a_dir_plugin_under_the_root_with_another_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("plugs");
+    let dir = local_plugin(&root, "checkout", &[("plugin/x.lua", "")]);
+    let specs = format!("{{ dir = {}, name = 'renamed' }}", q(&dir));
+    let (mut f, _cfg) = bx_setup(&specs, &root);
+    lua(
+        &mut f,
+        "local s = require('neo.plugins').clean()\
+         assert(#s.removed == 0, table.concat(s.removed, ','))",
+    )
+    .unwrap();
+    assert!(dir.join("plugin/x.lua").exists());
+}
+
+#[test]
+fn install_never_removes_a_non_git_directory_with_files() {
+    if !has_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (origin, _head) = repo(&tmp.path().join("origin"), &[("plugin/gp.lua", "")]);
+    let root = tmp.path().join("plugs");
+    let mine = local_plugin(&root, "gp", &[("notes.txt", "mine")]);
+    // An empty directory in the way is fine to clone over.
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+    let specs = format!(
+        "{{ url = {o}, name = 'gp' }}, {{ url = {o}, name = 'empty' }}",
+        o = q(&origin)
+    );
+    let (mut f, _cfg) = bx_setup(&specs, &root);
+    assert_eq!(
+        std::fs::read_to_string(mine.join("notes.txt")).unwrap(),
+        "mine"
+    );
+    assert!(!mine.join(".git").exists());
+    assert!(root.join("empty/.git").exists());
+    errors_mention(&mut f, "gp: ");
+}
+
+#[test]
+fn dirty_clone_survives_a_forced_reinstall() {
+    if !has_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (origin, _head) = repo(&tmp.path().join("origin"), &[("plugin/gp.lua", "")]);
+    let root = tmp.path().join("plugs");
+    std::fs::create_dir_all(&root).unwrap();
+    let clone = root.join("gp");
+    git(&root, &["clone", "-q", &origin.display().to_string(), "gp"]);
+    std::fs::write(clone.join("plugin/gp.lua"), "-- local edit").unwrap();
+    // An unreadable `.git` makes the clone look uninstalled, which is
+    // what sends install_one to replace it.
+    use std::os::unix::fs::PermissionsExt;
+    let dotgit = clone.join(".git");
+    std::fs::set_permissions(&dotgit, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&dotgit).is_ok() {
+        eprintln!("skipping: running as root");
+        std::fs::set_permissions(&dotgit, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let specs = format!("{{ url = {}, name = 'gp' }}", q(&origin));
+    let (mut f, _cfg) = bx_setup(&specs, &root);
+    lua(&mut f, "require('neo.plugins').command('install gp')").unwrap();
+    std::fs::set_permissions(&dotgit, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(clone.join("plugin/gp.lua")).unwrap(),
+        "-- local edit"
+    );
+    errors_mention(&mut f, "gp: ");
+}
