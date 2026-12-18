@@ -308,7 +308,6 @@ pub fn decor_rows(
     let mut out = Vec::with_capacity(end - rows.start);
     let mut next_depth = None;
     let walk = ex.walk.as_ref().filter(|l| !l.query().is_empty());
-    let mut matcher = walk.map(|_| ItemLayer::matcher());
     for r in (rows.start..end).rev() {
         let l = line(r);
         if let Some(e) = next_depth {
@@ -321,10 +320,10 @@ pub fn decor_rows(
             next_depth = depth;
         }
         let mut d = row_decor(&l, r == 0, depth, &later, ex);
-        if let (Some(walk), Some(m)) = (walk, matcher.as_mut())
+        if let Some(walk) = walk
             && r > 0
         {
-            d.hits = name_hits(&l, &d, ex, walk, m);
+            d.hits = name_hits(&l, &d, ex, walk);
         }
         out.push(d);
     }
@@ -334,13 +333,7 @@ pub fn decor_rows(
 
 /// The chars of `line`'s name that `walk`'s query matches in its path
 /// (relative to the root, as the filter matched it).
-fn name_hits(
-    line: &str,
-    d: &RowDecor,
-    ex: &Explorer,
-    walk: &ItemLayer,
-    m: &mut nucleo::Matcher,
-) -> Vec<usize> {
+fn name_hits(line: &str, d: &RowDecor, ex: &Explorer, walk: &ItemLayer) -> Vec<usize> {
     let pl = parse_line(line);
     let Some(e) = pl.id.and_then(|id| ex.entries.get(&id)) else {
         return Vec::new();
@@ -354,7 +347,7 @@ fn name_hits(
     let Some(off) = rel.chars().count().checked_sub(name_len) else {
         return Vec::new();
     };
-    walk.match_indices(&rel, m)
+    walk.match_indices(&rel)
         .into_iter()
         .filter_map(|i| (i as usize).checked_sub(off))
         .map(|i| d.name.start + i)
