@@ -32,12 +32,23 @@ impl Default for TermCell {
     }
 }
 
+/// Combining marks kept per cell; later ones are dropped.
+const MAX_EXTRA: usize = 16;
+
 impl TermCell {
     fn is_default_blank(&self) -> bool {
         self.ch == ' ' && self.extra.is_none() && self.width == 1 && self.style == Style::default()
     }
 
     fn push_extra(&mut self, c: char) {
+        // A flood of combining marks would make every append O(n).
+        if self
+            .extra
+            .as_ref()
+            .is_some_and(|e| e.chars().count() >= MAX_EXTRA)
+        {
+            return;
+        }
         let mut s = self
             .extra
             .take()
@@ -503,7 +514,7 @@ impl ScreenState {
             }
         } else {
             let grid = self.active_grid_mut();
-            for r in top..=(bottom - n) {
+            for r in top..(bottom + 1 - n) {
                 for c in left..=right {
                     grid[r].cells[c] = grid[r + n].cells[c].clone();
                 }
@@ -1998,5 +2009,63 @@ mod tests {
         // Save/restore cursor still works once `?69l` turned off DECLRMM.
         s.feed(b"\x1b[2;3H\x1b[s\x1b[4;1H\x1b[uZ");
         assert_eq!(s.row_at(1).unwrap().cells[2].ch, 'Z');
+    }
+
+    #[test]
+    fn margin_scroll_by_whole_region_does_not_underflow() {
+        let mut s = Screen::new(12, 1);
+        s.feed(b"abcdefghijkl");
+        s.feed(b"\x1b[?69h\x1b[2;10s\x1b[1;1H\x1b[9S\n");
+        assert_eq!(s.project_text(false), "a         kl");
+    }
+
+    #[test]
+    fn random_csi_sequences_never_panic() {
+        const FINALS: &[u8] = b"@ABCDEFGHIJKLMPSTXZ`abcdefghlmnqrsu";
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |m: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % m
+        };
+        let mut s = Screen::new(80, 24);
+        for _ in 0..20_000 {
+            let mut seq = b"\x1b[".to_vec();
+            if next(4) == 0 {
+                seq.push(b'?');
+            }
+            for i in 0..next(4) {
+                if i > 0 {
+                    seq.push(b';');
+                }
+                let v = match next(3) {
+                    0 => next(4),
+                    1 => next(30),
+                    _ => next(70_000),
+                };
+                seq.extend(v.to_string().bytes());
+            }
+            seq.push(FINALS[next(FINALS.len() as u64) as usize]);
+            match next(4) {
+                0 => seq.push(b'\n'),
+                1 => seq.extend(b"x\xcc\x81"),
+                _ => {}
+            }
+            s.feed(&seq);
+        }
+    }
+
+    #[test]
+    fn combining_marks_are_capped_per_cell() {
+        let mut s = Screen::new(10, 2);
+        s.feed(b"a");
+        let marks = "\u{301}".repeat(200_000);
+        let start = std::time::Instant::now();
+        s.feed(marks.as_bytes());
+        // Generous for debug builds under a parallel test run; uncapped is quadratic.
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        let extra = s.row_at(0).unwrap().cells[0].extra.clone().unwrap();
+        assert!(extra.chars().count() <= 16);
     }
 }
