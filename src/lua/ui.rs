@@ -292,18 +292,7 @@ pub(super) fn install<'s>(
         "lines",
         run_fn!(
             |lua, s, w, (id, first, last): (u64, Option<usize>, Option<usize>)| {
-                let bid = resolve_buf(s, w, id)?;
-                let t = &s.buffer(bid).expect("resolved").text;
-                let out = lua.create_table()?;
-                // Rows `[first, last)`, clamped; all of them by default.
-                let last = last.unwrap_or(usize::MAX).min(t.len_lines());
-                for row in first.unwrap_or(0).min(last)..last {
-                    out.push(
-                        t.slice(text::line_start(t, row)..text::line_end(t, row))
-                            .to_string(),
-                    )?;
-                }
-                Ok(out)
+                buf_lines(lua, s, w, id, first, last)
             }
         ),
     )?;
@@ -2213,6 +2202,28 @@ fn resolve_buf(s: &Session, w: WindowId, id: u64) -> mlua::Result<BufferId> {
     s.buffer(b)
         .map(|_| b)
         .ok_or_else(|| rt(format!("no buffer {id}")))
+}
+
+/// `neo.buf.lines`: rows `[first, last)` of buffer `id` (0: focused),
+/// clamped; all of them by default. `neo.lines` is `id` 0.
+pub(super) fn buf_lines(
+    lua: &Lua,
+    s: &Session,
+    w: WindowId,
+    id: u64,
+    first: Option<usize>,
+    last: Option<usize>,
+) -> mlua::Result<Table> {
+    let t = &s.buffer(resolve_buf(s, w, id)?).expect("resolved").text;
+    let out = lua.create_table()?;
+    let last = last.unwrap_or(usize::MAX).min(t.len_lines());
+    for row in first.unwrap_or(0).min(last)..last {
+        out.push(
+            t.slice(text::line_start(t, row)..text::line_end(t, row))
+                .to_string(),
+        )?;
+    }
+    Ok(out)
 }
 
 /// The chars of rows `[first, last)` (all rows by default; clamped).

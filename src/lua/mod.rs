@@ -651,14 +651,7 @@ fn with_host<R>(
             scope.create_function(move |lua, (first, last): (usize, usize)| {
                 let mut h = borrow()?;
                 let (s, w) = h.run()?;
-                let t = &focused_buffer(s, w)?.text;
-                let out = lua.create_table()?;
-                // Rows `[first, last)`, clamped.
-                for row in first..last.min(t.len_lines()) {
-                    let (a, b) = (text::line_start(t, row), text::line_end(t, row));
-                    out.push(t.slice(a..b).to_string())?;
-                }
-                Ok(out)
+                ui::buf_lines(lua, s, w, 0, Some(first), Some(last))
             })?,
         )?;
         neo.set(
