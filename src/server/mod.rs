@@ -4,6 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -260,6 +261,7 @@ impl Server {
             .map(Duration::from_millis);
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
         let mut job_stdins: HashMap<u64, mpsc::Sender<Vec<u8>>> = HashMap::new();
+        let mut job_threads: Vec<JoinHandle<()>> = Vec::new();
         let mut installs =
             InstallQueue::new(move |req: &InstallRequest| spawn_install(req, installs_tx.clone()));
         let mut disk_check_due = session
@@ -376,9 +378,12 @@ impl Server {
             }
             for job in session.take_job_spawns() {
                 let id = job.id;
-                if let Some(stdin_tx) = spawn_job(job, finders_tx.clone()) {
+                let (stdin_tx, handle) = spawn_job(job, finders_tx.clone());
+                if let Some(stdin_tx) = stdin_tx {
                     job_stdins.insert(id, stdin_tx);
                 }
+                job_threads.retain(|h| !h.is_finished());
+                job_threads.push(handle);
             }
             for out in session.take_job_outbox() {
                 match out {
@@ -414,6 +419,14 @@ impl Server {
         session.lsp_shutdown_all();
         drain_lsp(&mut session, &mut procs);
         procs.shutdown();
+        // Each job thread kills its process group once it sees `cancel`.
+        for job in session.jobs.values() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let deadline = Instant::now() + JOB_SHUTDOWN_GRACE;
+        while Instant::now() < deadline && job_threads.iter().any(|h| !h.is_finished()) {
+            thread::sleep(Duration::from_millis(5));
+        }
         terms.shutdown();
         shutdown(clients);
         Ok(())
@@ -468,6 +481,10 @@ fn spawn_finder(job: crate::finder::FinderJob, events: Sender<Event>) {
 }
 
 const MAX_JOB_OUTPUT: usize = 16 * 1024 * 1024;
+/// How long a killed job's pipe readers may still run before they are left.
+const JOB_READER_GRACE: Duration = Duration::from_secs(1);
+/// How long shutdown waits for cancelled jobs to kill their groups.
+const JOB_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 
 fn read_capped(mut r: impl Read) -> Vec<u8> {
     let mut out = Vec::new();
@@ -489,22 +506,24 @@ pub(crate) fn run_job(req: crate::core::session::JobRequest) -> crate::core::ses
     run_job_with(req, None, None)
 }
 
+/// Runs an async job on its own thread; returns its stdin (when kept open)
+/// and the thread.
 fn spawn_job(
     req: crate::core::session::JobRequest,
     tx: mpsc::Sender<Event>,
-) -> Option<mpsc::Sender<Vec<u8>>> {
+) -> (Option<mpsc::Sender<Vec<u8>>>, JoinHandle<()>) {
     let (stdin_tx, stdin_rx) = if req.stdin_open {
         let (stx, srx) = mpsc::channel();
         (Some(stx), Some(srx))
     } else {
         (None, None)
     };
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let id = req.id;
         let result = run_job_with(req, stdin_rx, Some(tx.clone()));
         let _ = tx.send(Event::Job(id, result));
     });
-    stdin_tx
+    (stdin_tx, handle)
 }
 
 fn stream_pipe(
@@ -574,7 +593,9 @@ fn run_job_with(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // Its own group, so a timeout or cancel also reaches grandchildren.
+        .process_group(0);
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
     }
@@ -636,14 +657,20 @@ fn run_job_with(
     let deadline = req.timeout.map(|d| Instant::now() + d);
     let mut timed_out = false;
     let mut cancelled = false;
+    let kill_group = |child: &mut Child| {
+        if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        let _ = child.kill();
+    };
     let status = loop {
         if !cancelled && req.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             cancelled = true;
-            let _ = child.kill();
+            kill_group(&mut child);
         }
         if !timed_out && deadline.is_some_and(|dl| Instant::now() >= dl) {
             timed_out = true;
-            let _ = child.kill();
+            kill_group(&mut child);
         }
         match child.try_wait() {
             Ok(Some(st)) => break st.code().unwrap_or(-1),
@@ -654,8 +681,23 @@ fn run_job_with(
     if let Some(h) = stdin_handle {
         let _ = h.join();
     }
-    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    // After a kill, a process that left the group may still hold the pipes:
+    // give the readers a grace period, then leave them behind.
+    let grace = (cancelled || timed_out).then(|| Instant::now() + JOB_READER_GRACE);
+    let join = |h: Option<thread::JoinHandle<Vec<u8>>>| {
+        let h = h?;
+        if let Some(dl) = grace {
+            while !h.is_finished() && Instant::now() < dl {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if !h.is_finished() {
+                return None;
+            }
+        }
+        h.join().ok()
+    };
+    let stdout = join(out_handle).unwrap_or_default();
+    let stderr = join(err_handle).unwrap_or_default();
     JobResult {
         status,
         stdout,
@@ -1361,6 +1403,24 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         });
         assert!(slow.timed_out);
+
+        // A grandchild holding the pipes dies with its group, so the reader
+        // joins do not wait for it.
+        let t0 = Instant::now();
+        let grand = run_job(crate::core::session::JobRequest {
+            id: 3,
+            cmd: vec!["/bin/sh".into(), "-c".into(), "sleep 4 & sleep 10".into()],
+            cwd: None,
+            stdin: None,
+            stdin_open: false,
+            stream_stdout: false,
+            stream_stderr: false,
+            env: vec![],
+            timeout: Some(Duration::from_millis(100)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(grand.timed_out);
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
     }
 
     #[test]
