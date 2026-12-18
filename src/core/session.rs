@@ -447,7 +447,7 @@ pub struct Session {
     site_dir: Option<PathBuf>,
     /// Where the plugin manager clones git plugins (`neo.plugins` root).
     plugins_dir: Option<PathBuf>,
-    state_dir: Option<PathBuf>,
+    pub(crate) state_dir: Option<PathBuf>,
     pub(crate) last_positions: Vec<(PathBuf, usize, usize)>,
     /// Files shown in a pane, least recently first (the `recent` picker).
     pub(crate) recent_files: Vec<PathBuf>,

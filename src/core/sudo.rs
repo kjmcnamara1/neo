@@ -1,5 +1,7 @@
 //! sudo built in: a file the server can't read opens through `sudo cat`,
-//! and a file it can't write saves through `sudo dd`. Cached sudo
+//! and a file it can't write saves through `sudo sh` (`dd` to a staged file
+//! beside it, then `mv` over the target, so a failed write keeps the
+//! original). Cached sudo
 //! credentials (`sudo -n`) are tried first; otherwise a secret prompt asks
 //! for the password, which goes to `sudo -S` on stdin and is never kept.
 
@@ -19,6 +21,30 @@ pub enum SudoOp {
 
 /// How long one sudo call may take (a wrong password costs sudo ~2 s).
 const SUDO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a sudo write may take: the password check plus copying the
+/// file, which a timeout must not cut short. Killing it can only leave the
+/// staged file, never a half-written target.
+const SUDO_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Run as root by `sh -c` with `$1` = the staged text, `$2` = the target.
+/// The copy goes to `$2.neo-new` (umask 077 so nobody reads it meanwhile),
+/// takes the target's owner and mode (a new file: the umask's mode), then
+/// replaces the target; on failure the staged copy is removed.
+const SUDO_WRITE_SCRIPT: &str = r#"set -e
+new="$2.neo-new"
+trap 'rm -f -- "$new"' EXIT
+mask=$(umask)
+umask 077
+rm -f -- "$new"
+dd if="$1" of="$new" status=none
+if [ -e "$2" ]; then
+  chown --reference="$2" -- "$new"
+  chmod --reference="$2" -- "$new"
+else
+  chmod "$(printf %o $((0666 & ~0$mask)))" -- "$new"
+fi
+mv -f -- "$new" "$2"
+"#;
 
 /// Whether this process may write `path`, or create it (and its missing
 /// directories) under its nearest existing ancestor.
@@ -34,12 +60,43 @@ pub fn writable(path: &Path) -> bool {
     }
 }
 
+fn utf8(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("sudo: {}: path is not UTF-8", path.display()))
+}
+
 impl Session {
+    /// A 0700 directory of ours for text on its way to `sudo`: under the
+    /// state dir, else the temp dir.
+    fn sudo_dir(&self) -> Result<PathBuf, String> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let uid = rustix::process::getuid().as_raw();
+        let dir = match &self.state_dir {
+            Some(d) => d.join("sudo"),
+            None => std::env::temp_dir().join(format!("neo-sudo-{uid}")),
+        };
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir);
+        let m =
+            std::fs::symlink_metadata(&dir).map_err(|e| format!("sudo: {}: {e}", dir.display()))?;
+        if !m.is_dir() || m.uid() != uid || m.mode() & 0o077 != 0 {
+            return Err(format!("sudo: {}: not a private directory", dir.display()));
+        }
+        Ok(dir)
+    }
+
     /// Runs `args` as root: with `password` via `sudo -S`, else only with
     /// cached credentials (`sudo -n`). stdout, or the error to show.
     // shortcut: blocks the server thread (up to SUDO_TIMEOUT), fine for one
     // file; move to the job queue if sudo calls ever run in bulk.
-    fn sudo(&self, args: &[&str], password: Option<&str>) -> Result<Vec<u8>, String> {
+    fn sudo(
+        &self,
+        args: &[&str],
+        password: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
         let mut cmd = self.sudo_cmd.clone();
         match password {
             Some(_) => cmd.extend(["-S", "-p", ""].map(String::from)),
@@ -60,7 +117,7 @@ impl Session {
             stream_stdout: false,
             stream_stderr: false,
             env: Vec::new(),
-            timeout: Some(SUDO_TIMEOUT),
+            timeout: Some(timeout),
             cancel: Default::default(),
         });
         if let Some(e) = r.error {
@@ -83,6 +140,9 @@ impl Session {
     /// Runs `op` with cached credentials, or asks for the password.
     /// Whether it ran now.
     pub(crate) fn sudo_start(&mut self, w: WindowId, op: SudoOp) -> Result<bool, String> {
+        let (SudoOp::Open(path) | SudoOp::Write { path, .. }) = &op;
+        // Paths reach sudo as strings: a lossy one would name another file.
+        utf8(path)?;
         if self.sudo_run(w, &op, None).is_ok() {
             return Ok(true);
         }
@@ -112,8 +172,8 @@ impl Session {
     fn sudo_run(&mut self, w: WindowId, op: &SudoOp, pw: Option<&str>) -> Result<(), String> {
         match op {
             SudoOp::Open(path) => {
-                let p = path.to_string_lossy();
-                let bytes = self.sudo(&["cat", "--", &p], pw)?;
+                let p = utf8(path)?;
+                let bytes = self.sudo(&["cat", "--", p], pw, SUDO_TIMEOUT)?;
                 let text = String::from_utf8(bytes).map_err(|_| "not valid UTF-8".to_string())?;
                 let buf = self
                     .load_buffer_with(path, None, Some(text))
@@ -129,10 +189,15 @@ impl Session {
             SudoOp::Write { buf, path } => {
                 let b = self.buffer(*buf).ok_or("buffer is gone")?;
                 let text = b.text.to_string();
+                let dst = utf8(path)?;
                 // The text goes through a private temp file so stdin carries
                 // only the password.
-                let tmp =
-                    std::env::temp_dir().join(format!("neo-sudo-{}-{}", std::process::id(), buf.0));
+                static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp = self
+                    .sudo_dir()?
+                    .join(format!("{}-{seq}", std::process::id()));
+                let src = utf8(&tmp)?;
                 let written = {
                     use std::io::Write;
                     use std::os::unix::fs::OpenOptionsExt;
@@ -146,15 +211,10 @@ impl Session {
                         .map_err(|e| e.to_string())
                 };
                 let r = written.and_then(|()| {
-                    let (src, dst) = (tmp.to_string_lossy(), path.to_string_lossy());
                     self.sudo(
-                        &[
-                            "dd",
-                            &format!("if={src}"),
-                            &format!("of={dst}"),
-                            "status=none",
-                        ],
+                        &["sh", "-c", SUDO_WRITE_SCRIPT, "sh", src, dst],
                         pw,
+                        SUDO_WRITE_TIMEOUT,
                     )
                 });
                 let _ = std::fs::remove_file(&tmp);
@@ -204,6 +264,8 @@ mod tests {
             &script,
             format!(
                 r#"#!/bin/sh
+touch '{d}/called'
+[ -e '{d}/bin/dd' ] && PATH='{d}/bin':$PATH
 if [ "$1" = -n ]; then shift; [ -e '{c}' ] || {{ echo 'sudo: a password is required' >&2; exit 1; }}
 else shift 3; read -r pw; [ "$pw" = pw ] || {{ echo 'sudo: incorrect password' >&2; exit 1; }}; fi
 shift
@@ -211,7 +273,8 @@ for a; do case $a in of=*) chmod u+rw "${{a#of=}}";; esac; done
 [ "$1" = cat ] && chmod u+r "$3"
 exec "$@"
 "#,
-                c = cached.display()
+                c = cached.display(),
+                d = dir.display()
             ),
         )
         .unwrap();
@@ -327,5 +390,82 @@ exec "$@"
                 .map(|v| v.join(""))
                 .unwrap_or_default();
         assert_eq!(rec, "l");
+    }
+
+    /// `p`, read-only, opened and edited (`b` inserted at the start).
+    fn edit_readonly(f: &mut Fx, p: &std::path::Path) {
+        std::fs::write(p, "a\n").unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o444)).unwrap();
+        f.s.apply(
+            f.w,
+            Action::OpenFile {
+                path: p.to_path_buf(),
+                force: false,
+            },
+        )
+        .unwrap();
+        f.s.handle_key(f.w, Key::char('i'));
+        f.s.handle_key(f.w, Key::char('b'));
+        f.s.handle_key(
+            f.w,
+            Key {
+                code: KeyCode::Esc,
+                mods: Default::default(),
+            },
+        );
+    }
+
+    #[test]
+    fn failed_sudo_write_leaves_the_file_untouched() {
+        let mut f = fx(60, 10);
+        let cached = fake_sudo(&mut f);
+        std::fs::write(&cached, "").unwrap();
+        let bin = f._tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A `dd` that truncates its output, then fails.
+        std::fs::write(
+            bin.join("dd"),
+            "#!/bin/sh\nfor a; do case $a in of=*) : > \"${a#of=}\";; esac; done\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("dd"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = f._tmp.path().join("etc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("hosts");
+        edit_readonly(&mut f, &p);
+        f.s.apply(f.w, Action::WriteRaw { path: None }).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a\n");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "nothing staged left"
+        );
+        assert!(f.s.buffer(f.s.focused_buffer(f.w)).unwrap().modified());
+    }
+
+    #[test]
+    fn non_utf8_path_is_refused_without_calling_sudo() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut f = fx(60, 10);
+        fake_sudo(&mut f);
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff.conf");
+        let p = f._tmp.path().join(name);
+        edit_readonly(&mut f, &p);
+        let err = f.s.apply(f.w, Action::WriteRaw { path: None }).unwrap_err();
+        assert_eq!(prompt_kind(&f), None);
+        assert!(format!("{err:?}").contains("not UTF-8"), "{err:?}");
+        // Unreadable: the open side refuses it too.
+        let q = f._tmp.path().join(std::ffi::OsStr::from_bytes(b"q\xff"));
+        std::fs::write(&q, "x\n").unwrap();
+        std::fs::set_permissions(&q, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _ = f.s.apply(
+            f.w,
+            Action::OpenFile {
+                path: q,
+                force: false,
+            },
+        );
+        assert_eq!(prompt_kind(&f), None);
+        assert!(!f._tmp.path().join("called").exists(), "sudo ran");
     }
 }
