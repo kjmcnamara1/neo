@@ -32,12 +32,23 @@ impl Default for TermCell {
     }
 }
 
+/// Combining marks kept per cell; later ones are dropped.
+const MAX_EXTRA: usize = 16;
+
 impl TermCell {
     fn is_default_blank(&self) -> bool {
         self.ch == ' ' && self.extra.is_none() && self.width == 1 && self.style == Style::default()
     }
 
     fn push_extra(&mut self, c: char) {
+        // A flood of combining marks would make every append O(n).
+        if self
+            .extra
+            .as_ref()
+            .is_some_and(|e| e.chars().count() >= MAX_EXTRA)
+        {
+            return;
+        }
         let mut s = self
             .extra
             .take()
@@ -2041,5 +2052,18 @@ mod tests {
             }
             s.feed(&seq);
         }
+    }
+
+    #[test]
+    fn combining_marks_are_capped_per_cell() {
+        let mut s = Screen::new(10, 2);
+        s.feed(b"a");
+        let marks = "\u{301}".repeat(200_000);
+        let start = std::time::Instant::now();
+        s.feed(marks.as_bytes());
+        // Generous for debug builds under a parallel test run; uncapped is quadratic.
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        let extra = s.row_at(0).unwrap().cells[0].extra.clone().unwrap();
+        assert!(extra.chars().count() <= 16);
     }
 }
