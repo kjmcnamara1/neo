@@ -344,7 +344,7 @@ fn name_hits(
     d: &RowDecor,
     ex: &Explorer,
     walk: &ItemLayer,
-    m: &mut nucleo_matcher::Matcher,
+    m: &mut nucleo::Matcher,
 ) -> Vec<usize> {
     let pl = parse_line(line);
     let Some(e) = pl.id.and_then(|id| ex.entries.get(&id)) else {
