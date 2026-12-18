@@ -1355,7 +1355,6 @@ fn item_styles(
     let mut out = vec![normal; end - start];
     let matched = hl.resolve(ns, "PickerMatch");
     let mut groups: HashMap<&str, Style> = HashMap::new();
-    let mut m = crate::core::items::ItemLayer::matcher();
     for row in rows {
         let Some(item) = layer.item_at_row(row) else {
             continue;
@@ -1378,7 +1377,7 @@ fn item_styles(
                 }
             }
         }
-        for i in layer.hits(row, &mut m) {
+        for i in layer.hits(row) {
             if let Some(slot) = out.get_mut(base + i as usize) {
                 *slot = slot.overlaid(matched);
             }

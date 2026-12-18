@@ -333,6 +333,7 @@ impl Screen {
         self.state.reported_cmd = None;
     }
 
+    #[cfg(test)]
     pub fn scrollback_len(&self) -> usize {
         self.state.scrollback.len()
     }
@@ -353,6 +354,7 @@ impl Screen {
         self.state.project_text(use_reported_cmd)
     }
 
+    #[cfg(test)]
     pub fn row_styles(&self, buf_row: usize, line_len_chars: usize, normal: Style) -> Vec<Style> {
         self.state
             .row_styles_from(buf_row, 0, line_len_chars, normal)

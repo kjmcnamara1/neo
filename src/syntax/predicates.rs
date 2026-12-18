@@ -1064,7 +1064,7 @@ pub fn eval(info: &PatternInfo, m: &QueryMatch, q: &Query, env: &MatchEnv) -> Op
 pub(crate) mod tests {
     use std::path::PathBuf;
 
-    use streaming_iterator::StreamingIterator;
+    use tree_sitter::StreamingIterator;
     use tree_sitter::{Parser, QueryCursor};
 
     use super::*;

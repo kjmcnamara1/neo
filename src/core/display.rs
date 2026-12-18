@@ -35,13 +35,6 @@ pub struct Cfg<'a> {
     pub virt_lines: &'a HashMap<usize, usize>,
 }
 
-impl<'a> Cfg<'a> {
-    /// Whether rows can differ from the plain 1:1 line mapping.
-    pub fn is_plain(&self) -> bool {
-        !self.wrap && self.closed_folds.is_empty() && self.virt_lines.is_empty()
-    }
-}
-
 /// One screen row: a text segment, a closed fold, or a virtual line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Row {
@@ -240,22 +233,6 @@ pub fn rows_between(
         return 0;
     }
     rows_from(get_line, cfg, from, 0, to, shown).len()
-}
-
-/// The buffer line whose first display row is `row` rows below `from`
-/// (clamped to the last shown line), walking forward from `from`.
-pub fn line_at_row(
-    get_line: impl Fn(usize) -> String,
-    cfg: &Cfg,
-    from: usize,
-    row: usize,
-    shown: usize,
-) -> usize {
-    if shown == 0 {
-        return 0;
-    }
-    let rows = rows_from(get_line, cfg, from, row + 1, shown, shown);
-    rows.get(row).map_or(shown - 1, |r| r.line())
 }
 
 /// Display rows buffer line `line` itself occupies: its wrapped

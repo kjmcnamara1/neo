@@ -287,17 +287,7 @@ impl Buffer {
 
     /// Line `idx` without its trailing `\n` or `\r\n`; out of range gives "".
     pub fn line(&self, idx: usize) -> String {
-        if idx >= self.text.len_lines() {
-            return String::new();
-        }
-        let mut s = self.text.line(idx).to_string();
-        if s.ends_with('\n') {
-            s.pop();
-            if s.ends_with('\r') {
-                s.pop();
-            }
-        }
-        s
+        crate::core::text::line_without_eol(&self.text, idx)
     }
 
     pub fn modified(&self) -> bool {

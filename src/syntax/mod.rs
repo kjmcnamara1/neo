@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ropey::Rope;
-use streaming_iterator::StreamingIterator;
+use tree_sitter::StreamingIterator;
 use tree_sitter::{
     Language, Node, ParseOptions, ParseState, Parser, Point, QueryCursor, QueryCursorOptions,
     QueryCursorState, Range as TsRange, Tree,
