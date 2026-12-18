@@ -148,7 +148,7 @@ fn diagnostics_picker_jumps_to_the_range() {
     use crate::core::diagnostic::{Diagnostic, Severity};
     let mut f = px();
     let b = f.buffer_of(f.focus());
-    f.s.buffer_mut(b).unwrap().diagnostics = vec![Diagnostic {
+    *f.s.buffer_mut(b).unwrap().diagnostics_mut() = vec![Diagnostic {
         range: 2..4,
         severity: Severity::Warn,
         message: "bad\nthing".into(),
@@ -799,6 +799,52 @@ fn cursor_moved_event_fires_on_moves() {
     lua(&mut f, "assert(N >= 1)").unwrap();
     keys(&mut f, "j");
     lua(&mut f, "assert(N >= 2)").unwrap();
+}
+
+#[test]
+fn lua_git_callers_run_no_fsmonitor_hook() {
+    use std::process::Command;
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let mut f = px();
+    let root = f._tmp.path().join("proj");
+    let git = |args: &[&str]| {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "a.txt"]);
+    git(&["commit", "-qm", "x"]);
+    let marker = f._tmp.path().join("ran");
+    git(&[
+        "config",
+        "core.fsmonitor",
+        &format!("touch '{}'", marker.display()),
+    ]);
+    // `git show :a.txt` (signs, diff view) and `git blame` both read the index.
+    lua(
+        &mut f,
+        "require('neo.gitsigns').refresh(0); require('neo.gitsigns').blame(); \
+         require('neo.diffview').unified()",
+    )
+    .unwrap();
+    assert!(!marker.exists(), "core.fsmonitor ran");
 }
 
 #[test]

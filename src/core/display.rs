@@ -35,13 +35,6 @@ pub struct Cfg<'a> {
     pub virt_lines: &'a HashMap<usize, usize>,
 }
 
-impl<'a> Cfg<'a> {
-    /// Whether rows can differ from the plain 1:1 line mapping.
-    pub fn is_plain(&self) -> bool {
-        !self.wrap && self.closed_folds.is_empty() && self.virt_lines.is_empty()
-    }
-}
-
 /// One screen row: a text segment, a closed fold, or a virtual line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Row {
@@ -242,22 +235,6 @@ pub fn rows_between(
     rows_from(get_line, cfg, from, 0, to, shown).len()
 }
 
-/// The buffer line whose first display row is `row` rows below `from`
-/// (clamped to the last shown line), walking forward from `from`.
-pub fn line_at_row(
-    get_line: impl Fn(usize) -> String,
-    cfg: &Cfg,
-    from: usize,
-    row: usize,
-    shown: usize,
-) -> usize {
-    if shown == 0 {
-        return 0;
-    }
-    let rows = rows_from(get_line, cfg, from, row + 1, shown, shown);
-    rows.get(row).map_or(shown - 1, |r| r.line())
-}
-
 /// Display rows buffer line `line` itself occupies: its wrapped
 /// segments plus virtual rows, 1 for a closed fold's start line, 0
 /// for a line hidden inside a closed fold.
@@ -391,6 +368,9 @@ pub fn step_display(text: &ropey::Rope, cfg: &Cfg, pos: usize, down: bool) -> us
 /// Virtual-row counts per buffer line from a buffer's extmarks.
 pub fn virt_line_counts(buffer: &Buffer) -> HashMap<usize, usize> {
     let mut out: HashMap<usize, usize> = HashMap::new();
+    if !buffer.extmarks.has_virt_lines() {
+        return out;
+    }
     for m in buffer.extmarks.all() {
         if !m.virt_lines.is_empty() {
             let line = buffer

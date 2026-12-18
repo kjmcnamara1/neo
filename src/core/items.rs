@@ -1,10 +1,11 @@
 //! Item buffers: a buffer whose lines are items (picker rows), filtered by
 //! a fuzzy query. The buffer's text is the shown items, one per line.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config, Matcher, Utf32Str};
+use nucleo::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo::{Config, Matcher, Utf32Str};
 
 use crate::core::ids::{BufferId, PaneId};
 
@@ -56,30 +57,15 @@ impl Item {
     }
 }
 
-/// The char index of `pos` in `text`, clamped to the line.
-pub fn pos_char(text: &ropey::Rope, pos: ItemPos) -> usize {
-    let row = pos.row.min(text.len_lines().saturating_sub(1));
-    let start = text.line_to_char(row);
-    let line = crate::core::text::line_end(text, row) - start;
-    let mut bytes = 0;
-    let mut chars = 0;
-    for c in text.slice(start..start + line).chars() {
-        if bytes >= pos.col {
-            break;
-        }
-        bytes += c.len_utf8();
-        chars += 1;
-    }
-    start + chars
-}
-
 /// `text` with line breaks turned into spaces.
 pub fn one_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
 }
 
-fn matcher() -> Matcher {
-    Matcher::new(Config::DEFAULT.match_paths())
+thread_local! {
+    /// The path matcher `match_indices` uses: one per thread, since a
+    /// `Matcher` allocates a large scratch buffer.
+    static MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(Config::DEFAULT.match_paths()));
 }
 
 /// A source that re-runs with each query instead of being filtered.
@@ -316,16 +302,16 @@ impl ItemLayer {
     }
 
     /// The char indices of `row`'s text that the query matched, sorted.
-    pub fn hits(&self, row: usize, m: &mut Matcher) -> Vec<u32> {
+    pub fn hits(&self, row: usize) -> Vec<u32> {
         match self.item_at_row(row) {
-            Some(item) => self.match_indices(&item.text, m),
+            Some(item) => self.match_indices(&item.text),
             None => Vec::new(),
         }
     }
 
     /// The char indices of `text` the query matches, sorted: the fuzzy
     /// match, or the regex's first match.
-    pub fn match_indices(&self, text: &str, m: &mut Matcher) -> Vec<u32> {
+    pub fn match_indices(&self, text: &str) -> Vec<u32> {
         if let Some(re) = &self.regex {
             return re.find(text).map_or_else(Vec::new, |hit| {
                 let start = text[..hit.start()].chars().count() as u32;
@@ -337,15 +323,10 @@ impl ItemLayer {
         };
         let mut buf = Vec::new();
         let mut out = Vec::new();
-        pattern.indices(Utf32Str::new(text, &mut buf), m, &mut out);
+        MATCHER.with_borrow_mut(|m| pattern.indices(Utf32Str::new(text, &mut buf), m, &mut out));
         out.sort_unstable();
         out.dedup();
         out
-    }
-
-    /// A matcher for `hits`.
-    pub fn matcher() -> Matcher {
-        matcher()
     }
 
     /// The shown items' text, one per line.
@@ -383,16 +364,15 @@ mod tests {
         l.set_query("fb");
         // A segment start after `/` scores higher.
         assert_eq!(shown(&l), vec!["foo/bar.rs", "fab"]);
-        let mut m = ItemLayer::matcher();
-        assert_eq!(l.hits(0, &mut m), vec![0, 4]);
-        assert_eq!(l.hits(1, &mut m), vec![0, 2]);
+        assert_eq!(l.hits(0), vec![0, 4]);
+        assert_eq!(l.hits(1), vec![0, 2]);
         l.set_query("!foo");
         assert_eq!(shown(&l), vec!["zzz", "fab"]);
         l.set_query("'bar");
         assert_eq!(shown(&l), vec!["foo/bar.rs"]);
         l.set_query("");
         assert_eq!(shown(&l), vec!["zzz", "fab", "foo/bar.rs"]);
-        assert_eq!(l.hits(0, &mut m), Vec::<u32>::new());
+        assert_eq!(l.hits(0), Vec::<u32>::new());
     }
 
     #[test]
@@ -403,20 +383,19 @@ mod tests {
         l.set_regex(true);
         assert!(l.regex());
         assert_eq!(shown(&l), vec!["b.lua", "x.LUA"]);
-        let mut m = ItemLayer::matcher();
-        assert_eq!(l.hits(0, &mut m), vec![2, 3, 4]);
+        assert_eq!(l.hits(0), vec![2, 3, 4]);
         l.set_query("LUA");
         assert_eq!(shown(&l), vec!["x.LUA"], "smart case");
         l.set_query("(");
         assert!(shown(&l).is_empty(), "a bad regex matches nothing");
-        assert_eq!(l.match_indices("(", &mut m), Vec::<u32>::new());
+        assert_eq!(l.match_indices("("), Vec::<u32>::new());
         l.push_items(vec![Item::plain("(")]);
         assert!(shown(&l).is_empty());
         l.set_query("");
         assert_eq!(shown(&l).len(), 5);
         l.set_query("a");
         l.set_regex(false);
-        assert_eq!(l.match_indices("xa", &mut m), vec![1]);
+        assert_eq!(l.match_indices("xa"), vec![1]);
     }
 
     #[test]

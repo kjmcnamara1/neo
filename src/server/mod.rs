@@ -4,10 +4,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -37,7 +38,7 @@ type ClientId = u64;
 const MAX_BATCH: usize = 256;
 
 enum Event {
-    Connected(ClientId, Sender<ServerMsg>, JoinHandle<()>, UnixStream),
+    Connected(ClientId, SyncSender<ServerMsg>, JoinHandle<()>, UnixStream),
     Msg(ClientId, ClientMsg),
     Gone(ClientId),
     /// A background grammar install ended.
@@ -62,7 +63,7 @@ enum Event {
 
 struct Client {
     window: Option<WindowId>,
-    tx: Sender<ServerMsg>,
+    tx: SyncSender<ServerMsg>,
     writer: JoinHandle<()>,
     /// A handle on the socket, to unblock a stuck writer at shutdown.
     ctl: UnixStream,
@@ -87,6 +88,10 @@ pub struct Server {
 /// How long after a change the session is saved: one write per burst of
 /// keys, and at most this much lost to a hard kill.
 const SAVE_DELAY: Duration = Duration::from_secs(1);
+
+/// Messages queued per client before frames are dropped (see `reconcile`).
+const CLIENT_QUEUE: usize = 64;
+
 /// How often background disk changes are polled while file buffers are open.
 const DISK_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -124,15 +129,7 @@ impl Saver {
         // Temp-and-rename: a crash mid-write keeps the previous snapshot.
         // 0600: it holds the text of unsaved buffers.
         let tmp = self.path.with_extension("json.tmp");
-        let written = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(&bytes))
-            .and_then(|()| std::fs::rename(&tmp, &self.path));
-        match written {
+        match crate::core::persist::write_private(&tmp, &self.path, &bytes) {
             Ok(()) => self.last = bytes,
             Err(e) => eprintln!("session: {}: {e}", self.path.display()),
         }
@@ -187,13 +184,40 @@ impl Server {
     /// Restores the session saved at `path` (if any) and keeps saving it
     /// there while the server runs.
     pub fn persist_to(&mut self, path: PathBuf) {
-        match std::fs::read(&path) {
+        let error = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(snap) => self.session.restore(snap),
-                Err(e) => eprintln!("session: {}: {e}", path.display()),
+                Ok(snap) => {
+                    self.session.restore(snap);
+                    None
+                }
+                Err(e) => Some(e.to_string()),
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("session: {}: {e}", path.display()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(e) = error {
+            // Keep it: the next save would otherwise overwrite the only copy.
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let mut bad = path.as_os_str().to_owned();
+            bad.push(format!(".bad-{secs}"));
+            let bad = PathBuf::from(bad);
+            match std::fs::rename(&path, &bad) {
+                Ok(()) => eprintln!(
+                    "session: {}: {e}; moved to {}",
+                    path.display(),
+                    bad.display()
+                ),
+                Err(re) => {
+                    // Saving would overwrite it: run unsaved instead.
+                    eprintln!(
+                        "session: {}: {e}; not moved ({re}), not saving",
+                        path.display()
+                    );
+                    return;
+                }
+            }
         }
         self.snapshot = Some(path);
     }
@@ -233,6 +257,7 @@ impl Server {
             .map(Duration::from_millis);
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
         let mut job_stdins: HashMap<u64, mpsc::Sender<Vec<u8>>> = HashMap::new();
+        let mut job_threads: Vec<JoinHandle<()>> = Vec::new();
         let mut installs =
             InstallQueue::new(move |req: &InstallRequest| spawn_install(req, installs_tx.clone()));
         let mut disk_check_due = session
@@ -262,35 +287,27 @@ impl Server {
             };
             // Everything already queued is handled before one render, so a
             // burst (a server's progress and diagnostics, pasted keys)
-            // costs one draw.
-            let mut job_out: Vec<(u64, crate::core::session::JobStream, Vec<u8>)> = Vec::new();
-            let flush_job_out =
-                |out: &mut Vec<(u64, crate::core::session::JobStream, Vec<u8>)>,
-                 session: &mut Session,
-                 clients: &mut HashMap<ClientId, Client>| {
-                    if out.is_empty() {
-                        return;
-                    }
-                    for (jid, stream, bytes) in out.drain(..) {
-                        session.job_output(jid, stream, bytes);
-                    }
-                    apply_window_switches(session, clients);
-                };
+            // costs one draw. Job and terminal output merge per stream until
+            // another event kind arrives, so a flood of PTY chunks re-projects
+            // the terminal once per batch, not once per 4 KiB.
+            let mut pending_out: Vec<Event> = Vec::new();
+            let flush_out = |out: &mut Vec<Event>,
+                             session: &mut Session,
+                             clients: &mut HashMap<ClientId, Client>| {
+                if out.is_empty() {
+                    return;
+                }
+                for event in out.drain(..) {
+                    handle_event(session, clients, event);
+                }
+                apply_window_switches(session, clients);
+            };
             let mut finished = Vec::new();
             let mut next = first;
             let mut handled = 0;
             while let Some(event) = next.take() {
-                if let Event::JobOutput(id, stream, bytes) = event {
-                    if let Some((_, _s, buf)) = job_out
-                        .last_mut()
-                        .filter(|(last_id, s, _)| *last_id == id && *s == stream)
-                    {
-                        buf.extend_from_slice(&bytes);
-                    } else {
-                        job_out.push((id, stream, bytes));
-                    }
-                } else {
-                    flush_job_out(&mut job_out, &mut session, &mut clients);
+                if let Some(event) = merge_output(&mut pending_out, event) {
+                    flush_out(&mut pending_out, &mut session, &mut clients);
                     if let Event::Job(id, _) = &event {
                         job_stdins.remove(id);
                     }
@@ -312,7 +329,7 @@ impl Server {
                     next = events.try_recv().ok();
                 }
             }
-            flush_job_out(&mut job_out, &mut session, &mut clients);
+            flush_out(&mut pending_out, &mut session, &mut clients);
             if disk_check_due.is_some_and(|d| d <= Instant::now()) {
                 session.check_disk_changes();
                 disk_check_due = None;
@@ -357,9 +374,12 @@ impl Server {
             }
             for job in session.take_job_spawns() {
                 let id = job.id;
-                if let Some(stdin_tx) = spawn_job(job, finders_tx.clone()) {
+                let (stdin_tx, handle) = spawn_job(job, finders_tx.clone());
+                if let Some(stdin_tx) = stdin_tx {
                     job_stdins.insert(id, stdin_tx);
                 }
+                job_threads.retain(|h| !h.is_finished());
+                job_threads.push(handle);
             }
             for out in session.take_job_outbox() {
                 match out {
@@ -395,9 +415,47 @@ impl Server {
         session.lsp_shutdown_all();
         drain_lsp(&mut session, &mut procs);
         procs.shutdown();
+        // Each job thread kills its process group once it sees `cancel`.
+        for job in session.jobs.values() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let deadline = Instant::now() + JOB_SHUTDOWN_GRACE;
+        while Instant::now() < deadline && job_threads.iter().any(|h| !h.is_finished()) {
+            thread::sleep(Duration::from_millis(5));
+        }
         terms.shutdown();
         shutdown(clients);
         Ok(())
+    }
+}
+
+/// Queues job or terminal output in `pending`, appended to the last entry
+/// when it continues the same stream. Any other event is handed back.
+fn merge_output(pending: &mut Vec<Event>, event: Event) -> Option<Event> {
+    use crate::term::TermIn;
+    match (pending.last_mut(), &event) {
+        (Some(Event::JobOutput(a, sa, buf)), Event::JobOutput(b, sb, bytes))
+            if a == b && sa == sb =>
+        {
+            buf.extend_from_slice(bytes);
+            return None;
+        }
+        (Some(Event::Term(a, TermIn::Output(buf))), Event::Term(b, TermIn::Output(bytes)))
+            if a == b =>
+        {
+            buf.extend_from_slice(bytes);
+            return None;
+        }
+        _ => {}
+    }
+    if matches!(
+        event,
+        Event::JobOutput(..) | Event::Term(_, TermIn::Output(_))
+    ) {
+        pending.push(event);
+        None
+    } else {
+        Some(event)
     }
 }
 
@@ -419,6 +477,10 @@ fn spawn_finder(job: crate::finder::FinderJob, events: Sender<Event>) {
 }
 
 const MAX_JOB_OUTPUT: usize = 16 * 1024 * 1024;
+/// How long a killed job's pipe readers may still run before they are left.
+const JOB_READER_GRACE: Duration = Duration::from_secs(1);
+/// How long shutdown waits for cancelled jobs to kill their groups.
+const JOB_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 
 fn read_capped(mut r: impl Read) -> Vec<u8> {
     let mut out = Vec::new();
@@ -440,22 +502,24 @@ pub(crate) fn run_job(req: crate::core::session::JobRequest) -> crate::core::ses
     run_job_with(req, None, None)
 }
 
+/// Runs an async job on its own thread; returns its stdin (when kept open)
+/// and the thread.
 fn spawn_job(
     req: crate::core::session::JobRequest,
     tx: mpsc::Sender<Event>,
-) -> Option<mpsc::Sender<Vec<u8>>> {
+) -> (Option<mpsc::Sender<Vec<u8>>>, JoinHandle<()>) {
     let (stdin_tx, stdin_rx) = if req.stdin_open {
         let (stx, srx) = mpsc::channel();
         (Some(stx), Some(srx))
     } else {
         (None, None)
     };
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let id = req.id;
         let result = run_job_with(req, stdin_rx, Some(tx.clone()));
         let _ = tx.send(Event::Job(id, result));
     });
-    stdin_tx
+    (stdin_tx, handle)
 }
 
 fn stream_pipe(
@@ -525,7 +589,9 @@ fn run_job_with(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // Its own group, so a timeout or cancel also reaches grandchildren.
+        .process_group(0);
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
     }
@@ -587,14 +653,20 @@ fn run_job_with(
     let deadline = req.timeout.map(|d| Instant::now() + d);
     let mut timed_out = false;
     let mut cancelled = false;
+    let kill_group = |child: &mut Child| {
+        if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        let _ = child.kill();
+    };
     let status = loop {
         if !cancelled && req.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             cancelled = true;
-            let _ = child.kill();
+            kill_group(&mut child);
         }
         if !timed_out && deadline.is_some_and(|dl| Instant::now() >= dl) {
             timed_out = true;
-            let _ = child.kill();
+            kill_group(&mut child);
         }
         match child.try_wait() {
             Ok(Some(st)) => break st.code().unwrap_or(-1),
@@ -605,8 +677,23 @@ fn run_job_with(
     if let Some(h) = stdin_handle {
         let _ = h.join();
     }
-    let stdout = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
-    let stderr = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    // After a kill, a process that left the group may still hold the pipes:
+    // give the readers a grace period, then leave them behind.
+    let grace = (cancelled || timed_out).then(|| Instant::now() + JOB_READER_GRACE);
+    let join = |h: Option<thread::JoinHandle<Vec<u8>>>| {
+        let h = h?;
+        if let Some(dl) = grace {
+            while !h.is_finished() && Instant::now() < dl {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if !h.is_finished() {
+                return None;
+            }
+        }
+        h.join().ok()
+    };
+    let stdout = join(out_handle).unwrap_or_default();
+    let stderr = join(err_handle).unwrap_or_default();
     JobResult {
         status,
         stdout,
@@ -664,7 +751,8 @@ fn client_reader(id: ClientId, mut stream: UnixStream, events: Sender<Event>) {
     let (Ok(mut write_stream), Ok(ctl)) = (stream.try_clone(), stream.try_clone()) else {
         return;
     };
-    let (tx, rx): (Sender<ServerMsg>, Receiver<ServerMsg>) = mpsc::channel();
+    // Bounded: a client that stops reading must not grow server memory.
+    let (tx, rx) = mpsc::sync_channel::<ServerMsg>(CLIENT_QUEUE);
     let writer = thread::spawn(move || {
         for msg in rx {
             if write_msg(&mut write_stream, &msg).is_err() {
@@ -767,7 +855,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     // The success reply is flushed by `shutdown`, which joins
                     // every writer before the server exits.
                     let error = session.try_shutdown(force).err();
-                    let _ = client.tx.send(ServerMsg::Exit { error });
+                    let _ = client.tx.try_send(ServerMsg::Exit { error });
                 }
                 ClientMsg::Resize {
                     width,
@@ -811,7 +899,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         // A window that exists but is no longer attached was detached by
         // `:detach`; the window stays in the session.
         Some(w) if session.window(w).is_none_or(|win| !win.is_attached()) => {
-            let _ = c.tx.send(ServerMsg::Exit { error: None });
+            let _ = c.tx.try_send(ServerMsg::Exit { error: None });
             false
         }
         _ => true,
@@ -832,7 +920,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     for (w, primary, text) in session.take_clipboard_outbox() {
         for client in clients.values() {
             if client.window == Some(w) {
-                let _ = client.tx.send(ServerMsg::ClipboardSet {
+                let _ = client.tx.try_send(ServerMsg::ClipboardSet {
                     primary,
                     text: text.clone(),
                 });
@@ -917,7 +1005,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
             || !uploads.is_empty()
         {
             let upload_ids: Vec<u32> = uploads.iter().map(|u| u.id).collect();
-            let _ = client.tx.send(ServerMsg::Draw {
+            let sent = client.tx.try_send(ServerMsg::Draw {
                 clear,
                 cells,
                 cursor: frame.cursor,
@@ -928,6 +1016,13 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
                 uploads,
                 scrolls,
             });
+            if let Err(mpsc::TrySendError::Full(_)) = sent {
+                // Dropped: the client is behind, so the next draw is a full one.
+                client.last = None;
+                client.last_cursor = None;
+                client.last_images.clear();
+                continue;
+            }
             client.sent_images.extend(upload_ids);
         }
         client.last_images = frame.images;
@@ -1122,7 +1217,7 @@ impl Drop for InstallGuard {
 fn shutdown(clients: HashMap<ClientId, Client>) {
     let mut writers = Vec::new();
     for (_, c) in clients {
-        let _ = c.tx.send(ServerMsg::Exit { error: None });
+        let _ = c.tx.try_send(ServerMsg::Exit { error: None });
         writers.push((c.writer, c.ctl));
         // c.tx dropped here, which ends the writer once it drains.
     }
@@ -1148,6 +1243,19 @@ mod tests {
             Path::new("/bin/sh").as_os_str(),
             &["-c".into(), script.into()],
         )
+    }
+
+    #[test]
+    fn snapshot_is_private_even_over_a_stale_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s.json");
+        let stale = path.with_extension("json.tmp");
+        std::fs::write(&stale, "old").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Saver::new(path.clone()).save(&Session::new("t"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
@@ -1312,5 +1420,101 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         });
         assert!(slow.timed_out);
+
+        // A grandchild holding the pipes dies with its group, so the reader
+        // joins do not wait for it.
+        let t0 = Instant::now();
+        let grand = run_job(crate::core::session::JobRequest {
+            id: 3,
+            cmd: vec!["/bin/sh".into(), "-c".into(), "sleep 4 & sleep 10".into()],
+            cwd: None,
+            stdin: None,
+            stdin_open: false,
+            stream_stdout: false,
+            stream_stderr: false,
+            env: vec![],
+            timeout: Some(Duration::from_millis(100)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(grand.timed_out);
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn unreadable_session_file_is_moved_aside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut server = Server::bind(&tmp.path().join("sock"), "t").unwrap();
+        let path = tmp.path().join("t.json");
+        std::fs::write(&path, b"not json {").unwrap();
+        server.persist_to(path.clone());
+        assert!(!path.exists());
+        let bad: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains("t.json.bad-"))
+            .collect();
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert_eq!(std::fs::read(&bad[0]).unwrap(), b"not json {");
+    }
+
+    #[test]
+    fn terminal_output_bursts_merge_into_one_event() {
+        use crate::core::ids::BufferId;
+        use crate::term::TermIn;
+        let (a, b) = (BufferId(1), BufferId(2));
+        let mut pending = Vec::new();
+        for i in 0..1000u32 {
+            let chunk = vec![b'0' + (i % 10) as u8; 4096];
+            assert!(merge_output(&mut pending, Event::Term(a, TermIn::Output(chunk))).is_none());
+        }
+        assert!(
+            merge_output(&mut pending, Event::Term(b, TermIn::Output(b"x".to_vec()))).is_none()
+        );
+        // Anything else is handed back, so it runs after the flushed output.
+        let exited = merge_output(&mut pending, Event::Term(a, TermIn::Exited(Some(0))));
+        assert!(matches!(exited, Some(Event::Term(_, TermIn::Exited(_)))));
+        assert_eq!(pending.len(), 2);
+        let Event::Term(id, TermIn::Output(bytes)) = &pending[0] else {
+            panic!("expected terminal output");
+        };
+        assert_eq!(*id, a);
+        assert_eq!(bytes.len(), 4096 * 1000);
+        assert_eq!(bytes[4096 * 999], b'9');
+    }
+
+    #[test]
+    fn a_client_that_never_reads_gets_a_bounded_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session = Session::new("t");
+        let w = session.attach(
+            tmp.path(),
+            &crate::core::session::SpaceRequest::Auto,
+            40,
+            10,
+        );
+        let (ctl, _peer) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::sync_channel(CLIENT_QUEUE);
+        let mut clients = HashMap::new();
+        clients.insert(
+            1,
+            Client {
+                window: Some(w),
+                tx,
+                writer: thread::spawn(|| {}),
+                ctl,
+                last: None,
+                last_cursor: None,
+                last_cursor_look: (CursorShape::default(), Color::Reset, false),
+                sent_images: std::collections::HashSet::new(),
+                last_images: Vec::new(),
+            },
+        );
+        for _ in 0..1_000 {
+            clients.get_mut(&1).unwrap().last = None;
+            assert!(!reconcile(&mut session, &mut clients));
+        }
+        assert_eq!(rx.try_iter().count(), CLIENT_QUEUE);
+        // The frame that did not fit forces a full draw next time.
+        assert!(clients[&1].last.is_none());
     }
 }

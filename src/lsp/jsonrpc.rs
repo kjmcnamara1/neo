@@ -24,6 +24,9 @@ pub struct RpcError {
 /// JSON-RPC "method not found".
 pub const METHOD_NOT_FOUND: i64 = -32601;
 
+/// LSP "request cancelled".
+pub const REQUEST_CANCELLED: i64 = -32800;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     Request {

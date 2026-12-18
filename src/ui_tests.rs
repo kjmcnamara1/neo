@@ -366,7 +366,7 @@ fn lua_linters_set_diagnostics_and_hovers_show_env() {
     });
     run_jobs(&mut f);
     let b = f.buffer_of(f.focus());
-    let d = &f.s.buffer(b).unwrap().diagnostics;
+    let d = &f.s.buffer(b).unwrap().diagnostics();
     assert_eq!(d.len(), 1);
     assert_eq!(
         (d[0].range.clone(), d[0].message.as_str()),

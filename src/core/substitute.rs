@@ -146,7 +146,9 @@ pub struct Change {
 /// (its break excluded); an empty match replaces too (`s/^/# /`).
 pub fn changes(t: &Rope, rows: &[Span<usize>], s: &Subst, re: &Regex, eol: &str) -> Vec<Change> {
     let mut out = Vec::new();
-    for row in rows.iter().flat_map(|r| r.start..r.end.min(t.len_lines())) {
+    // The empty row after a final line break is not a line: never edit it.
+    let end = text::last_line(t) + 1;
+    for row in rows.iter().flat_map(|r| r.start..r.end.min(end)) {
         let start = text::line_start(t, row);
         let line = t.slice(start..text::line_end(t, row));
         let hay = line.to_string();
@@ -310,6 +312,30 @@ mod tests {
         // Empty matches replace too.
         let re = Regex::new("^").unwrap();
         assert_eq!(changes(&t, &[0..3], &p("s/^/#/"), &re, "\n").len(), 3);
+    }
+
+    #[test]
+    fn changes_skip_the_row_after_a_final_newline() {
+        use crate::core::selection::Range;
+        let apply = |src: &str, cmd: &str, pat: &str| {
+            let mut t = Rope::from(src);
+            let re = Regex::new(pat).unwrap();
+            let rows = [0..t.len_lines()];
+            for c in changes(&t, &rows, &p(cmd), &re, "\n").iter().rev() {
+                t.remove(c.from..c.to);
+                t.insert(c.from, &c.text);
+            }
+            t.to_string()
+        };
+        assert_eq!(apply("a\nb\n", "s/^/# /", "^"), "# a\n# b\n");
+        assert_eq!(apply("a\nb\n", "s/$/;/", "$"), "a;\nb;\n");
+        assert_eq!(apply("a\nb", "s/^/# /", "^"), "# a\n# b");
+        assert_eq!(apply("", "s/^/# /", "^"), "# ");
+        // A cursor on the phantom last line touches nothing.
+        let t = Rope::from("a\nb\n");
+        let rows = selection_rows(&t, &Selection::new(vec![Range::new(4, 4)], 0));
+        let re = Regex::new("^").unwrap();
+        assert!(changes(&t, &rows, &p("s/^/#/"), &re, "\n").is_empty());
     }
 
     #[test]

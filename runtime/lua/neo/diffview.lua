@@ -48,7 +48,7 @@ local function old_lines(rev)
     return nil, nil
   end
   local spec = rev == "" and (":" .. rel) or (rev .. ":" .. rel)
-  local res = neo.system({ "git", "-C", neo.cwd(), "show", spec })
+  local res = neo.system(require("neo.text").git("show", spec))
   if res.error or res.code ~= 0 then
     return {}, rel
   end

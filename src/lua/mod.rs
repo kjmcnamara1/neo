@@ -651,14 +651,7 @@ fn with_host<R>(
             scope.create_function(move |lua, (first, last): (usize, usize)| {
                 let mut h = borrow()?;
                 let (s, w) = h.run()?;
-                let t = &focused_buffer(s, w)?.text;
-                let out = lua.create_table()?;
-                // Rows `[first, last)`, clamped.
-                for row in first..last.min(t.len_lines()) {
-                    let (a, b) = (text::line_start(t, row), text::line_end(t, row));
-                    out.push(t.slice(a..b).to_string())?;
-                }
-                Ok(out)
+                ui::buf_lines(lua, s, w, 0, Some(first), Some(last))
             })?,
         )?;
         neo.set(
@@ -670,7 +663,7 @@ fn with_host<R>(
                 let t = &b.text;
                 let out = lua.create_table()?;
                 // Those touching rows `[first, last)`, like `neo.lines`.
-                for d in &b.diagnostics {
+                for d in b.diagnostics() {
                     let (sr, sc) = text::char_to_pos(t, d.range.start);
                     let (er, ec) = text::char_to_pos(t, d.range.end);
                     if sr >= last || er < first {

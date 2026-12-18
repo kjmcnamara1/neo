@@ -13,7 +13,7 @@ use crate::core::bindings::{Scope, binding_by_name};
 use crate::core::explorer::{Preview, devicon, folder_icon};
 use crate::core::extmark::Extmark;
 use crate::core::ids::{BufferId, PaneId, PanelId, SpaceId, WindowId};
-use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line, pos_char};
+use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line};
 use crate::core::keymap::Binding;
 use crate::core::keyparse::parse_keys;
 use crate::core::layout::{Axis, Dim, Edge, PanelSpec, Place, Tree};
@@ -292,18 +292,7 @@ pub(super) fn install<'s>(
         "lines",
         run_fn!(
             |lua, s, w, (id, first, last): (u64, Option<usize>, Option<usize>)| {
-                let bid = resolve_buf(s, w, id)?;
-                let t = &s.buffer(bid).expect("resolved").text;
-                let out = lua.create_table()?;
-                // Rows `[first, last)`, clamped; all of them by default.
-                let last = last.unwrap_or(usize::MAX).min(t.len_lines());
-                for row in first.unwrap_or(0).min(last)..last {
-                    out.push(
-                        t.slice(text::line_start(t, row)..text::line_end(t, row))
-                            .to_string(),
-                    )?;
-                }
-                Ok(out)
+                buf_lines(lua, s, w, id, first, last)
             }
         ),
     )?;
@@ -758,7 +747,7 @@ pub(super) fn install<'s>(
             };
             if let Some(pos) = pos {
                 let t = &s.buffer(buf).expect("shown buffer exists").text;
-                let at = pos_char(t, pos);
+                let at = text::pos_to_char_round_up(t, pos.row, pos.col);
                 let sel = Selection::single(Range::point(at, t.len_chars()));
                 s.go_to(w, buf, sel);
             }
@@ -800,7 +789,7 @@ pub(super) fn install<'s>(
             for b in s.buffers_iter() {
                 let Some(path) = &b.path else { continue };
                 let t = &b.text;
-                for d in &b.diagnostics {
+                for d in b.diagnostics() {
                     let (sr, sc) = text::char_to_pos(t, d.range.start);
                     let (er, ec) = text::char_to_pos(t, d.range.end);
                     let e = lua.create_table()?;
@@ -855,11 +844,12 @@ pub(super) fn install<'s>(
                 }
                 // Replaces this source's earlier set; servers' stay.
                 let buf = s.buffer_mut(b).expect("checked");
-                buf.diagnostics.retain(|d| {
+                let diags = buf.diagnostics_mut();
+                diags.retain(|d| {
                     d.client != crate::lsp::LOCAL || d.source.as_deref() != Some(&source)
                 });
-                buf.diagnostics.extend(new);
-                buf.diagnostics.sort_by_key(|d| (d.range.start, d.severity));
+                diags.extend(new);
+                diags.sort_by_key(|d| (d.range.start, d.severity));
                 Ok(())
             }
         ),
@@ -2213,6 +2203,28 @@ fn resolve_buf(s: &Session, w: WindowId, id: u64) -> mlua::Result<BufferId> {
     s.buffer(b)
         .map(|_| b)
         .ok_or_else(|| rt(format!("no buffer {id}")))
+}
+
+/// `neo.buf.lines`: rows `[first, last)` of buffer `id` (0: focused),
+/// clamped; all of them by default. `neo.lines` is `id` 0.
+pub(super) fn buf_lines(
+    lua: &Lua,
+    s: &Session,
+    w: WindowId,
+    id: u64,
+    first: Option<usize>,
+    last: Option<usize>,
+) -> mlua::Result<Table> {
+    let t = &s.buffer(resolve_buf(s, w, id)?).expect("resolved").text;
+    let out = lua.create_table()?;
+    let last = last.unwrap_or(usize::MAX).min(t.len_lines());
+    for row in first.unwrap_or(0).min(last)..last {
+        out.push(
+            t.slice(text::line_start(t, row)..text::line_end(t, row))
+                .to_string(),
+        )?;
+    }
+    Ok(out)
 }
 
 /// The chars of rows `[first, last)` (all rows by default; clamped).

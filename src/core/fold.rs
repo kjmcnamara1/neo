@@ -3,24 +3,7 @@
 //! `start < end`, sorted by start.
 
 use ropey::Rope;
-
-/// The display width of `line`'s leading whitespace (tabs to the next
-/// multiple of `tab_width`).
-fn indent_of(line: &str, tab_width: usize) -> usize {
-    let mut col = 0usize;
-    for c in line.chars() {
-        match c {
-            ' ' => col += 1,
-            '\t' => col += tab_width - col % tab_width,
-            _ => break,
-        }
-    }
-    col
-}
-
-fn is_blank(line: &str) -> bool {
-    line.chars().all(|c| c == ' ' || c == '\t')
-}
+use std::sync::Arc;
 
 /// Indent-based fold ranges: a non-blank line starts a fold when the
 /// next non-blank line is more indented; the fold runs to the last
@@ -32,22 +15,24 @@ pub fn indent_folds(text: &Rope, tab_width: usize) -> Vec<(usize, usize)> {
     let n = text.len_lines();
     let mut indents: Vec<Option<usize>> = Vec::with_capacity(n);
     let mut closer: Vec<bool> = Vec::with_capacity(n);
-    for i in 0..n {
-        let raw = text.line(i).to_string();
-        let s = raw
-            .strip_suffix('\n')
-            .unwrap_or(raw.as_str())
-            .strip_suffix('\r')
-            .unwrap_or(raw.strip_suffix('\n').unwrap_or(raw.as_str()));
-        closer.push(matches!(
-            s.trim_start_matches([' ', '\t']).chars().next(),
-            Some('}' | ']' | ')')
-        ));
-        indents.push(if is_blank(s) {
-            None
-        } else {
-            Some(indent_of(s, tab_width.max(1)))
-        });
+    let tab_width = tab_width.max(1);
+    // Walks each line's leading whitespace only: no per-line String.
+    for line in text.lines() {
+        let mut col = 0usize;
+        let mut first = None;
+        for c in line.chars() {
+            match c {
+                ' ' => col += 1,
+                '\t' => col += tab_width - col % tab_width,
+                c => {
+                    first = Some(c);
+                    break;
+                }
+            }
+        }
+        closer.push(matches!(first, Some('}' | ']' | ')')));
+        let blank = matches!(first, None | Some('\n' | '\r'));
+        indents.push((!blank).then_some(col));
     }
     let mut out = Vec::new();
     for i in 0..n {
@@ -76,6 +61,49 @@ pub fn indent_folds(text: &Rope, tab_width: usize) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// One fold method's ranges with their nesting levels (parallel to
+/// `ranges`, from [`with_levels`]) and the deepest level.
+#[derive(Debug, Default)]
+pub struct Folds {
+    pub ranges: Vec<(usize, usize)>,
+    pub levels: Vec<usize>,
+    pub depth: usize,
+}
+
+impl Folds {
+    pub fn new(ranges: Vec<(usize, usize)>) -> Folds {
+        let levels: Vec<usize> = with_levels(&ranges).into_iter().map(|(_, l)| l).collect();
+        let depth = levels.iter().copied().max().unwrap_or(0);
+        Folds {
+            ranges,
+            levels,
+            depth,
+        }
+    }
+
+    /// The folds nested deeper than `level` (closed by `foldlevel`).
+    pub fn deeper_than(&self, level: usize) -> Vec<(usize, usize)> {
+        if self.depth <= level {
+            return Vec::new();
+        }
+        self.ranges
+            .iter()
+            .zip(&self.levels)
+            .filter(|(_, l)| **l > level)
+            .map(|(r, _)| *r)
+            .collect()
+    }
+}
+
+/// A buffer's fold ranges, computed on first use and kept while their
+/// key holds: indent folds by `(version, tab_width)`, `folds.scm`
+/// ranges by `(version, syntax rev)`.
+#[derive(Debug, Default)]
+pub struct FoldCache {
+    pub indent: Option<((i32, usize), Arc<Folds>)>,
+    pub syntax: Option<((i32, u64), Arc<Folds>)>,
 }
 
 /// Sorts by start (then wider first) and drops duplicates.

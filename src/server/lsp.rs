@@ -201,6 +201,16 @@ impl LspProcs {
 
     pub(super) fn send(&self, id: ClientId, m: Message) {
         if let Some(p) = self.procs.get(&id) {
+            // A cancelled request's late reply goes to the session undecoded.
+            if let Message::Notification { method, params } = &m
+                && method == "$/cancelRequest"
+                && let Some(req_id) = params["id"].as_i64()
+            {
+                p.decoders
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req_id);
+            }
             let _ = p.tx.send(m);
         }
     }
@@ -291,6 +301,36 @@ mod tests {
             (ClientId(1), LspIn::Exited(status)) => assert!(status.contains('0'), "{status}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn cancelling_a_request_drops_its_decoder() {
+        let (mut p, rx) = procs();
+        p.spawn(req(3, &["cat"]));
+        let id = ClientId(3);
+        let job = DecodeJob::InlayHints {
+            buf: crate::core::ids::BufferId(1),
+            version: 0,
+            text: ropey::Rope::new(),
+            encoding: Default::default(),
+            ns: 0,
+        };
+        p.register_decoder(id, 7, job);
+        p.send(
+            id,
+            Message::notification("$/cancelRequest", json!({ "id": 7 })),
+        );
+        assert!(p.procs[&id].decoders.lock().unwrap().is_empty());
+        // `cat` echoes the reply-shaped frame back: it arrives undecoded.
+        p.send(id, Message::reply(Id::Num(7), json!([])));
+        loop {
+            match next(&rx) {
+                (_, LspIn::Message(Message::Response { .. })) => break,
+                (_, LspIn::Message(_)) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        p.stop(id);
     }
 
     #[test]

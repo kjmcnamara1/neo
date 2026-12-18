@@ -15,27 +15,16 @@ use crate::core::mode::Mode;
 use crate::core::multi_buffers::Location;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Closing, GitTarget, Session};
-use crate::core::text::{first_non_ws, last_line};
+use crate::core::text::{first_non_ws, last_line, line_without_eol};
 
 pub(crate) const DIRTY: &str = "explorer: write or undo changes first";
 
 /// Rows of an explorer's filter box (a bordered input row).
 pub const BOX_ROWS: u16 = 3;
 
-/// Line `row` of `text` without its line break.
-fn line_at(text: &ropey::Rope, row: usize) -> String {
-    if row >= text.len_lines() {
-        return String::new();
-    }
-    text.line(row)
-        .to_string()
-        .trim_end_matches(['\n', '\r'])
-        .to_string()
-}
-
 /// The row whose line carries `id`.
 fn row_of_id(text: &ropey::Rope, id: u64) -> Option<usize> {
-    (0..text.len_lines()).find(|&r| parse_line(&line_at(text, r)).id == Some(id))
+    (0..text.len_lines()).find(|&r| parse_line(&line_without_eol(text, r)).id == Some(id))
 }
 
 /// The leading spaces of a line, as a depth (two per level).
@@ -262,7 +251,7 @@ impl Session {
                     .primary()
                     .cursor();
                 let row = old.char_to_line(cursor.min(old.len_chars()));
-                (p, row, parse_line(&line_at(&old, row)).id)
+                (p, row, parse_line(&line_without_eol(&old, row)).id)
             })
             .collect();
         let mut ex = self
@@ -330,7 +319,7 @@ impl Session {
             crate::core::options::SignColumn::No => 0,
             crate::core::options::SignColumn::Yes => 2,
             crate::core::options::SignColumn::Auto => {
-                if !buffer.diagnostics.is_empty()
+                if !buffer.diagnostics().is_empty()
                     || buffer.extmarks.has_sign()
                     || !self.buffer_marks(buf).is_empty()
                 {
@@ -539,7 +528,7 @@ impl Session {
         };
         let b = self.buffer(buf).expect("explorer exists");
         let ex = b.explorer.as_ref().expect("explorer");
-        let line = line_at(&b.text, row);
+        let line = line_without_eol(&b.text, row);
         let pl = parse_line(&line);
         if row == 0 || !pl.dir {
             return Ok(());
@@ -586,13 +575,13 @@ impl Session {
             }
             let mut last = row;
             for r in row + 1..text.len_lines() {
-                let l = line_at(&text, r);
+                let l = line_without_eol(&text, r);
                 if !l.trim().is_empty() && indent(&l) <= indent(&line) {
                     break;
                 }
                 last = r;
             }
-            let to = text.line_to_char(last) + line_at(&text, last).chars().count();
+            let to = text.line_to_char(last) + line_without_eol(&text, last).chars().count();
             (end - 1, to, None)
         } else {
             let ignored = ex.entries.get(&id).is_some_and(|e| e.ignored);
@@ -662,7 +651,7 @@ impl Session {
         };
         let (mut files, mut dirs, mut new) = (Vec::new(), Vec::new(), Vec::new());
         for &row in rows.iter().filter(|r| **r > 0) {
-            let line = line_at(&b.text, row);
+            let line = line_without_eol(&b.text, row);
             let pl = parse_line(&line);
             match pl.id.and_then(|id| ex.entries.get(&id)) {
                 Some(e) if e.dir => dirs.push(row),
@@ -987,7 +976,7 @@ impl Session {
                     r.cursor()
                 };
                 let row = text.char_to_line(pos.min(len));
-                let line = line_at(&text, row);
+                let line = line_without_eol(&text, row);
                 let (start, visible) = (text.line_to_char(row), visible_len(&line));
                 let suffix = visible < line.chars().count();
                 let end = start + visible;
@@ -1026,7 +1015,7 @@ impl Session {
             .iter()
             .map(|&r| {
                 let row = text.char_to_line(r.head.min(text.len_chars()));
-                let line = line_at(text, row);
+                let line = line_without_eol(text, row);
                 let start = text.line_to_char(row);
                 let (visible, all) = (visible_len(&line), line.chars().count());
                 if r.is_empty() && visible < all && r.head == start + visible {
@@ -1049,7 +1038,7 @@ impl Session {
             .iter()
             .map(|r| {
                 let row = b.text.char_to_line(r.cursor().min(b.text.len_chars()));
-                let line = line_at(&b.text, row);
+                let line = line_without_eol(&b.text, row);
                 let pl = parse_line(&line);
                 pl.dir && pl.open
             })
@@ -2462,7 +2451,7 @@ impl Session {
         }
         let cursor = p.selection.primary().cursor().min(b.text.len_chars());
         let row = b.text.char_to_line(cursor);
-        let id = parse_line(&line_at(&b.text, row)).id?;
+        let id = parse_line(&line_without_eol(&b.text, row)).id?;
         let e = ex.entries.get(&id).filter(|e| !e.dir && row > 0)?;
         let path = e.path.clone();
         let main = (ex.opts.preview == crate::core::explorer::Preview::Main)

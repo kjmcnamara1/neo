@@ -278,12 +278,7 @@ pub fn decor_rows(
     if rows.start >= end {
         return Vec::new();
     }
-    let line = |r: usize| {
-        text.line(r)
-            .to_string()
-            .trim_end_matches(['\n', '\r'])
-            .to_string()
-    };
+    let line = |r: usize| crate::core::text::line_without_eol(text, r);
     // `later[k]`: a row after the current one sits at depth `k` before any
     // shallower row. Found for the last row by looking ahead, then carried
     // up a row at a time.
@@ -313,7 +308,6 @@ pub fn decor_rows(
     let mut out = Vec::with_capacity(end - rows.start);
     let mut next_depth = None;
     let walk = ex.walk.as_ref().filter(|l| !l.query().is_empty());
-    let mut matcher = walk.map(|_| ItemLayer::matcher());
     for r in (rows.start..end).rev() {
         let l = line(r);
         if let Some(e) = next_depth {
@@ -326,10 +320,10 @@ pub fn decor_rows(
             next_depth = depth;
         }
         let mut d = row_decor(&l, r == 0, depth, &later, ex);
-        if let (Some(walk), Some(m)) = (walk, matcher.as_mut())
+        if let Some(walk) = walk
             && r > 0
         {
-            d.hits = name_hits(&l, &d, ex, walk, m);
+            d.hits = name_hits(&l, &d, ex, walk);
         }
         out.push(d);
     }
@@ -339,13 +333,7 @@ pub fn decor_rows(
 
 /// The chars of `line`'s name that `walk`'s query matches in its path
 /// (relative to the root, as the filter matched it).
-fn name_hits(
-    line: &str,
-    d: &RowDecor,
-    ex: &Explorer,
-    walk: &ItemLayer,
-    m: &mut nucleo_matcher::Matcher,
-) -> Vec<usize> {
+fn name_hits(line: &str, d: &RowDecor, ex: &Explorer, walk: &ItemLayer) -> Vec<usize> {
     let pl = parse_line(line);
     let Some(e) = pl.id.and_then(|id| ex.entries.get(&id)) else {
         return Vec::new();
@@ -359,7 +347,7 @@ fn name_hits(
     let Some(off) = rel.chars().count().checked_sub(name_len) else {
         return Vec::new();
     };
-    walk.match_indices(&rel, m)
+    walk.match_indices(&rel)
         .into_iter()
         .filter_map(|i| (i as usize).checked_sub(off))
         .map(|i| d.name.start + i)

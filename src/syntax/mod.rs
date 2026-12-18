@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ropey::Rope;
-use streaming_iterator::StreamingIterator;
+use tree_sitter::StreamingIterator;
 use tree_sitter::{
     Language, Node, ParseOptions, ParseState, Parser, Point, QueryCursor, QueryCursorOptions,
     QueryCursorState, Range as TsRange, Tree,
@@ -632,11 +632,13 @@ impl Syntax {
     /// The `indents.scm` captures of every layer as
     /// `(start_line, end_line, name, start_col)` with `name` one of
     /// `indent`/`auto`/`stop` (byte columns become char columns), for
-    /// smart auto-indent. Cached queries only, no predicate evaluation.
+    /// smart auto-indent, for nodes intersecting `bytes`. Cached
+    /// queries only, no predicate evaluation.
     pub fn indent_captures(
         &self,
         text: &Rope,
         loader: &SyntaxLoader,
+        bytes: std::ops::Range<usize>,
     ) -> Vec<(usize, usize, String, usize)> {
         let mut out = Vec::new();
         for layer in &self.layers {
@@ -646,6 +648,7 @@ impl Syntax {
             let names = q.query.capture_names();
             let mut cursor = QueryCursor::new();
             cursor.set_match_limit(QUERY_MATCH_LIMIT);
+            cursor.set_byte_range(bytes.clone());
             let provider = |node: Node| bytes_of(text, node.byte_range());
             let mut matches = cursor.matches_with_options(
                 &q.query,
@@ -1297,7 +1300,7 @@ mod tests {
         let (sr, sc, er, ec) = path.last().unwrap().2;
         assert_eq!((sr, sc, er, ec), (0, 2, 0, 3));
         // `indents.scm` @indent on both lists.
-        let caps = s.indent_captures(&text, &l);
+        let caps = s.indent_captures(&text, &l, 0..text.len_bytes());
         assert!(caps.contains(&(0, 0, "indent".to_string(), 0)), "{caps:?}");
         assert!(caps.contains(&(0, 0, "indent".to_string(), 1)), "{caps:?}");
     }

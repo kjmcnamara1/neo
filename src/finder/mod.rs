@@ -400,6 +400,32 @@ mod tests {
     }
 
     #[test]
+    fn grep_is_bounded() {
+        let t = tempfile::tempdir().unwrap();
+        // A 5 MB line is shown cut to 500 chars.
+        let long = format!("needle{}\n", "é".repeat(2_500_000));
+        std::fs::write(t.path().join("long.txt"), long).unwrap();
+        let (items, r) = collect(&FinderSpec::Grep {
+            walk: opts(&t, false, false),
+            pattern: "needle".into(),
+        });
+        r.unwrap();
+        assert_eq!(items.len(), 1);
+        let line = items[0].text.split_once(": ").unwrap().1;
+        assert_eq!(line.chars().count(), 501);
+        assert!(line.starts_with("needleéé") && line.ends_with("é…"));
+        // A walk stops at the cap.
+        std::fs::remove_file(t.path().join("long.txt")).unwrap();
+        std::fs::write(t.path().join("many.txt"), "x\n".repeat(200_000)).unwrap();
+        let (items, r) = collect(&FinderSpec::Grep {
+            walk: opts(&t, false, false),
+            pattern: "x".into(),
+        });
+        r.unwrap();
+        assert_eq!(items.len(), grep::MAX_GREP_ITEMS);
+    }
+
+    #[test]
     fn grep_rejects_a_bad_pattern() {
         let t = tree();
         let (_, r) = collect(&FinderSpec::Grep {

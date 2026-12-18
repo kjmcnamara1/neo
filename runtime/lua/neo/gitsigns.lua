@@ -80,7 +80,7 @@ local function git_show(buf, rev)
     return false
   end
   local spec = rev == "" and (":" .. rel) or (rev .. ":" .. rel)
-  local res = neo.system({ "git", "-C", neo.cwd(), "show", spec })
+  local res = neo.system(textutil.git("show", spec))
   if res.error or res.code ~= 0 then
     return false
   end
@@ -293,7 +293,7 @@ local function apply_patch(buf, patch, reverse)
     neo.notify("gitsigns: not in a work tree", true)
     return false
   end
-  local cmd = { "git", "-C", neo.cwd(), "apply", "--cached", "--unidiff-zero" }
+  local cmd = textutil.git("apply", "--cached", "--unidiff-zero")
   if reverse then
     cmd[#cmd + 1] = "--reverse"
   end
@@ -406,7 +406,7 @@ end
 local my_name_cache
 local function my_name()
   if my_name_cache == nil then
-    local res = neo.system({ "git", "-C", neo.cwd(), "config", "user.name" })
+    local res = neo.system(textutil.git("config", "user.name"))
     my_name_cache = (not res.error and res.code == 0) and res.stdout:match("^%s*(.-)%s*$") or false
   end
   return my_name_cache or nil
@@ -428,7 +428,7 @@ function M.show_blame(buf)
   end
   local row = cursor_row()
   local range = ("-L%d,%d"):format(row + 1, row + 1)
-  local res = neo.system({ "git", "-C", neo.cwd(), "blame", "-w", "--line-porcelain", range, "--", rel })
+  local res = neo.system(textutil.git("blame", "--no-textconv", "-w", "--line-porcelain", range, "--", rel))
   if res.error or res.code ~= 0 then
     return
   end

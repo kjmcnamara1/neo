@@ -121,10 +121,6 @@ impl Terminal {
         self.screen.term_pos_to_char(text, pos)
     }
 
-    pub fn editable_range(&self, text: &Rope) -> Option<std::ops::Range<usize>> {
-        self.editable_start(text).map(|s| s..text.len_chars())
-    }
-
     /// Builds the byte payload that replaces the shell's current command line
     /// with `cmd`, optionally moves the shell cursor to `cursor_char_offset`,
     /// presses Enter when `send_enter`, and appends `tail` (e.g. `\t`).

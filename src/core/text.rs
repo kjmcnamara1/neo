@@ -89,17 +89,38 @@ pub fn inside_crlf(text: &Rope, pos: usize) -> bool {
 /// Char index of 0-based `row` and byte column `col` (excluding the line
 /// ending). The row clamps to the last line, the column to the line text.
 pub fn pos_to_char(text: &Rope, row: usize, col: usize) -> Result<usize, String> {
-    let row = row.min(text.len_lines() - 1);
-    let start = line_start(text, row);
-    let end = line_end(text, row);
-    let start_byte = text.char_to_byte(start);
-    let col = col.min(text.char_to_byte(end) - start_byte);
-    let byte = start_byte + col;
-    let ch = text.byte_to_char(byte);
-    if text.char_to_byte(ch) != byte {
+    let (ch, exact) = col_char(text, row, col);
+    if !exact {
+        let row = row.min(text.len_lines() - 1);
         return Err(format!("column {col} is inside a character on row {row}"));
     }
     Ok(ch)
+}
+
+/// `pos_to_char`, but a column inside a character rounds up to the next
+/// character instead of failing.
+pub fn pos_to_char_round_up(text: &Rope, row: usize, col: usize) -> usize {
+    let (ch, exact) = col_char(text, row, col);
+    if exact { ch } else { ch + 1 }
+}
+
+/// The char holding byte column `col` of `row` (both clamped), and whether
+/// `col` is that char's first byte.
+fn col_char(text: &Rope, row: usize, col: usize) -> (usize, bool) {
+    let row = row.min(text.len_lines() - 1);
+    let start_byte = text.char_to_byte(line_start(text, row));
+    let byte = start_byte + col.min(text.char_to_byte(line_end(text, row)) - start_byte);
+    let ch = text.byte_to_char(byte);
+    (ch, text.char_to_byte(ch) == byte)
+}
+
+/// Line `row` without its line ending; out of range gives "".
+pub fn line_without_eol(text: &Rope, row: usize) -> String {
+    if row >= text.len_lines() {
+        return String::new();
+    }
+    text.slice(line_start(text, row)..line_end(text, row))
+        .to_string()
 }
 
 /// `(row, byte column)` of a char index. A char inside a line ending maps to
@@ -142,6 +163,12 @@ mod tests {
         assert!(pos_to_char(&r, 0, 2).is_err());
         assert_eq!(pos_to_char(&r, 1, 0), Ok(4));
         assert_eq!(pos_to_char(&r, 0, 99), Ok(2));
+        assert_eq!(pos_to_char_round_up(&r, 0, 2), 2);
+        assert_eq!(pos_to_char_round_up(&r, 0, 1), 1);
+        assert_eq!(pos_to_char_round_up(&r, 9, 99), 6);
+        let l = Rope::from("a\rb\r\nc");
+        let lines: Vec<_> = (0..4).map(|i| line_without_eol(&l, i)).collect();
+        assert_eq!(lines, ["a", "b", "c", ""]);
         assert_eq!(char_to_pos(&r, 3), (0, 3));
         assert_eq!(char_to_pos(&r, 5), (1, 1));
     }
