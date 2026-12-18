@@ -85,9 +85,11 @@ pub fn parse_porcelain(top: &Path, out: &[u8]) -> HashMap<PathBuf, GitStatus> {
     map
 }
 
+/// Runs `git -C dir args`. A repo's own config must not run commands:
+/// `core.fsmonitor` is off here, and diffs pass `--no-ext-diff --no-textconv`.
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = Command::new("git")
-        .arg("-C")
+        .args(["-c", "core.fsmonitor=false", "-C"])
         .arg(dir)
         .args(args)
         .output()
@@ -148,7 +150,17 @@ pub fn repo(dir: &Path) -> Result<Option<RepoInfo>, String> {
     let out = git(&top, &["status", "--porcelain=v2", "--branch", "-z"])?;
     let mut info = parse_status_v2(&out);
     // Fails before the first commit: no diff to show.
-    if let Ok(out) = git(&top, &["diff", "--numstat", "-z", "HEAD"]) {
+    if let Ok(out) = git(
+        &top,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "-z",
+            "HEAD",
+        ],
+    ) {
         info.diff = parse_numstat(&top, &out);
     }
     Ok(Some(info))
@@ -673,5 +685,46 @@ u UU N... 100644 100644 100644 100644 a a a d.rs\0? e.rs\0";
         assert_eq!((info.modified, info.untracked), (1, 1));
         assert_eq!(info.diff.get(&r.join("a")), Some(&(1, 1)));
         assert_eq!(repo(&plain), Ok(None));
+    }
+
+    #[test]
+    fn repo_config_runs_no_fsmonitor_hook() {
+        if !has_git() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().join("repo");
+        std::fs::create_dir_all(&r).unwrap();
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&r)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(r.join("a"), "1").unwrap();
+        run(&["add", "a"]);
+        run(&["commit", "-qm", "x"]);
+        std::fs::write(r.join("a"), "2").unwrap();
+        let marker = t.path().join("ran");
+        let hook = format!("touch '{}'", marker.display());
+        run(&["config", "core.fsmonitor", &hook]);
+        status(&r).unwrap();
+        repo(&r).unwrap();
+        assert!(!marker.exists(), "core.fsmonitor ran");
     }
 }
