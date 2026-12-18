@@ -69,6 +69,7 @@ impl Session {
             return;
         };
         layer.running = true;
+        layer.truncated = false;
         let id = FinderId(self.alloc());
         let cancel = Arc::new(AtomicBool::new(false));
         self.finders.insert(id, (buf, cancel.clone()));
@@ -210,6 +211,7 @@ impl Session {
                 self.finders.remove(&id);
                 if let Some(layer) = self.finder_layer(buf) {
                     layer.running = false;
+                    layer.truncated = result == Ok(true);
                 }
                 if let Err(e) = result {
                     let ws: Vec<WindowId> = self
@@ -677,6 +679,16 @@ mod tests {
         // Late messages of an ended finder are dropped.
         f.s.finder_input(job.id, FinderMsg::Items(vec![Item::plain("c")]));
         assert_eq!(f.text(), "a\nb");
+        // A finder that hit its cap says so in the count.
+        f.s.start_finder(list, FinderSpec::Files(walk(&f)));
+        let capped = f.s.take_finder_spawns().pop().unwrap();
+        f.s.finder_input(capped.id, FinderMsg::Done(Ok(true)));
+        let layer = f.s.buffer(list).unwrap().items.as_ref().unwrap();
+        assert_eq!(layer.count_label(), "2/2+");
+        f.s.start_finder(list, FinderSpec::Files(walk(&f)));
+        let layer = f.s.buffer(list).unwrap().items.as_ref().unwrap();
+        assert_eq!(layer.count_label(), "2/2…", "a new run clears it");
+        f.s.take_finder_spawns();
         // Removing the buffer cancels its finder.
         f.s.start_finder(list, FinderSpec::Files(walk(&f)));
         let job = f.s.take_finder_spawns().pop().unwrap();

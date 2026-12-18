@@ -267,8 +267,6 @@ the audit's reproductions (A1 byte sequence, A2 `fsmonitor` repo, A12
 - Not audited, so not planned: most of `render/mod.rs` past line 3450, the
   regex translation in `syntax/predicates.rs`, `syntax/queries.rs`, the
   installer's lock handling, explorer filter/render paths.
-- Grep hitting `MAX_GREP_ITEMS` finishes like a normal search; the picker
-  does not say the results were cut.
 - The staged sudo write needs GNU `chown`/`chmod --reference`, and `mv`
   breaks hard links and drops xattrs/SELinux labels.
 - Indent folds still cost one pass per buffer version under the default

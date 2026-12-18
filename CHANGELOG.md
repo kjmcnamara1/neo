@@ -52,7 +52,8 @@ All notable changes to neo are documented here. The format is based on
 - Job timeouts and `--kill-server` kill the job's whole process group.
 - A client that stops reading (suspended) no longer makes the server's
   memory grow; it gets a full redraw when it resumes.
-- Live grep truncates lines to 500 characters and stops at 100,000 results.
+- Live grep truncates lines to 500 characters and stops at 100,000 results;
+  the picker count then ends in `+` (`312/100000+`).
 - `:PackUpdate` refuses a plugin checkout with uncommitted edits to tracked
   files instead of discarding them.
 - A plugin lockfile whose entries are not objects is treated as invalid (kept,
