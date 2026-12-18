@@ -47,15 +47,21 @@ mv -f -- "$new" "$2"
 "#;
 
 /// Whether this process may write `path`, or create it (and its missing
-/// directories) under its nearest existing ancestor.
+/// directories) under its nearest existing ancestor. An existing file also
+/// needs a writable directory: saving writes a temp file and renames it.
 pub fn writable(path: &Path) -> bool {
     use rustix::fs::{Access, access};
+    let w = |p: &Path| access(p, Access::WRITE_OK).is_ok();
     match path
         .ancestors()
         .find(|p| p.as_os_str().is_empty() || p.exists())
     {
         Some(p) if p.as_os_str().is_empty() => true,
-        Some(p) if p == path || p.is_dir() => access(p, Access::WRITE_OK).is_ok(),
+        Some(p) if p == path => {
+            let dir = p.parent().filter(|d| !d.as_os_str().is_empty());
+            w(p) && w(dir.unwrap_or(Path::new(".")))
+        }
+        Some(p) if p.is_dir() => w(p),
         _ => false,
     }
 }
@@ -441,6 +447,35 @@ exec "$@"
             "nothing staged left"
         );
         assert!(f.s.buffer(f.s.focused_buffer(f.w)).unwrap().modified());
+    }
+
+    #[test]
+    fn writable_file_in_a_read_only_dir_saves_through_sudo() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let mut f = fx(60, 10);
+        fake_sudo(&mut f);
+        let dir = f._tmp.path().join("ro");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("conf");
+        std::fs::write(&p, "a\n").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!super::writable(&p));
+        f.s.apply(
+            f.w,
+            Action::OpenFile {
+                path: p.clone(),
+                force: false,
+            },
+        )
+        .unwrap();
+        f.s.handle_key(f.w, Key::char('i'));
+        f.s.handle_key(f.w, Key::char('b'));
+        f.s.apply(f.w, Action::WriteRaw { path: None }).unwrap();
+        assert_eq!(prompt_kind(&f), Some(PromptKind::Sudo));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::writable(&p));
     }
 
     #[test]
