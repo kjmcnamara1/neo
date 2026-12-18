@@ -187,13 +187,40 @@ impl Server {
     /// Restores the session saved at `path` (if any) and keeps saving it
     /// there while the server runs.
     pub fn persist_to(&mut self, path: PathBuf) {
-        match std::fs::read(&path) {
+        let error = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(snap) => self.session.restore(snap),
-                Err(e) => eprintln!("session: {}: {e}", path.display()),
+                Ok(snap) => {
+                    self.session.restore(snap);
+                    None
+                }
+                Err(e) => Some(e.to_string()),
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("session: {}: {e}", path.display()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(e) = error {
+            // Keep it: the next save would otherwise overwrite the only copy.
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let mut bad = path.as_os_str().to_owned();
+            bad.push(format!(".bad-{secs}"));
+            let bad = PathBuf::from(bad);
+            match std::fs::rename(&path, &bad) {
+                Ok(()) => eprintln!(
+                    "session: {}: {e}; moved to {}",
+                    path.display(),
+                    bad.display()
+                ),
+                Err(re) => {
+                    // Saving would overwrite it: run unsaved instead.
+                    eprintln!(
+                        "session: {}: {e}; not moved ({re}), not saving",
+                        path.display()
+                    );
+                    return;
+                }
+            }
         }
         self.snapshot = Some(path);
     }
@@ -1312,5 +1339,22 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         });
         assert!(slow.timed_out);
+    }
+
+    #[test]
+    fn unreadable_session_file_is_moved_aside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut server = Server::bind(&tmp.path().join("sock"), "t").unwrap();
+        let path = tmp.path().join("t.json");
+        std::fs::write(&path, b"not json {").unwrap();
+        server.persist_to(path.clone());
+        assert!(!path.exists());
+        let bad: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains("t.json.bad-"))
+            .collect();
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert_eq!(std::fs::read(&bad[0]).unwrap(), b"not json {");
     }
 }
