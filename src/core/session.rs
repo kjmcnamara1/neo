@@ -4510,13 +4510,24 @@ mod tests {
         let Some(mut f) = syntax_fx() else { return };
         f.s.async_parse_threshold = usize::MAX;
         let body = "(a\n  (b c)\n  d)\n".repeat(200_000 / 3);
-        for (name, ext) in [("syntax", "nt"), ("bigfile", "txt"), ("decorated", "nt")] {
+        let wrapped = "(a b c d e f g h i j k l m n o p q r s t u v w x y z) ".repeat(6) + "\n";
+        for (name, ext) in [
+            ("syntax", "nt"),
+            ("bigfile", "txt"),
+            ("decorated", "nt"),
+            ("wrapped", "txt"),
+        ] {
             let p = f._tmp.path().join(format!("{name}.{ext}"));
-            let body = if ext == "txt" {
-                body.repeat(2)
-            } else {
-                body.clone()
+            let body = match name {
+                "bigfile" => body.repeat(2),
+                // 200k lines of 330 chars, soft-wrapped at 80 columns.
+                "wrapped" => wrapped.repeat(200_000),
+                _ => body.clone(),
             };
+            f.do_(SetOption {
+                name: "wrap".into(),
+                value: (name == "wrapped").to_string(),
+            });
             std::fs::write(&p, &body).unwrap();
             f.do_(OpenFile {
                 path: p,
