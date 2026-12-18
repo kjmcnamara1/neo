@@ -399,6 +399,9 @@ impl Buffer {
             diagnostic::map(self.diagnostics_mut(), cs);
         }
         self.extmarks.map(cs);
+        if let Some(f) = self.folds.get_mut().indent.as_mut() {
+            f.note(&self.text, cs, self.version);
+        }
         if let Some(sn) = self.snippet.as_mut() {
             sn.map(cs);
         }

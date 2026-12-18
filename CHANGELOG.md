@@ -71,6 +71,8 @@ All notable changes to neo are documented here. The format is based on
   the whole file on every key (folds are computed on first use; indent
   captures on Enter); frames no longer hash every diagnostic or scan every
   extmark.
+- Indent folds update incrementally: an edit rescans only the lines it
+  touched (~0.9 ms per key at 200k lines instead of ~11 ms).
 - Terminal output and job output arriving together are handled in one batch.
 - Session and undo files are written with mode 0600 and synced.
 - `nucleo-matcher` and `streaming-iterator` dropped as direct dependencies.

@@ -270,9 +270,9 @@ the audit's reproductions (A1 byte sequence, A2 `fsmonitor` repo, A12
 - The staged sudo write's `mv` drops xattrs/ACLs/SELinux labels, and the
   in-place write it uses for a hard-linked target is not atomic (the staged
   copy is kept when it fails).
-- Indent folds still cost one pass per buffer version under the default
-  `foldmethod=indent` (~11 ms per key at 200k lines); incremental folds
-  would fix it.
+- Indent folds rescan only the lines an edit touched, but still rebuild
+  the fold list from the cached per-line indents in one integer pass per
+  buffer version (~0.9 ms per key at 200k lines, down from ~11 ms).
 
 ## Deviations
 
