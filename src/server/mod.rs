@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -748,20 +748,12 @@ fn client_reader(id: ClientId, mut stream: UnixStream, events: Sender<Event>) {
     if handshake(&mut stream).is_err() {
         return;
     }
-    let (Ok(mut write_stream), Ok(ctl)) = (stream.try_clone(), stream.try_clone()) else {
+    let (Ok(write_stream), Ok(ctl)) = (stream.try_clone(), stream.try_clone()) else {
         return;
     };
     // Bounded: a client that stops reading must not grow server memory.
     let (tx, rx) = mpsc::sync_channel::<ServerMsg>(CLIENT_QUEUE);
-    let writer = thread::spawn(move || {
-        for msg in rx {
-            if write_msg(&mut write_stream, &msg).is_err() {
-                break;
-            }
-        }
-        // Unblocks the reader if the client has not closed its end yet.
-        let _ = write_stream.shutdown(std::net::Shutdown::Both);
-    });
+    let writer = thread::spawn(move || client_writer(rx, write_stream));
     if events.send(Event::Connected(id, tx, writer, ctl)).is_err() {
         return;
     }
@@ -772,6 +764,26 @@ fn client_reader(id: ClientId, mut stream: UnixStream, events: Sender<Event>) {
         }
     }
     let _ = events.send(Event::Gone(id));
+}
+
+/// Writes queued frames to a client until the server drops its sender
+/// (detach, shutdown or the client gone), then ends with `Exit`. Sent here
+/// rather than queued, so it reaches a client whose queue was full (one
+/// that stopped reading) once it reads again, without blocking the server.
+fn client_writer(rx: Receiver<ServerMsg>, mut stream: UnixStream) {
+    let mut exited = false;
+    for msg in rx {
+        exited = matches!(msg, ServerMsg::Exit { .. });
+        if write_msg(&mut stream, &msg).is_err() {
+            exited = true;
+            break;
+        }
+    }
+    if !exited {
+        let _ = write_msg(&mut stream, &ServerMsg::Exit { error: None });
+    }
+    // Unblocks the reader if the client has not closed its end yet.
+    let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
 fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, event: Event) {
@@ -898,10 +910,8 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     clients.retain(|_, c| match c.window {
         // A window that exists but is no longer attached was detached by
         // `:detach`; the window stays in the session.
-        Some(w) if session.window(w).is_none_or(|win| !win.is_attached()) => {
-            let _ = c.tx.try_send(ServerMsg::Exit { error: None });
-            false
-        }
+        // Dropping its sender makes the writer send `Exit`.
+        Some(w) if session.window(w).is_none_or(|win| !win.is_attached()) => false,
         _ => true,
     });
     session.drop_stale_multis();
@@ -1217,9 +1227,8 @@ impl Drop for InstallGuard {
 fn shutdown(clients: HashMap<ClientId, Client>) {
     let mut writers = Vec::new();
     for (_, c) in clients {
-        let _ = c.tx.try_send(ServerMsg::Exit { error: None });
         writers.push((c.writer, c.ctl));
-        // c.tx dropped here, which ends the writer once it drains.
+        // c.tx dropped here: the writer drains, then sends `Exit`.
     }
     let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
     while std::time::Instant::now() < deadline && writers.iter().any(|(w, _)| !w.is_finished()) {
@@ -1516,5 +1525,55 @@ mod tests {
         assert_eq!(rx.try_iter().count(), CLIENT_QUEUE);
         // The frame that did not fit forces a full draw next time.
         assert!(clients[&1].last.is_none());
+    }
+
+    /// A client whose queue is full when it is detached still reads every
+    /// queued frame and then `Exit`, so it quits cleanly once it resumes.
+    #[test]
+    fn a_detached_client_with_a_full_queue_still_gets_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut session = Session::new("t");
+        let w = session.attach(
+            tmp.path(),
+            &crate::core::session::SpaceRequest::Auto,
+            40,
+            10,
+        );
+        let (ctl, _ctl_peer) = UnixStream::pair().unwrap();
+        let (tx, rx) = mpsc::sync_channel(CLIENT_QUEUE);
+        for _ in 0..CLIENT_QUEUE {
+            tx.try_send(ServerMsg::ClipboardSet {
+                primary: false,
+                text: String::new(),
+            })
+            .unwrap();
+        }
+        let mut clients = HashMap::new();
+        clients.insert(
+            1,
+            Client {
+                window: Some(w),
+                tx,
+                writer: thread::spawn(|| {}),
+                ctl,
+                last: None,
+                last_cursor: None,
+                last_cursor_look: (CursorShape::default(), Color::Reset, false),
+                sent_images: std::collections::HashSet::new(),
+                last_images: Vec::new(),
+            },
+        );
+        session.detach(w);
+        assert!(!reconcile(&mut session, &mut clients));
+        assert!(clients.is_empty());
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let writer = thread::spawn(move || client_writer(rx, stream));
+        let mut msgs = Vec::new();
+        while let Ok(Some(m)) = read_msg::<ServerMsg>(&mut peer) {
+            msgs.push(m);
+        }
+        writer.join().unwrap();
+        assert_eq!(msgs.len(), CLIENT_QUEUE + 1);
+        assert!(matches!(msgs.last(), Some(ServerMsg::Exit { error: None })));
     }
 }

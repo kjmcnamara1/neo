@@ -58,6 +58,9 @@ All notable changes to neo are documented here. The format is based on
 - A plugin lockfile whose entries are not objects is treated as invalid (kept,
   not saved over) instead of raising errors, and an invalid lockfile is
   reported once at startup.
+- A client detached (or stopped by `--kill-server`) while suspended with a
+  backlog of frames exits cleanly when resumed instead of printing "lost
+  connection to neo server".
 
 ### Changed
 
