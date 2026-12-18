@@ -147,7 +147,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         let all_folds = if opts.sticky_context > 0 || opts.dim_scope {
             session.all_fold_ranges(buffer.id, &opts)
         } else {
-            Vec::new()
+            Default::default()
         };
         let bigfile = buffer.text.len_bytes() > opts.bigfile_threshold;
         let pane_ctx = PaneCtx {
@@ -163,7 +163,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             linebreak: opts.linebreak,
             breakindent: opts.breakindent,
             closed_folds: &folded,
-            fold_ranges: &all_folds,
+            fold_ranges: &all_folds.ranges,
             sticky_context: opts.sticky_context,
             indent_width: opts.indent_width,
             indent_guides: opts.indent_guides,

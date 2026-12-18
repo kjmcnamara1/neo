@@ -141,16 +141,8 @@ pub struct Buffer {
     pub multi: Option<crate::core::multi::Multi>,
     /// Set for a terminal buffer backed by a PTY process.
     pub term: Option<crate::term::Terminal>,
-    /// Cached fold ranges for this buffer's current `version`:
-    /// indent-based folds (computed at `fold_tab_width`) and
-    /// `folds.scm` ranges, refreshed by `Session::update_syntax`.
-    pub fold_cache_version: i32,
-    pub fold_tab_width: usize,
-    pub indent_folds: Vec<(usize, usize)>,
-    pub syntax_folds: Vec<(usize, usize)>,
-    /// Cached `indents.scm` captures (`(start_line, end_line, name,
-    /// start_col)`), refreshed with the fold caches in `update_syntax`.
-    pub syntax_indents: Vec<(usize, usize, String, usize)>,
+    /// Fold ranges derived on demand (`Session::all_fold_ranges`).
+    pub folds: std::cell::RefCell<crate::core::fold::FoldCache>,
 }
 
 /// File modification time & byte length, if readable.
@@ -198,11 +190,7 @@ impl Buffer {
             explorer: None,
             multi: None,
             term: None,
-            fold_cache_version: -1,
-            fold_tab_width: 0,
-            indent_folds: Vec::new(),
-            syntax_folds: Vec::new(),
-            syntax_indents: Vec::new(),
+            folds: Default::default(),
         }
     }
 
@@ -255,11 +243,7 @@ impl Buffer {
             explorer: None,
             multi: None,
             term: None,
-            fold_cache_version: -1,
-            fold_tab_width: 0,
-            indent_folds: Vec::new(),
-            syntax_folds: Vec::new(),
-            syntax_indents: Vec::new(),
+            folds: Default::default(),
         }
     }
 

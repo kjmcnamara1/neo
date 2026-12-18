@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +10,7 @@ use crate::core::bindings::Keymaps;
 use crate::core::buffer::{Buffer, OpenError};
 use crate::core::changeset::ChangeSet;
 use crate::core::explorer_buffers::ExplorerPreview;
+use crate::core::fold::Folds;
 use crate::core::ids::{BufferId, PaneId, PanelId, SpaceId, WindowId};
 use crate::core::jumplist::Jumplist;
 use crate::core::keymap::KeyState;
@@ -1127,11 +1129,16 @@ impl Session {
     /// `head_line` of `buf`, if a capture covers it.
     pub fn indents_override(&self, buf: BufferId, head_line: usize, unit: &str) -> Option<String> {
         let b = self.buffers.get(&buf)?;
-        if b.syntax_indents.is_empty() {
-            return None;
-        }
+        // Captures covering `head_line` reach into the next line's first
+        // byte, so these two lines' bytes are enough.
+        let bytes = b.text.line_to_byte(head_line.min(b.text.len_lines()))
+            ..b.text.line_to_byte((head_line + 2).min(b.text.len_lines()));
+        let captures = b
+            .syntax
+            .as_ref()?
+            .indent_captures(&b.text, &self.syntax, bytes);
         crate::core::fold::indents_indent(
-            &b.syntax_indents,
+            &captures,
             head_line,
             &|l| {
                 b.line(l)
@@ -1748,10 +1755,6 @@ impl Session {
         }
         let filetypes = Filetypes::merged(&self.config.filetype, &self.lua_layer.filetype);
         let big_threshold = self.bigfile_threshold();
-        let tab = self.window_for_buffer(outcome.buf).map_or_else(
-            || Options::resolve(&[&self.config.options]).tab_width,
-            |w| self.buffer_options(w, outcome.buf).tab_width,
-        );
         let mut wants = Vec::new();
         let Some(b) = self.buffers.get_mut(&outcome.buf) else {
             return;
@@ -1784,17 +1787,6 @@ impl Session {
             wants.extend(self.syntax.take_resolved().into_iter().map(|l| (b.id, l)));
             b.syntax = Some(syn);
         }
-        b.indent_folds = crate::core::fold::indent_folds(&b.text, tab);
-        b.fold_tab_width = tab;
-        b.syntax_folds = match &b.syntax {
-            Some(s) => s.fold_ranges(&b.text, &self.syntax),
-            None => Vec::new(),
-        };
-        b.syntax_indents = match &b.syntax {
-            Some(s) => s.indent_captures(&b.text, &self.syntax),
-            None => Vec::new(),
-        };
-        b.fold_cache_version = b.version;
         if !wants.is_empty() {
             self.queue_installs(wants);
         }
@@ -1820,19 +1812,6 @@ impl Session {
         // (buffer, language) pairs that may need an install.
         let mut wants = Vec::new();
         let mut ft_events = Vec::new();
-        // Indent folds are cached at the tab width a buffer is shown with
-        // (per language, detected indent); render recomputes on a miss.
-        let default_tab = Options::resolve(&[&self.config.options]).tab_width;
-        let tabs: HashMap<BufferId, usize> = self
-            .buffers
-            .keys()
-            .map(|&id| {
-                let tab = self
-                    .window_for_buffer(id)
-                    .map_or(default_tab, |w| self.buffer_options(w, id).tab_width);
-                (id, tab)
-            })
-            .collect();
         for b in self.buffers.values_mut() {
             if let Some(lang) = Self::refresh_syntax(
                 b,
@@ -1845,26 +1824,6 @@ impl Session {
                 Some((async_threshold, &mut self.parsing, &mut self.parse_spawns)),
             ) {
                 ft_events.push((b.id, lang));
-            }
-            // Fold caches ride along: foldmethod ranges for render and
-            // scroll math.
-            let tab = tabs.get(&b.id).copied().unwrap_or(default_tab);
-            if b.fold_cache_version == b.version && b.fold_tab_width != tab {
-                b.indent_folds = crate::core::fold::indent_folds(&b.text, tab);
-                b.fold_tab_width = tab;
-            }
-            if b.fold_cache_version != b.version {
-                b.indent_folds = crate::core::fold::indent_folds(&b.text, tab);
-                b.fold_tab_width = tab;
-                b.syntax_folds = match &b.syntax {
-                    Some(s) => s.fold_ranges(&b.text, &self.syntax),
-                    None => Vec::new(),
-                };
-                b.syntax_indents = match &b.syntax {
-                    Some(s) => s.indent_captures(&b.text, &self.syntax),
-                    None => Vec::new(),
-                };
-                b.fold_cache_version = b.version;
             }
         }
         if !wants.is_empty() {
@@ -3605,25 +3564,40 @@ impl Session {
         }
     }
 
-    /// All fold ranges of a buffer under `options`: the cached
-    /// `folds.scm` ranges, or indent folds (recomputed when the tab
-    /// width differs from the cache's).
-    pub(crate) fn all_fold_ranges(
-        &self,
-        buffer: BufferId,
-        options: &Options,
-    ) -> Vec<(usize, usize)> {
+    /// All fold ranges of a buffer under `options`: its `folds.scm`
+    /// ranges or indent folds at `options.tab_width`, computed on first
+    /// use per buffer version and cached on the buffer.
+    pub(crate) fn all_fold_ranges(&self, buffer: BufferId, options: &Options) -> Arc<Folds> {
         let Some(buf) = self.buffers.get(&buffer) else {
-            return Vec::new();
+            return Arc::default();
         };
+        let mut cache = buf.folds.borrow_mut();
         match options.foldmethod {
-            crate::core::options::FoldMethod::Syntax => buf.syntax_folds.clone(),
+            crate::core::options::FoldMethod::Syntax => {
+                let key = (buf.version, buf.syntax.as_ref().map_or(0, |s| s.rev()));
+                match &cache.syntax {
+                    Some((k, f)) if *k == key => f.clone(),
+                    _ => {
+                        let ranges = buf
+                            .syntax
+                            .as_ref()
+                            .map_or_else(Vec::new, |s| s.fold_ranges(&buf.text, &self.syntax));
+                        let f = Arc::new(Folds::new(ranges));
+                        cache.syntax = Some((key, f.clone()));
+                        f
+                    }
+                }
+            }
             crate::core::options::FoldMethod::Indent => {
-                if buf.fold_cache_version == buf.version && buf.fold_tab_width == options.tab_width
-                {
-                    buf.indent_folds.clone()
-                } else {
-                    crate::core::fold::indent_folds(&buf.text, options.tab_width)
+                let key = (buf.version, options.tab_width);
+                match &cache.indent {
+                    Some((k, f)) if *k == key => f.clone(),
+                    _ => {
+                        let ranges = crate::core::fold::indent_folds(&buf.text, options.tab_width);
+                        let f = Arc::new(Folds::new(ranges));
+                        cache.indent = Some((key, f.clone()));
+                        f
+                    }
                 }
             }
         }
@@ -3646,12 +3620,8 @@ impl Session {
         if pane.fold_init_for == Some(pane.buffer) {
             return pane.folded.clone();
         }
-        let ranges = self.all_fold_ranges(pane.buffer, options);
-        crate::core::fold::with_levels(&ranges)
-            .into_iter()
-            .filter(|(_, level)| *level > options.foldlevel)
-            .map(|(r, _)| r)
-            .collect()
+        self.all_fold_ranges(pane.buffer, options)
+            .deeper_than(options.foldlevel)
     }
 
     /// Freezes a pane's derived folds into its own set (fold commands
@@ -3719,7 +3689,7 @@ impl Session {
         // Sticky context rows shrink the usable height.
         let sticky_n = if options.sticky_context > 0 {
             let all = self.all_fold_ranges(buf_id, options);
-            crate::core::fold::ancestors(&all, line)
+            crate::core::fold::ancestors(&all.ranges, line)
                 .len()
                 .min(options.sticky_context)
         } else {
@@ -4458,6 +4428,136 @@ mod tests {
         f.do_(Earlier(1));
         assert_in_sync(&mut f);
         assert_eq!(f.text(), "(let x 1)\n(neo \"(if y 2)\")\n");
+    }
+
+    /// Plan 17.5 timing: `update_syntax` per keystroke and one frame on
+    /// a 200k-line buffer, once with the fixture grammar and once as a
+    /// bigfile (no syntax). Run with
+    /// `cargo test --release -- --ignored perf_update_syntax --nocapture`.
+    /// Fold ranges are computed by the first frame that needs them:
+    /// default options never run `folds.scm`, and switching
+    /// `foldmethod` to `syntax` fills the syntax folds on the next frame.
+    #[test]
+    fn syntax_folds_only_when_foldmethod_syntax() {
+        use crate::core::action::Action::*;
+        let Some(mut f) = syntax_fx() else { return };
+        let q = f._tmp.path().join("cfg/queries/neotest");
+        std::fs::create_dir_all(&q).unwrap();
+        std::fs::write(q.join("folds.scm"), "((list) @fold)\n").unwrap();
+        let p = f._tmp.path().join("f.nt");
+        std::fs::write(&p, "(a\n  b\n  c)\n").unwrap();
+        f.do_(OpenFile {
+            path: p,
+            force: false,
+        });
+        let b = focused_buffer(&f.s, f.w);
+        let frame = |f: &mut crate::core::action::tests::Fx| {
+            f.s.update_syntax();
+            crate::render::render_window(&f.s, f.w);
+        };
+        frame(&mut f);
+        f.do_(EnterInsert(crate::core::action::InsertPos::Before));
+        f.do_(InsertChar('x'));
+        f.do_(ExitInsert);
+        frame(&mut f);
+        let cache = |f: &crate::core::action::tests::Fx| {
+            let c = f.s.buffer(b).unwrap().folds.borrow();
+            (
+                c.indent.as_ref().map(|(_, f)| f.ranges.clone()),
+                c.syntax.as_ref().map(|(_, f)| f.ranges.clone()),
+            )
+        };
+        assert_eq!(cache(&f), (Some(vec![(0, 2)]), None));
+        f.do_(SetOption {
+            name: "foldmethod".into(),
+            value: "syntax".into(),
+        });
+        frame(&mut f);
+        assert_eq!(cache(&f).1, Some(vec![(0, 2)]));
+    }
+
+    /// `indents.scm` captures come from the current tree at Enter time,
+    /// so an edit that shifts lines still indents the right line.
+    #[test]
+    fn enter_indents_after_an_edit() {
+        use crate::core::action::Action::*;
+        let Some(mut f) = syntax_fx() else { return };
+        let p = f._tmp.path().join("e.nt");
+        std::fs::write(&p, "(a\nb)\n").unwrap();
+        f.do_(OpenFile {
+            path: p,
+            force: false,
+        });
+        f.s.update_syntax();
+        // Two lines above shift `(a` to line 2, with no reparse before Enter.
+        f.set_sel(Range::new(0, 1));
+        f.do_(EnterInsert(crate::core::action::InsertPos::Before));
+        for c in "x\ny\n".chars() {
+            f.do_(InsertChar(c));
+        }
+        f.do_(ExitInsert);
+        f.set_sel(Range::new(6, 7));
+        f.do_(EnterInsert(crate::core::action::InsertPos::Before));
+        f.do_(InsertNewline);
+        assert_eq!(f.text(), "x\ny\n(a\n    \nb)\n");
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_update_syntax_200k_lines() {
+        use crate::core::action::Action::*;
+        use crate::core::action::InsertPos;
+        let Some(mut f) = syntax_fx() else { return };
+        f.s.async_parse_threshold = usize::MAX;
+        let body = "(a\n  (b c)\n  d)\n".repeat(200_000 / 3);
+        for (name, ext) in [("syntax", "nt"), ("bigfile", "txt")] {
+            let p = f._tmp.path().join(format!("big.{ext}"));
+            let body = if ext == "txt" {
+                body.repeat(2)
+            } else {
+                body.clone()
+            };
+            std::fs::write(&p, &body).unwrap();
+            f.do_(OpenFile {
+                path: p,
+                force: false,
+            });
+            f.s.update_syntax();
+            let at =
+                f.s.buffer(focused_buffer(&f.s, f.w))
+                    .unwrap()
+                    .text
+                    .line_to_char(100_000);
+            f.set_sel(crate::core::selection::Range::new(at, at + 1));
+            f.do_(EnterInsert(InsertPos::Before));
+            let n = 50;
+            let (mut key, mut upd, mut draw) = (
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            );
+            for _ in 0..n {
+                let t = std::time::Instant::now();
+                f.do_(InsertChar('x'));
+                key += t.elapsed();
+                let t = std::time::Instant::now();
+                f.s.update_syntax();
+                upd += t.elapsed();
+                let t = std::time::Instant::now();
+                std::hint::black_box(crate::render::render_window(&f.s, f.w));
+                draw += t.elapsed();
+            }
+            f.do_(ExitInsert);
+            let b = f.s.buffer(focused_buffer(&f.s, f.w)).unwrap();
+            eprintln!(
+                "perf {name} ({} lines, syntax {}): action {:?}/key, update_syntax {:?}/key, render {:?}/frame",
+                b.line_count(),
+                b.syntax.is_some(),
+                key / n,
+                upd / n,
+                draw / n
+            );
+        }
     }
 
     #[test]
