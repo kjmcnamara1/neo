@@ -58,4 +58,10 @@ function M.advance(p, s)
   return { p[1] + rows, rows > 0 and #tail or p[2] + #tail }
 end
 
+-- `git -C <cwd> ...args` for `neo.system`. A repo's own config must not run
+-- commands: `core.fsmonitor` is off (diff-like callers add `--no-textconv`).
+function M.git(...)
+  return { "git", "-c", "core.fsmonitor=false", "-C", neo.cwd(), ... }
+end
+
 return M

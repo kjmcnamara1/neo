@@ -85,9 +85,11 @@ pub fn parse_porcelain(top: &Path, out: &[u8]) -> HashMap<PathBuf, GitStatus> {
     map
 }
 
+/// Runs `git -C dir args`. A repo's own config must not run commands:
+/// `core.fsmonitor` is off here, and diffs pass `--no-ext-diff --no-textconv`.
 fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = Command::new("git")
-        .arg("-C")
+        .args(["-c", "core.fsmonitor=false", "-C"])
         .arg(dir)
         .args(args)
         .output()
@@ -148,7 +150,17 @@ pub fn repo(dir: &Path) -> Result<Option<RepoInfo>, String> {
     let out = git(&top, &["status", "--porcelain=v2", "--branch", "-z"])?;
     let mut info = parse_status_v2(&out);
     // Fails before the first commit: no diff to show.
-    if let Ok(out) = git(&top, &["diff", "--numstat", "-z", "HEAD"]) {
+    if let Ok(out) = git(
+        &top,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "-z",
+            "HEAD",
+        ],
+    ) {
         info.diff = parse_numstat(&top, &out);
     }
     Ok(Some(info))
@@ -240,12 +252,6 @@ impl Hunk {
             row == self.new_start
         }
     }
-}
-
-/// `text` as lines without their breaks (a trailing break makes no empty
-/// last line).
-pub fn lines_of(text: &str) -> Vec<String> {
-    text.lines().map(str::to_string).collect()
 }
 
 /// The hunks turning `old` into `new`: common prefix/suffix trimmed, then
@@ -353,87 +359,6 @@ pub fn format_patch(path: &str, hunk: &Hunk) -> String {
         out.push('\n');
     }
     out
-}
-
-/// The index (staged) text of `path`, or `None` outside a work tree / not
-/// in the index.
-pub fn index_text(dir: &Path, path: &Path) -> Result<Option<String>, String> {
-    show_at(dir, path, "")
-}
-
-/// The `HEAD` text of `path`, like [`index_text`].
-pub fn head_text(dir: &Path, path: &Path) -> Result<Option<String>, String> {
-    show_at(dir, path, "HEAD")
-}
-
-fn show_at(dir: &Path, path: &Path, rev: &str) -> Result<Option<String>, String> {
-    let Some(top) = top(dir) else {
-        return Ok(None);
-    };
-    let Ok(rel) = path.strip_prefix(&top) else {
-        return Ok(None);
-    };
-    let spec = if rev.is_empty() {
-        format!(":{}", rel.display())
-    } else {
-        format!("{rev}:{}", rel.display())
-    };
-    match git(&top, &["show", &spec]) {
-        Ok(b) => Ok(Some(String::from_utf8_lossy(&b).into_owned())),
-        Err(_) => Ok(None),
-    }
-}
-
-/// Who last touched one line, from `git blame --line-porcelain`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Blame {
-    pub commit: String,
-    pub author: String,
-    pub time: i64,
-    pub summary: String,
-}
-
-/// Parses the first (only) block of `blame --line-porcelain` output.
-pub fn parse_blame(out: &str) -> Option<Blame> {
-    let mut b = Blame::default();
-    let mut lines = out.lines();
-    b.commit = lines.next()?.split(' ').next()?.to_string();
-    for line in lines {
-        if let Some(v) = line.strip_prefix("author ") {
-            b.author = v.to_string();
-        } else if let Some(v) = line.strip_prefix("author-time ") {
-            b.time = v.parse().unwrap_or(0);
-        } else if let Some(v) = line.strip_prefix("summary ") {
-            b.summary = v.to_string();
-        } else if line.starts_with('\t') {
-            break;
-        }
-    }
-    Some(b)
-}
-
-/// The blame of 1-based `line` of `path` as on disk.
-pub fn blame_line(dir: &Path, path: &Path, line: usize) -> Result<Option<Blame>, String> {
-    let Some(top) = top(dir) else {
-        return Ok(None);
-    };
-    let Ok(rel) = path.strip_prefix(&top) else {
-        return Ok(None);
-    };
-    let range = format!("-L{line},{line}");
-    match git(
-        &top,
-        &[
-            "blame",
-            "--line-porcelain",
-            &range,
-            "--",
-            &rel.display().to_string(),
-        ],
-    ) {
-        Ok(b) => Ok(parse_blame(&String::from_utf8_lossy(&b))),
-        Err(_) => Ok(None),
-    }
 }
 
 /// What `status` returns.
@@ -571,55 +496,6 @@ u UU N... 100644 100644 100644 100644 a a a d.rs\0? e.rs\0";
         assert!(patch.contains("@@ -0,0 +1,1 @@\n+x\n"), "{patch}");
     }
 
-    #[test]
-    fn hunks_index_and_blame_of_a_work_tree() {
-        // Reuses the temp-repo setup of `status_of_a_work_tree...`.
-        if !has_git() {
-            return;
-        }
-        let t = tempfile::tempdir().unwrap();
-        let r = t.path().join("repo");
-        std::fs::create_dir_all(&r).unwrap();
-        let run = |args: &[&str]| {
-            let ok = Command::new("git")
-                .arg("-C")
-                .arg(&r)
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_AUTHOR_DATE", "2024-01-02T03:04:05Z")
-                .env("GIT_COMMITTER_DATE", "2024-01-02T03:04:05Z")
-                .output()
-                .unwrap()
-                .status
-                .success();
-            assert!(ok, "{args:?}");
-        };
-        run(&["init", "-q"]);
-        std::fs::write(r.join("a.txt"), "one\ntwo\n").unwrap();
-        run(&["add", "a.txt"]);
-        run(&["commit", "-qm", "first"]);
-        let idx = index_text(&r, &r.join("a.txt")).unwrap().unwrap();
-        assert_eq!(idx, "one\ntwo\n");
-        assert_eq!(head_text(&r, &r.join("a.txt")).unwrap().unwrap(), idx);
-        assert_eq!(index_text(&r, &r.join("nope.txt")).unwrap(), None);
-        let blame = blame_line(&r, &r.join("a.txt"), 2).unwrap().unwrap();
-        assert_eq!(blame.author, "t");
-        assert_eq!(blame.summary, "first");
-        assert_eq!(blame.commit.len(), 40);
-        std::fs::write(r.join("a.txt"), "one\nTWO\n").unwrap();
-        let hs = diff_hunks(&lines_of(&idx), &lines_of("one\nTWO\n"));
-        assert_eq!(hs.len(), 1);
-        assert_eq!(hs[0].added, ["TWO"]);
-    }
-
     fn has_git() -> bool {
         let ok = Command::new("git").arg("--version").output().is_ok();
         if !ok {
@@ -673,5 +549,46 @@ u UU N... 100644 100644 100644 100644 a a a d.rs\0? e.rs\0";
         assert_eq!((info.modified, info.untracked), (1, 1));
         assert_eq!(info.diff.get(&r.join("a")), Some(&(1, 1)));
         assert_eq!(repo(&plain), Ok(None));
+    }
+
+    #[test]
+    fn repo_config_runs_no_fsmonitor_hook() {
+        if !has_git() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path().join("repo");
+        std::fs::create_dir_all(&r).unwrap();
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(&r)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(r.join("a"), "1").unwrap();
+        run(&["add", "a"]);
+        run(&["commit", "-qm", "x"]);
+        std::fs::write(r.join("a"), "2").unwrap();
+        let marker = t.path().join("ran");
+        let hook = format!("touch '{}'", marker.display());
+        run(&["config", "core.fsmonitor", &hook]);
+        status(&r).unwrap();
+        repo(&r).unwrap();
+        assert!(!marker.exists(), "core.fsmonitor ran");
     }
 }

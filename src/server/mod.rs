@@ -129,15 +129,7 @@ impl Saver {
         // Temp-and-rename: a crash mid-write keeps the previous snapshot.
         // 0600: it holds the text of unsaved buffers.
         let tmp = self.path.with_extension("json.tmp");
-        let written = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(&bytes))
-            .and_then(|()| std::fs::rename(&tmp, &self.path));
-        match written {
+        match crate::core::persist::write_private(&tmp, &self.path, &bytes) {
             Ok(()) => self.last = bytes,
             Err(e) => eprintln!("session: {}: {e}", self.path.display()),
         }
@@ -1251,6 +1243,19 @@ mod tests {
             Path::new("/bin/sh").as_os_str(),
             &["-c".into(), script.into()],
         )
+    }
+
+    #[test]
+    fn snapshot_is_private_even_over_a_stale_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s.json");
+        let stale = path.with_extension("json.tmp");
+        std::fs::write(&stale, "old").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Saver::new(path.clone()).save(&Session::new("t"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

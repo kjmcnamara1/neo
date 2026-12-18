@@ -38,6 +38,16 @@ pub struct SpaceSnap {
     pub root: PathBuf,
     /// Least recently used first, so the last one is reattached first.
     pub windows: Vec<WindowSnap>,
+    /// Unsaved files of this space that no tiled pane shows (bufferline
+    /// tabs, panels); one in no space is kept with the first space.
+    #[serde(default)]
+    pub hidden: Vec<HiddenSnap>,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+pub struct HiddenSnap {
+    pub path: PathBuf,
+    pub unsaved: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -78,7 +88,22 @@ pub enum Shows {
 impl Session {
     pub fn snapshot(&self) -> Snapshot {
         let mut last_positions = self.last_positions.clone();
-        let spaces: Vec<SpaceSnap> = self
+        let shown: std::collections::HashSet<BufferId> = self
+            .windows_iter()
+            .flat_map(|w| w.layout.tiled_tree().panes())
+            .filter_map(|p| self.pane(p).map(|p| p.buffer))
+            .collect();
+        let mut hidden: Vec<(BufferId, HiddenSnap)> = self
+            .buffers_iter()
+            .filter(|b| !shown.contains(&b.id) && b.modified() && !b.nofile)
+            .filter_map(|b| {
+                let path = b.path.clone()?;
+                let unsaved = b.text.to_string();
+                Some((b.id, HiddenSnap { path, unsaved }))
+            })
+            .collect();
+        hidden.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+        let mut spaces: Vec<SpaceSnap> = self
             .spaces()
             .map(|sp| {
                 let mut wins: Vec<&Window> =
@@ -98,9 +123,23 @@ impl Session {
                     name: sp.name.clone(),
                     root: sp.root.clone(),
                     windows: wins.into_iter().map(|w| self.window_snap(w)).collect(),
+                    hidden: Vec::new(),
                 }
             })
             .collect();
+        for (sp, snap) in self.spaces().zip(&mut spaces) {
+            snap.hidden = hidden
+                .iter()
+                .filter(|(b, _)| sp.buffers.contains(b))
+                .map(|(_, h)| h.clone())
+                .collect();
+        }
+        let homeless = hidden
+            .into_iter()
+            .filter(|(b, _)| !self.spaces().any(|sp| sp.buffers.contains(b)));
+        if let Some(first) = spaces.first_mut() {
+            first.hidden.extend(homeless.map(|(_, h)| h));
+        }
         Snapshot {
             spaces,
             last_positions,
@@ -178,6 +217,17 @@ impl Session {
             let space = self.create_space(Some(&sp.name), sp.root);
             for w in sp.windows {
                 self.restore_window(space, w);
+            }
+            for h in sp.hidden {
+                let shows = Shows::File {
+                    path: h.path,
+                    unsaved: Some(h.unsaved),
+                };
+                let buf = self.restore_buffer(space, shows);
+                let sp = self.space_mut(space).expect("space exists");
+                if !sp.buffers.contains(&buf) {
+                    sp.buffers.push(buf);
+                }
             }
         }
         // Restored files are opened like any other: plugins that decorate
@@ -361,21 +411,30 @@ pub(crate) fn save_undo_file(
         return;
     };
     let tmp = target.with_extension(format!("neo-{}.tmp", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &target)
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
+    if let Err(e) = write_private(&tmp, &target, &bytes) {
         eprintln!("undo: {}: {e}", target.display());
     }
+}
+
+/// Writes `bytes` to `target` via `tmp` (temp-and-rename) as a 0600 file.
+/// A leftover `tmp` (or a symlink planted there) is removed, never reused:
+/// `mode` only applies to a file this call creates.
+pub(crate) fn write_private(tmp: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(tmp);
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(tmp, target)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    res
 }
 
 pub(crate) fn load_undo_file(
@@ -448,6 +507,56 @@ mod tests {
         assert!(s.buffer(first).unwrap().modified(), "unsaved edit restored");
         assert_eq!(s.term_spawns.len(), 1);
         assert_eq!(s.term_spawns[0].cmd.as_deref(), Some("top"));
+    }
+
+    #[test]
+    fn snapshot_keeps_unsaved_buffers_no_pane_shows() {
+        let mut f = fx(80, 24);
+        f.dirty_file(f.w, "a.txt");
+        for name in ["c.txt", "b.txt"] {
+            let path = f.root().join(name);
+            std::fs::write(&path, "clean\n").unwrap();
+            f.s.apply(f.w, OpenFile { path, force: false }).unwrap();
+        }
+        let snap = f.s.snapshot();
+
+        let mut s = Session::new("t");
+        s.restore(serde_json::from_slice(&serde_json::to_vec(&snap).unwrap()).unwrap());
+        let a = s
+            .buffer_for_file(&f.root().join("a.txt"))
+            .expect("a restored");
+        let buf = s.buffer(a).unwrap();
+        assert!(buf.modified());
+        assert_eq!(buf.text.to_string(), "xa\n");
+        assert!(s.buffer_for_file(&f.root().join("c.txt")).is_none());
+        let w = s.attach(&f.root(), &SpaceRequest::Auto, 80, 24);
+        assert!(s.tab_buffers(w).contains(&a), "a is in the bufferline");
+    }
+
+    #[test]
+    fn undo_file_is_private_even_over_a_stale_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f.txt");
+        let target = undo_file_path(tmp.path(), &path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let stale = target.with_extension(format!("neo-{}.tmp", std::process::id()));
+        std::fs::write(&stale, "old").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut buf = crate::core::buffer::Buffer::scratch(BufferId(1));
+        let len = buf.text.len_chars();
+        let sel = Selection::single(Range::point(0, len));
+        buf.edit(
+            ChangeSet::from_changes(len, [(0, len, Some("x".into()))]),
+            &sel,
+            &sel,
+            None,
+        );
+        buf.commit_pending();
+        let (hist, saved) = buf.history_for_save();
+        save_undo_file(tmp.path(), &path, &buf.text, hist, saved);
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     impl Snapshot {
