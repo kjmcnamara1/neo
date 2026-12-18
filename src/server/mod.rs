@@ -289,35 +289,27 @@ impl Server {
             };
             // Everything already queued is handled before one render, so a
             // burst (a server's progress and diagnostics, pasted keys)
-            // costs one draw.
-            let mut job_out: Vec<(u64, crate::core::session::JobStream, Vec<u8>)> = Vec::new();
-            let flush_job_out =
-                |out: &mut Vec<(u64, crate::core::session::JobStream, Vec<u8>)>,
-                 session: &mut Session,
-                 clients: &mut HashMap<ClientId, Client>| {
-                    if out.is_empty() {
-                        return;
-                    }
-                    for (jid, stream, bytes) in out.drain(..) {
-                        session.job_output(jid, stream, bytes);
-                    }
-                    apply_window_switches(session, clients);
-                };
+            // costs one draw. Job and terminal output merge per stream until
+            // another event kind arrives, so a flood of PTY chunks re-projects
+            // the terminal once per batch, not once per 4 KiB.
+            let mut pending_out: Vec<Event> = Vec::new();
+            let flush_out = |out: &mut Vec<Event>,
+                             session: &mut Session,
+                             clients: &mut HashMap<ClientId, Client>| {
+                if out.is_empty() {
+                    return;
+                }
+                for event in out.drain(..) {
+                    handle_event(session, clients, event);
+                }
+                apply_window_switches(session, clients);
+            };
             let mut finished = Vec::new();
             let mut next = first;
             let mut handled = 0;
             while let Some(event) = next.take() {
-                if let Event::JobOutput(id, stream, bytes) = event {
-                    if let Some((_, _s, buf)) = job_out
-                        .last_mut()
-                        .filter(|(last_id, s, _)| *last_id == id && *s == stream)
-                    {
-                        buf.extend_from_slice(&bytes);
-                    } else {
-                        job_out.push((id, stream, bytes));
-                    }
-                } else {
-                    flush_job_out(&mut job_out, &mut session, &mut clients);
+                if let Some(event) = merge_output(&mut pending_out, event) {
+                    flush_out(&mut pending_out, &mut session, &mut clients);
                     if let Event::Job(id, _) = &event {
                         job_stdins.remove(id);
                     }
@@ -339,7 +331,7 @@ impl Server {
                     next = events.try_recv().ok();
                 }
             }
-            flush_job_out(&mut job_out, &mut session, &mut clients);
+            flush_out(&mut pending_out, &mut session, &mut clients);
             if disk_check_due.is_some_and(|d| d <= Instant::now()) {
                 session.check_disk_changes();
                 disk_check_due = None;
@@ -425,6 +417,36 @@ impl Server {
         terms.shutdown();
         shutdown(clients);
         Ok(())
+    }
+}
+
+/// Queues job or terminal output in `pending`, appended to the last entry
+/// when it continues the same stream. Any other event is handed back.
+fn merge_output(pending: &mut Vec<Event>, event: Event) -> Option<Event> {
+    use crate::term::TermIn;
+    match (pending.last_mut(), &event) {
+        (Some(Event::JobOutput(a, sa, buf)), Event::JobOutput(b, sb, bytes))
+            if a == b && sa == sb =>
+        {
+            buf.extend_from_slice(bytes);
+            return None;
+        }
+        (Some(Event::Term(a, TermIn::Output(buf))), Event::Term(b, TermIn::Output(bytes)))
+            if a == b =>
+        {
+            buf.extend_from_slice(bytes);
+            return None;
+        }
+        _ => {}
+    }
+    if matches!(
+        event,
+        Event::JobOutput(..) | Event::Term(_, TermIn::Output(_))
+    ) {
+        pending.push(event);
+        None
+    } else {
+        Some(event)
     }
 }
 
@@ -1356,5 +1378,30 @@ mod tests {
             .collect();
         assert_eq!(bad.len(), 1, "{bad:?}");
         assert_eq!(std::fs::read(&bad[0]).unwrap(), b"not json {");
+    }
+
+    #[test]
+    fn terminal_output_bursts_merge_into_one_event() {
+        use crate::core::ids::BufferId;
+        use crate::term::TermIn;
+        let (a, b) = (BufferId(1), BufferId(2));
+        let mut pending = Vec::new();
+        for i in 0..1000u32 {
+            let chunk = vec![b'0' + (i % 10) as u8; 4096];
+            assert!(merge_output(&mut pending, Event::Term(a, TermIn::Output(chunk))).is_none());
+        }
+        assert!(
+            merge_output(&mut pending, Event::Term(b, TermIn::Output(b"x".to_vec()))).is_none()
+        );
+        // Anything else is handed back, so it runs after the flushed output.
+        let exited = merge_output(&mut pending, Event::Term(a, TermIn::Exited(Some(0))));
+        assert!(matches!(exited, Some(Event::Term(_, TermIn::Exited(_)))));
+        assert_eq!(pending.len(), 2);
+        let Event::Term(id, TermIn::Output(bytes)) = &pending[0] else {
+            panic!("expected terminal output");
+        };
+        assert_eq!(*id, a);
+        assert_eq!(bytes.len(), 4096 * 1000);
+        assert_eq!(bytes[4096 * 999], b'9');
     }
 }
