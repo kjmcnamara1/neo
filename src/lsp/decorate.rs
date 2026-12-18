@@ -8,6 +8,7 @@
 //! (`diagnostic_lines`, tiny-inline-diagnostic style).
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -23,12 +24,28 @@ pub const NS_INLAY: &str = "lsp.inlay";
 pub const NS_REFERENCES: &str = "lsp.references";
 pub const NS_DIAGNOSTIC_LINES: &str = "diagnostic.lines";
 
+/// How long a request waits for its reply: a decoration request blocks the
+/// next one this long, and any request is dropped after twice this.
+pub const REQUEST_TTL: Duration = Duration::from_secs(10);
+
 /// One kind of buffer decoration's request state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Req {
     /// The buffer version last asked about.
     pub version: Option<i32>,
-    pub inflight: bool,
+    /// When the unanswered request went out.
+    pub inflight: Option<Instant>,
+}
+
+impl Req {
+    /// Whether to ask (again) about `version`: nothing is waiting, and the
+    /// version moved or the last request went unanswered past the TTL.
+    fn wants(&self, version: i32, now: Instant) -> bool {
+        match self.inflight {
+            Some(t) => now.saturating_duration_since(t) >= REQUEST_TTL,
+            None => self.version != Some(version),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -319,6 +336,7 @@ impl Session {
 
     /// Asks for what is out of date. Called at the end of `update_lsp`.
     pub(crate) fn update_decorations(&mut self) {
+        let now = Instant::now();
         let attached: Vec<WindowId> = self
             .windows_iter()
             .filter(|w| w.is_attached())
@@ -351,8 +369,7 @@ impl Session {
                 && self.lsp.clients[&id].caps["semanticTokensProvider"]
                     .get("full")
                     .is_some_and(|f| f.as_bool() != Some(false))
-                && !deco.semantic.inflight
-                && deco.semantic.version != Some(version)
+                && deco.semantic.wants(version, now)
             {
                 let params = self.uri_params(id, buf);
                 let ns = self.namespace_id(NS_SEMANTIC);
@@ -389,7 +406,7 @@ impl Session {
                 let d = self.lsp.deco.entry(buf).or_default();
                 d.semantic = Req {
                     version: Some(version),
-                    inflight: true,
+                    inflight: Some(now),
                 };
             }
             let want_inlay = inlay_on.contains(&buf) && !inserting.contains(&buf);
@@ -403,8 +420,7 @@ impl Session {
                     self.lsp.deco.entry(buf).or_default().inlay = Req::default();
                 }
             } else if let Some(id) = self.deco_client(buf, "inlayHintProvider")
-                && !deco.inlay.inflight
-                && deco.inlay.version != Some(version)
+                && deco.inlay.wants(version, now)
             {
                 let text = self.buffer(buf).expect("shown").text.clone();
                 let lines = text.len_lines() as u32;
@@ -434,7 +450,7 @@ impl Session {
                 ));
                 self.lsp.deco.entry(buf).or_default().inlay = Req {
                     version: Some(version),
-                    inflight: true,
+                    inflight: Some(now),
                 };
             }
         }
@@ -663,7 +679,7 @@ impl Session {
         v: &Value,
     ) {
         if let Some(d) = self.lsp.deco.get_mut(&buf) {
-            d.semantic.inflight = false;
+            d.semantic.inflight = None;
         }
         let Some(c) = self.lsp.clients.get(&id) else {
             return;
@@ -698,7 +714,7 @@ impl Session {
         v: &Value,
     ) {
         if let Some(d) = self.lsp.deco.get_mut(&buf) {
-            d.inlay.inflight = false;
+            d.inlay.inflight = None;
             if d.inlay.version != Some(version) {
                 return;
             }
@@ -734,7 +750,7 @@ impl Session {
                 marks,
             } => {
                 if let Some(d) = self.lsp.deco.get_mut(&buf) {
-                    d.semantic.inflight = false;
+                    d.semantic.inflight = None;
                 }
                 if let Some(b) = self.buffer_mut(buf).filter(|b| b.version == version) {
                     b.extmarks.replace_ns(ns, marks);
@@ -749,7 +765,7 @@ impl Session {
                 let Some(d) = self.lsp.deco.get_mut(&buf) else {
                     return;
                 };
-                d.inlay.inflight = false;
+                d.inlay.inflight = None;
                 if d.inlay.version != Some(version) {
                     return;
                 }
