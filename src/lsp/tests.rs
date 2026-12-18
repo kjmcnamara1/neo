@@ -459,15 +459,15 @@ fn published_diagnostics_are_stored_in_chars() {
     // UTF-16: the emoji is two units, so "x" starts at character 2.
     let (id, b) = l.running("a.fk", "😀x\n", caps(INCREMENTAL));
     publish(&mut l, id, Some(0), json!([diag(0, 2, 3, "bad")]));
-    let d = &l.f.s.buffer(b).unwrap().diagnostics;
+    let d = &l.f.s.buffer(b).unwrap().diagnostics();
     assert_eq!(d.len(), 1);
     assert_eq!(d[0].range, 1..2);
     assert_eq!(d[0].code.as_deref(), Some("42"));
     // A new publish replaces the set; a stale version is dropped.
     publish(&mut l, id, Some(7), json!([]));
-    assert_eq!(l.f.s.buffer(b).unwrap().diagnostics.len(), 1);
+    assert_eq!(l.f.s.buffer(b).unwrap().diagnostics().len(), 1);
     publish(&mut l, id, None, json!([]));
-    assert!(l.f.s.buffer(b).unwrap().diagnostics.is_empty());
+    assert!(l.f.s.buffer(b).unwrap().diagnostics().is_empty());
 }
 
 #[test]
@@ -477,9 +477,9 @@ fn diagnostics_follow_edits_and_go_with_their_client() {
     publish(&mut l, id, None, json!([diag(0, 4, 7, "x")]));
     l.f.do_(Action::EnterInsert(InsertPos::Before));
     l.f.do_(Action::InsertChar('_'));
-    assert_eq!(l.f.s.buffer(b).unwrap().diagnostics[0].range, 5..8);
+    assert_eq!(l.f.s.buffer(b).unwrap().diagnostics()[0].range, 5..8);
     l.f.s.lsp_input(id, LspIn::Exited("1".into()));
-    assert!(l.f.s.buffer(b).unwrap().diagnostics.is_empty());
+    assert!(l.f.s.buffer(b).unwrap().diagnostics().is_empty());
 }
 
 #[test]

@@ -663,7 +663,7 @@ fn with_host<R>(
                 let t = &b.text;
                 let out = lua.create_table()?;
                 // Those touching rows `[first, last)`, like `neo.lines`.
-                for d in &b.diagnostics {
+                for d in b.diagnostics() {
                     let (sr, sc) = text::char_to_pos(t, d.range.start);
                     let (er, ec) = text::char_to_pos(t, d.range.end);
                     if sr >= last || er < first {

@@ -147,7 +147,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         let all_folds = if opts.sticky_context > 0 || opts.dim_scope {
             session.all_fold_ranges(buffer.id, &opts)
         } else {
-            Vec::new()
+            Default::default()
         };
         let bigfile = buffer.text.len_bytes() > opts.bigfile_threshold;
         let pane_ctx = PaneCtx {
@@ -163,7 +163,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             linebreak: opts.linebreak,
             breakindent: opts.breakindent,
             closed_folds: &folded,
-            fold_ranges: &all_folds,
+            fold_ranges: &all_folds.ranges,
             sticky_context: opts.sticky_context,
             indent_width: opts.indent_width,
             indent_guides: opts.indent_guides,
@@ -1634,7 +1634,7 @@ fn render_pane(
                 multi_diags = session.multi_diagnostics(buffer.id, visible.clone());
                 &multi_diags[..]
             }
-            None => &buffer.diagnostics[..],
+            None => buffer.diagnostics(),
         }
     };
     let mut mark_signs: HashMap<usize, (String, Style)> = HashMap::new();
@@ -1857,25 +1857,12 @@ fn render_pane(
     let context_style = hl.resolve(pane.hl_ns, "Context");
     let main_h = rect.height.saturating_sub(sticky_rows as u16);
     if !special {
-        let diag_hash = if !ctx.diagnostics || diagnostics.is_empty() {
-            0
-        } else {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            for d in diagnostics {
-                d.range.start.hash(&mut hasher);
-                d.range.end.hash(&mut hasher);
-                d.severity.hash(&mut hasher);
-                d.message.hash(&mut hasher);
-            }
-            hasher.finish()
-        };
         let cache_key = CacheKey {
             buf_id: buffer.id,
             buf_version: buffer.version,
             syntax_rev: buffer.syntax.as_ref().map_or(0, |s| s.rev()),
             extmarks_rev: buffer.extmarks.revision(),
-            diag_hash,
+            diag_rev: ctx.diagnostics.then(|| buffer.diag_rev()),
             hl_gen: hl.generation(),
             hl_ns: pane.hl_ns,
             focused,
@@ -2810,7 +2797,7 @@ struct CacheKey {
     buf_version: i32,
     syntax_rev: u64,
     extmarks_rev: u64,
-    diag_hash: u64,
+    diag_rev: Option<u64>,
     hl_gen: u64,
     hl_ns: u32,
     focused: bool,
@@ -5141,7 +5128,7 @@ mod tests {
     fn diagnostics_underline_and_show_at_line_end() {
         let mut f = fx(14, 3, "let x\nok\n");
         let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
-        f.s.buffer_mut(b).unwrap().diagnostics = vec![
+        *f.s.buffer_mut(b).unwrap().diagnostics_mut() = vec![
             diag(4, 5, Severity::Warn, "unused"),
             diag(4, 5, Severity::Error, "bad thing\nmore"),
         ];
@@ -5162,7 +5149,7 @@ mod tests {
     fn diagnostics_option_hides_underlines_and_signs() {
         let mut f = fx(14, 3, "let x\nok\n");
         let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
-        f.s.buffer_mut(b).unwrap().diagnostics = vec![diag(4, 5, Severity::Warn, "unused")];
+        *f.s.buffer_mut(b).unwrap().diagnostics_mut() = vec![diag(4, 5, Severity::Warn, "unused")];
         assert!(frame(&f).grid.get(4, 0).style.undercurl);
         f.s.window_mut(f.w).unwrap().options.diagnostics = false;
         let fr = frame(&f);
@@ -5183,7 +5170,7 @@ mod tests {
         };
         f.s.open_multi(f.w, None, &[loc(1), loc(3)], 0).unwrap();
         let g = f.s.buffer_for_file(&path).unwrap();
-        f.s.buffer_mut(g).unwrap().diagnostics = vec![diag(9, 11, Severity::Error, "e")];
+        *f.s.buffer_mut(g).unwrap().diagnostics_mut() = vec![diag(9, 11, Severity::Error, "e")];
         set_sel(&mut f, vec![Range::point(2, 20)], 0);
         let fr = frame(&f);
         let rows: Vec<String> = (0..4)
@@ -5201,7 +5188,7 @@ mod tests {
     fn empty_diagnostic_underlines_its_char() {
         let mut f = fx(10, 3, "abc");
         let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
-        f.s.buffer_mut(b).unwrap().diagnostics = vec![diag(1, 1, Severity::Hint, "h")];
+        *f.s.buffer_mut(b).unwrap().diagnostics_mut() = vec![diag(1, 1, Severity::Hint, "h")];
         let fr = frame(&f);
         assert!(fr.grid.get(1, 0).style.undercurl);
         assert!(!fr.grid.get(2, 0).style.undercurl);
@@ -5247,7 +5234,7 @@ mod tests {
         f.s.rebuild_config_raw().unwrap();
         let b = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
         let buf = f.s.buffer_mut(b).unwrap();
-        buf.diagnostics = vec![diag(2, 3, Severity::Warn, "w")];
+        *buf.diagnostics_mut() = vec![diag(2, 3, Severity::Warn, "w")];
         buf.extmarks.set(Extmark {
             ns: 1,
             start: 1,
@@ -5338,7 +5325,7 @@ mod tests {
         set_opt(&mut f, "number", "true");
         set_opt(&mut f, "signcolumn", "auto");
         let buf = f.s.buffer_mut(b).unwrap();
-        buf.diagnostics = vec![
+        *buf.diagnostics_mut() = vec![
             diag(0, 1, Severity::Error, "e"),
             diag(3, 4, Severity::Warn, "w"),
         ];
@@ -5381,7 +5368,7 @@ mod tests {
         // Clearing signs and diagnostics collapses `auto` back to 0.
         set_opt(&mut f, "signcolumn", "auto");
         let buf = f.s.buffer_mut(b).unwrap();
-        buf.diagnostics.clear();
+        buf.diagnostics_mut().clear();
         buf.extmarks.del(1, low);
         buf.extmarks.del(1, high);
         assert_eq!(f.s.pane_sign_width(f.w, focus), 0);
@@ -6672,10 +6659,15 @@ mod tests {
         // 4. New diagnostic invalidates.
         f.s.buffer_mut(buf)
             .unwrap()
-            .diagnostics
+            .diagnostics_mut()
             .push(diag(7, 11, Severity::Error, "boom"));
         let fr4 = render_window(&f.s, f.w);
         assert!(row_of(&fr4, 1).contains("boom"), "{}", row_of(&fr4, 1));
+
+        // 4b. A changed message (same range, same count) invalidates.
+        f.s.buffer_mut(buf).unwrap().diagnostics_mut()[0].message = "bang".into();
+        let fr4b = render_window(&f.s, f.w);
+        assert!(row_of(&fr4b, 1).contains("bang"), "{}", row_of(&fr4b, 1));
 
         // 5. Window option change invalidates (`list` renders trailing/tab markers).
         f.s.apply(f.w, Action::InsertChar('\t')).unwrap();

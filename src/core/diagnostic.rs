@@ -81,9 +81,11 @@ pub fn map(list: &mut [Diagnostic], cs: &ChangeSet) {
     if list.is_empty() {
         return;
     }
+    // Sorted by start; ends mostly are too (a mapper per side).
+    let (mut starts, mut ends) = (cs.map_sorted(), cs.map_sorted());
     for d in list.iter_mut() {
-        let start = cs.map_pos(d.range.start, Assoc::After);
-        let end = cs.map_pos(d.range.end, Assoc::Before).max(start);
+        let start = starts.map(d.range.start, Assoc::After);
+        let end = ends.map(d.range.end, Assoc::Before).max(start);
         d.range = start..end;
     }
     list.sort_by_key(|d| d.range.start);
@@ -126,7 +128,7 @@ impl Session {
         let pane = self.pane(focus).expect("focused pane exists");
         let b = self.buffer(buf).expect("pane buffer exists");
         let pos = pane.selection.primary().cursor();
-        let Some(d) = target(&b.diagnostics, pos, jump) else {
+        let Some(d) = target(b.diagnostics(), pos, jump) else {
             return Err(ActionError::Failed("no diagnostics".to_string()));
         };
         let len = b.text.len_chars();

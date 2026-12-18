@@ -2036,7 +2036,8 @@ impl Session {
             return;
         };
         let options = self.buffer_options(w, pane_buf);
-        let ranges = self.all_fold_ranges(pane_buf, &options);
+        let folds = self.all_fold_ranges(pane_buf, &options);
+        let ranges = &folds.ranges;
         if ranges.is_empty() {
             return;
         }
@@ -2054,10 +2055,10 @@ impl Session {
         {
             let pane = self.pane_mut(focus).expect("focused pane exists");
             match op {
-                FoldOp::CloseAll => pane.folded = ranges.clone(),
+                FoldOp::CloseAll => pane.folded = ranges.to_vec(),
                 FoldOp::OpenAll => pane.folded.clear(),
                 FoldOp::Toggle | FoldOp::Close | FoldOp::Open => {
-                    if let Some(target) = crate::core::fold::innermost_at(&ranges, line) {
+                    if let Some(target) = crate::core::fold::innermost_at(ranges, line) {
                         let closed = pane.folded.contains(&target);
                         let close = match op {
                             FoldOp::Toggle => !closed,
@@ -2074,7 +2075,7 @@ impl Session {
                     }
                 }
                 FoldOp::CloseSubtree | FoldOp::OpenSubtree => {
-                    if let Some(target) = crate::core::fold::innermost_at(&ranges, line) {
+                    if let Some(target) = crate::core::fold::innermost_at(ranges, line) {
                         let subtree = |r: &(usize, usize)| r.0 >= target.0 && r.1 <= target.1;
                         if op == FoldOp::CloseSubtree {
                             for r in ranges.iter().filter(|r| subtree(r)) {

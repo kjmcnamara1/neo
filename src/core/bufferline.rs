@@ -175,7 +175,7 @@ impl Session {
                     (Severity::Error, "E", "DiagnosticSignError"),
                     (Severity::Warn, "W", "DiagnosticSignWarn"),
                 ] {
-                    let n = b.diagnostics.iter().filter(|d| d.severity == sev).count();
+                    let n = b.diagnostics().iter().filter(|d| d.severity == sev).count();
                     if n > 0 {
                         paint(&mut text, &format!("{sign}{n}"), TabPaint::Group(group));
                         text.push(' ');
