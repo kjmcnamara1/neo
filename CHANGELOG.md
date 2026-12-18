@@ -38,7 +38,9 @@ All notable changes to neo are documented here. The format is based on
 - Unsaved buffers that no pane shows are kept in the session file.
 - Saving with sudo writes `<file>.neo-new`, copies owner and mode, then
   renames it over the target, so a failed or timed-out save never truncates
-  the file; non-UTF-8 paths are refused.
+  the file; non-UTF-8 paths are refused. It needs only POSIX tools (works
+  with busybox), and a hard-linked file is written in place so its other
+  names keep sharing it.
 - A writable file in a read-only directory falls back to the sudo save
   instead of failing.
 - The plugin manager never overwrites a lockfile it could not parse, writes

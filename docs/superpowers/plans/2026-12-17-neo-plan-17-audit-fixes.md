@@ -267,8 +267,9 @@ the audit's reproductions (A1 byte sequence, A2 `fsmonitor` repo, A12
 - Not audited, so not planned: most of `render/mod.rs` past line 3450, the
   regex translation in `syntax/predicates.rs`, `syntax/queries.rs`, the
   installer's lock handling, explorer filter/render paths.
-- The staged sudo write needs GNU `chown`/`chmod --reference`, and `mv`
-  breaks hard links and drops xattrs/SELinux labels.
+- The staged sudo write's `mv` drops xattrs/ACLs/SELinux labels, and the
+  in-place write it uses for a hard-linked target is not atomic (the staged
+  copy is kept when it fails).
 - Indent folds still cost one pass per buffer version under the default
   `foldmethod=indent` (~11 ms per key at 200k lines); incremental folds
   would fix it.

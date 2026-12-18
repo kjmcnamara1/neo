@@ -22,14 +22,21 @@ pub enum SudoOp {
 /// How long one sudo call may take (a wrong password costs sudo ~2 s).
 const SUDO_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a sudo write may take: the password check plus copying the
-/// file, which a timeout must not cut short. Killing it can only leave the
-/// staged file, never a half-written target.
+/// file, which a timeout must not cut short. Killing it leaves the staged
+/// file, and a half-written target only when that is hard-linked.
 const SUDO_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Run as root by `sh -c` with `$1` = the staged text, `$2` = the target.
-/// The copy goes to `$2.neo-new` (umask 077 so nobody reads it meanwhile),
-/// takes the target's owner and mode (a new file: the umask's mode), then
-/// replaces the target; on failure the staged copy is removed.
+/// Run as root by `sh -c` with `$1` = the staged text, `$2` = the target,
+/// in POSIX sh and tools only (busybox, BSD; no GNU `--reference`/`stat`).
+/// The copy goes to `$2.neo-new` (umask 077 so nobody reads it meanwhile)
+/// and takes the target's owner and mode from `ls -ln` (a new file: the
+/// umask's mode). A target with one link is replaced by `mv`; one with
+/// more is written in place (`conv=notrunc`, then truncated) so its other
+/// names see the save. On failure the staged copy is removed, except when
+/// the in-place write failed: then it holds the text to recover.
+// shortcut: `mv` gives the target a fresh inode without its xattrs, ACLs
+// or SELinux label, and the in-place write isn't atomic; copy those with
+// `cp --preserve=all`/`restorecon` when labelled system files need it.
 const SUDO_WRITE_SCRIPT: &str = r#"set -e
 new="$2.neo-new"
 trap 'rm -f -- "$new"' EXIT
@@ -37,13 +44,39 @@ mask=$(umask)
 umask 077
 rm -f -- "$new"
 dd if="$1" of="$new" status=none
+links=1
 if [ -e "$2" ]; then
-  chown --reference="$2" -- "$new"
-  chmod --reference="$2" -- "$new"
+  # ls -ln: mode string, links, uid, gid -> "links uid:gid u=..,g=..,o=..".
+  set -- "$1" "$2" $(ls -lnL -- "$2" | awk 'NR == 1 {
+    m = ""
+    for (i = 0; i < 3; i++) {
+      t = substr($1, 2 + 3 * i, 3); p = ""
+      if (substr(t, 1, 1) == "r") p = p "r"
+      if (substr(t, 2, 1) == "w") p = p "w"
+      x = substr(t, 3, 1)
+      if (x ~ /[xst]/) p = p "x"
+      if (x ~ /[sS]/) p = p "s"
+      m = m (i ? "," : "") substr("ugo", i + 1, 1) "=" p
+    }
+    # Sticky as a+t: busybox ignores o=t.
+    if (x ~ /[tT]/) m = m ",a+t"
+    print $2, $3 ":" $4, m
+  }')
+  links=$3
+  chown -- "$4" "$new"
+  chmod -- "$5" "$new"
 else
   chmod "$(printf %o $((0666 & ~0$mask)))" -- "$new"
 fi
-mv -f -- "$new" "$2"
+if [ "$links" -gt 1 ]; then
+  trap - EXIT
+  keep() { echo "write failed; the new text is in $new" >&2; exit 1; }
+  dd if="$new" of="$2" conv=notrunc status=none || keep
+  dd if=/dev/null of="$2" bs=1 seek="$(($(wc -c < "$new")))" status=none || keep
+  rm -f -- "$new"
+else
+  mv -f -- "$new" "$2"
+fi
 "#;
 
 /// Whether this process may write `path`, or create it (and its missing
@@ -476,6 +509,88 @@ exec "$@"
         assert_eq!(prompt_kind(&f), Some(PromptKind::Sudo));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(super::writable(&p));
+    }
+
+    /// The write script run as us (no sudo) under each POSIX shell found,
+    /// with `chmod`/`chown` that refuse GNU's `--reference`.
+    #[test]
+    fn write_script_is_posix_and_keeps_hard_links() {
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Command;
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        for tool in ["chmod", "chown"] {
+            let w = bin.join(tool);
+            std::fs::write(
+                &w,
+                format!(
+                    "#!/bin/sh\nfor a; do case $a in --reference*) echo 'no --reference' >&2; exit 1;; esac; done\nPATH='{path}' exec {tool} \"$@\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let shells: Vec<&[&str]> = vec![&["sh"], &["dash"], &["busybox", "sh"]];
+        let mut ran = Vec::new();
+        for sh in shells {
+            let found = Command::new(sh[0])
+                .args(&sh[1..])
+                .args(["-c", "true"])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !found {
+                continue;
+            }
+            ran.push(sh.join(" "));
+            let d = tempfile::tempdir().unwrap();
+            let run = |dst: &std::path::Path, text: &str| {
+                let src = d.path().join("src");
+                std::fs::write(&src, text).unwrap();
+                let out = Command::new(sh[0])
+                    .args(&sh[1..])
+                    .args(["-c", super::SUDO_WRITE_SCRIPT, "sh"])
+                    .arg(&src)
+                    .arg(dst)
+                    .env("PATH", format!("{}:{path}", bin.display()))
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{sh:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let staged = format!("{}.neo-new", dst.display());
+                assert!(!std::path::Path::new(&staged).exists(), "{sh:?}");
+            };
+            let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+            // One link: replaced, owner and mode kept.
+            let one = d.path().join("one");
+            std::fs::write(&one, "old\n").unwrap();
+            std::fs::set_permissions(&one, std::fs::Permissions::from_mode(0o7751)).unwrap();
+            run(&one, "new one\n");
+            assert_eq!(std::fs::read_to_string(&one).unwrap(), "new one\n");
+            assert_eq!(mode(&one), 0o7751, "{sh:?}");
+            // Hard-linked: written in place (shorter text truncates), so the
+            // other name sees it.
+            let two = d.path().join("two");
+            let link = d.path().join("link");
+            std::fs::write(&two, "old and longer\n").unwrap();
+            std::fs::set_permissions(&two, std::fs::Permissions::from_mode(0o604)).unwrap();
+            std::fs::hard_link(&two, &link).unwrap();
+            let ino = std::fs::metadata(&two).unwrap().ino();
+            run(&two, "new\n");
+            assert_eq!(std::fs::read_to_string(&link).unwrap(), "new\n", "{sh:?}");
+            assert_eq!(std::fs::metadata(&two).unwrap().ino(), ino);
+            assert_eq!(mode(&two), 0o604);
+            // A new file.
+            let fresh = d.path().join("fresh");
+            run(&fresh, "x\n");
+            assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "x\n");
+        }
+        eprintln!("sudo write script tested under: {ran:?}");
+        assert!(!ran.is_empty());
     }
 
     #[test]
