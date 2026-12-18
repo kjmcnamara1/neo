@@ -3565,8 +3565,8 @@ impl Session {
     }
 
     /// All fold ranges of a buffer under `options`: its `folds.scm`
-    /// ranges or indent folds at `options.tab_width`, computed on first
-    /// use per buffer version and cached on the buffer.
+    /// ranges or indent folds at `options.tab_width`, cached on the
+    /// buffer (indent folds rescan only the lines edited since).
     pub(crate) fn all_fold_ranges(&self, buffer: BufferId, options: &Options) -> Arc<Folds> {
         let Some(buf) = self.buffers.get(&buffer) else {
             return Arc::default();
@@ -3588,18 +3588,22 @@ impl Session {
                     }
                 }
             }
-            crate::core::options::FoldMethod::Indent => {
-                let key = (buf.version, options.tab_width);
-                match &cache.indent {
-                    Some((k, f)) if *k == key => f.clone(),
-                    _ => {
-                        let ranges = crate::core::fold::indent_folds(&buf.text, options.tab_width);
-                        let f = Arc::new(Folds::new(ranges));
-                        cache.indent = Some((key, f.clone()));
-                        f
-                    }
+            crate::core::options::FoldMethod::Indent => match &mut cache.indent {
+                Some(c) if c.tab_width == options.tab_width => {
+                    c.update(&buf.text, buf.version);
+                    c.folds.clone()
                 }
-            }
+                slot => {
+                    let c = crate::core::fold::IndentFolds::new(
+                        &buf.text,
+                        options.tab_width,
+                        buf.version,
+                    );
+                    let f = c.folds.clone();
+                    *slot = Some(c);
+                    f
+                }
+            },
         }
     }
 
@@ -4463,7 +4467,7 @@ mod tests {
         let cache = |f: &crate::core::action::tests::Fx| {
             let c = f.s.buffer(b).unwrap().folds.borrow();
             (
-                c.indent.as_ref().map(|(_, f)| f.ranges.clone()),
+                c.indent.as_ref().map(|c| c.folds.ranges.clone()),
                 c.syntax.as_ref().map(|(_, f)| f.ranges.clone()),
             )
         };

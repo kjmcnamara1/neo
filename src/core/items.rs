@@ -107,6 +107,8 @@ pub struct ItemLayer {
     pub preview: Option<PaneId>,
     /// A finder is still adding items.
     pub running: bool,
+    /// The last finder stopped at its cap: items are missing.
+    pub truncated: bool,
     pub live: Option<Live>,
     /// What the preview pane shows now (`None`: not set up yet).
     pub(crate) previewed: Option<Option<(Target, Option<ItemPos>)>>,
@@ -119,6 +121,18 @@ impl ItemLayer {
 
     pub fn query(&self) -> &str {
         &self.query
+    }
+
+    /// `shown/total`, `+` when a finder's cap cut the items off, `…` while
+    /// one runs.
+    pub fn count_label(&self) -> String {
+        format!(
+            "{}/{}{}{}",
+            self.shown_len(),
+            self.total(),
+            if self.truncated { "+" } else { "" },
+            if self.running { "…" } else { "" }
+        )
     }
 
     pub fn total(&self) -> usize {

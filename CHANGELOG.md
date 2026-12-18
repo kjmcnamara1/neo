@@ -38,7 +38,9 @@ All notable changes to neo are documented here. The format is based on
 - Unsaved buffers that no pane shows are kept in the session file.
 - Saving with sudo writes `<file>.neo-new`, copies owner and mode, then
   renames it over the target, so a failed or timed-out save never truncates
-  the file; non-UTF-8 paths are refused.
+  the file; non-UTF-8 paths are refused. It needs only POSIX tools (works
+  with busybox), and a hard-linked file is written in place so its other
+  names keep sharing it.
 - A writable file in a read-only directory falls back to the sudo save
   instead of failing.
 - The plugin manager never overwrites a lockfile it could not parse, writes
@@ -52,7 +54,16 @@ All notable changes to neo are documented here. The format is based on
 - Job timeouts and `--kill-server` kill the job's whole process group.
 - A client that stops reading (suspended) no longer makes the server's
   memory grow; it gets a full redraw when it resumes.
-- Live grep truncates lines to 500 characters and stops at 100,000 results.
+- Live grep truncates lines to 500 characters and stops at 100,000 results;
+  the picker count then ends in `+` (`312/100000+`).
+- `:PackUpdate` refuses a plugin checkout with uncommitted edits to tracked
+  files instead of discarding them.
+- A plugin lockfile whose entries are not objects is treated as invalid (kept,
+  not saved over) instead of raising errors, and an invalid lockfile is
+  reported once at startup.
+- A client detached (or stopped by `--kill-server`) while suspended with a
+  backlog of frames exits cleanly when resumed instead of printing "lost
+  connection to neo server".
 
 ### Changed
 
@@ -60,6 +71,8 @@ All notable changes to neo are documented here. The format is based on
   the whole file on every key (folds are computed on first use; indent
   captures on Enter); frames no longer hash every diagnostic or scan every
   extmark.
+- Indent folds update incrementally: an edit rescans only the lines it
+  touched (~0.9 ms per key at 200k lines instead of ~11 ms).
 - Terminal output and job output arriving together are handled in one batch.
 - Session and undo files are written with mode 0600 and synced.
 - `nucleo-matcher` and `streaming-iterator` dropped as direct dependencies.

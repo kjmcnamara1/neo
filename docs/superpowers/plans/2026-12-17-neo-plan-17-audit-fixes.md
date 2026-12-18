@@ -267,18 +267,12 @@ the audit's reproductions (A1 byte sequence, A2 `fsmonitor` repo, A12
 - Not audited, so not planned: most of `render/mod.rs` past line 3450, the
   regex translation in `syntax/predicates.rs`, `syntax/queries.rs`, the
   installer's lock handling, explorer filter/render paths.
-- `:PackUpdate` still `git reset --hard`s a plugin checkout, losing
-  uncommitted edits to tracked files; a lockfile that is valid JSON with
-  non-table entries still errors; a bad lockfile is reported twice at setup.
-- A detaching client whose send queue is full (it stopped reading) misses
-  `Exit` and reports a lost connection instead.
-- Grep hitting `MAX_GREP_ITEMS` finishes like a normal search; the picker
-  does not say the results were cut.
-- The staged sudo write needs GNU `chown`/`chmod --reference`, and `mv`
-  breaks hard links and drops xattrs/SELinux labels.
-- Indent folds still cost one pass per buffer version under the default
-  `foldmethod=indent` (~11 ms per key at 200k lines); incremental folds
-  would fix it.
+- The staged sudo write's `mv` drops xattrs/ACLs/SELinux labels, and the
+  in-place write it uses for a hard-linked target is not atomic (the staged
+  copy is kept when it fails).
+- Indent folds rescan only the lines an edit touched, but still rebuild
+  the fold list from the cached per-line indents in one integer pass per
+  buffer version (~0.9 ms per key at 200k lines, down from ~11 ms).
 
 ## Deviations
 

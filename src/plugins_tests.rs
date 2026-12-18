@@ -612,6 +612,88 @@ fn failed_lockfile_write_leaves_the_old_one() {
 }
 
 #[test]
+fn update_refuses_a_checkout_with_uncommitted_edits() {
+    if !has_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (origin, head1) = repo(&tmp.path().join("origin"), &[("plugin/gp.lua", "")]);
+    let root = tmp.path().join("plugs");
+    let init = format!(
+        "require('neo.plugins').setup({{ {{ url = {}, name = 'gp' }} }}, {{ root = {} }})",
+        q(&origin),
+        q(&root)
+    );
+    let (mut f, _cfg) = bx_with_init(&init);
+    let cloned = root.join("gp");
+    std::fs::write(cloned.join("plugin/gp.lua"), "-- my edit").unwrap();
+    commit_more(&origin, "plugin/gp.lua", "-- v2");
+    lua(
+        &mut f,
+        "local s = require('neo.plugins').update()\
+         assert(#s.updated == 0 and #s.errors == 1, table.concat(s.errors, '\\n'))\
+         assert(s.errors[1]:find('^gp: .*uncommitted'), s.errors[1])",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(cloned.join("plugin/gp.lua")).unwrap(),
+        "-- my edit"
+    );
+    assert_eq!(git(&cloned, &["rev-parse", "HEAD"]), head1);
+}
+
+#[test]
+fn lockfile_with_non_table_entries_is_bad() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mine = local_plugin(tmp.path(), "mine", &[("plugin/mine.lua", "")]);
+    let root = tmp.path().join("plugs");
+    std::fs::create_dir_all(&root).unwrap();
+    let (mut f, cfg) = bx_with_init("");
+    let lockfile = cfg.join("pack-lock.json");
+    let odd = "{\"gp\": 1}";
+    std::fs::write(&lockfile, odd).unwrap();
+    let specs = format!("{{ dir = {} }}", q(&mine));
+    let code = format!(
+        "require('neo.plugins').setup({{ {specs} }}, {{ root = {} }})\
+         require('neo.plugins').restore()",
+        q(&root)
+    );
+    lua(&mut f, &code).unwrap();
+    lua(&mut f, "require('neo.plugins').clean()").unwrap();
+    assert_eq!(std::fs::read_to_string(&lockfile).unwrap(), odd);
+    lua(&mut f, "assert(require('neo.plugins').lock_bad)").unwrap();
+}
+
+#[test]
+fn bad_lockfile_is_reported_once_at_setup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mine = local_plugin(tmp.path(), "mine", &[("plugin/mine.lua", "")]);
+    let root = tmp.path().join("plugs");
+    std::fs::create_dir_all(&root).unwrap();
+    let (mut f, cfg) = bx_with_init("");
+    std::fs::write(cfg.join("pack-lock.json"), "{ oops").unwrap();
+    let code = format!(
+        "require('neo.plugins').setup({{ {{ dir = {} }} }}, {{ root = {} }})\
+         local n = 0 \
+         for _, e in ipairs(require('neo.plugins').errors) do \
+           if e:find('lockfile', 1, true) then n = n + 1 end \
+         end \
+         assert(n == 1, table.concat(require('neo.plugins').errors, '\\n'))",
+        q(&mine),
+        q(&root)
+    );
+    lua(&mut f, &code).unwrap();
+    // A later command that can't save says so again.
+    lua(
+        &mut f,
+        "local before = #require('neo.plugins').errors \
+         require('neo.plugins').clean() \
+         assert(#require('neo.plugins').errors == before + 1)",
+    )
+    .unwrap();
+}
+
+#[test]
 fn clean_keeps_a_dir_plugin_under_the_root_with_another_name() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("plugs");

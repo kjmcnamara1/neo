@@ -15,19 +15,20 @@ const MAX_LINE_CHARS: usize = 500;
 
 /// One item per matching line, `path:row:col: line` (1-based on screen),
 /// with the match's position. Smart case; binary files are skipped. Ends
-/// after `MAX_GREP_ITEMS` lines.
+/// after `MAX_GREP_ITEMS` lines with `Ok(true)`.
 pub(super) fn run(
     opts: &WalkOpts,
     pattern: &str,
     cancel: &AtomicBool,
     out: &(dyn Fn(Vec<Item>) + Sync),
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let matcher = RegexMatcherBuilder::new()
         .case_smart(true)
         .build(pattern)
         .map_err(|e| format!("grep: {}", last_line(&e.to_string())))?;
     // Stops the walk: set once full, or (seen per file) once cancelled.
     let (stop, count) = (&AtomicBool::new(false), &AtomicUsize::new(0));
+    let full = &AtomicBool::new(false);
     walk(opts, stop, || {
         let mut searcher = SearcherBuilder::new()
             .binary_detection(BinaryDetection::quit(0))
@@ -46,6 +47,7 @@ pub(super) fn run(
                     return Ok(false);
                 }
                 if count.fetch_add(1, Ordering::Relaxed) >= MAX_GREP_ITEMS {
+                    full.store(true, Ordering::Relaxed);
                     stop.store(true, Ordering::Relaxed);
                     return Ok(false);
                 }
@@ -82,7 +84,7 @@ pub(super) fn run(
             }
         }
     });
-    Ok(())
+    Ok(full.load(Ordering::Relaxed))
 }
 
 /// The last non-empty line of a multi-line regex error (the reason; the

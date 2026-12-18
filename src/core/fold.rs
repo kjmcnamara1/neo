@@ -5,19 +5,18 @@
 use ropey::Rope;
 use std::sync::Arc;
 
-/// Indent-based fold ranges: a non-blank line starts a fold when the
-/// next non-blank line is more indented; the fold runs to the last
-/// non-blank line before the first line indented no deeper, plus that
-/// line itself when it only closes the block (`}`/`]`/`)` at the same
-/// indent). Blank lines inside are hidden with it; trailing blanks
-/// stay visible.
-pub fn indent_folds(text: &Rope, tab_width: usize) -> Vec<(usize, usize)> {
-    let n = text.len_lines();
-    let mut indents: Vec<Option<usize>> = Vec::with_capacity(n);
-    let mut closer: Vec<bool> = Vec::with_capacity(n);
+use crate::core::changeset::{ChangeSet, Operation};
+
+/// One line as indent folds see it: `None` when blank, else its indent
+/// column and whether it starts with `}`/`]`/`)`.
+type LineIndent = Option<(usize, bool)>;
+
+/// `count` lines from `first`, walking each line's leading whitespace
+/// only (no per-line String).
+fn scan_lines(text: &Rope, first: usize, count: usize, tab_width: usize) -> Vec<LineIndent> {
     let tab_width = tab_width.max(1);
-    // Walks each line's leading whitespace only: no per-line String.
-    for line in text.lines() {
+    let mut out = Vec::with_capacity(count);
+    for line in text.lines_at(first).take(count) {
         let mut col = 0usize;
         let mut first = None;
         for c in line.chars() {
@@ -30,37 +29,138 @@ pub fn indent_folds(text: &Rope, tab_width: usize) -> Vec<(usize, usize)> {
                 }
             }
         }
-        closer.push(matches!(first, Some('}' | ']' | ')')));
         let blank = matches!(first, None | Some('\n' | '\r'));
-        indents.push((!blank).then_some(col));
-    }
-    let mut out = Vec::new();
-    for i in 0..n {
-        let Some(d) = indents[i] else { continue };
-        // First non-blank line after `i` deeper than `d` starts it;
-        // the first at or above `d` ends it.
-        let mut j = i + 1;
-        let mut deeper = false;
-        let mut end = i;
-        while j < n {
-            match indents[j] {
-                None => {}
-                Some(k) if k > d => {
-                    deeper = true;
-                    end = j;
-                }
-                Some(_) => break,
-            }
-            j += 1;
-        }
-        if deeper && j < n && indents[j] == Some(d) && closer[j] {
-            end = j;
-        }
-        if deeper && end > i {
-            out.push((i, end));
-        }
+        out.push((!blank).then_some((col, matches!(first, Some('}' | ']' | ')')))));
     }
     out
+}
+
+/// Indent-based fold ranges: a non-blank line starts a fold when the
+/// next non-blank line is more indented; the fold runs to the last
+/// non-blank line before the first line indented no deeper, plus that
+/// line itself when it only closes the block (`}`/`]`/`)` at the same
+/// indent). Blank lines inside are hidden with it; trailing blanks
+/// stay visible. One pass with a stack of open lines (indents strictly
+/// increasing), so levels come out with the ranges.
+fn derive(lines: &[LineIndent]) -> Folds {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut levels = Vec::new();
+    // (line, indent, its slot in `ranges` once a deeper line followed).
+    let mut stack: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    let mut prev = 0;
+    for (j, line) in lines.iter().enumerate() {
+        let Some((k, closer)) = *line else { continue };
+        while let Some(&(_, d, slot)) = stack.last()
+            && d >= k
+        {
+            stack.pop();
+            if let Some(s) = slot {
+                ranges[s].1 = if d == k && closer { j } else { prev };
+            }
+        }
+        if let Some(top) = stack.last_mut()
+            && top.0 == prev
+            && top.2.is_none()
+        {
+            top.2 = Some(ranges.len());
+            ranges.push((prev, prev));
+            levels.push(stack.len());
+        }
+        stack.push((j, k, None));
+        prev = j;
+    }
+    for (_, _, slot) in stack {
+        if let Some(s) = slot {
+            ranges[s].1 = prev;
+        }
+    }
+    let depth = levels.iter().copied().max().unwrap_or(0);
+    Folds {
+        ranges,
+        levels,
+        depth,
+    }
+}
+
+/// A buffer's indent folds plus the per-line facts they come from, so an
+/// edit rescans only the lines it touched (`note`, then `update`).
+#[derive(Debug)]
+pub struct IndentFolds {
+    pub tab_width: usize,
+    /// The buffer version `lines` and `folds` describe.
+    version: i32,
+    lines: Vec<LineIndent>,
+    pub folds: Arc<Folds>,
+    /// Edits noted since `version`: the first `.0` and last `.1` lines
+    /// are unchanged as of buffer version `.2`.
+    dirty: Option<(usize, usize, i32)>,
+}
+
+impl IndentFolds {
+    pub fn new(text: &Rope, tab_width: usize, version: i32) -> IndentFolds {
+        let lines = scan_lines(text, 0, text.len_lines(), tab_width);
+        IndentFolds {
+            tab_width,
+            version,
+            folds: Arc::new(derive(&lines)),
+            lines,
+            dirty: None,
+        }
+    }
+
+    /// Records `cs`, about to turn `old` (buffer version `version`) into
+    /// version `version + 1`. A gap in the versions makes `update`
+    /// rescan everything.
+    pub fn note(&mut self, old: &Rope, cs: &ChangeSet, version: i32) {
+        let (head, tail, at) = self.dirty.unwrap_or((usize::MAX, usize::MAX, self.version));
+        if at != version {
+            return;
+        }
+        let next = version.wrapping_add(1);
+        if cs.is_identity() {
+            self.dirty = Some((head, tail, next));
+            return;
+        }
+        // shortcut: one span from the first change to the last, so
+        // cursors far apart rescan the lines between; track spans per
+        // change if multi-cursor edits on huge files show up as slow.
+        let ops = cs.ops();
+        let lead = match ops.first() {
+            Some(Operation::Retain(n)) => *n,
+            _ => 0,
+        };
+        let trail = match ops.last() {
+            Some(Operation::Retain(n)) => *n,
+            _ => 0,
+        };
+        let last = old.char_to_line(cs.len_before() - trail);
+        let n = old.len_lines();
+        self.dirty = Some((
+            head.min(old.char_to_line(lead)),
+            tail.min(n - 1 - last),
+            next,
+        ));
+    }
+
+    /// Brings the folds up to `text` at `version`.
+    pub fn update(&mut self, text: &Rope, version: i32) {
+        if self.version == version {
+            return;
+        }
+        let (old_n, new_n) = (self.lines.len(), text.len_lines());
+        match self.dirty {
+            Some((head, tail, at))
+                if at == version && head.saturating_add(tail) <= old_n.min(new_n) =>
+            {
+                let fresh = scan_lines(text, head, new_n - tail - head, self.tab_width);
+                self.lines.splice(head..old_n - tail, fresh);
+            }
+            _ => self.lines = scan_lines(text, 0, new_n, self.tab_width),
+        }
+        self.folds = Arc::new(derive(&self.lines));
+        self.version = version;
+        self.dirty = None;
+    }
 }
 
 /// One fold method's ranges with their nesting levels (parallel to
@@ -97,12 +197,12 @@ impl Folds {
     }
 }
 
-/// A buffer's fold ranges, computed on first use and kept while their
-/// key holds: indent folds by `(version, tab_width)`, `folds.scm`
-/// ranges by `(version, syntax rev)`.
+/// A buffer's fold ranges, computed on first use: indent folds updated
+/// per edit (see [`IndentFolds`]), `folds.scm` ranges kept while their
+/// `(version, syntax rev)` key holds.
 #[derive(Debug, Default)]
 pub struct FoldCache {
-    pub indent: Option<((i32, usize), Arc<Folds>)>,
+    pub indent: Option<IndentFolds>,
     pub syntax: Option<((i32, u64), Arc<Folds>)>,
 }
 
@@ -269,7 +369,134 @@ mod tests {
     }
 
     fn folds(src: &str) -> Vec<(usize, usize)> {
-        indent_folds(&Rope::from_str(src), 4)
+        IndentFolds::new(&Rope::from_str(src), 4, 0)
+            .folds
+            .ranges
+            .clone()
+    }
+
+    /// The whole-file loop `derive` replaced, kept as the oracle.
+    /// Indent-based fold ranges: a non-blank line starts a fold when the
+    /// next non-blank line is more indented; the fold runs to the last
+    /// non-blank line before the first line indented no deeper, plus that
+    /// line itself when it only closes the block (`}`/`]`/`)` at the same
+    /// indent). Blank lines inside are hidden with it; trailing blanks
+    /// stay visible.
+    fn reference_indent_folds(text: &Rope, tab_width: usize) -> Vec<(usize, usize)> {
+        let n = text.len_lines();
+        let mut indents: Vec<Option<usize>> = Vec::with_capacity(n);
+        let mut closer: Vec<bool> = Vec::with_capacity(n);
+        let tab_width = tab_width.max(1);
+        // Walks each line's leading whitespace only: no per-line String.
+        for line in text.lines() {
+            let mut col = 0usize;
+            let mut first = None;
+            for c in line.chars() {
+                match c {
+                    ' ' => col += 1,
+                    '\t' => col += tab_width - col % tab_width,
+                    c => {
+                        first = Some(c);
+                        break;
+                    }
+                }
+            }
+            closer.push(matches!(first, Some('}' | ']' | ')')));
+            let blank = matches!(first, None | Some('\n' | '\r'));
+            indents.push((!blank).then_some(col));
+        }
+        let mut out = Vec::new();
+        for i in 0..n {
+            let Some(d) = indents[i] else { continue };
+            // First non-blank line after `i` deeper than `d` starts it;
+            // the first at or above `d` ends it.
+            let mut j = i + 1;
+            let mut deeper = false;
+            let mut end = i;
+            while j < n {
+                match indents[j] {
+                    None => {}
+                    Some(k) if k > d => {
+                        deeper = true;
+                        end = j;
+                    }
+                    Some(_) => break,
+                }
+                j += 1;
+            }
+            if deeper && j < n && indents[j] == Some(d) && closer[j] {
+                end = j;
+            }
+            if deeper && end > i {
+                out.push((i, end));
+            }
+        }
+        out
+    }
+
+    /// Edits noted one by one and applied give the same folds (ranges,
+    /// levels, depth) as a fresh computation and as the reference loop.
+    #[test]
+    fn incremental_indent_folds_match_a_full_recompute() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut rand = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let pieces = [
+            "", " ", "  ", "\t", "\n", "\r\n", "\r", "x", "}", ")", "  }", "    y", "\n  a\n",
+            "\n}\n",
+        ];
+        for _ in 0..300 {
+            let tab = 1 + rand(4);
+            let mut text = Rope::new();
+            for _ in 0..rand(30) {
+                text.insert(text.len_chars(), pieces[rand(pieces.len())]);
+            }
+            let mut version = 0;
+            let mut inc = IndentFolds::new(&text, tab, version);
+            for _ in 0..1 + rand(6) {
+                // 1-3 edits per update, like one key's actions.
+                for _ in 0..1 + rand(3) {
+                    let len = text.len_chars();
+                    let mut changes = Vec::new();
+                    let mut at = 0;
+                    for _ in 0..1 + rand(3) {
+                        if at > len {
+                            break;
+                        }
+                        let from = at + rand(len - at + 1);
+                        let to = from + rand(len - from + 1).min(4);
+                        let mut ins = String::new();
+                        for _ in 0..rand(3) {
+                            ins.push_str(pieces[rand(pieces.len())]);
+                        }
+                        changes.push((from, to, Some(ins)));
+                        at = to + 1;
+                    }
+                    let cs = ChangeSet::from_changes(text.len_chars(), changes);
+                    inc.note(&text, &cs, version);
+                    cs.apply(&mut text);
+                    version += 1;
+                }
+                inc.update(&text, version);
+                let full = IndentFolds::new(&text, tab, version);
+                let want = Folds::new(reference_indent_folds(&text, tab));
+                let got = &inc.folds;
+                assert_eq!(
+                    (&got.ranges, &got.levels, got.depth),
+                    (&full.folds.ranges, &full.folds.levels, full.folds.depth),
+                    "{text:?}"
+                );
+                assert_eq!(
+                    (&got.ranges, &got.levels, got.depth),
+                    (&want.ranges, &want.levels, want.depth),
+                    "{text:?}"
+                );
+            }
+        }
     }
 
     #[test]

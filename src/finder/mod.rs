@@ -40,8 +40,9 @@ pub struct FinderId(pub u64);
 #[derive(Debug)]
 pub enum FinderMsg {
     Items(Vec<Item>),
-    /// The finder ended; an error is shown to the user.
-    Done(Result<(), String>),
+    /// The finder ended; an error is shown to the user. `Ok(true)`: it
+    /// stopped at a cap, so results are missing.
+    Done(Result<bool, String>),
 }
 
 /// A finder for the server to run.
@@ -78,12 +79,13 @@ impl Batcher<'_> {
 }
 
 /// Runs `spec`, sending items to `sink` in batches, until it ends or
-/// `cancel` is set.
+/// `cancel` is set. `Ok(true)`: it stopped at a cap (grep's
+/// `MAX_GREP_ITEMS`).
 pub fn run(
     spec: &FinderSpec,
     cancel: &AtomicBool,
     sink: &mut (dyn FnMut(Vec<Item>) + Send),
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let mut out = Batcher {
         items: Vec::new(),
         since: Instant::now(),
@@ -100,7 +102,7 @@ pub fn run(
             }
         };
         match spec {
-            FinderSpec::Files(walk) => files::run(walk, cancel, &emit),
+            FinderSpec::Files(walk) => files::run(walk, cancel, &emit).map(|()| false),
             FinderSpec::Grep { walk, pattern } => grep::run(walk, pattern, cancel, &emit),
         }
     };
@@ -337,7 +339,7 @@ mod tests {
         }
     }
 
-    fn collect(spec: &FinderSpec) -> (Vec<Item>, Result<(), String>) {
+    fn collect(spec: &FinderSpec) -> (Vec<Item>, Result<bool, String>) {
         let mut out = Vec::new();
         let r = run(spec, &AtomicBool::new(false), &mut |b| out.extend(b));
         (out, r)
@@ -409,7 +411,7 @@ mod tests {
             walk: opts(&t, false, false),
             pattern: "needle".into(),
         });
-        r.unwrap();
+        assert_eq!(r, Ok(false));
         assert_eq!(items.len(), 1);
         let line = items[0].text.split_once(": ").unwrap().1;
         assert_eq!(line.chars().count(), 501);
@@ -421,7 +423,7 @@ mod tests {
             walk: opts(&t, false, false),
             pattern: "x".into(),
         });
-        r.unwrap();
+        assert_eq!(r, Ok(true), "the cap is reported");
         assert_eq!(items.len(), grep::MAX_GREP_ITEMS);
     }
 

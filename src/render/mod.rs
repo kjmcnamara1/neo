@@ -1218,14 +1218,7 @@ fn draw_explorer_box(grid: &mut Grid, session: &Session, win: &Window, pane: Pan
     let (x, y, w) = (r.x + 1, r.y + 1, r.width - 2);
     grid.put(x, y, ">", normal.overlaid(hl.ui("ExplorerPrompt")));
     grid.put_line(x + 1, y, w - 1, &format!(" {query}"), normal, 1);
-    let count = walk.map_or(String::new(), |l| {
-        format!(
-            "{}/{}{}",
-            l.shown_len(),
-            l.total(),
-            if l.running { "…" } else { "" }
-        )
-    });
+    let count = walk.map_or(String::new(), |l| l.count_label());
     let cw = count.chars().count() as u16;
     if w > cw + query.chars().count() as u16 + 4 {
         grid.put_line(x + w - cw - 1, y, cw, &count, border, 1);
@@ -1268,12 +1261,7 @@ fn draw_float_frame(grid: &mut Grid, session: &Session, win: &Window, f: &PanelF
             Some(p) if p.kind == PromptKind::Filter && win.focus == pane => p.line.as_str(),
             _ => layer.query(),
         };
-        let count = format!(
-            "{}/{}{}",
-            layer.shown_len(),
-            layer.total(),
-            if layer.running { "…" } else { "" }
-        );
+        let count = layer.count_label();
         let cw = count.chars().count() as u16;
         grid.put_line(
             input.x,
