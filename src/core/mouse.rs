@@ -9,8 +9,8 @@ use crate::core::ids::{PaneId, WindowId};
 use crate::core::mode::Mode;
 use crate::core::selection::Selection;
 use crate::core::session::Session;
-use crate::core::text::{crlf_safe, last_line, line_end};
-use crate::core::visual::layout_line;
+use crate::core::text::crlf_safe;
+use crate::core::viewport::{ScrollCursor, ScrollDelta, ViewIntent, WindowHit};
 use crate::term::keys::encode_mouse;
 
 /// Left-button events, the wheel, and middle/right presses, in window cells.
@@ -55,24 +55,43 @@ impl Session {
             return;
         }
         let target = match m.kind {
-            MouseKind::Drag => Some(focus),
-            _ => self.pane_at(w, m.x, m.y),
+            MouseKind::Drag => WindowHit::Pane {
+                pane: focus,
+                rect: crate::core::layout::Rect {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                },
+            },
+            _ => self.hit_test_window(w, m.x, m.y),
+        };
+        let (pane, rect) = match target {
+            WindowHit::None => return,
+            WindowHit::FloatChrome { focus_pane, .. } => {
+                if m.kind == MouseKind::Down
+                    && let Some(p) = focus_pane
+                {
+                    if insert && p != focus {
+                        let _ = self.apply(w, Action::ExitInsert);
+                    }
+                    self.focus_pane(w, p);
+                }
+                return;
+            }
+            WindowHit::Pane { pane, rect } => (pane, rect),
         };
         // A terminal app that asked for mouse reporting (htop, vim, ...)
         // gets the event instead of neo's own click handling, in Insert
         // mode (live PTY). The client sends no button-up, so a press is
         // followed by a synthesized release.
-        if insert
-            && let Some(pane) = target
-            && let Some((buf, bytes)) = self.term_mouse_bytes(w, pane, m)
-        {
+        if insert && let Some((buf, bytes)) = self.term_mouse_bytes(w, pane, m) {
             if pane != focus {
                 self.focus_pane(w, pane);
             }
             self.term_send(buf, bytes);
             return;
         }
-        let Some(pane) = target else { return };
         if let Some(win) = self.window_mut(w) {
             win.popup = None;
         }
@@ -82,13 +101,13 @@ impl Session {
                 let n = if m.kind == MouseKind::ScrollUp { -n } else { n };
                 if pane == focus {
                     let _ = self.apply(w, Action::ScrollLines(n));
-                } else if let Some(last) = self
-                    .pane(pane)
-                    .and_then(|p| self.buffer(p.buffer))
-                    .map(|b| last_line(&b.text))
-                {
-                    let p = self.pane_mut(pane).expect("pane exists");
-                    p.scroll = p.scroll.saturating_add_signed(n).min(last);
+                } else if let Some(u) = self.viewport_in(w, pane, rect).map(|vp| {
+                    vp.drive(ViewIntent::Scroll {
+                        delta: ScrollDelta::Rows(n),
+                        cursor: ScrollCursor::Keep,
+                    })
+                }) {
+                    self.pane_mut(pane).expect("pane exists").scroll = u.scroll;
                 }
             }
             MouseKind::Down => {
@@ -100,9 +119,9 @@ impl Session {
                     let _ = self.apply(w, Action::ExitInsert);
                 }
                 self.focus_pane(w, pane);
-                self.click_cursor(w, pane, m.x, m.y, false);
+                self.click_cursor(w, pane, Some(rect), m.x, m.y, false);
             }
-            MouseKind::Drag => self.click_cursor(w, pane, m.x, m.y, true),
+            MouseKind::Drag => self.click_cursor(w, pane, None, m.x, m.y, true),
             MouseKind::Close => {}
         }
         self.clamp_explorer_cursors(w);
@@ -147,15 +166,6 @@ impl Session {
             _ => return None,
         };
         Some((p.buffer, bytes))
-    }
-
-    /// The topmost pane drawn at (`x`, `y`).
-    fn pane_at(&self, w: WindowId, x: u16, y: u16) -> Option<PaneId> {
-        let win = self.window(w)?;
-        let rects = win.layout.rects(self.window_area(w));
-        rects.into_iter().rev().find_map(|(p, r)| {
-            (x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).then_some(p)
-        })
     }
 
     /// `:bd` on the tab at column `x` (refused, with a message, if modified).
@@ -208,37 +218,34 @@ impl Session {
     }
 
     /// Puts pane `pane`'s cursor on the char drawn at (`x`, `y`), clamped
-    /// to its text; `extend` keeps the primary range's anchor.
-    fn click_cursor(&mut self, w: WindowId, pane: PaneId, x: u16, y: u16, extend: bool) {
-        let Some(rect) = self.text_rect(w, pane) else {
-            return;
+    /// to its text when `extend` is true; `extend` keeps the primary range's
+    /// anchor. Clicking Chrome focuses without moving the cursor.
+    fn click_cursor(
+        &mut self,
+        w: WindowId,
+        pane: PaneId,
+        rect: Option<crate::core::layout::Rect>,
+        x: u16,
+        y: u16,
+        extend: bool,
+    ) {
+        let pos = {
+            let vp = match rect {
+                Some(r) => self.viewport_in(w, pane, r),
+                None => self.viewport(w, pane),
+            };
+            let Some(vp) = vp else { return };
+            let Some(pos) = vp.hit(x, y, extend).cursor_pos() else {
+                return;
+            };
+            pos
         };
         let Some(p) = self.pane(pane) else { return };
-        let tw = self.buffer_options(w, p.buffer).tab_width;
-        let Some(b) = self.buffer(p.buffer) else {
+        let primary = p.selection.primary();
+        let Some(text) = self.buffer(p.buffer).map(|b| &b.text) else {
             return;
         };
-        let text = &b.text;
-        let len = text.len_chars();
-        let top = p.scroll;
-        let row = (top + y.saturating_sub(rect.y) as usize).min(last_line(text));
-        let max_y = rect.y + rect.height.saturating_sub(1);
-        let row = if y > max_y && rect.height > 0 {
-            (top + rect.height as usize - 1).min(last_line(text))
-        } else {
-            row
-        };
-        let indent = b.term.as_ref().map_or(0, |t| t.continuation_indent(row));
-        let col = (p.hscroll + x.saturating_sub(rect.x) as usize).saturating_sub(indent);
-        let start = text.line_to_char(row);
-        let end = line_end(text, row);
-        let line: String = text.slice(start..end).chars().collect();
-        let pos = layout_line(&line, tw)
-            .into_iter()
-            .find(|g| g.col + g.width > col)
-            .map_or(end, |g| start + g.char_start);
-        let primary = p.selection.primary();
-        let range = primary.put_cursor(pos, len, extend);
+        let range = primary.put_cursor(pos, text.len_chars(), extend);
         let sel = crlf_safe(text, Selection::single(range));
         self.pane_mut(pane).expect("pane exists").selection = sel;
     }
@@ -356,5 +363,105 @@ mod tests {
             },
         );
         assert_eq!(sent(&mut f), b"\x1b[<32;4;2M".to_vec());
+    }
+
+    #[test]
+    fn clicks_handle_wrapped_rows_folds_virt_sticky_and_float_chrome() {
+        use crate::core::extmark::Extmark;
+        use crate::core::layout::{Dim, PanelSpec, Place, Tree};
+
+        let mut f = fx(20, 10);
+        f.open_text("fn outer() {\n    0123456789abcdefghij\n    fold_head\n    hidden1\n    hidden2\n    after\n}\n");
+        let buf = f.buffer_of(f.focus());
+        {
+            let o = &mut f.s.window_mut(f.w).unwrap().options;
+            o.number = false;
+            o.relativenumber = false;
+            o.signcolumn = crate::core::options::SignColumn::No;
+            o.wrap = true;
+            o.sticky_context = 1;
+            o.scrolloff = 0;
+        }
+        // Close fold (2, 4) and attach 1 virtual line below line 5.
+        let p = f.focus();
+        f.s.pane_mut(p).unwrap().folded = vec![(2, 4)];
+        f.s.pane_mut(p).unwrap().fold_init_for = Some(buf);
+        let l5 = f.s.buffer(buf).unwrap().text.line_to_char(5);
+        f.s.buffer_mut(buf).unwrap().extmarks.set(Extmark {
+            ns: 1,
+            start: l5,
+            end: l5,
+            virt_lines: vec![vec![("virt".into(), None)]],
+            ..Default::default()
+        });
+        let text = f.s.buffer(buf).unwrap().text.clone();
+        let p_mut = f.s.pane_mut(p).unwrap();
+        p_mut.scroll = 1;
+        p_mut.selection = Selection::single(Range::point(text.line_to_char(5), text.len_chars()));
+        // Row 0 = sticky header (line 0); rows 1..2 = wrapped line 1; row 3 = fold(2..=4); row 4 = line 5; row 5 = virt(line 5).
+        f.s.handle_mouse(f.w, click(MouseKind::Down, 0, 0));
+        assert_eq!(f.sel().primary().cursor(), 0);
+        // Reset scroll to 1 with cursor back inside outer block so sticky header returns.
+        let p_mut = f.s.pane_mut(p).unwrap();
+        p_mut.scroll = 1;
+        p_mut.selection = Selection::single(Range::point(text.line_to_char(5), text.len_chars()));
+        // Click on wrapped continuation row (row 2) lands past col 19 on line 1.
+        f.s.handle_mouse(f.w, click(MouseKind::Down, 0, 2));
+        assert!(f.sel().primary().cursor() > text.line_to_char(1) + 15);
+        // Click on closed fold row (row 3) lands on fold start line 2 without opening fold.
+        let p_mut = f.s.pane_mut(p).unwrap();
+        p_mut.scroll = 1;
+        p_mut.selection = Selection::single(Range::point(text.line_to_char(5), text.len_chars()));
+        f.s.handle_mouse(f.w, click(MouseKind::Down, 0, 3));
+        assert_eq!(
+            text.char_to_line(f.sel().primary().cursor()),
+            2,
+            "click on closed fold must land on fold start"
+        );
+        assert_eq!(
+            f.s.pane(p).unwrap().folded,
+            vec![(2, 4)],
+            "fold must stay closed"
+        );
+        // Click on virtual line (row 5) snaps to anchor line 5.
+        let p_mut = f.s.pane_mut(p).unwrap();
+        p_mut.scroll = 1;
+        p_mut.selection = Selection::single(Range::point(text.line_to_char(5), text.len_chars()));
+        f.s.handle_mouse(f.w, click(MouseKind::Down, 0, 5));
+        assert_eq!(text.char_to_line(f.sel().primary().cursor()), 5);
+
+        // Float border click focuses the float and does not leak to tiled pane or move its cursor.
+        let tiled = f.focus();
+        let before_sel = f.sel().clone();
+        let float_buf = f.s.create_scratch(None, false);
+        let float_pane = f.s.new_pane(float_buf);
+        let panel = f.s.open_panel(
+            f.w,
+            PanelSpec {
+                place: Place::Float {
+                    width: Dim::Cells(20),
+                    height: Dim::Cells(8),
+                    row: None,
+                    col: None,
+                },
+                border: true,
+                title: None,
+                input: None,
+                tree: Tree::Pane(float_pane),
+            },
+            float_pane,
+        );
+        let frame =
+            f.s.window(f.w)
+                .unwrap()
+                .layout
+                .frames(f.s.window_area(f.w))
+                .into_iter()
+                .find(|fr| fr.panel == panel)
+                .unwrap();
+        f.s.focus_pane(f.w, tiled);
+        f.s.handle_mouse(f.w, click(MouseKind::Down, frame.outer.x, frame.outer.y));
+        assert_eq!(f.focus(), float_pane);
+        assert_eq!(f.s.pane(tiled).unwrap().selection, before_sel);
     }
 }

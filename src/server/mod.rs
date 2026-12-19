@@ -22,7 +22,7 @@ use crate::core::session::{InstallOutcome, InstallRequest, Session};
 use crate::lsp::{self as lsp_model, LspIn};
 use crate::paths::normalize_path;
 use crate::protocol::{ClientMsg, ServerMsg, handshake, read_msg, write_msg};
-use crate::render::{Color, CursorShape, Grid, render_window};
+use crate::render::{Color, CursorShape, Grid};
 
 /// Client-supplied sizes are untrusted; `Grid::new` allocates w*h cells.
 const MAX_DIM: u16 = 1024;
@@ -74,6 +74,8 @@ struct Client {
     sent_images: std::collections::HashSet<u32>,
     /// Placements sent with the last draw.
     last_images: Vec<crate::graphics::ImagePlacement>,
+    /// Per-pane row cache owned outside `core`.
+    renderer: crate::render::Renderer,
 }
 
 pub struct Server {
@@ -801,6 +803,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     last_cursor_look: (CursorShape::default(), Color::Reset, false),
                     sent_images: std::collections::HashSet::new(),
                     last_images: Vec::new(),
+                    renderer: crate::render::Renderer::new(),
                 },
             );
         }
@@ -939,7 +942,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     }
     for client in clients.values_mut() {
         let Some(w) = client.window else { continue };
-        let frame = render_window(session, w);
+        let frame = client.renderer.render_window(session, w);
         let clear = client.last.is_none();
         let win_caps = session
             .window(w)
@@ -1516,6 +1519,7 @@ mod tests {
                 last_cursor_look: (CursorShape::default(), Color::Reset, false),
                 sent_images: std::collections::HashSet::new(),
                 last_images: Vec::new(),
+                renderer: crate::render::Renderer::new(),
             },
         );
         for _ in 0..1_000 {
@@ -1561,6 +1565,7 @@ mod tests {
                 last_cursor_look: (CursorShape::default(), Color::Reset, false),
                 sent_images: std::collections::HashSet::new(),
                 last_images: Vec::new(),
+                renderer: crate::render::Renderer::new(),
             },
         );
         session.detach(w);

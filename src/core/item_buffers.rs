@@ -325,7 +325,6 @@ impl Session {
         let mut jobs = Vec::new();
         for win in self.windows_iter() {
             let panes = win.layout.panes();
-            let area = self.window_area(win.id);
             for &list in &panes {
                 let Some(b) = self.pane(list).and_then(|p| self.buffer(p.buffer)) else {
                     continue;
@@ -336,12 +335,9 @@ impl Session {
                 if !panes.contains(&preview) {
                     continue;
                 }
-                let height = win
-                    .layout
-                    .rects(area)
-                    .iter()
-                    .find(|(p, _)| *p == preview)
-                    .map_or(0, |(_, r)| r.height as usize);
+                let height = self
+                    .text_rect(win.id, preview)
+                    .map_or(0, |r| r.height as usize);
                 jobs.push((win.id, b.id, list, preview, height));
             }
         }
@@ -584,36 +580,55 @@ mod tests {
         let (_, _lp, pp) = picker(&mut f, vec![img, txt]);
         // No graphics yet: placeholder text, no placement, binary unread.
         f.s.update_items();
-        assert!(f.win().images.is_empty());
+        assert!(f.win().image_previews.is_empty());
+        assert!(crate::render::render_window(&f.s, f.w).images.is_empty());
         assert!(shown(&f, pp).0.contains("[image: tiny.png]"));
-        // With graphics, moving away and back places the image.
+        // With graphics, moving away and back binds the preview image.
         f.s.set_window_graphics(f.w, true);
         f.do_(crate::core::action::Action::Move(
             crate::core::motion::Motion::LineDown,
         ));
         f.s.update_items();
-        assert!(f.win().images.is_empty());
+        assert!(f.win().image_previews.is_empty());
         assert_eq!(shown(&f, pp).0, "body\n");
         f.do_(crate::core::action::Action::Move(
             crate::core::motion::Motion::LineUp,
         ));
         f.s.update_items();
-        // Converted off-thread: nothing placed until the load lands.
-        assert!(f.win().images.is_empty());
+        // Converted off-thread: nothing bound until the load lands.
+        assert!(f.win().image_previews.is_empty());
         let loads = f.s.take_image_loads();
         assert_eq!(loads.len(), 1);
         for load in loads {
             let r = load.run();
             f.s.image_loaded(load, r);
         }
-        assert_eq!(f.win().images.len(), 1);
-        let placed = f.win().images[0];
-        assert!(placed.cols > 0 && placed.rows > 0, "{placed:?}");
+        assert_eq!(f.win().image_previews.len(), 1);
+        let fr = crate::render::render_window(&f.s, f.w);
+        assert_eq!(fr.images.len(), 1);
+        let rect = f.s.text_rect(f.w, pp).unwrap();
+        let placed = fr.images[0];
+        assert_eq!(
+            (placed.x, placed.y, placed.cols, placed.rows),
+            (rect.x, rect.y, rect.width, rect.height)
+        );
         assert!(shown(&f, pp).0.contains("[image: tiny.png]"));
+        // Resizing updates the rendered placement rect dynamically.
+        f.s.resize(f.w, 120, 40);
+        let rect2 = f.s.text_rect(f.w, pp).unwrap();
+        let fr2 = crate::render::render_window(&f.s, f.w);
+        assert_eq!(fr2.images.len(), 1);
+        let placed2 = fr2.images[0];
+        assert_eq!(
+            (placed2.x, placed2.y, placed2.cols, placed2.rows),
+            (rect2.x, rect2.y, rect2.width, rect2.height)
+        );
+        assert_ne!(rect, rect2);
         // Closing the panel (via its list pane) prunes the preview image.
         f.do_(crate::core::action::Action::ClosePane { force: false });
         f.s.prune_images();
-        assert!(f.win().images.is_empty());
+        assert!(f.win().image_previews.is_empty());
+        assert!(crate::render::render_window(&f.s, f.w).images.is_empty());
     }
 
     #[test]

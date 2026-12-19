@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::changeset::ChangeSet;
 use crate::core::explorer::{
-    Explorer, ExplorerOpts, GUTTER, Node, diff, parse_line, root_label, visible_len,
+    Explorer, ExplorerOpts, Node, diff, parse_line, root_label, visible_len,
 };
 use crate::core::ids::{BufferId, PaneId, SpaceId, WindowId};
 use crate::core::items::Target;
@@ -299,78 +299,6 @@ impl Session {
         }
     }
 
-    /// Width of the sign column on the left of `pane` (2 cells when shown,
-    /// 0 for explorer, multibuffer, item and terminal panes).
-    pub(crate) fn pane_sign_width(&self, w: WindowId, pane: PaneId) -> u16 {
-        let Some(buf) = self.pane(pane).map(|p| p.buffer) else {
-            return 0;
-        };
-        let Some(buffer) = self.buffer(buf) else {
-            return 0;
-        };
-        if buffer.explorer.is_some()
-            || buffer.multi.is_some()
-            || buffer.items.is_some()
-            || buffer.term.is_some()
-        {
-            return 0;
-        }
-        match self.buffer_options(w, buf).signcolumn {
-            crate::core::options::SignColumn::No => 0,
-            crate::core::options::SignColumn::Yes => 2,
-            crate::core::options::SignColumn::Auto => {
-                if !buffer.diagnostics().is_empty()
-                    || buffer.extmarks.has_sign()
-                    || !self.buffer_marks(buf).is_empty()
-                {
-                    2
-                } else {
-                    0
-                }
-            }
-        }
-    }
-
-    /// The cells `pane` draws around its text: (left, top). An explorer
-    /// has a gutter for its tree; a multibuffer one for its source line
-    /// numbers; other panes one for signs and line numbers when `number` or
-    /// `relativenumber` is on (item and terminal buffers never).
-    pub fn pane_chrome(&self, w: WindowId, pane: PaneId) -> (u16, u16) {
-        let Some(buf) = self.pane(pane).map(|p| p.buffer) else {
-            return (0, 0);
-        };
-        let Some(buffer) = self.buffer(buf) else {
-            return (0, 0);
-        };
-        let explorer = buffer.explorer.is_some();
-        let top = if self.explorer_box(w, pane) {
-            BOX_ROWS
-        } else {
-            0
-        };
-        let numbers = {
-            let opts = self.buffer_options(w, buf);
-            opts.number || opts.relativenumber
-        };
-        let left = if explorer {
-            GUTTER
-        } else if buffer.multi.is_some() {
-            self.multi_gutter(buf)
-        } else if buffer.items.is_some() || buffer.term.is_some() {
-            0
-        } else {
-            // Sign column (0 or 2) plus widest line number and a space.
-            let sign = self.pane_sign_width(w, pane);
-            let num = if numbers {
-                (buffer.text.len_lines().to_string().len() + 1) as u16
-            } else {
-                0
-            };
-            sign + num
-        };
-        (left, top)
-    }
-
     /// Whether explorer `pane` shows its filter box: while window `w`
     /// types its filter there, or while it is filtered.
     pub fn explorer_box(&self, w: WindowId, pane: PaneId) -> bool {
@@ -389,50 +317,6 @@ impl Session {
                     .is_some_and(|p| p.kind == crate::core::prompt::PromptKind::Filter)
         });
         typing || ex.walk.as_ref().is_some_and(|l| !l.query().is_empty())
-    }
-
-    /// Where `pane`'s text is drawn in window `w`: its rect without chrome.
-    pub fn text_rect(&self, w: WindowId, pane: PaneId) -> Option<Rect> {
-        let win = self.window(w)?;
-        let (_, r) = win
-            .layout
-            .rects(self.window_area(w))
-            .into_iter()
-            .find(|(p, _)| *p == pane)?;
-        let r = self.pane_body(w, pane, r);
-        let (left, top) = self.pane_chrome(w, pane);
-        let (left, top) = (left.min(r.width), top.min(r.height));
-        Some(Rect {
-            x: r.x + left,
-            y: r.y + top,
-            width: r.width - left,
-            height: r.height - top,
-        })
-    }
-
-    /// Whether `pane` draws its own statusline on its last row: a tiled
-    /// pane with `pane_statusline`.
-    pub fn pane_has_statusline(&self, w: WindowId, pane: PaneId) -> bool {
-        self.window(w).is_some_and(|win| {
-            win.options.statusline
-                && win.options.pane_statusline
-                && win.layout.panel_of(pane).is_none()
-        })
-    }
-
-    /// `pane`'s `rect` without its own statusline and breadcrumbs rows.
-    pub fn pane_body(&self, w: WindowId, pane: PaneId, rect: Rect) -> Rect {
-        let bar = u16::from(self.pane_has_statusline(w, pane) && rect.height > 1);
-        let rect = Rect {
-            height: rect.height - bar,
-            ..rect
-        };
-        let top = u16::from(self.winbar_rect(w, pane, rect).is_some());
-        Rect {
-            y: rect.y + top,
-            height: rect.height - top,
-            ..rect
-        }
     }
 
     /// Queues a `git status` for explorer `buf`'s root (replacing a

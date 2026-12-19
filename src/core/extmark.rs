@@ -166,6 +166,13 @@ impl Extmarks {
         self.signs > 0
     }
 
+    /// Marks whose `start` falls in `chars` (`O(log M)` seek).
+    pub fn starting_in(&self, chars: std::ops::Range<usize>) -> &[Extmark] {
+        let lo = self.marks.partition_point(|m| m.start < chars.start);
+        let hi = self.marks[lo..].partition_point(|m| m.start < chars.end) + lo;
+        &self.marks[lo..hi]
+    }
+
     /// Marks that overlap `chars` (or start in it, for empty ones).
     pub fn overlapping(&self, chars: std::ops::Range<usize>) -> impl Iterator<Item = &Extmark> {
         // A mark starting more than `max_len` before `chars` ends before it.
