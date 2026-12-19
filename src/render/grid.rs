@@ -13,13 +13,7 @@ pub struct ScrollOp {
     pub by: i16,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScrollRegion {
-    /// Full body rect of the scrollable region.
-    pub rect: Rect,
-    /// Text-only band (excluding gutter and scrollbar) used to match scrolled lines.
-    pub text_rect: Rect,
-}
+pub use crate::core::viewport::ScrollRegion;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cell {

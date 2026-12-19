@@ -18,7 +18,7 @@ use crate::core::search::{find, matches_in};
 use crate::core::select;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Closing, FLASH_LABELS, Flash, FlashMatch, Session, Window};
-use crate::core::text::{crlf_safe, first_non_ws, last_line, line_end};
+use crate::core::text::{crlf_safe, first_non_ws, line_end};
 use crate::lua::LuaCall;
 
 /// Upper bound on how often a count repeats a paste or indent.
@@ -597,68 +597,47 @@ impl Session {
                     self.set_message(w, "zoom: only tiled panes zoom", false);
                 }
             }
-            Action::ScrollLines(n) => self.scroll_lines(w, n),
-            Action::ScrollHalfPage { down } => {
-                let n = (self.focused_height(w) / 2).max(1);
-                self.scroll_by(w, if down { n as isize } else { -(n as isize) });
-                let motion = if down {
-                    Motion::LineDown
-                } else {
-                    Motion::LineUp
+            Action::ScrollLines(n) => {
+                let Some(u) = self.focused_viewport(w).map(|vp| {
+                    vp.drive(crate::core::viewport::ViewIntent::Scroll {
+                        delta: crate::core::viewport::ScrollDelta::Rows(n),
+                        cursor: crate::core::viewport::ScrollCursor::IntoBand,
+                    })
+                }) else {
+                    return Ok(());
                 };
-                self.do_move(w, motion, n);
-                self.cursor_into_band(w);
+                self.apply_view_update(w, focus, u);
+            }
+            Action::ScrollHalfPage { down } => {
+                let k = if down { 1 } else { -1 };
+                self.scroll_page(w, focus, crate::core::viewport::ScrollDelta::HalfPage(k));
             }
             Action::ScrollPage { down } => {
-                let n = self.focused_height(w).max(1) * count;
-                self.scroll_by(w, if down { n as isize } else { -(n as isize) });
-                let motion = if down {
-                    Motion::LineDown
-                } else {
-                    Motion::LineUp
-                };
-                self.do_move(w, motion, n);
-                self.cursor_into_band(w);
+                let k = count as isize;
+                let k = if down { k } else { -k };
+                self.scroll_page(w, focus, crate::core::viewport::ScrollDelta::Page(k));
                 self.ensure_cursor_visible(w);
             }
             Action::AlignView(align) => {
-                let h = self.focused_height(w);
-                let v = self.view(w);
-                let so = self
-                    .window_options(w)
-                    .scrolloff
-                    .min(h.saturating_sub(1) / 2);
-                let line = v
-                    .text
-                    .char_to_line(v.sel.primary().cursor().min(v.text.len_chars()));
-                let scroll = match align {
-                    Align::Top => line.saturating_sub(so),
-                    Align::Center => line.saturating_sub(h / 2),
-                    Align::Bottom => (line + 1 + so).saturating_sub(h),
+                let Some(u) = self
+                    .focused_viewport(w)
+                    .map(|vp| vp.drive(crate::core::viewport::ViewIntent::Align(align)))
+                else {
+                    return Ok(());
                 };
-                let last = last_line(&v.text);
-                self.pane_mut(focus).expect("focused pane exists").scroll = scroll.min(last);
+                self.apply_view_update(w, focus, u);
             }
             Action::Fold(op) => {
                 self.fold_op(w, op);
             }
             Action::GotoWindow(align) => {
-                let h = self.focused_height(w).max(1);
-                let v = self.view(w);
-                let so = self.window_options(w).scrolloff.min((h - 1) / 2);
-                let scroll = self.pane(focus).expect("focused pane exists").scroll;
-                let last = last_line(&v.text);
-                let bottom = (scroll + h - 1).min(last);
-                let line = match align {
-                    Align::Top => (scroll + so).min(bottom),
-                    Align::Center => (scroll + (bottom - scroll) / 2).min(last),
-                    Align::Bottom => bottom.saturating_sub(so).max(scroll.min(last)),
+                let Some(u) = self
+                    .focused_viewport(w)
+                    .map(|vp| vp.drive(crate::core::viewport::ViewIntent::GotoWindow(align)))
+                else {
+                    return Ok(());
                 };
-                let target = first_non_ws(&v.text, line);
-                let len = v.text.len_chars();
-                let extend = v.mode == Mode::Extend;
-                let sel = v.sel.transform(|r| r.put_cursor(target, len, extend));
-                self.set_selection(w, sel);
+                self.apply_view_update(w, focus, u);
             }
             Action::ExtendToLineBounds => {
                 let v = self.view(w);
@@ -1945,12 +1924,120 @@ impl Session {
 
     #[cfg(test)]
     pub(crate) fn focused_height_for_test(&self, w: WindowId) -> usize {
-        self.focused_height(w)
-    }
-
-    fn focused_height(&self, w: WindowId) -> usize {
         let focus = self.window(w).expect("window exists").focus;
         self.text_rect(w, focus).map_or(0, |r| r.height as usize)
+    }
+
+    fn apply_view_update(
+        &mut self,
+        w: WindowId,
+        pane_id: PaneId,
+        u: crate::core::viewport::ViewUpdate,
+    ) {
+        if let Some(pane) = self.pane_mut(pane_id) {
+            pane.scroll = u.scroll;
+            pane.hscroll = u.hscroll;
+        }
+        if let Some(pos) = u.cursor {
+            let v = self.view(w);
+            let len = v.text.len_chars();
+            let extend = v.mode == Mode::Extend;
+            let insert = v.mode == Mode::Insert;
+            let sel = if insert {
+                Selection::single(Range::point(pos.min(len), len))
+            } else {
+                let r = v.sel.primary().put_cursor(pos, len, extend);
+                let r = crate::core::motion::off_line_end(&v.text, r, extend);
+                let mut ranges = v.sel.ranges().to_vec();
+                let pi = v.sel.primary_index();
+                ranges[pi] = r;
+                Selection::new(ranges, pi)
+            };
+            self.set_selection(w, sel);
+        }
+    }
+
+    fn scroll_page(
+        &mut self,
+        w: WindowId,
+        focus: PaneId,
+        delta: crate::core::viewport::ScrollDelta,
+    ) {
+        use crate::core::viewport::{ScrollCursor, ScrollDelta, ViewIntent};
+        let (u, sec_cursors) = {
+            let Some(vp) = self.focused_viewport(w) else {
+                return;
+            };
+            let u = vp.drive(ViewIntent::Scroll {
+                delta,
+                cursor: ScrollCursor::Follow,
+            });
+            let v = self.view(w);
+            let sec = if v.sel.ranges().len() > 1 {
+                let main_h = vp
+                    .chrome()
+                    .text
+                    .height
+                    .saturating_sub(vp.sticky_headers().len() as u16)
+                    .max(1) as usize;
+                let rows_delta = match delta {
+                    ScrollDelta::Rows(n) => n,
+                    ScrollDelta::HalfPage(k) => k.saturating_mul((main_h / 2).max(1) as isize),
+                    ScrollDelta::Page(k) => k.saturating_mul(main_h as isize),
+                };
+                let pi = v.sel.primary_index();
+                let tab_width = self.window_options(w).tab_width;
+                let cols = cursor_cols(&v.text, &v.sel, tab_width);
+                let mut out = Vec::with_capacity(v.sel.ranges().len());
+                for (i, r) in v.sel.ranges().iter().enumerate() {
+                    if i == pi {
+                        out.push(u.cursor.unwrap_or_else(|| r.cursor()));
+                    } else {
+                        let su = vp.drive(ViewIntent::StepCursor {
+                            pos: r.cursor(),
+                            delta: rows_delta,
+                            goal_col: cols.get(i).copied(),
+                        });
+                        out.push(su.cursor.unwrap_or_else(|| r.cursor()));
+                    }
+                }
+                Some(out)
+            } else {
+                None
+            };
+            (u, sec)
+        };
+        if let Some(pane) = self.pane_mut(focus) {
+            pane.scroll = u.scroll;
+            pane.hscroll = u.hscroll;
+        }
+        if let Some(targets) = sec_cursors {
+            let v = self.view(w);
+            let len = v.text.len_chars();
+            let extend = v.mode == Mode::Extend;
+            let insert = v.mode == Mode::Insert;
+            let ranges = v
+                .sel
+                .ranges()
+                .iter()
+                .zip(targets)
+                .map(|(r, pos)| {
+                    if insert {
+                        Range::point(pos.min(len), len)
+                    } else {
+                        crate::core::motion::off_line_end(
+                            &v.text,
+                            r.put_cursor(pos, len, extend),
+                            extend,
+                        )
+                    }
+                })
+                .collect();
+            self.set_selection(w, Selection::new(ranges, v.sel.primary_index()));
+        } else if let Some(pos) = u.cursor {
+            self.apply_view_update(w, focus, u);
+            let _ = pos;
+        }
     }
 
     fn do_move(&mut self, w: WindowId, m: Motion, count: usize) {
@@ -2125,8 +2212,8 @@ impl Session {
         }
     }
 
-    /// `gj`/`gk` with wrap on: each range steps `count` display rows
-    /// through the same expansion rendering uses.
+    /// `gj`/`gk` with wrap on: each range steps `count` Display Rows
+    /// through `Viewport`.
     fn display_line_move(
         &mut self,
         w: WindowId,
@@ -2135,30 +2222,24 @@ impl Session {
         base: &Selection,
         extend: bool,
     ) -> Selection {
-        let v = self.view(w);
-        let focus = self.focused_pane_id(w);
-        let pane_buf = self.pane(focus).map_or_else(|| BufferId(0), |p| p.buffer);
-        let options = self.buffer_options(w, pane_buf);
-        let (folded, virt) = self.pane_display_inputs(focus, &options);
-        let width = self
-            .text_rect(w, focus)
-            .map_or(1, |r| (r.width as usize).max(1));
-        let cfg = crate::core::display::Cfg {
-            width,
-            tab_width: options.tab_width,
-            wrap: true,
-            linebreak: options.linebreak,
-            breakindent: options.breakindent,
-            closed_folds: &folded,
-            virt_lines: &virt,
+        let delta = if down {
+            count.max(1) as isize
+        } else {
+            -(count.max(1) as isize)
         };
+        let Some(vp) = self.focused_viewport(w) else {
+            return base.clone();
+        };
+        let v = self.view(w);
         let len = v.text.len_chars();
         let mut ranges = Vec::with_capacity(base.ranges().len());
         for range in base.ranges() {
-            let mut pos = range.cursor().min(len);
-            for _ in 0..count.max(1) {
-                pos = crate::core::display::step_display(&v.text, &cfg, pos, down);
-            }
+            let u = vp.drive(crate::core::viewport::ViewIntent::StepCursor {
+                pos: range.cursor().min(len),
+                delta,
+                goal_col: None,
+            });
+            let pos = u.cursor.unwrap_or_else(|| range.cursor().min(len));
             ranges.push(range.put_cursor(pos, len, extend));
         }
         Selection::new(ranges, base.primary_index())
@@ -2223,50 +2304,6 @@ impl Session {
         match self.pane(win.focus) {
             Some(p) => self.buffer_options(w, p.buffer),
             None => win.options.clone(),
-        }
-    }
-
-    fn scroll_by(&mut self, w: WindowId, delta: isize) {
-        let focus = self.focused_pane_id(w);
-        let last = last_line(&self.view(w).text);
-        let pane = self.pane_mut(focus).expect("focused pane exists");
-        pane.scroll = pane.scroll.saturating_add_signed(delta).min(last);
-    }
-
-    /// Scrolls the focused pane by `delta` lines, then moves the primary
-    /// cursor into the scrolloff band if it fell outside.
-    fn scroll_lines(&mut self, w: WindowId, delta: isize) {
-        self.scroll_by(w, delta);
-        self.cursor_into_band(w);
-    }
-
-    /// Moves the primary cursor into the scrolloff band of the focused
-    /// pane's view; the band reaches the view's top edge only at the
-    /// file's first line.
-    fn cursor_into_band(&mut self, w: WindowId) {
-        let h = self.focused_height(w);
-        if h == 0 {
-            return;
-        }
-        let scroll = self.pane(self.focused_pane_id(w)).expect("pane").scroll;
-        let v = self.view(w);
-        let so = self.window_options(w).scrolloff.min((h - 1) / 2);
-        let cursor = v.sel.primary().cursor().min(v.text.len_chars());
-        let cursor_line = v.text.char_to_line(cursor);
-        let last = last_line(&v.text);
-        let lo = if scroll == 0 {
-            0
-        } else {
-            (scroll + so).min(last)
-        };
-        // Same band as `ensure_cursor_visible`, which keeps `so` rows below the
-        // cursor even past EOF; exempting the last line made it scroll back.
-        let hi = (scroll + h - 1 - so).min(last);
-        let target = cursor_line.clamp(lo, hi.max(lo));
-        match target.cmp(&cursor_line) {
-            std::cmp::Ordering::Greater => self.do_move(w, Motion::LineDown, target - cursor_line),
-            std::cmp::Ordering::Less => self.do_move(w, Motion::LineUp, cursor_line - target),
-            std::cmp::Ordering::Equal => {}
         }
     }
 
@@ -2513,14 +2550,14 @@ impl Session {
             self.window_mut(w).expect("window exists").flash = None;
             return;
         }
-        let scroll = self.pane(pane_id).map_or(0, |p| p.scroll);
-        let height = self.text_rect(w, pane_id).map_or(0, |r| r.height as usize);
+        let vis_lines = self
+            .focused_viewport(w)
+            .map_or(0..0, |vp| vp.visible_lines());
         let v = self.view(w);
         let cur = v.sel.primary().cursor();
         let text = &v.text;
-        let last_row = scroll.saturating_add(height).min(text.len_lines());
-        let vis_start = text.line_to_char(scroll.min(text.len_lines()));
-        let vis_end = text.line_to_char(last_row);
+        let vis_start = text.line_to_char(vis_lines.start.min(text.len_lines()));
+        let vis_end = text.line_to_char(vis_lines.end.min(text.len_lines()));
         let buf = self.focused_buffer(w);
         let clear = |s: &mut Session| {
             if let Some(win) = s.window_mut(w) {

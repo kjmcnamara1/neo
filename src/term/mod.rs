@@ -197,3 +197,9 @@ pub enum TermIn {
     Exited(Option<i32>),
     SpawnFailed(String),
 }
+
+impl crate::core::viewport::RowIndent for Terminal {
+    fn row_indent(&self, line: usize) -> usize {
+        self.continuation_indent(line)
+    }
+}

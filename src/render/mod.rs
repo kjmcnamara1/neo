@@ -18,7 +18,7 @@ use crate::core::multi::{Multi, Row};
 use crate::core::popup::{Popup, wrap};
 use crate::core::prompt::{Completion, PromptKind};
 use crate::core::session::{Flash, Pane, Session, Window};
-use crate::core::text::{inside_crlf, last_line};
+use crate::core::text::inside_crlf;
 use crate::core::visual::{char_col, layout_line};
 use crate::highlight::Highlights;
 use crate::syntax::predicates::MatchEnv;
@@ -61,12 +61,49 @@ fn empty_frame() -> Frame {
     }
 }
 
+/// Stateful renderer owning per-pane row caches outside `core`.
+#[derive(Default)]
+pub struct Renderer {
+    caches: HashMap<PaneId, PaneRowCache>,
+}
+
+impl Renderer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn render_window(&mut self, session: &Session, w: WindowId) -> Frame {
+        render_window_inner(session, w, Some(&mut self.caches))
+    }
+
+    #[cfg(test)]
+    pub fn clear(&mut self) {
+        self.caches.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_rendered_rows(&self, pane: PaneId) -> usize {
+        self.caches.get(&pane).map_or(0, |c| c.last_rendered_rows)
+    }
+}
+
+/// Stateless one-shot render helper (no retained row cache, zero `Session` mutation).
 pub fn render_window(session: &Session, w: WindowId) -> Frame {
+    render_window_inner(session, w, None)
+}
+
+fn render_window_inner(
+    session: &Session,
+    w: WindowId,
+    mut caches: Option<&mut HashMap<PaneId, PaneRowCache>>,
+) -> Frame {
     let Some(win) = session.window(w) else {
         return empty_frame();
     };
     let mut grid = Grid::new(win.width, win.height);
     let mut cursor = None;
+    let mut drawn_panes: Vec<PaneId> = Vec::new();
+    let mut preview_images: Vec<crate::graphics::ImagePlacement> = Vec::new();
     let area = session.window_area(w);
     let mode = win.mode;
     let tab_width = win.options.tab_width;
@@ -85,19 +122,14 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         cursorline: win.options.cursorline,
         number: win.options.number,
         relativenumber: win.options.relativenumber,
-        sign_width: 0,
         list: None,
-        wrap: win.options.wrap,
+        fold_ranges: &[],
         linebreak: win.options.linebreak,
         breakindent: win.options.breakindent,
-        closed_folds: &[],
-        fold_ranges: &[],
-        sticky_context: win.options.sticky_context,
         indent_width: win.options.indent_width,
         indent_guides: win.options.indent_guides,
         dim_scope: win.options.dim_scope,
         rainbow_delimiters: win.options.rainbow_delimiters,
-        scrollbar: win.options.scrollbar,
         bigfile: false,
         diagnostics: win.options.diagnostics,
         treesitter: win.options.treesitter,
@@ -120,30 +152,25 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             return None;
         };
         let buffer = session.buffer(pane.buffer)?;
-        if session.pane_has_statusline(w, pane_id)
-            && rect.height > 1
+        let vp = session.viewport_in(w, pane_id, rect)?;
+        let chrome = vp.chrome();
+        drawn_panes.push(pane_id);
+        if let Some(bar) = chrome.statusline
             && let Some(info) = session.status_info(w, pane_id)
         {
-            let row = (rect.x, rect.y + rect.height - 1, rect.width);
             statusline::draw(
                 grid,
-                row,
+                (bar.x, bar.y, bar.width),
                 &info,
                 pane.hl_ns,
                 &session.highlights,
                 session.lua.as_ref(),
             );
         }
-        let body = Rect {
-            height: rect.height
-                - u16::from(session.pane_has_statusline(w, pane_id) && rect.height > 1),
-            ..rect
-        };
-        if let Some(bar) = session.winbar_rect(w, pane_id, body) {
+        if let Some(bar) = chrome.winbar {
             draw_winbar(grid, session, w, pane_id, bar);
         }
         let opts = session.buffer_options(w, buffer.id);
-        let folded = session.effective_closed_folds(pane_id, &opts);
         let all_folds = if opts.sticky_context > 0 || opts.dim_scope {
             session.all_fold_ranges(buffer.id, &opts)
         } else {
@@ -155,72 +182,44 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
             cursorline: opts.cursorline,
             number: opts.number,
             relativenumber: opts.relativenumber,
-            sign_width: session.pane_sign_width(w, pane_id),
             list: opts.list.then(|| {
                 crate::core::options::ListChars::parse(&opts.listchars).unwrap_or_default()
             }),
-            wrap: opts.wrap,
             linebreak: opts.linebreak,
             breakindent: opts.breakindent,
-            closed_folds: &folded,
             fold_ranges: &all_folds.ranges,
-            sticky_context: opts.sticky_context,
             indent_width: opts.indent_width,
             indent_guides: opts.indent_guides,
             dim_scope: opts.dim_scope,
             rainbow_delimiters: opts.rainbow_delimiters,
-            scrollbar: opts.scrollbar,
             bigfile,
             diagnostics: opts.diagnostics,
             treesitter: opts.treesitter,
             ..ctx
         };
-        let rect = session.pane_body(w, pane_id, rect);
-        let chrome = session.pane_chrome(w, pane_id);
+        let pane_cache = caches.as_deref_mut().map(|m| m.entry(pane_id).or_default());
         if let Some(pos) = render_pane(
             grid,
-            rect,
-            chrome,
+            &vp,
             pane,
             buffer,
             pane_id == win.focus,
             &pane_ctx,
+            pane_cache,
         ) {
             cursor = Some(pos);
         }
-        if chrome.1 > 0 {
-            draw_explorer_box(grid, session, win, pane_id, rect);
+        if chrome.filter_box.is_some() {
+            draw_explorer_box(grid, session, win, pane_id, chrome.body);
         }
-        let left = chrome.0.min(rect.width);
-        let top = chrome.1.min(rect.height);
-        let body_scroll = Rect {
-            x: rect.x,
-            y: rect.y + top,
-            width: rect.width,
-            height: rect.height - top,
-        };
-        if body_scroll.height < 3 || body_scroll.width == 0 {
-            return None;
+        if win.graphics
+            && let Some(&img_id) = win.image_previews.get(&pane_id)
+            && let Some(px) = session.image_px(img_id)
+            && let Some(placement) = vp.preview_image_placement(img_id, px, win.width, win.height)
+        {
+            preview_images.push(placement);
         }
-        let has_bar = opts.scrollbar
-            && !bigfile
-            && buffer.term.is_none()
-            && buffer.items.is_none()
-            && buffer.explorer.is_none()
-            && buffer.multi.is_none();
-        let text_w = body_scroll
-            .width
-            .saturating_sub(left)
-            .saturating_sub(u16::from(has_bar && body_scroll.width > left + 1));
-        Some(ScrollRegion {
-            rect: body_scroll,
-            text_rect: Rect {
-                x: body_scroll.x + left,
-                y: body_scroll.y,
-                width: text_w,
-                height: body_scroll.height,
-            },
-        })
+        vp.scroll_region()
     };
     let mut scroll_candidates: Vec<(Rect, ScrollRegion)> = Vec::new();
     for (pane_id, rect) in win.layout.rects(area) {
@@ -363,17 +362,9 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
     });
     // An explorer's filter box holds its input row.
     let input_row = input_row.or_else(|| {
-        let (_, rect) = win
-            .layout
-            .rects(area)
-            .into_iter()
-            .find(|(p, _)| *p == win.focus)?;
-        (session.explorer_box(w, win.focus) && rect.width > 2 && rect.height > 1).then(|| Rect {
-            x: rect.x + 1,
-            y: rect.y + 1,
-            width: rect.width - 2,
-            height: 1,
-        })
+        session
+            .viewport(w, win.focus)
+            .and_then(|vp| vp.chrome().filter_input)
     });
     let in_row = match (&win.prompt, input_row) {
         (Some(p), Some(row)) if p.kind == PromptKind::Filter => Some((p, row)),
@@ -468,13 +459,7 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
         occluders.push(render_which_key(&mut grid, win, &p, &session.highlights));
     }
 
-    let scroll_regions = scroll_candidates
-        .into_iter()
-        .filter(|(pane_rect, _)| !occluders.iter().any(|o| pane_rect.intersects(*o)))
-        .map(|(_, reg)| reg)
-        .collect();
-
-    let images = if win.graphics {
+    let mut images = if win.graphics {
         win.images
             .iter()
             .filter(|p| p.x < win.width && p.y < win.height && p.cols > 0 && p.rows > 0)
@@ -487,6 +472,25 @@ pub fn render_window(session: &Session, w: WindowId) -> Frame {
     } else {
         Vec::new()
     };
+    images.extend(preview_images);
+    for img in &images {
+        occluders.push(Rect {
+            x: img.x,
+            y: img.y,
+            width: img.cols,
+            height: img.rows,
+        });
+    }
+
+    let scroll_regions = scroll_candidates
+        .into_iter()
+        .filter(|(pane_rect, _)| !occluders.iter().any(|o| pane_rect.intersects(*o)))
+        .map(|(_, reg)| reg)
+        .collect();
+
+    if let Some(caches) = caches {
+        caches.retain(|id, _| drawn_panes.contains(id));
+    }
 
     Frame {
         grid,
@@ -1427,27 +1431,18 @@ struct PaneCtx<'a> {
     number: bool,
     /// Show distances from the cursor line instead of absolute numbers.
     relativenumber: bool,
-    /// Reserved sign-column width (0 or 2).
-    sign_width: u16,
     /// Invisible character markers (`list` / `listchars`), when enabled.
     list: Option<crate::core::options::ListChars>,
-    /// Soft-wrap long lines onto continuation rows.
-    wrap: bool,
     /// Break wrapped lines at whitespace where it fits.
     linebreak: bool,
     /// Shift wrapped continuations by the line's indent.
     breakindent: bool,
-    /// The pane's closed fold ranges (inclusive line pairs).
-    closed_folds: &'a [(usize, usize)],
-    /// All fold ranges (for sticky-context ancestors).
+    /// All fold ranges (for `dim_scope`).
     fold_ranges: &'a [(usize, usize)],
-    /// Pinned ancestor rows at the pane top (0: off).
-    sticky_context: usize,
     indent_width: usize,
     indent_guides: bool,
     dim_scope: bool,
     rainbow_delimiters: bool,
-    scrollbar: bool,
     /// The buffer is over `bigfile_threshold`: no syntax or heavy visuals.
     bigfile: bool,
     /// Show diagnostic underlines/signs/markers.
@@ -1486,12 +1481,12 @@ fn search_regex(session: &Session, win: &crate::core::session::Window) -> Option
 /// Cursor.
 fn render_pane(
     grid: &mut Grid,
-    full: Rect,
-    (left, top): (u16, u16),
+    vp: &crate::core::viewport::Viewport<'_>,
     pane: &Pane,
     buffer: &Buffer,
     focused: bool,
     ctx: &PaneCtx,
+    cache: Option<&mut PaneRowCache>,
 ) -> Option<(u16, u16)> {
     let PaneCtx {
         session,
@@ -1507,19 +1502,14 @@ fn render_pane(
         cursorline,
         number,
         relativenumber,
-        sign_width,
         list,
-        wrap,
         linebreak,
         breakindent,
-        closed_folds,
         fold_ranges,
-        sticky_context,
         indent_width,
         indent_guides,
         dim_scope,
         rainbow_delimiters,
-        scrollbar,
         bigfile,
         diagnostics,
         treesitter,
@@ -1528,26 +1518,17 @@ fn render_pane(
         .filter(|f| f.pane == pane.id && f.buffer == buffer.id && f.version == buffer.version)
         .map_or(&[], |f| &f.ranges);
     let yank_style = hl.resolve(pane.hl_ns, "IncSearch");
-    let (left, top) = (left.min(full.width), top.min(full.height));
-    let sign_w = sign_width.min(left);
-    let num_w = left - sign_w;
-    // The text's area; chrome (an explorer's tree gutter) is around it.
-    let rect = Rect {
-        x: full.x + left,
-        y: full.y + top,
-        width: full.width - left,
-        height: full.height - top,
-    };
+    let chrome = vp.chrome();
+    let full = chrome.body;
+    let rect = chrome.text;
+    let sign_w = chrome.sign_width;
+    let num_w = chrome.number_width;
     let normal = match focused {
         true => hl.resolve(pane.hl_ns, "Normal"),
         false => hl
             .resolve(pane.hl_ns, "Normal")
             .overlaid(hl.resolve(pane.hl_ns, "NormalNC")),
     };
-    let lines = buffer.line_count();
-    let first = pane.scroll.min(lines);
-    // The selection, early: display rows and the phantom last line
-    // below depend on where the cursor is.
     let shown_sel = pane.shown_selection();
     let ranges = shown_sel.ranges();
     let primary = shown_sel.primary_index();
@@ -1560,59 +1541,17 @@ fn render_pane(
         };
         buffer.text.char_to_line(pos.min(buffer.text.len_chars()))
     };
-    // The empty line after a final line ending is drawn only while the
-    // cursor is on it (Insert at the end of the file).
-    let shown_lines = if buffer.term.is_none() && num_cursor <= last_line(&buffer.text) {
-        last_line(&buffer.text) + 1
-    } else {
-        buffer.line_count()
-    };
-    // Display rows: wrap, closed folds and virtual lines expand buffer
-    // lines onto screen rows. Item, multi, terminal and explorer
-    // buffers keep the plain 1:1 mapping (their rows are bespoke).
-    let special = buffer.items.is_some()
-        || buffer.multi.is_some()
-        || buffer.term.is_some()
-        || buffer.explorer.is_some();
-    let virt_counts = if special {
-        std::collections::HashMap::new()
-    } else {
-        crate::core::display::virt_line_counts(buffer)
-    };
-    // Sticky context: fold ancestors of the cursor line that scrolled
-    // off the top, pinned above the pane's rows.
-    let sticky_lines: Vec<usize> = if sticky_context > 0 && !special {
-        let anc = crate::core::fold::ancestors(fold_ranges, num_cursor);
-        let pinned: Vec<usize> = anc.into_iter().filter(|&l| l < first).collect();
-        let take = pinned.len().min(sticky_context);
-        pinned[pinned.len() - take..].to_vec()
-    } else {
-        Vec::new()
-    };
-    let sticky_rows = sticky_lines.len().min(rect.height as usize);
-    let dcfg = crate::core::display::Cfg {
-        width: rect.width as usize,
-        tab_width,
-        wrap: wrap && !special,
-        linebreak: linebreak && !special,
-        breakindent: breakindent && !special,
-        closed_folds: if special { &[][..] } else { closed_folds },
-        virt_lines: &virt_counts,
-    };
-    let wrap_active = dcfg.wrap;
-    let drows = crate::core::display::rows_from(
-        |i| buffer.line(i),
-        &dcfg,
-        first,
-        rect.height as usize - sticky_rows,
-        shown_lines,
-        shown_lines,
-    );
-    let last = drows.last().map_or(first, |r| r.line() + 1).max(first);
-    // Sticky lines sit above `first`; widen the styled range to cover
-    // them so their syntax paints too.
-    let vis_first = sticky_lines.first().copied().unwrap_or(first);
-    let visible = buffer.text.line_to_char(vis_first)..buffer.text.line_to_char(last);
+    let shown_lines = vp.shown_lines();
+    let special = vp.is_special();
+    let sticky_lines = vp.sticky_headers();
+    let sticky_rows = sticky_lines.len();
+    let wrap_active = vp.wrap_active();
+    let drows = vp.display_rows();
+    let vis_lines = vp.visible_lines();
+    let (first, last) = (vis_lines.start, vis_lines.end);
+    let styled_lines = vp.styled_lines();
+    let visible =
+        buffer.text.line_to_char(styled_lines.start)..buffer.text.line_to_char(styled_lines.end);
     let multi_diags;
     let diagnostics: &[Diagnostic] = if !diagnostics {
         &[]
@@ -1759,7 +1698,7 @@ fn render_pane(
     };
     let mut terminal_cursor = None;
     // Wrapping replaces horizontal scrolling.
-    let hscroll = if wrap_active { 0 } else { pane.hscroll };
+    let hscroll = vp.hscroll();
     let width = rect.width as usize;
     let suppress_cursorline = buffer
         .term
@@ -1802,7 +1741,7 @@ fn render_pane(
     // lines at or deeper than the cursor line, blanks included.
     let indent_w = indent_width.max(1);
     let guides_ok = indent_guides && !special && !bigfile;
-    let line_ind = |i: usize| crate::core::display::line_indent(&buffer.line(i), tab_width);
+    let line_ind = |i: usize| crate::core::viewport::line_indent(&buffer.line(i), tab_width);
     let cursor_indent = line_ind(num_cursor);
     let scope_level = cursor_indent / indent_w;
     let (mut scope_lo, mut scope_hi) = (num_cursor, num_cursor + 1);
@@ -1838,7 +1777,7 @@ fn render_pane(
         None
     };
 
-    let scrollbar_ok = scrollbar && !special && !bigfile && rect.width >= 2 && rect.height > 0;
+    let scrollbar_ok = chrome.has_scrollbar;
     let thumb_style = hl.resolve(pane.hl_ns, "ScrollbarThumb");
 
     let folded_style = hl.resolve(pane.hl_ns, "Folded");
@@ -1871,15 +1810,22 @@ fn render_pane(
             breakindent,
             list: pane_list,
         };
-        let mut cache = pane.row_cache.borrow_mut();
+        let mut local_cache;
+        let cache = match cache {
+            Some(c) => c,
+            None => {
+                local_cache = PaneRowCache::default();
+                &mut local_cache
+            }
+        };
         if cache.key.as_ref() != Some(&cache_key) {
             cache.rows.clear();
             cache.key = Some(cache_key);
         }
         let mut misses = Vec::new();
         let mut has_virt = false;
-        for &drow in &drows {
-            if matches!(drow, crate::core::display::Row::Virt { .. }) {
+        for &drow in drows {
+            if matches!(drow, crate::core::viewport::Row::Virt { .. }) {
                 has_virt = true;
             } else if !cache.rows.contains_key(&drow) && !misses.contains(&drow) {
                 misses.push(drow);
@@ -1933,29 +1879,37 @@ fn render_pane(
                 (sls, &[])
             };
             for g in layout_line(&sline_text, tab_width) {
-                if g.col + g.width <= hscroll {
+                let Some(clip) = vp.clip_glyph(g.col, g.width) else {
+                    if g.col >= hscroll + width {
+                        break;
+                    }
                     continue;
-                }
-                let off = g.col - hscroll;
-                if off + g.width > width {
-                    break;
-                }
+                };
                 let rel = (sls + g.char_start).checked_sub(syn_start);
                 let st = sbase.overlaid(
                     rel.and_then(|j| syn_slice.get(j))
                         .copied()
                         .unwrap_or_default(),
                 );
-                let blank = g.symbol.chars().all(|c| c == ' ');
-                for c in 0..g.width {
-                    let sym = if blank {
-                        " "
-                    } else if c == 0 {
-                        g.symbol.as_str()
-                    } else {
-                        ""
-                    };
-                    grid.put(rect.x + (off + c) as u16, y, sym, st);
+                match clip {
+                    crate::core::viewport::GlyphClip::CutLeft { blank_cols } => {
+                        for c in 0..blank_cols {
+                            grid.put(rect.x + c, y, " ", st);
+                        }
+                    }
+                    crate::core::viewport::GlyphClip::Full { offset } => {
+                        let blank = g.symbol.chars().all(|c| c == ' ');
+                        for c in 0..g.width {
+                            let sym = if blank {
+                                " "
+                            } else if c == 0 {
+                                g.symbol.as_str()
+                            } else {
+                                ""
+                            };
+                            grid.put(rect.x + offset + c as u16, y, sym, st);
+                        }
+                    }
                 }
             }
         }
@@ -2103,7 +2057,7 @@ fn render_pane(
                 }
                 continue;
             };
-            if let crate::core::display::Row::Virt { line: vline, k } = drow {
+            if let crate::core::viewport::Row::Virt { line: vline, k } = drow {
                 grid.put_line(full.x, y, full.width, "", normal, tab_width);
                 if sign_w > 0 {
                     grid.put_line(full.x, y, sign_w, "", sign_col, tab_width);
@@ -2131,6 +2085,7 @@ fn render_pane(
         }
         cache.rows.retain(|k, _| drows.contains(k));
     } else {
+        let left = chrome.gutter_width;
         let (syntax, ext, diags, multi_rows) = special_layers.expect("special");
         for row in 0..main_h {
             let y = rect.y + sticky_rows as u16 + row;
@@ -2141,7 +2096,7 @@ fn render_pane(
                 }
                 continue;
             };
-            if let crate::core::display::Row::Virt { line: vline, k } = drow {
+            if let crate::core::viewport::Row::Virt { line: vline, k } = drow {
                 grid.put_line(full.x, y, full.width, "", normal, tab_width);
                 if sign_w > 0 {
                     grid.put_line(full.x, y, sign_w, "", sign_col, tab_width);
@@ -2163,18 +2118,11 @@ fn render_pane(
                 continue;
             }
             let (idx, seg, is_fold, fold_end) = match drow {
-                crate::core::display::Row::Text { line, seg } => (line, seg, false, line),
-                crate::core::display::Row::Fold { start, end } => (
-                    start,
-                    crate::core::display::Seg {
-                        char_start: 0,
-                        char_end: usize::MAX,
-                        col: 0,
-                    },
-                    true,
-                    end,
-                ),
-                crate::core::display::Row::Virt { .. } => unreachable!(),
+                crate::core::viewport::Row::Text { line, seg } => (line, seg, false, line),
+                crate::core::viewport::Row::Fold { start, end } => {
+                    (start, crate::core::viewport::Seg::WHOLE_LINE, true, end)
+                }
+                crate::core::viewport::Row::Virt { .. } => unreachable!(),
             };
             let first_seg = seg.char_start == 0;
             let line = buffer.line(idx);
@@ -2191,7 +2139,7 @@ fn render_pane(
             let indent = if term_indent > 0 {
                 term_indent
             } else if wrap_active && breakindent && !first_seg {
-                crate::core::display::line_indent(&line, tab_width)
+                crate::core::viewport::line_indent(&line, tab_width)
             } else {
                 0
             };
@@ -2809,21 +2757,9 @@ struct CacheKey {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PaneRowCache {
     key: Option<CacheKey>,
-    rows: HashMap<crate::core::display::Row, BaseRow>,
+    rows: HashMap<crate::core::viewport::Row, BaseRow>,
     #[cfg(test)]
     pub(crate) last_rendered_rows: usize,
-}
-
-impl PaneRowCache {
-    #[cfg(test)]
-    pub(crate) fn clear(&mut self) {
-        self.key = None;
-        self.rows.clear();
-        #[cfg(test)]
-        {
-            self.last_rendered_rows = 0;
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3000,20 +2936,13 @@ fn put_decor_span(
     end
 }
 
-fn build_base_row(ctx: &BaseRowCtx<'_>, drow: crate::core::display::Row) -> BaseRow {
+fn build_base_row(ctx: &BaseRowCtx<'_>, drow: crate::core::viewport::Row) -> BaseRow {
     let (idx, seg, is_fold, fold_end) = match drow {
-        crate::core::display::Row::Text { line, seg } => (line, seg, false, line),
-        crate::core::display::Row::Fold { start, end } => (
-            start,
-            crate::core::display::Seg {
-                char_start: 0,
-                char_end: usize::MAX,
-                col: 0,
-            },
-            true,
-            end,
-        ),
-        crate::core::display::Row::Virt { .. } => unreachable!(),
+        crate::core::viewport::Row::Text { line, seg } => (line, seg, false, line),
+        crate::core::viewport::Row::Fold { start, end } => {
+            (start, crate::core::viewport::Seg::WHOLE_LINE, true, end)
+        }
+        crate::core::viewport::Row::Virt { .. } => unreachable!(),
     };
     let first_seg = seg.char_start == 0;
     let line = ctx.buffer.line(idx);
@@ -3022,7 +2951,7 @@ fn build_base_row(ctx: &BaseRowCtx<'_>, drow: crate::core::display::Row) -> Base
     let glyphs = layout_line(&line, ctx.tab_width);
     let is_last_seg = seg.char_end >= line_end - line_start;
     let indent = if ctx.wrap_active && ctx.breakindent && !first_seg {
-        crate::core::display::line_indent(&line, ctx.tab_width)
+        crate::core::viewport::line_indent(&line, ctx.tab_width)
     } else {
         0
     };
@@ -3422,7 +3351,7 @@ fn build_base_row(ctx: &BaseRowCtx<'_>, drow: crate::core::display::Row) -> Base
 fn paint_base_row_with_overlays(
     grid: &mut Grid,
     base: &BaseRow,
-    drow: crate::core::display::Row,
+    drow: crate::core::viewport::Row,
     y: u16,
     ctx: &OverlayCtx<'_>,
 ) -> Option<(u16, u16)> {
@@ -3670,13 +3599,9 @@ fn paint_base_row_with_overlays(
     }
 
     let seg = match drow {
-        crate::core::display::Row::Text { seg, .. } => seg,
-        crate::core::display::Row::Fold { .. } => crate::core::display::Seg {
-            char_start: 0,
-            char_end: usize::MAX,
-            col: 0,
-        },
-        crate::core::display::Row::Virt { .. } => unreachable!(),
+        crate::core::viewport::Row::Text { seg, .. } => seg,
+        crate::core::viewport::Row::Fold { .. } => crate::core::viewport::Seg::WHOLE_LINE,
+        crate::core::viewport::Row::Virt { .. } => unreachable!(),
     };
     let line = ctx.buffer.line(idx);
     let glyphs = layout_line(&line, ctx.tab_width);
@@ -4116,6 +4041,7 @@ mod tests {
         _tmp: tempfile::TempDir,
         s: Session,
         w: WindowId,
+        r: std::cell::RefCell<Renderer>,
     }
 
     fn fx(width: u16, height: u16, content: &str) -> Fx {
@@ -4144,7 +4070,12 @@ mod tests {
             },
         )
         .unwrap();
-        Fx { _tmp: tmp, s, w }
+        Fx {
+            _tmp: tmp,
+            s,
+            w,
+            r: std::cell::RefCell::new(Renderer::new()),
+        }
     }
 
     use crate::core::action::InsertPos;
@@ -4158,10 +4089,10 @@ mod tests {
     }
 
     fn frame(f: &Fx) -> Frame {
-        let warm = render_window(&f.s, f.w);
-        f.s.clear_render_caches();
+        let warm = f.r.borrow_mut().render_window(&f.s, f.w);
+        f.r.borrow_mut().clear();
         let cold = render_window(&f.s, f.w);
-        let warm2 = render_window(&f.s, f.w);
+        let warm2 = f.r.borrow_mut().render_window(&f.s, f.w);
         assert_eq!(
             warm.grid, cold.grid,
             "stale cache differed from cold render"
@@ -6182,7 +6113,12 @@ mod tests {
         )
         .unwrap();
         s.update_syntax();
-        Some(Fx { _tmp: tmp, s, w })
+        Some(Fx {
+            _tmp: tmp,
+            s,
+            w,
+            r: std::cell::RefCell::new(Renderer::new()),
+        })
     }
 
     #[test]
@@ -6544,56 +6480,27 @@ mod tests {
         let text: String = (1..=60).map(|i| format!("line_{i:02}\n")).collect();
         let mut f = fx(40, 10, &text);
         let focus = f.s.window(f.w).unwrap().focus;
+        let mut r = Renderer::new();
 
-        let _ = render_window(&f.s, f.w);
-        assert_eq!(
-            f.s.pane(focus)
-                .unwrap()
-                .row_cache
-                .borrow()
-                .last_rendered_rows,
-            10
-        );
+        let _ = r.render_window(&f.s, f.w);
+        assert_eq!(r.last_rendered_rows(focus), 10);
 
         // Warm re-render with no changes renders zero rows.
-        let _ = render_window(&f.s, f.w);
-        assert_eq!(
-            f.s.pane(focus)
-                .unwrap()
-                .row_cache
-                .borrow()
-                .last_rendered_rows,
-            0
-        );
+        let _ = r.render_window(&f.s, f.w);
+        assert_eq!(r.last_rendered_rows(focus), 0);
 
         // Scrolling down by 1 renders only the newly exposed row (and matches cold render).
         f.s.apply(f.w, Action::ScrollLines(1)).unwrap();
-        let warm = render_window(&f.s, f.w);
-        assert_eq!(
-            f.s.pane(focus)
-                .unwrap()
-                .row_cache
-                .borrow()
-                .last_rendered_rows,
-            1
-        );
-        f.s.clear_render_caches();
+        let warm = r.render_window(&f.s, f.w);
+        assert_eq!(r.last_rendered_rows(focus), 1);
         let cold = render_window(&f.s, f.w);
         assert_eq!(warm.grid, cold.grid);
         assert_eq!(warm.cursor, cold.cursor);
 
         // Scrolling again when scrolloff pushes cursor onto line 2 also renders only 1 row.
         f.s.apply(f.w, Action::ScrollLines(1)).unwrap();
-        let warm = render_window(&f.s, f.w);
-        assert_eq!(
-            f.s.pane(focus)
-                .unwrap()
-                .row_cache
-                .borrow()
-                .last_rendered_rows,
-            1
-        );
-        f.s.clear_render_caches();
+        let warm = r.render_window(&f.s, f.w);
+        assert_eq!(r.last_rendered_rows(focus), 1);
         let cold = render_window(&f.s, f.w);
         assert_eq!(warm.grid, cold.grid);
         assert_eq!(warm.cursor, cold.cursor);
@@ -6604,16 +6511,17 @@ mod tests {
         let mut f = fx(40, 6, "alpha\nbeta\ngamma\n");
         let focus = f.s.window(f.w).unwrap().focus;
         let buf = f.s.pane(focus).unwrap().buffer;
+        let mut r = Renderer::new();
 
         // Prime cache.
-        let fr0 = render_window(&f.s, f.w);
+        let fr0 = r.render_window(&f.s, f.w);
         assert_eq!(row_of(&fr0, 0).trim_end(), "alpha");
 
         // 1. Text edit invalidates.
         f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
             .unwrap();
         f.s.apply(f.w, Action::InsertChar('X')).unwrap();
-        let fr1 = render_window(&f.s, f.w);
+        let fr1 = r.render_window(&f.s, f.w);
         assert_eq!(row_of(&fr1, 0).trim_end(), "Xalpha");
 
         // 2. Highlight rebuild invalidates (`Normal` bg changes).
@@ -6627,7 +6535,7 @@ mod tests {
         f.s.highlights =
             f.s.build_highlights(&f.s.config, &Default::default())
                 .unwrap();
-        let fr2 = render_window(&f.s, f.w);
+        let fr2 = r.render_window(&f.s, f.w);
         assert_eq!(fr2.grid.get(20, 0).style.bg, Color::Rgb(12, 34, 56));
 
         // 3. New extmark invalidates.
@@ -6641,7 +6549,7 @@ mod tests {
                 virt_text: vec![("HINT".into(), Some("Search".into()))],
                 ..Default::default()
             });
-        let fr3 = render_window(&f.s, f.w);
+        let fr3 = r.render_window(&f.s, f.w);
         assert!(row_of(&fr3, 2).contains("HINT"), "{}", row_of(&fr3, 2));
 
         // 4. New diagnostic invalidates.
@@ -6649,19 +6557,19 @@ mod tests {
             .unwrap()
             .diagnostics_mut()
             .push(diag(7, 11, Severity::Error, "boom"));
-        let fr4 = render_window(&f.s, f.w);
+        let fr4 = r.render_window(&f.s, f.w);
         assert!(row_of(&fr4, 1).contains("boom"), "{}", row_of(&fr4, 1));
 
         // 4b. A changed message (same range, same count) invalidates.
         f.s.buffer_mut(buf).unwrap().diagnostics_mut()[0].message = "bang".into();
-        let fr4b = render_window(&f.s, f.w);
+        let fr4b = r.render_window(&f.s, f.w);
         assert!(row_of(&fr4b, 1).contains("bang"), "{}", row_of(&fr4b, 1));
 
         // 5. Window option change invalidates (`list` renders trailing/tab markers).
         f.s.apply(f.w, Action::InsertChar('\t')).unwrap();
-        let _ = render_window(&f.s, f.w);
+        let _ = r.render_window(&f.s, f.w);
         set_opt(&mut f, "list", "true");
-        let fr5 = render_window(&f.s, f.w);
+        let fr5 = r.render_window(&f.s, f.w);
         assert!(row_of(&fr5, 0).contains('>'), "{}", row_of(&fr5, 0));
     }
 
@@ -6685,17 +6593,18 @@ mod tests {
         .unwrap();
         s.update_syntax();
         let focus = s.window(w).unwrap().focus;
+        let mut r = Renderer::new();
 
         // Cold render.
-        let _ = render_window(&s, w);
+        let _ = r.render_window(&s, w);
 
         let steps = 200usize;
         let t0 = std::time::Instant::now();
         for _ in 0..steps {
             s.apply(w, Action::ScrollLines(1)).unwrap();
-            let _ = render_window(&s, w);
+            let _ = r.render_window(&s, w);
             assert!(
-                s.pane(focus).unwrap().row_cache.borrow().last_rendered_rows <= 1,
+                r.last_rendered_rows(focus) <= 1,
                 "expected at most 1 missed row on 1-line scroll"
             );
         }
@@ -6708,6 +6617,49 @@ mod tests {
         assert!(
             per_frame < std::time::Duration::from_micros(500),
             "expected < 500us/frame in release, got {per_frame:?}"
+        );
+    }
+
+    #[test]
+    fn sticky_header_hscroll_clip_and_scroll_region_exclusion() {
+        let mut f = fx(
+            20,
+            8,
+            "fn outer() {\n\t\t\tline1\n    line2\n    line3\n    line4\n    line5\n    line6\n}\n",
+        );
+        set_opt(&mut f, "sticky_context", "1");
+        let focus = f.s.window(f.w).unwrap().focus;
+        let buf = f.s.pane(focus).unwrap().buffer;
+        let len = f.s.buffer(buf).unwrap().text.len_chars();
+        let pos = f.s.buffer(buf).unwrap().text.line_to_char(5);
+        let p = f.s.pane_mut(focus).unwrap();
+        p.scroll = 1;
+        p.hscroll = 2;
+        p.selection = Selection::single(Range::point(pos, len));
+        // Wide char on line 0 straddling hscroll=2 must not underflow/panic.
+        f.s.buffer_mut(buf).unwrap().set_text_untracked(
+            "a界outer() {\n    line1\n    line2\n    line3\n    line4\n    line5\n    line6\n}\n",
+        );
+        let fr = frame(&f);
+        assert_eq!(fr.scroll_regions.len(), 1);
+        assert_eq!(
+            fr.scroll_regions[0].rect.y, 1,
+            "scroll region must start below sticky header"
+        );
+    }
+
+    #[test]
+    fn placed_image_occludes_scroll_region() {
+        let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+        let mut f = fx(40, 10, &text);
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
+        f.s.set_window_graphics(f.w, true);
+        let id = f.s.image_upload(png.to_vec()).unwrap();
+        f.s.image_place(f.w, id, 0, 0, 4, 4, 0).unwrap();
+        let fr = frame(&f);
+        assert!(
+            fr.scroll_regions.is_empty(),
+            "placed image must occlude overlapping scroll region"
         );
     }
 }

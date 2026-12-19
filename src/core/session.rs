@@ -24,7 +24,6 @@ use crate::core::registers::Registers;
 use crate::core::selection::{Range, Selection};
 use crate::core::text::crlf_safe;
 use crate::core::text::last_line;
-use crate::core::visual::char_col;
 use crate::highlight::{Groups, Highlights, find_theme};
 use crate::lua::LuaLayer;
 use crate::paths::project_root;
@@ -281,7 +280,6 @@ pub struct Pane {
     /// shows `fold_init_for`'s buffer.
     pub folded: Vec<(usize, usize)>,
     pub fold_init_for: Option<crate::core::ids::BufferId>,
-    pub(crate) row_cache: std::cell::RefCell<crate::render::PaneRowCache>,
 }
 
 impl Pane {
@@ -651,17 +649,9 @@ impl Session {
                 frozen: None,
                 folded: Vec::new(),
                 fold_init_for: None,
-                row_cache: std::cell::RefCell::new(crate::render::PaneRowCache::default()),
             },
         );
         id
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_render_caches(&self) {
-        for pane in self.panes.values() {
-            pane.row_cache.borrow_mut().clear();
-        }
     }
 
     /// Adds a panel to the window and focuses `focus`; closing it later
@@ -3409,158 +3399,27 @@ impl Session {
     /// Keeps the focused pane's primary cursor inside the scrolloff band
     /// vertically and inside the viewport horizontally.
     pub(crate) fn ensure_cursor_visible(&mut self, w: WindowId) {
-        let Some(win) = self.windows.get(&w) else {
+        let Some(focus) = self.windows.get(&w).map(|win| win.focus) else {
             return;
         };
-        let (focus, mode) = (win.focus, win.mode);
-        let Some(rect) = self.text_rect(w, focus) else {
+        let Some(u) = self
+            .focused_viewport(w)
+            .map(|vp| vp.drive(crate::core::viewport::ViewIntent::EnsureCursor))
+        else {
             return;
         };
-        let (h, width) = (rect.height as usize, rect.width as usize);
-        let Some(pane_buf) = self.panes.get(&focus).map(|p| p.buffer) else {
-            return;
-        };
-        let options = self.buffer_options(w, pane_buf);
-        let Some(buf_len) = self.buffers.get(&pane_buf).map(|b| b.text.len_chars()) else {
-            return;
-        };
-        if h == 0 {
-            return;
-        }
-        let term_alt = self
-            .buffers
-            .get(&pane_buf)
-            .is_some_and(|b| b.term.as_ref().is_some_and(|t| t.in_alt_screen()));
-        if term_alt && mode == Mode::Insert {
-            let pane = self.panes.get_mut(&focus).expect("focused pane exists");
-            pane.scroll = 0;
-            pane.hscroll = 0;
-            return;
-        }
-        let primary = self
-            .panes
-            .get(&focus)
-            .expect("focused pane exists")
-            .selection
-            .primary();
-        let cursor = match mode {
-            Mode::Insert => primary.head,
-            _ => primary.cursor(),
-        }
-        .min(buf_len);
-        let cursor_line = self
-            .buffers
-            .get(&pane_buf)
-            .map_or(0, |b| b.text.char_to_line(cursor));
-        // A cursor inside a closed fold opens the folds around it.
-        if options.foldenable {
-            let closed = self.effective_closed_folds(focus, &options);
-            if crate::core::fold::containing_closed(&closed, cursor_line).is_some() {
-                self.materialize_folds(focus, &options);
-                if let Some(pane) = self.panes.get_mut(&focus) {
-                    pane.folded
-                        .retain(|&(s, e)| !(s < cursor_line && cursor_line <= e));
-                }
-            }
-        }
-        // Display rows (wrap, closed folds, virtual lines, sticky
-        // context) need scroll math in rows, not buffer lines.
-        if self.ensure_display_applies(focus, &options) {
-            self.ensure_cursor_visible_display(focus, cursor, cursor_line, &options, h, width);
-            return;
-        }
-        let Some(pane) = self.panes.get(&focus) else {
-            return;
-        };
-        let Some(buf) = self.buffers.get(&pane.buffer) else {
-            return;
-        };
-        let term_live_or_alt = buf.term.as_ref().is_some_and(|t| {
-            t.in_alt_screen() || (mode == Mode::Insert && !t.local_insert && !t.draft_dirty)
-        });
-        let line = cursor_line;
-        let so = if term_live_or_alt {
-            0
-        } else {
-            options.scrolloff.min((h - 1) / 2)
-        };
-        let mut scroll = pane.scroll;
-        if line < scroll + so {
-            scroll = line.saturating_sub(so);
-        } else if line > scroll + h - 1 - so {
-            scroll = line + 1 + so - h;
-        }
-        let last = last_line(&buf.text);
-        let max_scroll = if buf.term.is_some() {
-            last.saturating_sub(h.saturating_sub(1))
-        } else {
-            last
-        };
-        let scroll = scroll.min(max_scroll);
-        let mut hscroll = if term_live_or_alt && mode == Mode::Insert {
-            0
-        } else {
-            pane.hscroll
-        };
-        if !(term_live_or_alt && mode == Mode::Insert) && width > 0 {
-            let indent = buf.term.as_ref().map_or(0, |t| t.continuation_indent(line));
-            let col = indent
-                + char_col(
-                    &buf.line(line),
-                    cursor - buf.text.line_to_char(line),
-                    options.tab_width,
-                );
-            let sso = options.sidescrolloff.min((width - 1) / 2);
-            if col < hscroll + sso {
-                hscroll = col.saturating_sub(sso);
-            } else if col >= hscroll + width - sso {
-                hscroll = col + 1 + sso - width;
-            }
-        }
-        let pane = self.panes.get_mut(&focus).expect("focused pane exists");
-        pane.scroll = scroll;
-        pane.hscroll = hscroll;
-    }
-
-    /// Whether buffer-line scroll math is wrong for this pane:
-    /// wrapping, closed folds, virtual lines or sticky context change
-    /// the line-to-row mapping (see `ensure_cursor_visible_display`).
-    fn ensure_display_applies(&self, pane_id: PaneId, options: &Options) -> bool {
-        let Some(pane) = self.panes.get(&pane_id) else {
-            return false;
-        };
-        let Some(buf) = self.buffers.get(&pane.buffer) else {
-            return false;
-        };
-        if buf.items.is_some()
-            || buf.multi.is_some()
-            || buf.term.is_some()
-            || buf.explorer.is_some()
+        if let Some(line) = u.unfold_line
+            && let Some(buf) = self.panes.get(&focus).map(|p| p.buffer)
         {
-            return false;
-        }
-        options.wrap
-            || options.sticky_context > 0
-            || !pane.folded.is_empty()
-            || buf.extmarks.has_virt_lines()
-    }
-
-    /// A pane's display inputs: its closed folds and per-line
-    /// virtual-row counts, owned so callers can hold a `Cfg` over them.
-    pub(crate) fn pane_display_inputs(
-        &self,
-        pane_id: PaneId,
-        options: &Options,
-    ) -> (Vec<(usize, usize)>, std::collections::HashMap<usize, usize>) {
-        match self.panes.get(&pane_id) {
-            Some(pane) => {
-                let virt = self.buffers.get(&pane.buffer).map_or_else(
-                    std::collections::HashMap::new,
-                    crate::core::display::virt_line_counts,
-                );
-                (self.effective_closed_folds(pane_id, options), virt)
+            let options = self.buffer_options(w, buf);
+            self.materialize_folds(focus, &options);
+            if let Some(pane) = self.panes.get_mut(&focus) {
+                pane.folded.retain(|&(s, e)| !(s < line && line <= e));
             }
-            None => (Vec::new(), std::collections::HashMap::new()),
+        }
+        if let Some(pane) = self.panes.get_mut(&focus) {
+            pane.scroll = u.scroll;
+            pane.hscroll = u.hscroll;
         }
     }
 
@@ -3621,6 +3480,11 @@ impl Session {
         let Some(pane) = self.panes.get(&pane_id) else {
             return Vec::new();
         };
+        if self.buffers.get(&pane.buffer).is_some_and(|b| {
+            b.items.is_some() || b.multi.is_some() || b.term.is_some() || b.explorer.is_some()
+        }) {
+            return Vec::new();
+        }
         if pane.fold_init_for == Some(pane.buffer) {
             return pane.folded.clone();
         }
@@ -3636,96 +3500,6 @@ impl Session {
             pane.folded = folded;
             pane.fold_init_for = Some(pane.buffer);
         }
-    }
-
-    /// `ensure_cursor_visible` in display rows: the cursor's row
-    /// relative to the scroll line is measured through the same
-    /// expansion rendering uses, and scrolling moves by whole lines
-    /// until the row fits with `scrolloff` to spare.
-    fn ensure_cursor_visible_display(
-        &mut self,
-        focus: PaneId,
-        cursor: usize,
-        line: usize,
-        options: &Options,
-        h: usize,
-        width: usize,
-    ) {
-        let (folded, virt) = self.pane_display_inputs(focus, options);
-        let cfg = crate::core::display::Cfg {
-            width: width.max(1),
-            tab_width: options.tab_width,
-            wrap: options.wrap,
-            linebreak: options.linebreak,
-            breakindent: options.breakindent,
-            closed_folds: &folded,
-            virt_lines: &virt,
-        };
-        let scroll_now = self.panes.get(&focus).map_or(0, |p| p.scroll);
-        let Some(buf_id) = self.panes.get(&focus).map(|p| p.buffer) else {
-            return;
-        };
-        let Some(buf) = self.buffers.get(&buf_id) else {
-            return;
-        };
-        let last = crate::core::text::last_line(&buf.text);
-        let shown = if line <= last {
-            last + 1
-        } else {
-            buf.line_count()
-        };
-        let get = |i: usize| buf.line(i);
-        let ls = buf
-            .text
-            .line_to_char(line.min(buf.line_count().saturating_sub(1)));
-        let rel = cursor.saturating_sub(ls);
-        let segs = crate::core::display::line_segments(
-            &get(line),
-            cfg.width,
-            cfg.tab_width,
-            cfg.wrap,
-            cfg.linebreak,
-        );
-        let sidx = segs
-            .iter()
-            .position(|s| rel < s.char_end)
-            .unwrap_or(segs.len() - 1);
-        // Sticky context rows shrink the usable height.
-        let sticky_n = if options.sticky_context > 0 {
-            let all = self.all_fold_ranges(buf_id, options);
-            crate::core::fold::ancestors(&all.ranges, line)
-                .len()
-                .min(options.sticky_context)
-        } else {
-            0
-        };
-        let h_eff = h.saturating_sub(sticky_n).max(1);
-        let so = options.scrolloff.min((h_eff - 1) / 2);
-        let cur_rel = crate::core::display::rows_between(get, &cfg, scroll_now, line, shown) + sidx;
-        let mut scroll = scroll_now;
-        // Walk up from the cursor line accumulating display rows until
-        // the target margin is met; the line landed on is the scroll.
-        let walk = |target: usize| -> usize {
-            let mut cand = line;
-            let mut acc = sidx;
-            while acc < target && cand > 0 {
-                cand -= 1;
-                acc += crate::core::display::line_rows(get, &cfg, cand, shown);
-            }
-            cand
-        };
-        if cur_rel < so {
-            scroll = walk(so);
-        } else if cur_rel > h_eff - 1 - so {
-            scroll = walk(h_eff - 1 - so);
-        }
-        if let Some(&(_, end)) = folded.iter().find(|&&(s, e)| s < scroll && scroll <= e) {
-            scroll = end + 1;
-        }
-        let scroll = scroll.min(last).min(line);
-        let pane = self.panes.get_mut(&focus).expect("focused pane exists");
-        pane.scroll = scroll;
-        pane.hscroll = 0;
     }
 
     pub(crate) fn space_mut(&mut self, id: SpaceId) -> Option<&mut Space> {

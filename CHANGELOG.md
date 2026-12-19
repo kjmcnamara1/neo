@@ -6,6 +6,19 @@ All notable changes to neo are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- Scrolling (`ctrl-d`/`ctrl-u`, PageUp/PageDown, mouse wheel), view alignment
+  (`zz`/`zt`/`zb`), `gt`/`gm`/`gb`, `neo.win.visible_rows`, and mouse clicks
+  now account for soft-wrapped rows, closed folds, virtual lines, sticky
+  headers, and float chrome/borders consistently.
+- Horizontal scroll is preserved when `wrap` is off alongside folds, sticky
+  headers, and virtual lines; wide characters and tabs on horizontally scrolled
+  sticky headers and `breakindent` steps no longer underflow.
+- Terminal scroll regions exclude sticky headers, active scrollbars, and
+  rendered images, and pane preview images recompute their placement
+  dynamically on resize and layout changes.
+
 ## [0.2.1] - 2026-12-18
 
 ### Added

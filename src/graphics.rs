@@ -346,6 +346,11 @@ impl Session {
         self.image_store.get(&id).map(|(d, _)| Arc::clone(d))
     }
 
+    /// Cached PNG pixel dimensions `(width, height)` for an uploaded image.
+    pub(crate) fn image_px(&self, id: u32) -> Option<(u32, u32)> {
+        self.image_store.get(&id).and_then(|(d, _)| png_size(d))
+    }
+
     /// Places image `id` in window `w`, replacing its previous placement.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn image_place(
@@ -384,12 +389,19 @@ impl Session {
         Ok(())
     }
 
-    /// Removes the placement of `id` in `w` (all of them when `None`).
+    /// Removes the placement of `id` in `w` (all of them when `None`),
+    /// covering both explicit `win.images` and pane-bound `win.image_previews`.
     pub(crate) fn image_clear(&mut self, w: WindowId, id: Option<u32>) {
         if let Some(win) = self.window_mut(w) {
             match id {
-                Some(id) => win.images.retain(|p| p.id != id),
-                None => win.images.clear(),
+                Some(id) => {
+                    win.images.retain(|p| p.id != id);
+                    win.image_previews.retain(|_, v| *v != id);
+                }
+                None => {
+                    win.images.clear();
+                    win.image_previews.clear();
+                }
             }
         }
     }
@@ -431,6 +443,7 @@ impl Session {
             .text_rect(w, pane)
             .filter(|r| r.width > 0 && r.height > 0)
             .ok_or("pane is not visible")?;
+        let _ = rect;
         self.clear_image_preview(w, pane);
         let key = image_key(path)?;
         let Some(id) = self.image_cached(path, key) else {
@@ -443,21 +456,17 @@ impl Session {
             }
             return Ok(None);
         };
-        self.image_place(w, id, rect.x, rect.y, rect.width, rect.height, 0)?;
         if let Some(win) = self.window_mut(w) {
             win.image_previews.insert(pane, id);
         }
         Ok(Some(id))
     }
 
-    /// Drops `pane`'s preview image (if any) from window `w`.
+    /// Drops `pane`'s preview image binding (if any) from window `w`.
     pub(crate) fn clear_image_preview(&mut self, w: WindowId, pane: PaneId) {
-        let old = self.window_mut(w).and_then(|win| {
+        if let Some(win) = self.window_mut(w) {
             win.image_wanted.remove(&pane);
-            win.image_previews.remove(&pane)
-        });
-        if let Some(id) = old {
-            self.image_clear(w, Some(id));
+            win.image_previews.remove(&pane);
         }
     }
 
@@ -490,6 +499,7 @@ impl Session {
             }
             if let Some(win) = self.window(w) {
                 placed.extend(win.images.iter().map(|p| p.id));
+                placed.extend(win.image_previews.values().copied());
             }
         }
         let now = Instant::now();
