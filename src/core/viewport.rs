@@ -92,9 +92,9 @@ impl<F: Fn(usize) -> usize> RowIndent for F {
     }
 }
 
-/// Buffer category as `Viewport` projects it. Every variant other than
-/// `Normal` keeps plain 1:1 row mapping (no wrap, closed folds, Sticky Headers,
-/// virtual lines, or scrollbar).
+/// Buffer category as `Viewport` projects it. Variants other than `Normal`
+/// skip folds, Sticky Headers, virtual lines, and scrollbar; primary-screen
+/// `Terminal` panes still respect `wrap`/`linebreak`/`breakindent`.
 #[derive(Clone, Copy)]
 pub enum PaneKind<'a> {
     Normal {
@@ -109,6 +109,7 @@ pub enum PaneKind<'a> {
     },
     Item,
     Terminal {
+        alt_screen: bool,
         live_or_alt: bool,
         alt_insert: bool,
         insert_mode: bool,
@@ -543,12 +544,21 @@ impl<'a> Viewport<'a> {
         let chrome = Chrome::compute(spec.outer, &spec.chrome);
         let special = !matches!(spec.chrome.kind, PaneKind::Normal { .. });
         let is_term = matches!(spec.chrome.kind, PaneKind::Terminal { .. });
+        let term_alt = matches!(
+            spec.chrome.kind,
+            PaneKind::Terminal {
+                alt_screen: true,
+                ..
+            }
+        );
         let mut options = spec.options;
         options.tab_width = options.tab_width.max(1);
         if special {
-            options.wrap = false;
-            options.linebreak = false;
-            options.breakindent = false;
+            if !is_term || term_alt {
+                options.wrap = false;
+                options.linebreak = false;
+                options.breakindent = false;
+            }
             options.sticky_context = 0;
         }
         let wrap_active = options.wrap && chrome.text.width > 0;
@@ -589,21 +599,15 @@ impl<'a> Viewport<'a> {
         } else {
             last + 1
         };
-        let max_scroll = if is_term {
-            last.saturating_sub(chrome.text.height.saturating_sub(1) as usize)
-        } else {
-            last
-        };
-        let scroll = spec.scroll.min(max_scroll);
-        Viewport {
+        let mut vp = Viewport {
             text,
             chrome,
             kind: spec.chrome.kind,
             special,
             wrap_active,
             plain_1to1,
-            scroll,
-            max_scroll,
+            scroll: spec.scroll,
+            max_scroll: last,
             raw_hscroll: spec.hscroll,
             cursor,
             cursor_line,
@@ -616,7 +620,20 @@ impl<'a> Viewport<'a> {
             scrollable_region: spec.scrollable_region,
             sticky_cache: OnceCell::new(),
             rows_cache: OnceCell::new(),
+        };
+        if is_term {
+            let h = vp.chrome.text.height as usize;
+            vp.max_scroll = if h == 0 {
+                last
+            } else if wrap_active {
+                let last_rows = vp.line_rows_plain(last);
+                vp.walk_back_fit(&[], last, last_rows.saturating_sub(1), h.saturating_sub(1))
+            } else {
+                last.saturating_sub(h.saturating_sub(1))
+            };
         }
+        vp.scroll = spec.scroll.min(vp.max_scroll);
+        vp
     }
 
     pub fn chrome(&self) -> Chrome {
@@ -1961,6 +1978,7 @@ impl Session {
             let insert_mode = mode == Mode::Insert;
             let live_or_alt = alt_screen || (insert_mode && !t.local_insert && !t.draft_dirty);
             PaneKind::Terminal {
+                alt_screen,
                 live_or_alt,
                 alt_insert: alt_screen && insert_mode,
                 insert_mode,

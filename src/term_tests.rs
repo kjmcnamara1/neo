@@ -1106,3 +1106,150 @@ fn fish_multiline_prompt_keeps_visual_indent_after_esc() {
         )]
     );
 }
+
+#[test]
+fn terminal_resize_preserves_text_and_respects_wrap() {
+    use crate::render::style::Color;
+
+    // 1. `wrap = false`: narrowing/splitting hides overflow, cursor can still
+    //    move into it (scrolling horizontally with ANSI colors intact), and
+    //    widening brings all text back.
+    let mut f = tx();
+    let buf = create_term(&mut f, true, false);
+    let long_scroll = format!("\x1b[31m{}\x1b[0m", "A".repeat(30) + &"B".repeat(30));
+    let long_primary = format!("\x1b[32m{}\x1b[0m", "C".repeat(30) + &"D".repeat(30));
+    let mut bytes = Vec::new();
+    for i in 0..24 {
+        bytes.extend_from_slice(format!("pad{i}\r\n").as_bytes());
+    }
+    bytes.extend_from_slice(format!("{long_scroll}\r\n{long_primary}\r\n$ ").as_bytes());
+    f.s.term_input(buf, TermIn::Output(bytes));
+    let want_scroll = format!("{}{}", "A".repeat(30), "B".repeat(30));
+    let want_primary = format!("{}{}", "C".repeat(30), "D".repeat(30));
+    assert!(f.text().contains(&want_scroll));
+    assert!(f.text().contains(&want_primary));
+
+    // Split vertically to ~40 columns wide.
+    f.s.apply(f.w, Action::SplitPane(crate::core::layout::Axis::Row))
+        .unwrap();
+    f.s.update_terminals();
+    let _ = f.s.take_term_outbox();
+    let narrow_w = f.s.text_rect(f.w, f.focus()).unwrap().width as usize;
+    assert!(narrow_w < 50, "expected narrow split, got {narrow_w}");
+    assert!(f.text().contains(&want_scroll));
+    assert!(f.text().contains(&want_primary));
+
+    // Move cursor to the hidden tail of `long_scroll` (`g g`, down to row 24, `g l`).
+    keys(&mut f, "g g 2 4 j g l");
+    assert!(f.focused_pane().hscroll > 0);
+    let frame = crate::render::render_window(&f.s, f.w);
+    let rect = f.s.text_rect(f.w, f.focus()).unwrap();
+    let cur = frame.cursor.expect("cursor visible");
+    assert_eq!(frame.grid.get(cur.0, cur.1).symbol, "B");
+    assert_eq!(frame.grid.get(cur.0, cur.1).style.fg, Color::Indexed(1));
+    assert!(cur.0 >= rect.x && cur.0 < rect.x + rect.width);
+
+    // Widen back to full 80 cols: text is still there and moving to line start
+    // resets hscroll so the entire line renders cleanly.
+    let term_pane = f.focus();
+    f.s.apply(f.w, Action::FocusPane(crate::core::layout::Direction::Left))
+        .unwrap();
+    assert_ne!(f.focus(), term_pane);
+    f.s.apply(f.w, Action::ClosePane { force: false }).unwrap();
+    assert_eq!(f.focus(), term_pane);
+    f.s.update_terminals();
+    assert!(f.text().contains(&want_scroll));
+    assert!(f.text().contains(&want_primary));
+    keys(&mut f, "g h");
+    assert_eq!(f.focused_pane().hscroll, 0);
+    let frame = crate::render::render_window(&f.s, f.w);
+    let lines = frame.grid.lines();
+    assert!(
+        lines.iter().any(|l| l.starts_with(&want_scroll)),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with(&want_primary)),
+        "{lines:?}"
+    );
+
+    // 2. `wrap = true`: primary-screen scrollback wraps across display rows
+    //    with ANSI colors preserved, cursor can move onto wrapped segments,
+    //    and widening unwraps cleanly.
+    f.do_(Action::SetOption {
+        name: "wrap".into(),
+        value: "true".into(),
+    });
+    f.s.apply(f.w, Action::SplitPane(crate::core::layout::Axis::Row))
+        .unwrap();
+    f.s.update_terminals();
+    let _ = f.s.take_term_outbox();
+    let narrow_w = f.s.text_rect(f.w, f.focus()).unwrap().width as usize;
+    assert!(narrow_w < 50, "expected narrow split, got {narrow_w}");
+    assert_eq!(f.focused_pane().hscroll, 0);
+    let frame = crate::render::render_window(&f.s, f.w);
+    let rect = f.s.text_rect(f.w, f.focus()).unwrap();
+    let pane_lines: Vec<String> = frame
+        .grid
+        .lines()
+        .into_iter()
+        .map(|l| {
+            l.chars()
+                .skip(rect.x as usize)
+                .take(rect.width as usize)
+                .collect()
+        })
+        .collect();
+    let a_row = pane_lines
+        .iter()
+        .position(|l| l.starts_with(&"A".repeat(30)))
+        .unwrap();
+    assert!(
+        pane_lines[a_row].ends_with('B'),
+        "first segment: {:?}",
+        pane_lines[a_row]
+    );
+    assert!(
+        pane_lines[a_row + 1].trim_end().chars().all(|c| c == 'B')
+            && !pane_lines[a_row + 1].trim_end().is_empty(),
+        "wrapped continuation segment: {:?}",
+        pane_lines[a_row + 1]
+    );
+    assert_eq!(
+        frame.grid.get(rect.x, (a_row + 1) as u16).style.fg,
+        Color::Indexed(1)
+    );
+
+    // In live Insert mode, wrapped scrollback must not push the bottom prompt
+    // off the bottom of the pane.
+    keys(&mut f, "g e i");
+    f.s.update_terminals();
+    let frame = crate::render::render_window(&f.s, f.w);
+    let pane_lines: Vec<String> = frame
+        .grid
+        .lines()
+        .into_iter()
+        .map(|l| {
+            l.chars()
+                .skip(rect.x as usize)
+                .take(rect.width as usize)
+                .collect()
+        })
+        .collect();
+    assert!(
+        pane_lines[23].starts_with("$ "),
+        "expected prompt visible on bottom row, got {:?}",
+        pane_lines[23]
+    );
+
+    // Alt-screen apps keep wrap disabled so full-screen layouts never distort.
+    f.s.term_input(
+        buf,
+        TermIn::Output(format!("\x1b[?1049h\x1b[1;1H{}", "Z".repeat(40)).into_bytes()),
+    );
+    let vp = f.s.viewport(f.w, f.focus()).unwrap();
+    assert!(!vp.wrap_active());
+    f.s.term_input(buf, TermIn::Output(b"\x1b[?1049l".to_vec()));
+    let vp = f.s.viewport(f.w, f.focus()).unwrap();
+    assert!(vp.wrap_active());
+}
