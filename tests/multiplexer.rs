@@ -98,6 +98,7 @@ impl TestClient {
                 graphics,
                 scroll_margins: true,
                 nested_mux: false,
+                multi_cursors: false,
             },
         )
         .unwrap();

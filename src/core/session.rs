@@ -165,6 +165,8 @@ pub struct Window {
     pub scroll_margins: bool,
     /// The client runs inside tmux or GNU screen (scroll ops suppressed).
     pub nested_mux: bool,
+    /// The client terminal draws extra cursors (Kitty's multiple cursors protocol).
+    pub multi_cursors: bool,
     /// Placed images (Kitty graphics), drawn over the cells.
     pub images: Vec<crate::graphics::ImagePlacement>,
     /// Preview pane -> image id placed over it (picker/explorer).
@@ -934,6 +936,7 @@ impl Session {
                 graphics: false,
                 scroll_margins: false,
                 nested_mux: false,
+                multi_cursors: false,
                 images: Vec::new(),
                 image_previews: BTreeMap::new(),
                 image_wanted: BTreeMap::new(),

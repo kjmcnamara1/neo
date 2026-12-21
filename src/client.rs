@@ -297,11 +297,13 @@ type Palette = [Option<(u8, u8, u8)>; 16];
 /// we keep reading a grace window for the graphics reply; if it never
 /// comes, a strong env hint (not inside tmux/screen, which may eat
 /// the APC) still counts as support.
-fn query_terminal() -> (Palette, bool, bool) {
+fn query_terminal() -> (Palette, bool, bool, bool) {
     use std::io::IsTerminal;
     use std::os::fd::AsFd;
     let mut out = io::stdout();
     let mut q = String::from("\x1b[?69$p");
+    // Before the graphics query: replies come in order, and its reply ends the wait.
+    q.push_str(MULTI_CURSOR_QUERY);
     q.push_str(crate::graphics::QUERY_SEQUENCE);
     q.push_str(
         &(0..16)
@@ -315,7 +317,7 @@ fn query_terminal() -> (Palette, bool, bool) {
             .and_then(|()| out.flush())
             .is_err()
     {
-        return ([None; 16], false, false);
+        return ([None; 16], false, false, false);
     }
     let stdin = io::stdin();
     let fd = stdin.as_fd();
@@ -350,7 +352,40 @@ fn query_terminal() -> (Palette, bool, bool) {
         }
     }
     let graphics = parse_kitty(&buf) || (da1_at.is_some() && env_graphics_hint());
-    (parse_palette(&buf), graphics, parse_scroll_margins(&buf))
+    (
+        parse_palette(&buf),
+        graphics,
+        parse_scroll_margins(&buf),
+        parse_multi_cursors(&buf),
+    )
+}
+
+/// Kitty's multiple cursors protocol: which features the terminal supports.
+const MULTI_CURSOR_QUERY: &str = "\x1b[>1;2;3;29;30;40;100;101 q";
+
+/// Whether `buf` holds a multiple-cursors reply listing shape 29 (follow
+/// the main cursor's shape), the one neo uses.
+fn parse_multi_cursors(buf: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(buf);
+    text.split("\x1b[>").skip(1).any(|reply| {
+        reply
+            .split_once(" q")
+            .is_some_and(|(params, _)| params.split(';').any(|p| p == "29"))
+    })
+}
+
+/// Replaces the terminal's extra cursors with `cursors` (x, y), shaped
+/// like the main cursor.
+fn extra_cursors_sequence(cursors: &[(u16, u16)]) -> String {
+    let mut seq = String::from("\x1b[>0;4 q");
+    if !cursors.is_empty() {
+        seq.push_str("\x1b[>29;2");
+        for (x, y) in cursors {
+            seq.push_str(&format!(":{}:{}", y + 1, x + 1));
+        }
+        seq.push_str(" q");
+    }
+    seq
 }
 
 fn in_multiplexer() -> bool {
@@ -685,7 +720,7 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
     // Query before Hello: the server needs the graphics answer, and the
     // query reads stdin directly, so no event thread may run yet.
     let _guard = TerminalGuard::enter()?;
-    let (palette, graphics, scroll_margins) = query_terminal();
+    let (palette, graphics, scroll_margins, multi_cursors) = query_terminal();
     GRAPHICS.store(graphics, Ordering::SeqCst);
     let nested_mux = in_multiplexer();
     write_msg(
@@ -701,6 +736,7 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
             graphics,
             scroll_margins,
             nested_mux,
+            multi_cursors,
         },
     )?;
     let default_hook = std::panic::take_hook();
@@ -753,6 +789,7 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
 
     let mut placed: Vec<crate::graphics::ImagePlacement> = Vec::new();
     let mut grid_width = width;
+    let mut shown_extra: Vec<(u16, u16)> = Vec::new();
     loop {
         match read_msg::<ServerMsg>(&mut stream) {
             Ok(Some(ServerMsg::Draw {
@@ -765,6 +802,7 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 images,
                 uploads,
                 scrolls,
+                extra_cursors,
             })) => {
                 if clear {
                     grid_width = cells.iter().map(|c| c.x + 1).max().unwrap_or(grid_width);
@@ -790,6 +828,11 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                     &mut placed,
                     graphics,
                 )?;
+                // A clear (ED 2) also removed the terminal's extra cursors.
+                if multi_cursors && (clear || extra_cursors != shown_extra) {
+                    out.write_all(extra_cursors_sequence(&extra_cursors).as_bytes())?;
+                    shown_extra = extra_cursors;
+                }
                 out.flush()?;
             }
             Ok(Some(ServerMsg::ClipboardSet { primary, text })) => {
@@ -1226,6 +1269,21 @@ mod tests {
     fn unmapped_code_is_none() {
         let ev = KeyEvent::new(C::CapsLock, KeyModifiers::NONE);
         assert_eq!(key_from_crossterm(ev), None);
+    }
+
+    #[test]
+    fn multi_cursor_reply_and_sequence() {
+        assert!(parse_multi_cursors(
+            b"\x1b[>1;2;3;29;30;40;100;101 q\x1b[?62c"
+        ));
+        assert!(!parse_multi_cursors(b"\x1b[>1;2;3 q\x1b[?62c"));
+        assert!(!parse_multi_cursors(b"\x1b[> q\x1b[?62c"));
+        assert!(!parse_multi_cursors(b"\x1b[?62c"));
+        assert_eq!(extra_cursors_sequence(&[]), "\x1b[>0;4 q");
+        assert_eq!(
+            extra_cursors_sequence(&[(4, 0), (0, 9)]),
+            "\x1b[>0;4 q\x1b[>29;2:1:5:10:1 q"
+        );
     }
 
     #[test]

@@ -70,6 +70,7 @@ struct Client {
     last: Option<Grid>,
     last_cursor: Option<(u16, u16)>,
     last_cursor_look: (CursorShape, Color, bool),
+    last_extra_cursors: Vec<(u16, u16)>,
     /// Image ids already transmitted to this terminal.
     sent_images: std::collections::HashSet<u32>,
     /// Placements sent with the last draw.
@@ -801,6 +802,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     last: None,
                     last_cursor: None,
                     last_cursor_look: (CursorShape::default(), Color::Reset, false),
+                    last_extra_cursors: Vec::new(),
                     sent_images: std::collections::HashSet::new(),
                     last_images: Vec::new(),
                     renderer: crate::render::Renderer::new(),
@@ -840,6 +842,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     graphics,
                     scroll_margins,
                     nested_mux,
+                    multi_cursors,
                 } => {
                     if client.window.is_some() {
                         return;
@@ -847,6 +850,9 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     let w = session.attach(&cwd, &space, width.min(MAX_DIM), height.min(MAX_DIM));
                     session.set_window_graphics(w, graphics);
                     session.set_window_scroll_caps(w, scroll_margins, nested_mux);
+                    if let Some(win) = session.window_mut(w) {
+                        win.multi_cursors = multi_cursors;
+                    }
                     client.window = Some(w);
                     // Errors are shown on the window by set_overrides.
                     session.set_overrides(w, &env, &cli);
@@ -1015,6 +1021,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
             || frame.cursor != client.last_cursor
             || look != client.last_cursor_look
             || frame.images != client.last_images
+            || frame.extra_cursors != client.last_extra_cursors
             || !uploads.is_empty()
         {
             let upload_ids: Vec<u32> = uploads.iter().map(|u| u.id).collect();
@@ -1028,6 +1035,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
                 images: frame.images.clone(),
                 uploads,
                 scrolls,
+                extra_cursors: frame.extra_cursors.clone(),
             });
             if let Err(mpsc::TrySendError::Full(_)) = sent {
                 // Dropped: the client is behind, so the next draw is a full one.
@@ -1042,6 +1050,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         client.last = Some(frame.grid);
         client.last_cursor = frame.cursor;
         client.last_cursor_look = look;
+        client.last_extra_cursors = frame.extra_cursors;
     }
     false
 }
@@ -1517,6 +1526,7 @@ mod tests {
                 last: None,
                 last_cursor: None,
                 last_cursor_look: (CursorShape::default(), Color::Reset, false),
+                last_extra_cursors: Vec::new(),
                 sent_images: std::collections::HashSet::new(),
                 last_images: Vec::new(),
                 renderer: crate::render::Renderer::new(),
@@ -1563,6 +1573,7 @@ mod tests {
                 last: None,
                 last_cursor: None,
                 last_cursor_look: (CursorShape::default(), Color::Reset, false),
+                last_extra_cursors: Vec::new(),
                 sent_images: std::collections::HashSet::new(),
                 last_images: Vec::new(),
                 renderer: crate::render::Renderer::new(),

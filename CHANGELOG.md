@@ -6,6 +6,13 @@ All notable changes to neo are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- In terminals that speak Kitty's multiple cursors protocol (kitty 0.43+),
+  the focused pane's secondary cursors are drawn by the terminal as real
+  cursors shaped like the primary, instead of painted `CursorSecondary` cells.
+  Protocol version 15.
+
 ### Fixed
 
 - Scrolling (`ctrl-d`/`ctrl-u`, PageUp/PageDown, mouse wheel), view alignment
