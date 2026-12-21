@@ -41,6 +41,63 @@ pub struct ClientArgs {
     pub set: Vec<String>,
 }
 
+/// Connection info injected into neo terminal buffers (`NEO_TERMINAL=1`,
+/// `NEO_SOCKET=<path>`, `NEO_SESSION=<name>`, `NEO_TERM_BUF=<id>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalEnv {
+    pub session: Option<String>,
+    pub socket: PathBuf,
+    pub term_buf: Option<u64>,
+}
+
+/// Reads enclosing neo terminal environment variables, if running inside a
+/// neo terminal buffer (`NEO_TERMINAL=1` with an absolute `NEO_SOCKET`).
+pub fn terminal_env() -> Option<TerminalEnv> {
+    terminal_env_from(std::env::vars_os())
+}
+
+fn terminal_env_from(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Option<TerminalEnv> {
+    let mut active = false;
+    let mut session = None;
+    let mut socket = None;
+    let mut term_buf = None;
+    for (k, v) in vars {
+        let Ok(k) = k.into_string() else { continue };
+        match k.as_str() {
+            "NEO_TERMINAL" => active = v == "1",
+            "NEO_SESSION" => {
+                if let Ok(s) = v.into_string()
+                    && crate::paths::validate_session_name(&s).is_ok()
+                {
+                    session = Some(s);
+                }
+            }
+            "NEO_SOCKET" => {
+                let p = PathBuf::from(v);
+                if p.is_absolute() {
+                    socket = Some(p);
+                }
+            }
+            "NEO_TERM_BUF" => {
+                if let Ok(s) = v.into_string()
+                    && let Ok(id) = s.parse::<u64>()
+                {
+                    term_buf = Some(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    if !active {
+        return None;
+    }
+    Some(TerminalEnv {
+        session,
+        socket: socket?,
+        term_buf,
+    })
+}
+
 /// Collects `NEO_*` variables whose lowercased suffix is a known option
 /// name. Non-UTF-8 entries are skipped; the prefix match is case-sensitive.
 fn collect_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(String, String)> {
@@ -712,6 +769,66 @@ pub fn kill_server_at(socket: &Path, session: &str, force: bool) -> anyhow::Resu
     }
 }
 
+/// Asks an existing session server to open files or switch spaces (used when
+/// `neo` is invoked from inside a neo terminal buffer). Returns `Ok(false)`
+/// when the socket is missing or refused (stale env leaked from a closed
+/// session), so callers can launch neo normally instead. Never spawns a
+/// server or enters raw mode.
+pub fn try_open_in_session(
+    socket: &Path,
+    session: &str,
+    space: SpaceRequest,
+    files: &[PathBuf],
+    term_buf: Option<u64>,
+    has_set: bool,
+) -> anyhow::Result<bool> {
+    let mut stream = match UnixStream::connect(socket) {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => {
+            return Err(
+                anyhow::Error::new(e).context(format!("cannot connect to {}", socket.display()))
+            );
+        }
+    };
+    if has_set {
+        return Err(anyhow!(
+            "--set is not supported when opening in the current neo session"
+        ));
+    }
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    handshake(&mut stream).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData {
+            anyhow::Error::new(e).context(mismatch_hint(session))
+        } else {
+            e.into()
+        }
+    })?;
+    let cwd = std::env::current_dir().context("cannot read current directory")?;
+    let files = files.iter().map(|f| normalize_path(&cwd, f)).collect();
+    write_msg(
+        &mut stream,
+        &ClientMsg::Open {
+            cwd,
+            space,
+            files,
+            term_buf,
+        },
+    )?;
+    match read_msg::<ServerMsg>(&mut stream)? {
+        Some(ServerMsg::Exit { error: None }) => Ok(true),
+        Some(ServerMsg::Exit { error: Some(e) }) => Err(anyhow!(e)),
+        Some(_) | None => Err(anyhow!("server closed the connection without replying")),
+    }
+}
+
 pub fn run(args: ClientArgs) -> anyhow::Result<()> {
     let cli = split_set_flags(&args.set).map_err(|e| anyhow!(e))?;
     let env = collect_env(std::env::vars_os());
@@ -1273,6 +1390,52 @@ mod tests {
                 ("tab_width".to_string(), "2".to_string()),
                 ("scrolloff".to_string(), "7".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn terminal_env_parses_valid_fields() {
+        let os = |s: &str| OsString::from(s);
+        assert_eq!(terminal_env_from(vec![]), None);
+        assert_eq!(terminal_env_from(vec![(os("NEO_TERMINAL"), os("0"))]), None);
+        // Bare NEO_TERMINAL=1 without NEO_SOCKET is ignored (e.g. inherited env).
+        assert_eq!(terminal_env_from(vec![(os("NEO_TERMINAL"), os("1"))]), None);
+        assert_eq!(
+            terminal_env_from(vec![
+                (os("NEO_TERMINAL"), os("1")),
+                (os("NEO_SESSION"), os("work")),
+                (os("NEO_SOCKET"), os("/run/user/1000/neo/work.sock")),
+                (os("NEO_TERM_BUF"), os("42")),
+            ]),
+            Some(TerminalEnv {
+                session: Some("work".into()),
+                socket: PathBuf::from("/run/user/1000/neo/work.sock"),
+                term_buf: Some(42),
+            })
+        );
+        // Relative socket disables terminal routing entirely.
+        assert_eq!(
+            terminal_env_from(vec![
+                (os("NEO_TERMINAL"), os("1")),
+                (os("NEO_SESSION"), os("bad/name")),
+                (os("NEO_SOCKET"), os("relative.sock")),
+                (os("NEO_TERM_BUF"), os("abc")),
+            ]),
+            None
+        );
+        // Invalid session name and non-numeric buf id are ignored when socket is valid.
+        assert_eq!(
+            terminal_env_from(vec![
+                (os("NEO_TERMINAL"), os("1")),
+                (os("NEO_SESSION"), os("bad/name")),
+                (os("NEO_SOCKET"), os("/run/user/1000/neo/work.sock")),
+                (os("NEO_TERM_BUF"), os("abc")),
+            ]),
+            Some(TerminalEnv {
+                session: None,
+                socket: PathBuf::from("/run/user/1000/neo/work.sock"),
+                term_buf: None,
+            })
         );
     }
 

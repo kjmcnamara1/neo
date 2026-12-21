@@ -47,6 +47,8 @@ struct TermProc {
 
 pub(super) struct TermProcs {
     post: Post,
+    session: String,
+    socket: PathBuf,
     procs: HashMap<BufferId, TermProc>,
 }
 
@@ -155,9 +157,11 @@ fn watch_foreground(id: BufferId, master: &File, done: &AtomicBool, post: &Post)
 }
 
 impl TermProcs {
-    pub(super) fn new(post: Post) -> TermProcs {
+    pub(super) fn new(session: String, socket: PathBuf, post: Post) -> TermProcs {
         TermProcs {
             post,
+            session,
+            socket,
             procs: HashMap::new(),
         }
     }
@@ -189,6 +193,9 @@ impl TermProcs {
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("NEO_TERMINAL", "1")
+            .env("NEO_SESSION", &self.session)
+            .env("NEO_SOCKET", &self.socket)
+            .env("NEO_TERM_BUF", id.0.to_string())
             .envs(launch.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::from(slave_in))
             .stdout(Stdio::from(slave_out))
@@ -347,7 +354,10 @@ mod tests {
         let post: Post = Arc::new(move |id, input| {
             let _ = tx.lock().unwrap().send((id, input));
         });
-        (TermProcs::new(post), rx)
+        (
+            TermProcs::new("test".into(), PathBuf::from("/tmp/neo-test.sock"), post),
+            rx,
+        )
     }
 
     fn spawn_req(id: u64, cmd: Option<&str>, cols: u16, rows: u16) -> TermSpawn {
@@ -380,6 +390,29 @@ mod tests {
         }
         assert!(String::from_utf8_lossy(&out).contains("NEO_PTY_OK"));
         assert_eq!(exit_code, Some(Some(0)));
+    }
+
+    #[test]
+    fn spawns_with_neo_session_env_vars() {
+        let (mut p, rx) = procs();
+        p.spawn(spawn_req(
+            42,
+            Some("printf '%s|%s|%s|%s' \"$NEO_TERMINAL\" \"$NEO_SESSION\" \"$NEO_SOCKET\" \"$NEO_TERM_BUF\""),
+            80,
+            24,
+        ));
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok((BufferId(42), TermIn::Output(b))) => out.extend_from_slice(&b),
+                Ok((BufferId(42), TermIn::Exited(_))) => break,
+                Ok((BufferId(42), TermIn::SpawnFailed(e))) => panic!("spawn failed: {e}"),
+                _ => {}
+            }
+        }
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("1|test|/tmp/neo-test.sock|42"), "got: {s:?}");
     }
 
     #[cfg(target_os = "linux")]

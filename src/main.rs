@@ -12,8 +12,8 @@ use neo::server::Server;
 #[command(version, about = "neo: a modal text editor with a session server")]
 struct Cli {
     files: Vec<PathBuf>,
-    #[arg(long, default_value = "default")]
-    session: String,
+    #[arg(long)]
+    session: Option<String>,
     #[arg(long, conflicts_with = "new_space")]
     space: Option<String>,
     #[arg(long)]
@@ -162,12 +162,21 @@ fn install_grammar(langs: Vec<String>, specs: &[String]) -> ExitCode {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Err(msg) = validate_session_name(&cli.session) {
+    let term_env = client::terminal_env();
+    let targeting_current = term_env
+        .as_ref()
+        .is_some_and(|t| cli.session.is_none() || t.session.as_deref() == cli.session.as_deref());
+    let session = cli
+        .session
+        .clone()
+        .or_else(|| term_env.as_ref().and_then(|t| t.session.clone()))
+        .unwrap_or_else(|| "default".into());
+    if let Err(msg) = validate_session_name(&session) {
         eprintln!("neo: {msg}");
         return ExitCode::from(2);
     }
     if cli.server {
-        return run_server(&cli.session);
+        return run_server(&session);
     }
     if let Some(langs) = cli.install_grammar {
         return install_grammar(langs, &cli.grammar_spec);
@@ -191,7 +200,12 @@ fn main() -> ExitCode {
         };
     }
     if cli.kill_server {
-        return match client::kill_server(&cli.session, cli.force) {
+        let result = if targeting_current && let Some(t) = term_env.as_ref() {
+            client::kill_server_at(&t.socket, &session, cli.force)
+        } else {
+            client::kill_server(&session, cli.force)
+        };
+        return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("neo: {e:#}");
@@ -204,8 +218,29 @@ fn main() -> ExitCode {
         (None, true) => SpaceRequest::New,
         (None, false) => SpaceRequest::Auto,
     };
+    if targeting_current && let Some(t) = term_env.as_ref() {
+        match client::try_open_in_session(
+            &t.socket,
+            &session,
+            space.clone(),
+            &cli.files,
+            t.term_buf,
+            !cli.set.is_empty(),
+        ) {
+            Ok(true) => return ExitCode::SUCCESS,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("neo: {e:#}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    // If we did not attach to an enclosing terminal's session (e.g. stale
+    // leaked env vars pointing to a closed server), use the explicit flag or
+    // "default".
+    let session = cli.session.unwrap_or_else(|| "default".into());
     let args = ClientArgs {
-        session: cli.session,
+        session,
         space,
         files: cli.files,
         set: cli.set,

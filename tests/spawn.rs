@@ -245,3 +245,157 @@ fn session_survives_server_restart() {
     assert_eq!(shows(&first), shows(&second));
     assert!(first.to_string().contains("a.txt"));
 }
+
+#[test]
+fn cli_inside_terminal_opens_file_in_existing_session() {
+    let env = Env::new();
+    let proj = env.runtime.path().join("proj");
+    std::fs::create_dir_all(proj.join(".git")).unwrap();
+    std::fs::write(proj.join("opened.txt"), "hello from term\n").unwrap();
+
+    let mut child = env.server();
+    let mut s = connect(&env.sock());
+    handshake(&mut s).unwrap();
+    write_msg(
+        &mut s,
+        &ClientMsg::Hello {
+            cwd: proj.clone(),
+            space: SpaceRequest::Auto,
+            files: vec![],
+            width: 80,
+            height: 24,
+            env: vec![],
+            cli: vec![],
+            graphics: false,
+            scroll_margins: false,
+            nested_mux: false,
+            multi_cursors: false,
+        },
+    )
+    .unwrap();
+    let mut grid = neo::render::Grid::new(80, 24);
+    let apply_draw = |grid: &mut neo::render::Grid, msg: ServerMsg| {
+        if let ServerMsg::Draw {
+            clear,
+            cells,
+            scrolls,
+            ..
+        } = msg
+        {
+            if clear {
+                *grid = neo::render::Grid::new(80, 24);
+            }
+            for op in scrolls {
+                grid.shift(op.rect, op.by);
+            }
+            for c in cells {
+                grid.set(c.x, c.y, &c.cell.symbol);
+            }
+        }
+    };
+    match read_msg::<ServerMsg>(&mut s).unwrap().unwrap() {
+        msg @ ServerMsg::Draw { .. } => apply_draw(&mut grid, msg),
+        other => panic!("expected Draw, got {other:?}"),
+    }
+
+    // Run `neo opened.txt` as if invoked from inside a neo terminal buffer.
+    let out = Command::new(BIN)
+        .arg("opened.txt")
+        .current_dir(&proj)
+        .env("XDG_RUNTIME_DIR", env.runtime.path())
+        .env("XDG_STATE_HOME", env.state.path())
+        .env("XDG_CONFIG_HOME", env.state.path())
+        .env("NEO_TERMINAL", "1")
+        .env("NEO_SESSION", "t")
+        .env("NEO_SOCKET", env.sock())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Wait for the attached client to receive the updated draw containing the file contents.
+    let mut saw_file = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_file {
+        if let Ok(Some(msg @ ServerMsg::Draw { .. })) = read_msg::<ServerMsg>(&mut s) {
+            apply_draw(&mut grid, msg);
+            if grid.lines().iter().any(|l| l.contains("hello from term")) {
+                saw_file = true;
+            }
+        }
+    }
+    assert!(
+        saw_file,
+        "expected attached client to render opened.txt, got:\n{}",
+        grid.lines().join("\n")
+    );
+
+    // Verify `--set` is rejected when routing to a live session.
+    let bad = Command::new(BIN)
+        .args(["--set", "tab_width=2", "opened.txt"])
+        .current_dir(&proj)
+        .env("XDG_RUNTIME_DIR", env.runtime.path())
+        .env("XDG_STATE_HOME", env.state.path())
+        .env("XDG_CONFIG_HOME", env.state.path())
+        .env("NEO_TERMINAL", "1")
+        .env("NEO_SESSION", "t")
+        .env("NEO_SOCKET", env.sock())
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    write_msg(&mut s, &ClientMsg::Shutdown { force: true }).unwrap();
+    assert!(wait_exit(&mut child.0).success());
+
+    // After the server stops, stale/leaked NEO_SOCKET causes try_open_in_session
+    // to return Ok(false) so `neo` does not refuse to launch outside a terminal.
+    assert!(
+        !neo::client::try_open_in_session(
+            &env.sock(),
+            "t",
+            SpaceRequest::Auto,
+            &[proj.join("opened.txt")],
+            None,
+            false,
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn bare_neo_terminal_env_without_socket_is_ignored() {
+    let env = Env::new();
+    let st = Command::new(BIN)
+        .args(["--kill-server"])
+        .env("XDG_RUNTIME_DIR", env.runtime.path())
+        .env("XDG_STATE_HOME", env.state.path())
+        .env("XDG_CONFIG_HOME", env.state.path())
+        .env("NEO_TERMINAL", "1")
+        .env_remove("NEO_SOCKET")
+        .env_remove("NEO_SESSION")
+        .output()
+        .unwrap();
+    assert!(!st.status.success());
+    assert!(
+        String::from_utf8_lossy(&st.stderr).contains("no neo server running for session default")
+    );
+    // And with a leaked NEO_SESSION + bare NEO_TERMINAL=1 (no NEO_SOCKET),
+    // NEO_SESSION is ignored too.
+    let st2 = Command::new(BIN)
+        .args(["--kill-server"])
+        .env("XDG_RUNTIME_DIR", env.runtime.path())
+        .env("XDG_STATE_HOME", env.state.path())
+        .env("XDG_CONFIG_HOME", env.state.path())
+        .env("NEO_TERMINAL", "1")
+        .env("NEO_SESSION", "old")
+        .env_remove("NEO_SOCKET")
+        .output()
+        .unwrap();
+    assert!(!st2.status.success());
+    assert!(
+        String::from_utf8_lossy(&st2.stderr).contains("no neo server running for session default")
+    );
+}

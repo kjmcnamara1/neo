@@ -2195,6 +2195,92 @@ impl Session {
         self.ensure_cursor_visible(w);
     }
 
+    /// Handles a `neo` CLI invocation from inside a neo terminal buffer,
+    /// reusing the existing session/space instead of launching a nested
+    /// client.
+    pub fn open_from_terminal(
+        &mut self,
+        term_buf: Option<BufferId>,
+        cwd: &Path,
+        space: &SpaceRequest,
+        files: &[PathBuf],
+    ) -> Result<(), String> {
+        let mut w = match term_buf {
+            Some(buf) => self.window_for_buffer(buf),
+            None => self
+                .windows
+                .values()
+                .find(|win| win.is_attached())
+                .or_else(|| self.windows.values().next())
+                .map(|win| win.id),
+        }
+        .ok_or_else(|| "no active window in neo session".to_string())?;
+
+        match space {
+            SpaceRequest::Auto => {}
+            SpaceRequest::Named(name) => {
+                let target = self
+                    .spaces
+                    .values()
+                    .find(|s| s.name == *name)
+                    .map(|s| s.id)
+                    .unwrap_or_else(|| self.create_space(Some(name), project_root(cwd)));
+                w = self.switch_space(w, target)?;
+            }
+            SpaceRequest::New => {
+                let target = self.create_space(None, project_root(cwd));
+                w = self.switch_space(w, target)?;
+            }
+        }
+
+        // If the terminal is focused inside a panel (e.g. the floating/docked
+        // toggle terminal), close that panel so files open in the tiled pane
+        // behind it while the shell keeps running.
+        let mut closed_panel = false;
+        if let Some(buf) = term_buf {
+            let panel = self.window(w).and_then(|win| {
+                win.layout.panels().iter().find_map(|p| {
+                    let panes = p.panes();
+                    let has_focus = panes.contains(&win.focus);
+                    let has_buf = panes
+                        .iter()
+                        .any(|pid| self.pane(*pid).is_some_and(|pane| pane.buffer == buf));
+                    (has_focus && has_buf).then_some(p.id)
+                })
+            });
+            if let Some(panel_id) = panel {
+                self.close_panel(w, panel_id);
+                closed_panel = true;
+            }
+        }
+
+        if (closed_panel || !files.is_empty())
+            && let Some(win) = self.window_mut(w)
+            && win.mode == Mode::Insert
+        {
+            win.mode = Mode::Normal;
+            win.term_escape_pending = false;
+        }
+
+        let mut errors = Vec::new();
+        for f in files {
+            let path = crate::paths::normalize_path(cwd, f);
+            if let Err(e) = self.apply(
+                w,
+                crate::core::action::Action::OpenFile { path, force: false },
+            ) {
+                let msg = format!("open {}: {e}", f.display());
+                self.push_error(w, msg.clone());
+                errors.push(msg);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
     /// Shows the file at `path` in the focused pane; a directory shows its
     /// explorer.
     pub fn open_file(&mut self, w: WindowId, path: &Path) -> Result<BufferId, OpenError> {
@@ -5045,5 +5131,129 @@ mod tests {
         );
         assert!(s.space(sc).is_some());
         assert!(!s.is_finished());
+    }
+
+    #[test]
+    fn open_from_terminal_panel_closes_panel_opens_file_and_keeps_shell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = project(&tmp, "proj");
+        let other = project(&tmp, "other");
+        let f1 = file(&proj, "a.txt");
+        let f2 = file(&other, "b.txt");
+        let mut s = Session::new("t");
+        let w = s.attach(&proj, &Auto, 80, 24);
+        let sp = space_of(&s, w);
+        let tiled = s.window(w).unwrap().focus;
+
+        // Open a floating terminal panel and focus it in Insert mode.
+        let tbuf = s.create_terminal(proj.clone(), None, None, 80, 12);
+        let tpane = s.new_pane(tbuf);
+        let panel_id = s.open_panel(
+            w,
+            PanelSpec {
+                place: crate::core::layout::Place::Float {
+                    width: crate::core::layout::Dim::Cells(40),
+                    height: crate::core::layout::Dim::Cells(10),
+                    row: None,
+                    col: None,
+                },
+                border: false,
+                title: None,
+                input: None,
+                tree: crate::core::layout::Tree::Pane(tpane),
+            },
+            tpane,
+        );
+        s.window_mut(w).unwrap().mode = Mode::Insert;
+
+        // Opening a file from another project stays in the current space,
+        // closes the panel, exits Insert mode, and keeps the shell alive.
+        s.open_from_terminal(Some(tbuf), &other, &Auto, &[PathBuf::from("b.txt")])
+            .unwrap();
+        assert_eq!(space_of(&s, w), sp);
+        assert!(
+            s.window(w)
+                .unwrap()
+                .layout
+                .panels()
+                .iter()
+                .all(|p| p.id != panel_id)
+        );
+        assert_eq!(s.window(w).unwrap().focus, tiled);
+        assert_eq!(s.window(w).unwrap().mode, Mode::Normal);
+        assert_eq!(
+            s.buffer(s.focused_buffer(w)).unwrap().path.as_deref(),
+            Some(f2.as_path())
+        );
+        assert!(s.buffer(tbuf).is_some());
+
+        // Relative path resolves against the provided cwd.
+        s.open_from_terminal(Some(tbuf), &proj, &Auto, &[PathBuf::from("a.txt")])
+            .unwrap();
+        assert_eq!(
+            s.buffer(s.focused_buffer(w)).unwrap().path.as_deref(),
+            Some(f1.as_path())
+        );
+        assert_eq!(space_of(&s, w), sp);
+    }
+
+    #[test]
+    fn open_from_terminal_tiled_and_space_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = project(&tmp, "proj");
+        let other = project(&tmp, "other");
+        let fa = file(&proj, "a.txt");
+        let fb = file(&other, "b.txt");
+        let mut s = Session::new("t");
+        let w = s.attach(&proj, &Auto, 80, 24);
+        let orig_space = space_of(&s, w);
+
+        // Tiled terminal pane in Insert mode: file replaces it and exits Insert.
+        let tbuf = s.open_terminal(w, None).unwrap();
+        assert_eq!(s.window(w).unwrap().mode, Mode::Insert);
+        s.open_from_terminal(Some(tbuf), &proj, &Auto, &[PathBuf::from("a.txt")])
+            .unwrap();
+        assert_eq!(space_of(&s, w), orig_space);
+        assert_eq!(s.window(w).unwrap().mode, Mode::Normal);
+        assert_eq!(
+            s.buffer(s.focused_buffer(w)).unwrap().path.as_deref(),
+            Some(fa.as_path())
+        );
+        assert!(s.buffer(tbuf).is_some());
+
+        // `--space feat` creates/switches to space "feat" and opens file there.
+        s.open_from_terminal(
+            Some(tbuf),
+            &other,
+            &SpaceRequest::Named("feat".into()),
+            &[PathBuf::from("b.txt")],
+        )
+        .unwrap();
+        let switches = s.take_window_switches();
+        assert_eq!(switches.len(), 1);
+        let w2 = switches[0].1;
+        assert_eq!(s.space(space_of(&s, w2)).unwrap().name, "feat");
+        assert_eq!(
+            s.buffer(s.focused_buffer(w2)).unwrap().path.as_deref(),
+            Some(fb.as_path())
+        );
+
+        // `--new-space` creates a fresh space.
+        s.open_from_terminal(Some(tbuf), &proj, &SpaceRequest::New, &[])
+            .unwrap();
+        let switches2 = s.take_window_switches();
+        assert_eq!(switches2.len(), 1);
+        let w3 = switches2[0].1;
+        assert_ne!(space_of(&s, w3), orig_space);
+        assert_ne!(space_of(&s, w3), space_of(&s, w2));
+
+        // Empty session reports an error.
+        let mut empty = Session::new("empty");
+        assert_eq!(
+            empty
+                .open_from_terminal(None, &proj, &Auto, &[fa])
+                .unwrap_err(),
+            "no active window in neo session"
+        );
     }
 }
