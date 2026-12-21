@@ -853,6 +853,29 @@ impl Session {
     }
 
     pub fn attach(&mut self, cwd: &Path, req: &SpaceRequest, width: u16, height: u16) -> WindowId {
+        self.attach_inner(cwd, req, width, height, false).0
+    }
+
+    /// Attaches to `req`, sharing (mirroring) an already-attached window in
+    /// the space when one exists. Returns `(window_id, joined_existing)`.
+    pub fn attach_shared(
+        &mut self,
+        cwd: &Path,
+        req: &SpaceRequest,
+        width: u16,
+        height: u16,
+    ) -> (WindowId, bool) {
+        self.attach_inner(cwd, req, width, height, true)
+    }
+
+    fn attach_inner(
+        &mut self,
+        cwd: &Path,
+        req: &SpaceRequest,
+        width: u16,
+        height: u16,
+        share: bool,
+    ) -> (WindowId, bool) {
         let home_or_root = || {
             std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -864,7 +887,13 @@ impl Session {
                 SpaceRequest::Auto => self
                     .spaces
                     .values()
-                    .max_by_key(|s| (self.space_last_used(s), std::cmp::Reverse(s.id)))
+                    .max_by_key(|s| {
+                        let attached = s
+                            .windows
+                            .iter()
+                            .any(|w| self.windows.get(w).is_some_and(|win| win.is_attached()));
+                        (attached, self.space_last_used(s), std::cmp::Reverse(s.id))
+                    })
                     .map(|s| s.id),
                 SpaceRequest::Named(n) => self.spaces.values().find(|s| &s.name == n).map(|s| s.id),
                 SpaceRequest::New => None,
@@ -886,10 +915,29 @@ impl Session {
             };
             self.create_space(name, root)
         });
-        self.attach_space(space, width, height)
+        self.attach_space_inner(space, width, height, share)
     }
 
     fn attach_space(&mut self, space: SpaceId, width: u16, height: u16) -> WindowId {
+        self.attach_space_inner(space, width, height, false).0
+    }
+
+    fn attach_space_inner(
+        &mut self,
+        space: SpaceId,
+        width: u16,
+        height: u16,
+        share: bool,
+    ) -> (WindowId, bool) {
+        if share
+            && let Some(id) = self.spaces[&space]
+                .windows
+                .iter()
+                .copied()
+                .find(|w| self.windows.get(w).is_some_and(|win| win.is_attached()))
+        {
+            return (id, true);
+        }
         let reuse = self.spaces[&space]
             .windows
             .iter()
@@ -903,7 +951,7 @@ impl Session {
             win.width = width;
             win.height = height;
             self.show_config_error(id);
-            return id;
+            return (id, false);
         }
 
         let buffer = self.add_scratch();
@@ -915,7 +963,7 @@ impl Session {
             .expect("space exists")
             .buffers
             .push(buffer);
-        id
+        (id, false)
     }
 
     /// An attached window of `space` showing `layout`.
@@ -2151,6 +2199,22 @@ impl Session {
         if let Some(win) = self.windows.get_mut(&w) {
             win.peer_label = label;
             win.peer_spaces = peers;
+        }
+    }
+
+    pub fn swap_window_peer_context(
+        &mut self,
+        w: WindowId,
+        label: Option<String>,
+        peers: Vec<crate::core::remote::PeerSpace>,
+    ) -> (Option<String>, Vec<crate::core::remote::PeerSpace>) {
+        if let Some(win) = self.windows.get_mut(&w) {
+            (
+                std::mem::replace(&mut win.peer_label, label),
+                std::mem::replace(&mut win.peer_spaces, peers),
+            )
+        } else {
+            (None, Vec::new())
         }
     }
 

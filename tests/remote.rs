@@ -241,6 +241,7 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
 
     std::fs::write(local_proj.join("local.txt"), "HELLO_LOCAL_BUFFER\n").unwrap();
     std::fs::write(remote_proj.join("remote.txt"), "HELLO_REMOTE_BUFFER\n").unwrap();
+    std::fs::write(remote_proj.join("other.txt"), "OTHER_REMOTE_SPLIT\n").unwrap();
 
     write_fake_ssh(&bin_dir, &remote_rt, &remote_st);
 
@@ -253,20 +254,18 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
     )
     .unwrap();
 
-    // Start remote server with a seeded file buffer.
+    // Start remote server and keep its local client attached with a split layout.
     let mut remote = RunningServer::start(&remote_rt, &remote_st, &bin_dir, &remote_cfg, "work");
-    {
-        let mut rc = TestClient::connect(
-            &remote.sock,
-            &remote_proj,
-            SpaceRequest::Named("api".into()),
-        );
-        rc.wait_for("api");
-        rc.send_cmd("e remote.txt");
-        rc.wait_for("HELLO_REMOTE_BUFFER");
-        rc.send_cmd("detach");
-        let _ = read_msg::<ServerMsg>(&mut rc.stream);
-    }
+    let mut rc = TestClient::connect(
+        &remote.sock,
+        &remote_proj,
+        SpaceRequest::Named("api".into()),
+    );
+    rc.wait_for("api");
+    rc.send_cmd("e remote.txt");
+    rc.wait_for("HELLO_REMOTE_BUFFER");
+    rc.send_cmd("vs other.txt");
+    rc.wait_for("OTHER_REMOTE_SPLIT");
 
     // Start local hub server and open local file.
     let _local = RunningServer::start(&local_rt, &local_st, &bin_dir, &local_cfg, "hub");
@@ -290,29 +289,57 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
     assert_eq!(spaces_reply.0, "hub");
     assert!(spaces_reply.1.iter().any(|s| s.name == "laptop"));
 
-    // Connect & switch seamlessly to remote space `devbox:api`.
+    // Connect & switch seamlessly: hub must mirror the live active window on remote
+    // (same splits and open buffers) just like tmux/tuios.
     lc.send_cmd("connect devbox");
     let cleared = lc.wait_for("HELLO_REMOTE_BUFFER");
     assert!(cleared, "switching to remote should emit a clear frame");
+    lc.wait_for("OTHER_REMOTE_SPLIT");
     lc.wait_for("devbox/work:");
+    assert!(
+        !rc.screen_text().contains("devbox/work:"),
+        "remote local client statusline must not gain hub prefix:\n{}",
+        rc.screen_text()
+    );
 
-    // Switch back to local space `local:laptop` via `:space`.
+    // Live edit on remote appears in hub immediately without saving or reopening.
+    rc.send_key(Key::char('o'));
+    for c in "LIVE_FROM_REMOTE".chars() {
+        rc.send_key(Key::char(c));
+    }
+    rc.send_key(Key {
+        code: KeyCode::Esc,
+        mods: Modifiers::default(),
+    });
+    lc.wait_for("LIVE_FROM_REMOTE");
+
+    // Switch back to local space `local:laptop`: remote local client must stay attached!
     lc.send_cmd("space local:laptop");
     let cleared_back = lc.wait_for("HELLO_LOCAL_BUFFER");
     assert!(
         cleared_back,
         "switching back to local should emit a clear frame"
     );
+    rc.send_key(Key::char('o'));
+    for c in "AFTER_DETACH".chars() {
+        rc.send_key(Key::char(c));
+    }
+    rc.send_key(Key {
+        code: KeyCode::Esc,
+        mods: Modifiers::default(),
+    });
+    rc.wait_for("AFTER_DETACH");
 
-    // Switch back to `devbox:api` (reuses the standby connection!).
+    // Switch back to `devbox:api` (reuses the standby connection and re-joins live window!).
     lc.send_cmd("space devbox:api");
     let cleared_again = lc.wait_for("HELLO_REMOTE_BUFFER");
     assert!(
         cleared_again,
         "switching back to remote should emit a clear frame"
     );
+    lc.wait_for("AFTER_DETACH");
 
-    // Edit the remote buffer and verify the change is visible on the remote server.
+    // Edit the remote buffer from hub: both remote screen and saved file reflect it.
     lc.send_key(Key::char('o'));
     for c in "FROM_HUB".chars() {
         lc.send_key(Key::char(c));
@@ -321,10 +348,10 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
         code: KeyCode::Esc,
         mods: Modifiers::default(),
     });
-    lc.wait_for("FROM_HUB");
+    rc.wait_for("FROM_HUB");
     lc.send_cmd("w");
     std::thread::sleep(Duration::from_millis(150));
-    let remote_saved = std::fs::read_to_string(remote_proj.join("remote.txt")).unwrap();
+    let remote_saved = std::fs::read_to_string(remote_proj.join("other.txt")).unwrap();
     assert!(
         remote_saved.contains("FROM_HUB"),
         "expected remote file to contain FROM_HUB, got: {remote_saved:?}"

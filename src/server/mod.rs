@@ -95,7 +95,13 @@ impl ClientTarget {
 
 struct Client {
     target: ClientTarget,
-    pending_peer_context: Option<(Option<String>, Vec<PeerSpace>)>,
+    /// Set for hub-proxied connections (remote server side); swapped onto the
+    /// shared window only while handling or rendering this client's events so
+    /// a local terminal viewing the same window stays unaffected.
+    peer_context: Option<(Option<String>, Vec<PeerSpace>)>,
+    /// This client terminal's own dimensions (used to size shared windows to
+    /// the smallest attached client, like tmux).
+    term_size: (u16, u16),
     raw_env: Vec<(String, String)>,
     raw_cli: Vec<(String, String)>,
     tx: SyncSender<ServerMsg>,
@@ -351,11 +357,12 @@ impl Server {
                     return;
                 }
                 for event in out.drain(..) {
-                    handle_event(session, clients, remotes, pending_attaches, event);
+                    let initiator =
+                        handle_event(session, clients, remotes, pending_attaches, event);
+                    apply_window_switches(session, clients);
+                    drain_remote_outbox(session, clients, remotes, pending_attaches);
+                    drain_peer_switches(session, clients, remotes, pending_attaches, initiator);
                 }
-                apply_window_switches(session, clients);
-                drain_remote_outbox(session, clients, remotes, pending_attaches);
-                drain_peer_switches(session, clients, remotes, pending_attaches);
             };
             let mut finished = Vec::new();
             let mut next = first;
@@ -376,7 +383,7 @@ impl Server {
                         finished.push(lang.clone());
                     }
                     let t0 = slow_ms.map(|_| Instant::now());
-                    handle_event(
+                    let initiator = handle_event(
                         &mut session,
                         &mut clients,
                         &mut remotes,
@@ -401,6 +408,7 @@ impl Server {
                         &mut clients,
                         &mut remotes,
                         &mut pending_attaches,
+                        initiator,
                     );
                 }
                 handled += 1;
@@ -430,6 +438,7 @@ impl Server {
                 &mut clients,
                 &mut remotes,
                 &mut pending_attaches,
+                None,
             );
             let t0 = slow_ms.map(|_| Instant::now());
             let quit = reconcile(&mut session, &mut clients);
@@ -511,6 +520,7 @@ impl Server {
                 &mut clients,
                 &mut remotes,
                 &mut pending_attaches,
+                None,
             );
             push_peer_spaces(&session, &mut remotes);
             if let Some(s) = &mut saver {
@@ -956,33 +966,68 @@ fn drain_remote_outbox(
     }
 }
 
+fn detach_client_window(
+    session: &mut Session,
+    clients: &mut HashMap<ClientId, Client>,
+    cid: ClientId,
+    w: WindowId,
+) {
+    let others_attached = clients
+        .iter()
+        .any(|(&id, c)| id != cid && c.target.local_window() == Some(w));
+    if others_attached {
+        sync_window_size(session, clients, w);
+    } else if session.window(w).is_some() {
+        session.detach(w);
+    }
+}
+
+fn sync_window_size(session: &mut Session, clients: &mut HashMap<ClientId, Client>, w: WindowId) {
+    let Some((width, height)) = clients
+        .values()
+        .filter(|c| c.target.local_window() == Some(w))
+        .map(|c| c.term_size)
+        .reduce(|(aw, ah), (bw, bh)| (aw.min(bw), ah.min(bh)))
+    else {
+        return;
+    };
+    let changed = session
+        .window(w)
+        .is_some_and(|win| win.width != width || win.height != height);
+    if changed {
+        session.resize(w, width, height);
+        for c in clients.values_mut() {
+            if c.target.local_window() == Some(w) {
+                c.last = None;
+            }
+        }
+    }
+}
+
 fn drain_peer_switches(
     session: &mut Session,
     clients: &mut HashMap<ClientId, Client>,
     remotes: &mut remote::RemoteProcs,
     pending_attaches: &mut HashMap<String, Vec<(ClientId, Option<String>)>>,
+    initiator: Option<ClientId>,
 ) {
     for (from_w, target) in session.take_peer_switches() {
-        let is_remote = session
-            .window(from_w)
-            .is_some_and(|w| w.peer_label.is_some());
         let cids: Vec<ClientId> = clients
             .iter()
-            .filter(|(_, c)| c.target.local_window() == Some(from_w))
+            .filter(|(id, c)| {
+                c.target.local_window() == Some(from_w) && initiator.is_none_or(|who| **id == who)
+            })
             .map(|(id, _)| *id)
             .collect();
         for cid in cids {
+            let is_remote = clients.get(&cid).is_some_and(|c| c.peer_context.is_some());
             if is_remote {
                 if let Some(client) = clients.get_mut(&cid) {
                     let _ = client.tx.try_send(ServerMsg::SwitchPeer(target.clone()));
                     client.target = ClientTarget::Unattached;
-                    client.last = None;
-                    client.last_cursor = None;
-                    client.last_images.clear();
-                    client.sent_images.clear();
-                    client.last_extra_cursors.clear();
+                    reset_client_frame(client);
                 }
-                session.detach(from_w);
+                detach_client_window(session, clients, cid, from_w);
             } else {
                 switch_client_to_peer(
                     session,
@@ -1264,14 +1309,15 @@ fn handle_event(
     remotes: &mut remote::RemoteProcs,
     pending_attaches: &mut HashMap<String, Vec<(ClientId, Option<String>)>>,
     event: Event,
-) {
+) -> Option<ClientId> {
     match event {
         Event::Connected(id, tx, writer, ctl) => {
             clients.insert(
                 id,
                 Client {
                     target: ClientTarget::Unattached,
-                    pending_peer_context: None,
+                    peer_context: None,
+                    term_size: (0, 0),
                     raw_env: Vec::new(),
                     raw_cli: Vec::new(),
                     tx,
@@ -1292,9 +1338,7 @@ fn handle_event(
             if let Some(client) = clients.remove(&id) {
                 match client.target {
                     ClientTarget::Local(w) => {
-                        if session.window(w).is_some() {
-                            session.detach(w);
-                        }
+                        detach_client_window(session, clients, id, w);
                     }
                     ClientTarget::Remote { conn, .. } => {
                         remotes.send(conn, ClientMsg::Detach);
@@ -1314,12 +1358,9 @@ fn handle_event(
                 name,
                 session: r_session,
             } => {
-                if let Some(c) = remotes.get_mut(conn) {
-                    c.state = remote::ConnState::Standby;
-                    c.remote_session = Some(r_session.clone());
-                } else {
-                    return;
-                }
+                let c = remotes.get_mut(conn)?;
+                c.state = remote::ConnState::Standby;
+                c.remote_session = Some(r_session.clone());
                 session.remote_input(RemoteIn::Connected {
                     name: name.clone(),
                     session: r_session,
@@ -1348,15 +1389,13 @@ fn handle_event(
                 }
             }
             remote::RemoteEvent::Msg(conn, msg) => {
-                let Some((name, attached_cid)) = remotes.get(conn).map(|c| {
+                let (name, attached_cid) = remotes.get(conn).map(|c| {
                     let cid = match c.state {
                         remote::ConnState::Attached(cid) => Some(cid),
                         _ => None,
                     };
                     (c.name.clone(), cid)
-                }) else {
-                    return;
-                };
+                })?;
                 match msg {
                     ServerMsg::Spaces {
                         session: r_session,
@@ -1493,9 +1532,7 @@ fn handle_event(
         Event::Image(load, result) => session.image_loaded(load, result),
         Event::Term(buf, input) => session.term_input(buf, input),
         Event::Msg(id, msg) => {
-            let Some(client) = clients.get_mut(&id) else {
-                return;
-            };
+            let client = clients.get_mut(&id)?;
             match msg {
                 ClientMsg::Hello {
                     cwd,
@@ -1511,23 +1548,30 @@ fn handle_event(
                     multi_cursors,
                 } => {
                     if !matches!(client.target, ClientTarget::Unattached) {
-                        return;
+                        return None;
                     }
-                    let w = session.attach(&cwd, &space, width.min(MAX_DIM), height.min(MAX_DIM));
-                    session.set_window_graphics(w, graphics);
-                    session.set_window_scroll_caps(w, scroll_margins, nested_mux);
-                    if let Some(win) = session.window_mut(w) {
-                        win.multi_cursors = multi_cursors;
-                    }
-                    if let Some((label, peers)) = client.pending_peer_context.take() {
-                        session.set_window_peer_context(w, label, peers);
-                    }
-                    client.target = ClientTarget::Local(w);
+                    let width = width.min(MAX_DIM);
+                    let height = height.min(MAX_DIM);
+                    client.term_size = (width, height);
                     client.raw_env = env.clone();
                     client.raw_cli = cli.clone();
-                    // Errors are shown on the window by set_overrides.
-                    session.set_overrides(w, &env, &cli);
+                    let (w, joined_existing) = if client.peer_context.is_some() {
+                        session.attach_shared(&cwd, &space, width, height)
+                    } else {
+                        (session.attach(&cwd, &space, width, height), false)
+                    };
+                    if !joined_existing {
+                        session.set_window_graphics(w, graphics);
+                        session.set_window_scroll_caps(w, scroll_margins, nested_mux);
+                        if let Some(win) = session.window_mut(w) {
+                            win.multi_cursors = multi_cursors;
+                        }
+                        // Errors are shown on the window by set_overrides.
+                        session.set_overrides(w, &env, &cli);
+                    }
+                    client.target = ClientTarget::Local(w);
                     client.last = None;
+                    sync_window_size(session, clients, w);
                     for f in files {
                         let path = normalize_path(&cwd, &f);
                         if let Err(e) = session.apply(w, Action::OpenFile { path, force: false }) {
@@ -1542,30 +1586,47 @@ fn handle_event(
                     });
                 }
                 ClientMsg::PeerSpaces { label, peers } => match client.target {
-                    ClientTarget::Local(w) => {
-                        session.set_window_peer_context(w, label, peers);
-                    }
-                    ClientTarget::Unattached => {
-                        client.pending_peer_context = Some((label, peers));
+                    ClientTarget::Local(_) | ClientTarget::Unattached => {
+                        client.peer_context = Some((label, peers));
                     }
                     ClientTarget::Remote { .. } => {}
                 },
                 ClientMsg::Detach => {
                     if let ClientTarget::Local(w) = client.target {
-                        session.detach(w);
                         client.target = ClientTarget::Unattached;
                         reset_client_frame(client);
+                        detach_client_window(session, clients, id, w);
                     }
                 }
                 ClientMsg::Key(key) => match &client.target {
-                    ClientTarget::Local(w) => session.handle_key(*w, key),
+                    ClientTarget::Local(w) => {
+                        let w = *w;
+                        let saved = client.peer_context.clone().map(|(label, peers)| {
+                            session.swap_window_peer_context(w, label, peers)
+                        });
+                        session.handle_key(w, key);
+                        if let Some((label, peers)) = saved {
+                            session.set_window_peer_context(w, label, peers);
+                        }
+                        return Some(id);
+                    }
                     ClientTarget::Remote { conn, .. } => {
                         remotes.send(*conn, ClientMsg::Key(key));
                     }
                     ClientTarget::Unattached => {}
                 },
                 ClientMsg::Mouse(m) => match &client.target {
-                    ClientTarget::Local(w) => session.handle_mouse(*w, m),
+                    ClientTarget::Local(w) => {
+                        let w = *w;
+                        let saved = client.peer_context.clone().map(|(label, peers)| {
+                            session.swap_window_peer_context(w, label, peers)
+                        });
+                        session.handle_mouse(w, m);
+                        if let Some((label, peers)) = saved {
+                            session.set_window_peer_context(w, label, peers);
+                        }
+                        return Some(id);
+                    }
                     ClientTarget::Remote { conn, .. } => {
                         remotes.send(*conn, ClientMsg::Mouse(m));
                     }
@@ -1595,14 +1656,16 @@ fn handle_event(
                 } => {
                     let width = width.min(MAX_DIM);
                     let height = height.min(MAX_DIM);
+                    client.term_size = (width, height);
                     match &mut client.target {
                         ClientTarget::Local(w) => {
-                            session.resize(*w, width, height);
+                            let w = *w;
                             client.last = None;
                             if images_lost {
                                 client.sent_images.clear();
                                 client.last_images.clear();
                             }
+                            sync_window_size(session, clients, w);
                         }
                         ClientTarget::Remote {
                             conn,
@@ -1627,6 +1690,7 @@ fn handle_event(
             }
         }
     }
+    None
 }
 
 /// Moves any client attached to `from` over to `to` after a space switch,
@@ -1683,7 +1747,21 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         let Some(w) = client.target.local_window() else {
             continue;
         };
+        let saved_label = client
+            .peer_context
+            .as_ref()
+            .and_then(|(l, _)| l.clone())
+            .and_then(|label| {
+                session
+                    .window_mut(w)
+                    .map(|win| win.peer_label.replace(label))
+            });
         let frame = client.renderer.render_window(session, w);
+        if let Some(prev) = saved_label
+            && let Some(win) = session.window_mut(w)
+        {
+            win.peer_label = prev;
+        }
         let clear = client.last.is_none();
         let win_caps = session
             .window(w)
@@ -2260,7 +2338,8 @@ mod tests {
             1,
             Client {
                 target: ClientTarget::Local(w),
-                pending_peer_context: None,
+                peer_context: None,
+                term_size: (40, 10),
                 raw_env: Vec::new(),
                 raw_cli: Vec::new(),
                 tx,
@@ -2311,7 +2390,8 @@ mod tests {
             1,
             Client {
                 target: ClientTarget::Local(w),
-                pending_peer_context: None,
+                peer_context: None,
+                term_size: (40, 10),
                 raw_env: Vec::new(),
                 raw_cli: Vec::new(),
                 tx,
