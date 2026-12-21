@@ -8,6 +8,9 @@ All notable changes to neo are documented here. The format is based on
 
 ### Added
 
+- `:version` command prints the current version (e.g. `neo 0.2.1`).
+- `:kill-server` command stops the session server (`:kill-server!` discards
+  unsaved changes).
 - In terminals that speak Kitty's multiple cursors protocol (kitty 0.43+),
   the focused pane's secondary cursors are drawn by the terminal as real
   cursors shaped like the primary and coloured with `CursorSecondary`

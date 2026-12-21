@@ -52,6 +52,8 @@ pub enum Action {
     ChangeDir(Option<PathBuf>),
     /// `:pwd`: shows the space root.
     Pwd,
+    /// `:version`: shows the current version.
+    Version,
     /// `:move`: moves the focused buffer's file (servers told).
     MoveFile(PathBuf),
     /// `] ]` / `[ [`: the next or previous highlighted LSP reference.
@@ -142,6 +144,10 @@ pub enum Action {
     /// `:space <name-or-path>` / `:workspace <name-or-path>`.
     SwitchSpace(String),
     Detach,
+    /// `:kill-server`: stops the session server (refuses unsaved buffers unless forced).
+    KillServer {
+        force: bool,
+    },
     ReloadConfig,
     /// Calls the Lua function registered at this index, passing the count.
     CallLua(usize),
@@ -578,6 +584,13 @@ impl Session {
                 let root = self.resolve_path(w, Path::new("."));
                 self.set_message(w, root.display().to_string(), false);
             }
+            Action::Version => {
+                self.set_message(
+                    w,
+                    format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
+                    false,
+                );
+            }
             Action::MoveFile(to) => self.move_file(w, &to).map_err(ActionError::Failed)?,
             Action::GotoReference(fwd) => {
                 self.goto_reference(w, fwd).map_err(ActionError::Failed)?
@@ -929,6 +942,18 @@ impl Session {
                 self.switch_space_target(w, &target).map_err(failed)?;
             }
             Action::Detach => self.detach(w),
+            Action::KillServer { force } => {
+                if !force
+                    && self.check_unsaved_or_confirm(
+                        w,
+                        Closing::Session,
+                        Action::KillServer { force: true },
+                    )?
+                {
+                    return Ok(());
+                }
+                self.try_shutdown(true).map_err(failed)?;
+            }
             Action::ReloadConfig => self.reload_config(w),
             Action::CallLua(f) => self.run_lua(w, LuaCall::Function(f, count))?,
             Action::EvalLua(code) => self.run_lua(w, LuaCall::Chunk(code))?,
@@ -2947,6 +2972,57 @@ pub(crate) mod tests {
             f.s.apply(f.w, Action::ChangeDir(Some("nope".into())))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn version_command() {
+        let mut f = fx(40, 10);
+        for a in crate::core::typed::parse("version").unwrap() {
+            f.do_(a);
+        }
+        let msg = f.s.window(f.w).unwrap().message.as_ref().unwrap();
+        assert!(!msg.error);
+        assert_eq!(
+            msg.text,
+            format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn kill_server_command() {
+        let mut f = fx(40, 10);
+        assert!(!f.s.is_finished());
+        for a in crate::core::typed::parse("kill-server").unwrap() {
+            f.do_(a);
+        }
+        assert!(f.s.is_finished());
+
+        // Dirty buffer refuses without force when `confirm` is off, and
+        // prompts when `confirm` is on; `:kill-server!` forces shutdown.
+        let mut f = fx(40, 10);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dirty.txt");
+        std::fs::write(&path, "hi\n").unwrap();
+        f.do_(OpenFile { path, force: false });
+        f.do_(EnterInsert(InsertPos::Before));
+        f.do_(InsertChar('!'));
+        f.do_(ExitInsert);
+
+        assert!(f.s.apply(f.w, Action::KillServer { force: false }).is_err());
+        assert!(!f.s.is_finished());
+
+        f.do_(SetOption {
+            name: "confirm".into(),
+            value: "true".into(),
+        });
+        f.do_(Action::KillServer { force: false });
+        assert!(f.win().confirm.is_some());
+        assert!(!f.s.is_finished());
+
+        for a in crate::core::typed::parse("kill-server!").unwrap() {
+            f.do_(a);
+        }
+        assert!(f.s.is_finished());
     }
 
     #[test]

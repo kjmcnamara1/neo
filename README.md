@@ -246,11 +246,13 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:rename-space [name]` | rename the current space; no name restores the directory name |
 | `:space <name-or-path>` / `:workspace <name-or-path>` | switch to a space by name/id, or open a directory as a space |
 | `:detach` | detach this terminal, keeping everything |
+| `:kill-server` | stop the session server (`:kill-server!` discards unsaved changes) |
 | `:earlier [n]` / `:later [n]` | step through history by time |
 | `:format` / `:fmt` | have the language server format the buffer |
 | `:rename <name>` | rename the symbol under the cursor everywhere |
 | `:move <path>` | move the file (language servers are told) |
 | `:cd [dir]` / `:pwd` | change / show the space root (relative paths resolve against it; no argument: home) |
+| `:version` | show the current version |
 | `:wa` / `:write-all` | save every modified buffer that has a file |
 | `:bn` / `:bnext`, `:bp` / `:bprev` | show the space's next / previous buffer |
 | `:bd [buf]` / `:bdelete` / `:buffer-delete` | delete any buffer (current, or by id, path, or name; `:bd!` discards unsaved changes) |
