@@ -50,6 +50,9 @@ pub struct Frame {
     /// Secondary cursors of the focused pane drawn by the terminal (Kitty's
     /// multiple cursors protocol) instead of painted `CursorSecondary` cells.
     pub extra_cursors: Vec<(u16, u16)>,
+    /// `CursorSecondary` fg/bg sent with `extra_cursors` (`Reset`: main cursor's).
+    pub extra_cursor_fg: Color,
+    pub extra_cursor_bg: Color,
 }
 
 fn empty_frame() -> Frame {
@@ -62,6 +65,8 @@ fn empty_frame() -> Frame {
         images: Vec::new(),
         scroll_regions: Vec::new(),
         extra_cursors: Vec::new(),
+        extra_cursor_fg: Color::Reset,
+        extra_cursor_bg: Color::Reset,
     }
 }
 
@@ -108,6 +113,8 @@ fn render_window_inner(
     let mut cursor = None;
     // (x, y, the cell under it when placed): kept only if nothing drew over it later.
     let mut extra: Vec<(u16, u16, Cell)> = Vec::new();
+    let mut extra_cursor_fg = Color::Reset;
+    let mut extra_cursor_bg = Color::Reset;
     let mut drawn_panes: Vec<PaneId> = Vec::new();
     let mut preview_images: Vec<crate::graphics::ImagePlacement> = Vec::new();
     let area = session.window_area(w);
@@ -205,15 +212,14 @@ fn render_window_inner(
             ..ctx
         };
         let pane_cache = caches.as_deref_mut().map(|m| m.entry(pane_id).or_default());
+        let focused = pane_id == win.focus;
+        if focused && win.multi_cursors {
+            let sec = session.highlights.resolve(pane.hl_ns, "CursorSecondary");
+            extra_cursor_fg = sec.fg;
+            extra_cursor_bg = sec.bg;
+        }
         if let Some(pos) = render_pane(
-            grid,
-            &vp,
-            pane,
-            buffer,
-            pane_id == win.focus,
-            &pane_ctx,
-            pane_cache,
-            &mut extra,
+            grid, &vp, pane, buffer, focused, &pane_ctx, pane_cache, &mut extra,
         ) {
             cursor = Some(pos);
         }
@@ -514,6 +520,8 @@ fn render_window_inner(
         images,
         scroll_regions,
         extra_cursors,
+        extra_cursor_fg,
+        extra_cursor_bg,
     }
 }
 
@@ -4130,6 +4138,8 @@ mod tests {
         assert_eq!(warm2.cursor, cold.cursor);
         assert_eq!(warm2.scroll_regions, cold.scroll_regions);
         assert_eq!(warm2.extra_cursors, cold.extra_cursors);
+        assert_eq!(warm2.extra_cursor_fg, cold.extra_cursor_fg);
+        assert_eq!(warm2.extra_cursor_bg, cold.extra_cursor_bg);
         cold
     }
 
@@ -5708,8 +5718,9 @@ mod tests {
         let fr = frame(&f);
         assert_eq!(fr.cursor, Some((0, 3)));
         assert_eq!(fr.extra_cursors, vec![(0, 0)]);
-        let ui = |g| f.s.highlights.ui(g).bg;
-        assert_ne!(fr.grid.get(0, 0).style.bg, ui("CursorSecondary"));
+        let sec = f.s.highlights.ui("CursorSecondary");
+        assert_eq!((fr.extra_cursor_fg, fr.extra_cursor_bg), (sec.fg, sec.bg));
+        assert_ne!(fr.grid.get(0, 0).style.bg, sec.bg);
     }
 
     #[test]

@@ -10,8 +10,8 @@ All notable changes to neo are documented here. The format is based on
 
 - In terminals that speak Kitty's multiple cursors protocol (kitty 0.43+),
   the focused pane's secondary cursors are drawn by the terminal as real
-  cursors shaped like the primary, instead of painted `CursorSecondary` cells.
-  Protocol version 15.
+  cursors shaped like the primary and coloured with `CursorSecondary`
+  (`CSI > 30`/`40`), instead of painted cells. Protocol version 16.
 
 ### Fixed
 

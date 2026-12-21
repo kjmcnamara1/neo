@@ -71,6 +71,7 @@ struct Client {
     last_cursor: Option<(u16, u16)>,
     last_cursor_look: (CursorShape, Color, bool),
     last_extra_cursors: Vec<(u16, u16)>,
+    last_extra_cursor_colors: (Color, Color),
     /// Image ids already transmitted to this terminal.
     sent_images: std::collections::HashSet<u32>,
     /// Placements sent with the last draw.
@@ -803,6 +804,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     last_cursor: None,
                     last_cursor_look: (CursorShape::default(), Color::Reset, false),
                     last_extra_cursors: Vec::new(),
+                    last_extra_cursor_colors: (Color::Reset, Color::Reset),
                     sent_images: std::collections::HashSet::new(),
                     last_images: Vec::new(),
                     renderer: crate::render::Renderer::new(),
@@ -1015,6 +1017,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         client
             .sent_images
             .retain(|id| frame.images.iter().any(|p| p.id == *id));
+        let extra_colors = (frame.extra_cursor_fg, frame.extra_cursor_bg);
         if clear
             || !cells.is_empty()
             || !scrolls.is_empty()
@@ -1022,6 +1025,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
             || look != client.last_cursor_look
             || frame.images != client.last_images
             || frame.extra_cursors != client.last_extra_cursors
+            || (!frame.extra_cursors.is_empty() && extra_colors != client.last_extra_cursor_colors)
             || !uploads.is_empty()
         {
             let upload_ids: Vec<u32> = uploads.iter().map(|u| u.id).collect();
@@ -1036,6 +1040,8 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
                 uploads,
                 scrolls,
                 extra_cursors: frame.extra_cursors.clone(),
+                extra_cursor_fg: frame.extra_cursor_fg,
+                extra_cursor_bg: frame.extra_cursor_bg,
             });
             if let Err(mpsc::TrySendError::Full(_)) = sent {
                 // Dropped: the client is behind, so the next draw is a full one.
@@ -1051,6 +1057,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         client.last_cursor = frame.cursor;
         client.last_cursor_look = look;
         client.last_extra_cursors = frame.extra_cursors;
+        client.last_extra_cursor_colors = extra_colors;
     }
     false
 }
@@ -1527,6 +1534,7 @@ mod tests {
                 last_cursor: None,
                 last_cursor_look: (CursorShape::default(), Color::Reset, false),
                 last_extra_cursors: Vec::new(),
+                last_extra_cursor_colors: (Color::Reset, Color::Reset),
                 sent_images: std::collections::HashSet::new(),
                 last_images: Vec::new(),
                 renderer: crate::render::Renderer::new(),
@@ -1574,6 +1582,7 @@ mod tests {
                 last_cursor: None,
                 last_cursor_look: (CursorShape::default(), Color::Reset, false),
                 last_extra_cursors: Vec::new(),
+                last_extra_cursor_colors: (Color::Reset, Color::Reset),
                 sent_images: std::collections::HashSet::new(),
                 last_images: Vec::new(),
                 renderer: crate::render::Renderer::new(),
