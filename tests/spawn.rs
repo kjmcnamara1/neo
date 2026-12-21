@@ -91,6 +91,7 @@ fn binary_server_mode_serves_and_quits() {
             graphics: false,
             scroll_margins: false,
             nested_mux: false,
+            multi_cursors: false,
         },
     )
     .unwrap();
@@ -133,6 +134,7 @@ fn second_server_exits_quietly() {
             graphics: false,
             scroll_margins: false,
             nested_mux: false,
+            multi_cursors: false,
         },
     )
     .unwrap();
@@ -199,6 +201,7 @@ fn session_round(env: &Env, cwd: &Path, keys: &str) {
             graphics: false,
             scroll_margins: false,
             nested_mux: false,
+            multi_cursors: false,
         },
     )
     .unwrap();

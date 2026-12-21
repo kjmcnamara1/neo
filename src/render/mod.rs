@@ -47,6 +47,12 @@ pub struct Frame {
     pub images: Vec<crate::graphics::ImagePlacement>,
     /// Unoccluded tiled pane body regions eligible for terminal scroll ops.
     pub scroll_regions: Vec<ScrollRegion>,
+    /// Secondary cursors of the focused pane drawn by the terminal (Kitty's
+    /// multiple cursors protocol) instead of painted `CursorSecondary` cells.
+    pub extra_cursors: Vec<(u16, u16)>,
+    /// `CursorSecondary` fg/bg sent with `extra_cursors` (`Reset`: main cursor's).
+    pub extra_cursor_fg: Color,
+    pub extra_cursor_bg: Color,
 }
 
 fn empty_frame() -> Frame {
@@ -58,6 +64,9 @@ fn empty_frame() -> Frame {
         cursor_blink: false,
         images: Vec::new(),
         scroll_regions: Vec::new(),
+        extra_cursors: Vec::new(),
+        extra_cursor_fg: Color::Reset,
+        extra_cursor_bg: Color::Reset,
     }
 }
 
@@ -102,6 +111,10 @@ fn render_window_inner(
     };
     let mut grid = Grid::new(win.width, win.height);
     let mut cursor = None;
+    // (x, y, the cell under it when placed): kept only if nothing drew over it later.
+    let mut extra: Vec<(u16, u16, Cell)> = Vec::new();
+    let mut extra_cursor_fg = Color::Reset;
+    let mut extra_cursor_bg = Color::Reset;
     let mut drawn_panes: Vec<PaneId> = Vec::new();
     let mut preview_images: Vec<crate::graphics::ImagePlacement> = Vec::new();
     let area = session.window_area(w);
@@ -133,6 +146,7 @@ fn render_window_inner(
         bigfile: false,
         diagnostics: win.options.diagnostics,
         treesitter: win.options.treesitter,
+        multi_cursors: win.multi_cursors,
     };
 
     let floats: Vec<_> = win
@@ -198,14 +212,14 @@ fn render_window_inner(
             ..ctx
         };
         let pane_cache = caches.as_deref_mut().map(|m| m.entry(pane_id).or_default());
+        let focused = pane_id == win.focus;
+        if focused && win.multi_cursors {
+            let sec = session.highlights.resolve(pane.hl_ns, "CursorSecondary");
+            extra_cursor_fg = sec.fg;
+            extra_cursor_bg = sec.bg;
+        }
         if let Some(pos) = render_pane(
-            grid,
-            &vp,
-            pane,
-            buffer,
-            pane_id == win.focus,
-            &pane_ctx,
-            pane_cache,
+            grid, &vp, pane, buffer, focused, &pane_ctx, pane_cache, &mut extra,
         ) {
             cursor = Some(pos);
         }
@@ -492,6 +506,11 @@ fn render_window_inner(
         caches.retain(|id, _| drawn_panes.contains(id));
     }
 
+    let extra_cursors = extra
+        .into_iter()
+        .filter(|(x, y, cell)| grid.get(*x, *y) == cell)
+        .map(|(x, y, _)| (x, y))
+        .collect();
     Frame {
         grid,
         cursor,
@@ -500,6 +519,9 @@ fn render_window_inner(
         cursor_blink: win.options.cursorblink,
         images,
         scroll_regions,
+        extra_cursors,
+        extra_cursor_fg,
+        extra_cursor_bg,
     }
 }
 
@@ -1449,6 +1471,8 @@ struct PaneCtx<'a> {
     diagnostics: bool,
     /// Apply tree-sitter highlighting.
     treesitter: bool,
+    /// The client terminal draws secondary cursors itself.
+    multi_cursors: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1479,6 +1503,7 @@ fn search_regex(session: &Session, win: &crate::core::session::Window) -> Option
 /// the primary cursor is visible. Each glyph is styled Normal, then its
 /// syntax spans (lowest key first), then Search, then Selection, then
 /// Cursor.
+#[allow(clippy::too_many_arguments)]
 fn render_pane(
     grid: &mut Grid,
     vp: &crate::core::viewport::Viewport<'_>,
@@ -1487,6 +1512,7 @@ fn render_pane(
     focused: bool,
     ctx: &PaneCtx,
     cache: Option<&mut PaneRowCache>,
+    extra: &mut Vec<(u16, u16, Cell)>,
 ) -> Option<(u16, u16)> {
     let PaneCtx {
         session,
@@ -1513,6 +1539,7 @@ fn render_pane(
         bigfile,
         diagnostics,
         treesitter,
+        multi_cursors,
     } = *ctx;
     let yanked: &[(usize, usize)] = yank_flash
         .filter(|f| f.pane == pane.id && f.buffer == buffer.id && f.version == buffer.version)
@@ -2027,6 +2054,7 @@ fn render_pane(
             primary_style,
             secondary_style,
             inactive_style,
+            multi_cursors,
             indent_scope_styles: &indent_scope_styles,
             diag_sign: &diag_sign,
             flash_rainbow_styles: &flash_rainbow_styles,
@@ -2079,7 +2107,7 @@ fn render_pane(
                 continue;
             }
             let base = &cache.rows[&drow];
-            if let Some(pos) = paint_base_row_with_overlays(grid, base, drow, y, &over_ctx) {
+            if let Some(pos) = paint_base_row_with_overlays(grid, base, drow, y, &over_ctx, extra) {
                 terminal_cursor = Some(pos);
             }
         }
@@ -2700,6 +2728,7 @@ fn render_pane(
                         }
                     }
                     (false, _) => paint_block(grid, x, cw, inactive_style),
+                    (true, false) if multi_cursors => extra.push((x, y, grid.get(x, y).clone())),
                     // Secondary cursors are blocks in every mode; only the
                     // primary takes the mode's shape and colour.
                     (true, false) => paint_block(grid, x, cw, secondary_style),
@@ -2861,6 +2890,7 @@ struct OverlayCtx<'a> {
     primary_style: Style,
     secondary_style: Style,
     inactive_style: Style,
+    multi_cursors: bool,
     indent_scope_styles: &'a [Style; 8],
     diag_sign: &'a [Style; 4],
     flash_rainbow_styles: &'a [Style; 6],
@@ -3354,6 +3384,7 @@ fn paint_base_row_with_overlays(
     drow: crate::core::viewport::Row,
     y: u16,
     ctx: &OverlayCtx<'_>,
+    extra: &mut Vec<(u16, u16, Cell)>,
 ) -> Option<(u16, u16)> {
     let idx = drow.line();
     let on_cursor = ctx.cursor_row == Some(idx);
@@ -3658,6 +3689,7 @@ fn paint_base_row_with_overlays(
                 }
             }
             (false, _) => paint_block(grid, x, cw, ctx.inactive_style),
+            (true, false) if ctx.multi_cursors => extra.push((x, y, grid.get(x, y).clone())),
             (true, false) => paint_block(grid, x, cw, ctx.secondary_style),
         }
     }
@@ -4105,6 +4137,9 @@ mod tests {
         );
         assert_eq!(warm2.cursor, cold.cursor);
         assert_eq!(warm2.scroll_regions, cold.scroll_regions);
+        assert_eq!(warm2.extra_cursors, cold.extra_cursors);
+        assert_eq!(warm2.extra_cursor_fg, cold.extra_cursor_fg);
+        assert_eq!(warm2.extra_cursor_bg, cold.extra_cursor_bg);
         cold
     }
 
@@ -5667,6 +5702,25 @@ mod tests {
         let ui = |g| f.s.highlights.ui(g).bg;
         assert_eq!(fr.grid.get(0, 0).style.bg, ui("CursorSecondary"));
         assert_eq!(fr.grid.get(0, 1).style.bg, ui("Selection"));
+    }
+
+    #[test]
+    fn multi_cursor_terminal_draws_unoccluded_secondaries() {
+        let mut f = fx(20, 8, "aaa\nbbb\nccc\nddd\n");
+        f.s.window_mut(f.w).unwrap().multi_cursors = true;
+        // Primary on line 3; secondaries at (0, 0) and under the popup at (1, 1).
+        set_sel(
+            &mut f,
+            vec![Range::new(0, 1), Range::new(5, 6), Range::new(12, 13)],
+            2,
+        );
+        popup(&mut f, &["hello", "world!"]);
+        let fr = frame(&f);
+        assert_eq!(fr.cursor, Some((0, 3)));
+        assert_eq!(fr.extra_cursors, vec![(0, 0)]);
+        let sec = f.s.highlights.ui("CursorSecondary");
+        assert_eq!((fr.extra_cursor_fg, fr.extra_cursor_bg), (sec.fg, sec.bg));
+        assert_ne!(fr.grid.get(0, 0).style.bg, sec.bg);
     }
 
     #[test]

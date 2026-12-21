@@ -9,7 +9,7 @@ use crate::core::session::SpaceRequest;
 use crate::render::{CellUpdate, Color, CursorShape, ScrollOp};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 16;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -30,6 +30,8 @@ pub enum ClientMsg {
         scroll_margins: bool,
         /// Client is running inside tmux or GNU screen.
         nested_mux: bool,
+        /// The terminal speaks Kitty's multiple cursors protocol.
+        multi_cursors: bool,
     },
     Key(Key),
     Resize {
@@ -61,6 +63,11 @@ pub enum ServerMsg {
         uploads: Vec<crate::graphics::ImageUpload>,
         /// Terminal scroll operations to apply BEFORE `cells`.
         scrolls: Vec<ScrollOp>,
+        /// Extra cursors the terminal draws (`multi_cursors` clients only).
+        extra_cursors: Vec<(u16, u16)>,
+        /// `CursorSecondary` fg/bg applied to `extra_cursors`.
+        extra_cursor_fg: Color,
+        extra_cursor_bg: Color,
     },
     Exit {
         error: Option<String>,
@@ -161,6 +168,7 @@ mod tests {
             graphics: true,
             scroll_margins: true,
             nested_mux: false,
+            multi_cursors: false,
         }
     }
 
@@ -183,6 +191,9 @@ mod tests {
             images: vec![],
             uploads: vec![],
             scrolls: vec![],
+            extra_cursors: vec![(5, 6)],
+            extra_cursor_fg: Color::Indexed(0),
+            extra_cursor_bg: Color::Rgb(1, 2, 3),
         };
         let mut buf = Vec::new();
         write_msg(&mut buf, &ClientMsg::Key(Key::ctrl('w'))).unwrap();
@@ -246,7 +257,7 @@ mod tests {
     /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
     #[test]
     fn wire_format_snapshot() {
-        assert_eq!(PROTOCOL_VERSION, 14);
+        assert_eq!(PROTOCOL_VERSION, 16);
         let enc = |m: &dyn erased::Ser| m.bytes();
         let hello = ClientMsg::Hello {
             cwd: "/p".into(),
@@ -259,6 +270,7 @@ mod tests {
             graphics: false,
             scroll_margins: false,
             nested_mux: false,
+            multi_cursors: false,
         };
         let draw = ServerMsg::Draw {
             clear: true,
@@ -281,10 +293,13 @@ mod tests {
             images: vec![],
             uploads: vec![],
             scrolls: vec![],
+            extra_cursors: vec![],
+            extra_cursor_fg: Color::Reset,
+            extra_cursor_bg: Color::Reset,
         };
         assert_eq!(
             enc(&hello),
-            &[0, 2, 47, 112, 0, 0, 80, 24, 1, 1, 97, 1, 98, 0, 0, 0, 0][..],
+            &[0, 2, 47, 112, 0, 0, 80, 24, 1, 1, 97, 1, 98, 0, 0, 0, 0, 0][..],
             "Hello"
         );
         assert_eq!(
@@ -310,7 +325,7 @@ mod tests {
             enc(&draw),
             &[
                 0, 1, 1, 1, 2, 1, 97, 2, 1, 2, 3, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 4, 1, 1, 2, 1, 0,
-                0, 0
+                0, 0, 0, 0, 0
             ][..],
             "Draw"
         );
