@@ -18,6 +18,8 @@ pub struct StatusInfo<'a> {
     pub focused: bool,
     /// A terminal buffer (Insert mode there labels `TRM`, not `INS`).
     pub term: bool,
+    /// The remote alias when viewed through a hub proxy.
+    pub remote: Option<&'a str>,
     /// The session's and the space's names.
     pub session: &'a str,
     pub space: &'a str,
@@ -97,6 +99,7 @@ impl Session {
             frozen: p.frozen().is_some(),
             focused,
             term: b.term.is_some(),
+            remote: win.peer_label.as_deref(),
             session: &self.name,
             space: &space.name,
             cwd: basename(&space.root),

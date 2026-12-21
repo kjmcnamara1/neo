@@ -19,6 +19,8 @@ neo finds its **system runtime directory** (the Lua plugins it ships) in this or
 
 ```
 neo [FILES]... [--session NAME] [--space NAME | --new-space] [--set NAME=VALUE]...
+neo --remote HOST [--session NAME] [--space NAME | --new-space] [FILES]... [--set NAME=VALUE]...
+neo --stdio [--session NAME]
 neo --kill-server [--session NAME] [--force]
 neo --list-sessions
 neo --install-grammar [LANG]...
@@ -31,6 +33,8 @@ neo --install-grammar [LANG]...
 | `--space NAME` | Attach to (or create) the named space. |
 | `--new-space` | Always create a fresh space. |
 | `--set NAME=VALUE` | Set an [option](#options) for this terminal only. Repeatable, e.g. `--set tab_width=2 --set scrolloff=3`. A flag without `=` aborts startup. An unknown name or a bad value is shown as an error message (valid flags still apply). |
+| `--remote HOST` | Connect directly to a remote machine's `neo` server over SSH (`ssh -T HOST -- neo --stdio --session NAME`). |
+| `--stdio` | Relay stdin/stdout to the local session server's Unix socket (starting it if needed). Used as the remote end of SSH connections. |
 | `--kill-server` | Stop the session's server instead of attaching. Refuses if any buffer has unsaved changes. Can't be combined with files, `--space`, `--new-space` or `--set`. |
 | `--force` | With `--kill-server`, stop even if buffers have unsaved changes. |
 | `--list-sessions` | Print the name of each session with a running server (one per line), then exit. Stale socket files from dead servers are skipped. Prints `no sessions running` when there are none. Can't be combined with files, `--space`, `--new-space`, `--set`, `--kill-server` or `--install-grammar`; `--session` is ignored. |
@@ -244,7 +248,9 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:sp [path]` / `:split` | horizontal split, optionally opening `path` |
 | `:close-space` | close this space |
 | `:rename-space [name]` | rename the current space; no name restores the directory name |
-| `:space <name-or-path>` / `:workspace <name-or-path>` | switch to a space by name/id, or open a directory as a space |
+| `:space <name-or-path>` / `:workspace <name-or-path>` | switch to a space by name/id, a remote space (`<remote>:<space>` or `local:<space>`), or open a directory as a space |
+| `:connect <host> [session]` | connect to a configured `[remote.<name>]` alias or ad-hoc SSH host and switch to it |
+| `:disconnect <name>` | disconnect a remote server connection |
 | `:detach` | detach this terminal, keeping everything |
 | `:kill-server` | stop the session server (`:kill-server!` discards unsaved changes) |
 | `:earlier [n]` / `:later [n]` | step through history by time |
@@ -313,7 +319,7 @@ tab_width = 2
 
 Insert-mode bindings are single keys bound to plain actions.
 
-Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the file takes `[keys.terminal]` (Normal/Extend keys in terminal buffers), `[keys.explorer]`, the top-level keys `theme`, `runtimepath` and `auto_install`, and the tables `[highlight.<group>]`, `[filetype.extension]`, `[filetype.filename]` and `[grammar.<lang>]` (see [Syntax highlighting and themes](#syntax-highlighting-and-themes)) and `[lsp.<name>]` (see [Language servers](#language-servers)). Key overrides are applied on top of the built-in keymap, so you only list what you change.
+Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the file takes `[keys.terminal]` (Normal/Extend keys in terminal buffers), `[keys.explorer]`, the top-level keys `theme`, `runtimepath` and `auto_install`, and the tables `[highlight.<group>]`, `[filetype.extension]`, `[filetype.filename]` and `[grammar.<lang>]` (see [Syntax highlighting and themes](#syntax-highlighting-and-themes)), `[lsp.<name>]` (see [Language servers](#language-servers)), and `[remote.<name>]` (SSH remotes with `host`, optional `session` defaulting to `"default"`, and optional remote `command` binary path). Key overrides are applied on top of the built-in keymap, so you only list what you change.
 
 ### Options
 

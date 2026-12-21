@@ -15,7 +15,9 @@ pub const COMMANDS: &[&str] = &[
     "buffer-delete",
     "cd",
     "close-space",
+    "connect",
     "detach",
+    "disconnect",
     "e",
     "earlier",
     "edit",
@@ -172,6 +174,20 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "space" | "workspace" => Ok(vec![Action::SwitchSpace(
             tilde(args).to_string_lossy().into_owned(),
         )]),
+        "connect" => {
+            let mut parts = args.split_whitespace();
+            let Some(target) = parts.next() else {
+                return Err("usage: :connect <host> [session]".to_string());
+            };
+            let session = parts.next().map(str::to_string);
+            Ok(vec![Action::ConnectRemote {
+                target: target.to_string(),
+                session,
+                command: None,
+            }])
+        }
+        "disconnect" if args.is_empty() => Err("usage: :disconnect <name>".to_string()),
+        "disconnect" => Ok(vec![Action::DisconnectRemote(args.to_string())]),
         "detach" => Ok(vec![Action::Detach]),
         "kill-server" => Ok(vec![Action::KillServer { force }]),
         "set" => {
@@ -474,6 +490,34 @@ mod tests {
         assert_eq!(
             parse("workspace ../other").unwrap(),
             vec![SwitchSpace("../other".into())]
+        );
+        assert_eq!(
+            parse("connect").unwrap_err(),
+            "usage: :connect <host> [session]"
+        );
+        assert_eq!(
+            parse("connect dev").unwrap(),
+            vec![ConnectRemote {
+                target: "dev".into(),
+                session: None,
+                command: None,
+            }]
+        );
+        assert_eq!(
+            parse("connect user@dev work").unwrap(),
+            vec![ConnectRemote {
+                target: "user@dev".into(),
+                session: Some("work".into()),
+                command: None,
+            }]
+        );
+        assert_eq!(
+            parse("disconnect").unwrap_err(),
+            "usage: :disconnect <name>"
+        );
+        assert_eq!(
+            parse("disconnect dev").unwrap(),
+            vec![DisconnectRemote("dev".into())]
         );
         // `~` expands against HOME in every path argument.
         let home = crate::paths::expand_tilde(std::path::Path::new("~"));

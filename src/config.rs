@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::bindings::{KeyEntry, SCOPES, binding_by_name, check_entry};
 use crate::core::keyparse::parse_keys;
 use crate::core::options::OptionsLayer;
+use crate::core::remote::RemoteSpec;
 use crate::highlight::{Groups, HlAttrs};
 use crate::lsp::config::ServerLayer;
 use crate::syntax::filetype::Filetypes;
@@ -26,6 +27,8 @@ pub struct Config {
     pub auto_install: Option<bool>,
     /// `[lsp.<name>]` server layers.
     pub lsp: BTreeMap<String, ServerLayer>,
+    /// `[remote.<name>]` remote neo servers.
+    pub remote: BTreeMap<String, RemoteSpec>,
 }
 
 /// A user grammar source (`[grammar.<lang>]` or `neo.api.add_grammar`).
@@ -81,6 +84,8 @@ struct Raw {
     auto_install: Option<bool>,
     #[serde(default)]
     lsp: BTreeMap<String, ServerLayer>,
+    #[serde(default)]
+    remote: BTreeMap<String, RemoteSpec>,
 }
 
 #[derive(Deserialize, Default)]
@@ -194,6 +199,9 @@ impl Config {
                 return Err(format!("lsp.{name}: command is required"));
             }
         }
+        for (name, spec) in &raw.remote {
+            spec.validate(name).map_err(|e| format!("remote.{e}"))?;
+        }
         Ok(Config {
             options: raw.options,
             keys,
@@ -205,6 +213,7 @@ impl Config {
             grammar: raw.grammar,
             auto_install: raw.auto_install,
             lsp: raw.lsp,
+            remote: raw.remote,
         })
     }
 
@@ -420,6 +429,26 @@ tab_width = 2
         assert_eq!(kdl.indent_guides, Some(false));
         assert!(err("[filetype.options.\"a/b\"]\ntab_width = 2").contains("invalid language"));
         assert!(err("[filetype.options.kdl]\ntab_width = 0").contains("tab_width must be 1-16"));
+    }
+
+    #[test]
+    fn remote_tables_parse_and_validate() {
+        let c = Config::parse(
+            "[remote.dev]\nhost = \"user@dev.example\"\nsession = \"work\"\ncommand = \"/usr/local/bin/neo\"\n[remote.home]\nhost = \"homebox\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.remote["dev"].host, "user@dev.example");
+        assert_eq!(c.remote["dev"].session, "work");
+        assert_eq!(
+            c.remote["dev"].command.as_deref(),
+            Some("/usr/local/bin/neo")
+        );
+        assert_eq!(c.remote["home"].session, "default");
+        assert_eq!(c.remote["home"].command, None);
+        assert!(err("[remote.local]\nhost = \"x\"").contains("reserved"));
+        assert!(err("[remote.bad]\nhost = \"-flag\"").contains("remote.bad"));
+        assert!(err("[remote.bad]\nhost = \"x\"\nsession = \"a b\"").contains("remote.bad"));
+        assert!(err("[remote.bad]\nhost = \"x\"\nextra = 1").contains("extra"));
     }
 
     #[test]

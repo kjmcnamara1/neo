@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use neo::client::{self, ClientArgs};
+use neo::client::{self, ClientArgs, RemoteClientArgs};
 use neo::core::session::SpaceRequest;
 use neo::paths::{config_dir, socket_path, validate_session_name};
 use neo::server::Server;
@@ -36,6 +36,19 @@ struct Cli {
         conflicts_with_all = ["files", "space", "new_space", "set", "kill_server", "install_grammar"]
     )]
     list_sessions: bool,
+    /// Relay stdin/stdout to this session's Unix socket (used over SSH).
+    #[arg(
+        long,
+        conflicts_with_all = ["files", "space", "new_space", "set", "kill_server", "list_sessions", "install_grammar", "remote"]
+    )]
+    stdio: bool,
+    /// Connect directly to a remote neo server over SSH.
+    #[arg(
+        long,
+        value_name = "HOST",
+        conflicts_with_all = ["kill_server", "list_sessions", "install_grammar", "stdio"]
+    )]
+    remote: Option<String>,
     #[arg(long, hide = true)]
     server: bool,
     /// Install or update tree-sitter grammars (no LANG: reinstall every
@@ -177,6 +190,36 @@ fn main() -> ExitCode {
     }
     if cli.server {
         return run_server(&session);
+    }
+    if cli.stdio {
+        return match client::run_stdio(&session) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("neo: {e:#}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if let Some(host) = cli.remote {
+        let space = match (cli.space, cli.new_space) {
+            (Some(name), _) => SpaceRequest::Named(name),
+            (None, true) => SpaceRequest::New,
+            (None, false) => SpaceRequest::Auto,
+        };
+        let args = RemoteClientArgs {
+            host,
+            session: cli.session.unwrap_or_else(|| "default".into()),
+            space,
+            files: cli.files,
+            set: cli.set,
+        };
+        return match client::run_remote(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("neo: {e:#}");
+                ExitCode::from(1)
+            }
+        };
     }
     if let Some(langs) = cli.install_grammar {
         return install_grammar(langs, &cli.grammar_spec);

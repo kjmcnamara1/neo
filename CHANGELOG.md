@@ -8,6 +8,12 @@ All notable changes to neo are documented here. The format is based on
 
 ### Added
 
+- Remote `neo` server connections over SSH stdio tunnels (`--remote HOST`,
+  `--stdio`, `[remote.<name>]` in `config.toml`, `:connect`/`:disconnect`,
+  `:space <remote>:<name>`, `neo.remotes()`/`neo.remote.*`, and remote entries
+  in the `space w` workspaces picker) with standby connection reuse,
+  per-window peer space lists, statusline remote labels, and fallback to the
+  local window on disconnect. Protocol version 18.
 - `:version` command prints the current version (e.g. `neo 0.2.1`).
 - `:kill-server` command stops the session server (`:kill-server!` discards
   unsaved changes).

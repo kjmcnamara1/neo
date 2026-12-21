@@ -1153,6 +1153,26 @@ pub(super) fn install<'s>(
                 )?;
                 e.set("branch", sp.git.as_ref().map(|g| g.branch.as_str()))?;
                 e.set("last_used", s.space_last_used(sp))?;
+                e.set("peer", false)?;
+                e.set("host", win.peer_label.as_deref())?;
+                out.push(e)?;
+            }
+            for peer in s.visible_peer_spaces(w) {
+                let e = lua.create_table()?;
+                e.set("id", peer.space.id)?;
+                e.set("name", peer.space.name.as_str())?;
+                e.set("root", peer.space.root.as_str())?;
+                e.set("current", false)?;
+                e.set("modified", peer.space.modified)?;
+                e.set("windows", peer.space.windows)?;
+                e.set("attached", peer.space.attached)?;
+                e.set("buffers", peer.space.buffers)?;
+                e.set("branch", peer.space.branch.as_deref())?;
+                e.set("last_used", peer.space.last_used)?;
+                e.set("peer", true)?;
+                e.set("remote", peer.host.label())?;
+                e.set("host", peer.host.label())?;
+                e.set("session", peer.session.as_str())?;
                 out.push(e)?;
             }
             Ok(out)
@@ -1163,9 +1183,36 @@ pub(super) fn install<'s>(
     space_tbl.set(
         "switch",
         run_fn!(|_lua, s, w, target: Value| {
-            let id = resolve_space_target(s, target)?;
-            let new_w = s.switch_space(w, id).map_err(rt)?;
-            Ok(new_w.0)
+            match target {
+                Value::Table(t) => {
+                    let remote: String = t.get("remote")?;
+                    let space: Option<String> = t.get("space")?;
+                    let host = if remote == "local" {
+                        crate::core::remote::PeerHost::Local
+                    } else {
+                        crate::core::remote::PeerHost::Remote(remote)
+                    };
+                    s.request_peer_switch(w, crate::core::remote::PeerTarget { host, space })
+                        .map_err(rt)?;
+                    Ok(w.0)
+                }
+                Value::String(ref st) => {
+                    let text = st.to_str()?;
+                    if text.contains(':') {
+                        let new_w = s.switch_space_target(w, &text).map_err(rt)?;
+                        Ok(new_w.0)
+                    } else {
+                        let id = resolve_space_target(s, target)?;
+                        let new_w = s.switch_space(w, id).map_err(rt)?;
+                        Ok(new_w.0)
+                    }
+                }
+                other => {
+                    let id = resolve_space_target(s, other)?;
+                    let new_w = s.switch_space(w, id).map_err(rt)?;
+                    Ok(new_w.0)
+                }
+            }
         }),
     )?;
     space_tbl.set(
@@ -1213,6 +1260,97 @@ pub(super) fn install<'s>(
         }),
     )?;
     neo.set("space", space_tbl)?;
+
+    neo.set(
+        "remotes",
+        run_fn!(|lua, s, _w, _args: ()| {
+            let out = lua.create_table()?;
+            for entry in s.remotes() {
+                let t = lua.create_table()?;
+                t.set("name", entry.name.as_str())?;
+                t.set("host", entry.spec.host.as_str())?;
+                t.set("session", entry.spec.session.as_str())?;
+                t.set("command", entry.spec.command.as_deref())?;
+                t.set("state", entry.state.as_str())?;
+                t.set("error", entry.state.error())?;
+                t.set("remote_session", entry.remote_session.as_deref())?;
+                let spaces = lua.create_table()?;
+                for sp in &entry.spaces {
+                    let st = lua.create_table()?;
+                    st.set("id", sp.id)?;
+                    st.set("name", sp.name.as_str())?;
+                    st.set("root", sp.root.as_str())?;
+                    st.set("modified", sp.modified)?;
+                    st.set("windows", sp.windows)?;
+                    st.set("attached", sp.attached)?;
+                    st.set("buffers", sp.buffers)?;
+                    st.set("branch", sp.branch.as_deref())?;
+                    st.set("last_used", sp.last_used)?;
+                    spaces.push(st)?;
+                }
+                t.set("spaces", spaces)?;
+                out.push(t)?;
+            }
+            Ok(out)
+        }),
+    )?;
+
+    let remote_tbl = lua.create_table()?;
+    remote_tbl.set(
+        "connect",
+        run_fn!(|_lua, s, w, (target, opts): (String, Option<Table>)| {
+            let (session, command, switch) = match opts {
+                Some(o) => (
+                    o.get::<Option<String>>("session")?,
+                    o.get::<Option<String>>("command")?,
+                    o.get::<Option<bool>>("switch")?.unwrap_or(true),
+                ),
+                None => (None, None, true),
+            };
+            let name = s
+                .connect_remote(&target, session.as_deref(), command)
+                .map_err(rt)?;
+            if switch {
+                s.request_peer_switch(
+                    w,
+                    crate::core::remote::PeerTarget {
+                        host: crate::core::remote::PeerHost::Remote(name.clone()),
+                        space: None,
+                    },
+                )
+                .map_err(rt)?;
+            }
+            Ok(name)
+        }),
+    )?;
+    remote_tbl.set(
+        "disconnect",
+        run_fn!(|_lua, s, _w, name: String| {
+            s.disconnect_remote(&name).map_err(rt)?;
+            Ok(())
+        }),
+    )?;
+    remote_tbl.set(
+        "refresh",
+        run_fn!(|_lua, s, _w, name: Option<String>| {
+            s.refresh_remotes(name.as_deref());
+            Ok(())
+        }),
+    )?;
+    remote_tbl.set(
+        "switch",
+        run_fn!(|_lua, s, w, (remote, space): (String, Option<String>)| {
+            let host = if remote == "local" {
+                crate::core::remote::PeerHost::Local
+            } else {
+                crate::core::remote::PeerHost::Remote(remote)
+            };
+            s.request_peer_switch(w, crate::core::remote::PeerTarget { host, space })
+                .map_err(rt)?;
+            Ok(())
+        }),
+    )?;
+    neo.set("remote", remote_tbl)?;
 
     let explorer = lua.create_table()?;
     explorer.set(

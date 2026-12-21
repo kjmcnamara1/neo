@@ -1,0 +1,337 @@
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use neo::core::key::{Key, KeyCode, Modifiers};
+use neo::core::session::SpaceRequest;
+use neo::protocol::{ClientMsg, ServerMsg, handshake, read_msg, write_msg};
+use neo::render::Grid;
+
+struct RunningServer {
+    child: Child,
+    sock: PathBuf,
+}
+
+impl RunningServer {
+    fn start(
+        runtime_dir: &Path,
+        state_dir: &Path,
+        bin_dir: &Path,
+        config_dir: &Path,
+        session: &str,
+    ) -> Self {
+        let exe = env!("CARGO_BIN_EXE_neo");
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut child = Command::new(exe)
+            .args(["--server", "--session", session])
+            .env("XDG_RUNTIME_DIR", runtime_dir)
+            .env("XDG_STATE_HOME", state_dir)
+            .env("XDG_CONFIG_HOME", config_dir)
+            .env("PATH", path_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn neo server");
+        let sock = runtime_dir.join("neo").join(format!("{session}.sock"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if UnixStream::connect(&sock).is_ok() {
+                return Self { child, sock };
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("server {session} did not start at {}", sock.display());
+    }
+
+    fn kill(&mut self) {
+        if let Ok(mut s) = UnixStream::connect(&self.sock) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            if handshake(&mut s).is_ok() {
+                let _ = write_msg(&mut s, &ClientMsg::Shutdown { force: true });
+                let _ = read_msg::<ServerMsg>(&mut s);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+struct TestClient {
+    stream: UnixStream,
+    grid: Grid,
+}
+
+impl TestClient {
+    fn connect(sock: &Path, cwd: &Path, space: SpaceRequest) -> Self {
+        let mut stream = UnixStream::connect(sock).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        handshake(&mut stream).unwrap();
+        write_msg(
+            &mut stream,
+            &ClientMsg::Hello {
+                cwd: cwd.to_path_buf(),
+                space,
+                files: vec![],
+                width: 80,
+                height: 24,
+                env: vec![],
+                cli: vec![],
+                graphics: false,
+                scroll_margins: false,
+                nested_mux: false,
+                multi_cursors: false,
+            },
+        )
+        .unwrap();
+        Self {
+            stream,
+            grid: Grid::new(80, 24),
+        }
+    }
+
+    fn send_key(&mut self, k: Key) {
+        write_msg(&mut self.stream, &ClientMsg::Key(k)).unwrap();
+    }
+
+    fn send_cmd(&mut self, cmd: &str) {
+        self.send_key(Key::char(':'));
+        for c in cmd.chars() {
+            self.send_key(Key::char(c));
+        }
+        self.send_key(Key {
+            code: KeyCode::Enter,
+            mods: Modifiers::default(),
+        });
+    }
+
+    fn recv_draw(&mut self) -> bool {
+        loop {
+            match read_msg::<ServerMsg>(&mut self.stream) {
+                Ok(Some(ServerMsg::Draw { clear, cells, .. })) => {
+                    if clear {
+                        self.grid = Grid::new(80, 24);
+                    }
+                    for u in cells {
+                        if u.x < self.grid.width && u.y < self.grid.height {
+                            self.grid.set(u.x, u.y, &u.cell.symbol);
+                            self.grid.set_style(u.x, u.y, u.cell.style);
+                        }
+                    }
+                    return clear;
+                }
+                Ok(Some(ServerMsg::ClipboardSet { .. })) => continue,
+                Ok(Some(other)) => panic!("unexpected server message: {other:?}"),
+                Ok(None) => panic!("server closed connection"),
+                Err(e) => panic!("read error: {e}"),
+            }
+        }
+    }
+
+    fn wait_for(&mut self, needle: &str) -> bool {
+        let mut saw_clear = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if self.screen_text().contains(needle) {
+                return saw_clear;
+            }
+            saw_clear |= self.recv_draw();
+        }
+        panic!(
+            "timed out waiting for {needle:?}\nscreen:\n{}",
+            self.screen_text()
+        );
+    }
+
+    fn screen_text(&self) -> String {
+        let mut out = String::new();
+        for y in 0..self.grid.height {
+            for x in 0..self.grid.width {
+                let c = self.grid.get(x, y);
+                if !c.symbol.is_empty() {
+                    out.push_str(&c.symbol);
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Writes a fake `ssh` script into `bin_dir` that invokes the real `neo --stdio`
+/// against `remote_runtime_dir`, exercising the exact `spawn_ssh_stdio` + `--stdio`
+/// code path hermetically with no SSH daemon.
+fn write_fake_ssh(bin_dir: &Path, remote_runtime_dir: &Path, remote_state_dir: &Path) {
+    let exe = env!("CARGO_BIN_EXE_neo");
+    let script = format!(
+        "#!/bin/sh\n\
+         # Consume flags through '--', then host, then remote command string.\n\
+         while [ \"$#\" -gt 0 ]; do\n\
+           if [ \"$1\" = \"--\" ]; then shift; break; fi\n\
+           shift\n\
+         done\n\
+         host=\"$1\"; shift\n\
+         cmd=\"$1\"\n\
+         XDG_RUNTIME_DIR='{rt}' XDG_STATE_HOME='{st}' exec sh -c \"$cmd\"\n",
+        rt = remote_runtime_dir.display(),
+        st = remote_state_dir.display(),
+    );
+    let _ = exe;
+    let ssh_path = bin_dir.join("ssh");
+    std::fs::write(&ssh_path, script).unwrap();
+    std::fs::set_permissions(&ssh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local_rt = tmp.path().join("local-rt");
+    let local_st = tmp.path().join("local-st");
+    let local_cfg = tmp.path().join("local-cfg");
+    let remote_rt = tmp.path().join("remote-rt");
+    let remote_st = tmp.path().join("remote-st");
+    let remote_cfg = tmp.path().join("remote-cfg");
+    let bin_dir = tmp.path().join("bin");
+    let local_proj = tmp.path().join("local-proj");
+    let remote_proj = tmp.path().join("remote-proj");
+    for d in [
+        &local_rt,
+        &local_st,
+        &local_cfg,
+        &remote_rt,
+        &remote_st,
+        &remote_cfg,
+        &bin_dir,
+        &local_proj,
+        &remote_proj,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::create_dir_all(local_rt.join("neo")).unwrap();
+    std::fs::set_permissions(local_rt.join("neo"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(remote_rt.join("neo")).unwrap();
+    std::fs::set_permissions(
+        remote_rt.join("neo"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+
+    std::fs::write(local_proj.join("local.txt"), "HELLO_LOCAL_BUFFER\n").unwrap();
+    std::fs::write(remote_proj.join("remote.txt"), "HELLO_REMOTE_BUFFER\n").unwrap();
+
+    write_fake_ssh(&bin_dir, &remote_rt, &remote_st);
+
+    let exe = env!("CARGO_BIN_EXE_neo");
+    let neo_cfg = local_cfg.join("neo");
+    std::fs::create_dir_all(&neo_cfg).unwrap();
+    std::fs::write(
+        neo_cfg.join("config.toml"),
+        format!("[remote.devbox]\nhost = \"devbox\"\nsession = \"work\"\ncommand = \"{exe}\"\n"),
+    )
+    .unwrap();
+
+    // Start remote server with a seeded file buffer.
+    let mut remote = RunningServer::start(&remote_rt, &remote_st, &bin_dir, &remote_cfg, "work");
+    {
+        let mut rc = TestClient::connect(
+            &remote.sock,
+            &remote_proj,
+            SpaceRequest::Named("api".into()),
+        );
+        rc.wait_for("api");
+        rc.send_cmd("e remote.txt");
+        rc.wait_for("HELLO_REMOTE_BUFFER");
+        rc.send_cmd("detach");
+        let _ = read_msg::<ServerMsg>(&mut rc.stream);
+    }
+
+    // Start local hub server and open local file.
+    let _local = RunningServer::start(&local_rt, &local_st, &bin_dir, &local_cfg, "hub");
+    let mut lc = TestClient::connect(
+        &_local.sock,
+        &local_proj,
+        SpaceRequest::Named("laptop".into()),
+    );
+    lc.wait_for("laptop");
+    lc.send_cmd("e local.txt");
+    lc.wait_for("HELLO_LOCAL_BUFFER");
+
+    // Verify ListSpaces works on local client connection.
+    write_msg(&mut lc.stream, &ClientMsg::ListSpaces).unwrap();
+    let spaces_reply = loop {
+        match read_msg::<ServerMsg>(&mut lc.stream).unwrap().unwrap() {
+            ServerMsg::Spaces { session, spaces } => break (session, spaces),
+            _ => continue,
+        }
+    };
+    assert_eq!(spaces_reply.0, "hub");
+    assert!(spaces_reply.1.iter().any(|s| s.name == "laptop"));
+
+    // Connect & switch seamlessly to remote space `devbox:api`.
+    lc.send_cmd("connect devbox");
+    let cleared = lc.wait_for("HELLO_REMOTE_BUFFER");
+    assert!(cleared, "switching to remote should emit a clear frame");
+    lc.wait_for("devbox/work:");
+
+    // Switch back to local space `local:laptop` via `:space`.
+    lc.send_cmd("space local:laptop");
+    let cleared_back = lc.wait_for("HELLO_LOCAL_BUFFER");
+    assert!(
+        cleared_back,
+        "switching back to local should emit a clear frame"
+    );
+
+    // Switch back to `devbox:api` (reuses the standby connection!).
+    lc.send_cmd("space devbox:api");
+    let cleared_again = lc.wait_for("HELLO_REMOTE_BUFFER");
+    assert!(
+        cleared_again,
+        "switching back to remote should emit a clear frame"
+    );
+
+    // Edit the remote buffer and verify the change is visible on the remote server.
+    lc.send_key(Key::char('o'));
+    for c in "FROM_HUB".chars() {
+        lc.send_key(Key::char(c));
+    }
+    lc.send_key(Key {
+        code: KeyCode::Esc,
+        mods: Modifiers::default(),
+    });
+    lc.wait_for("FROM_HUB");
+    lc.send_cmd("w");
+    std::thread::sleep(Duration::from_millis(150));
+    let remote_saved = std::fs::read_to_string(remote_proj.join("remote.txt")).unwrap();
+    assert!(
+        remote_saved.contains("FROM_HUB"),
+        "expected remote file to contain FROM_HUB, got: {remote_saved:?}"
+    );
+
+    // Abruptly kill the remote server: hub must gracefully return client to local window!
+    remote.kill();
+    lc.wait_for("HELLO_LOCAL_BUFFER");
+    lc.wait_for("remote devbox:");
+}

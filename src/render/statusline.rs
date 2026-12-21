@@ -92,7 +92,14 @@ fn builtin(info: &StatusInfo, group: &dyn Fn(&str) -> Style) -> (Segments, Segme
         let (label, mode) = mode_name(info.mode, info.frozen, info.term);
         left.push((format!(" {label} "), group(&format!("Mode{mode}"))));
     }
-    if info.session != "default" {
+    if let Some(r) = info.remote {
+        let label = if info.session != "default" {
+            format!(" {r}/{}:", info.session)
+        } else {
+            format!(" {r}:")
+        };
+        left.push((label, group("StatusLineSession")));
+    } else if info.session != "default" {
         left.push((format!(" {}:", info.session), group("StatusLineSession")));
     }
     left.push((format!(" {}", info.space), group("StatusLineSpace")));
@@ -171,6 +178,7 @@ fn lua_segments(
     t.set("mode_label", label)?;
     t.set("focused", info.focused)?;
     t.set("width", width)?;
+    t.set("remote", info.remote)?;
     t.set("session", info.session)?;
     t.set("space", info.space)?;
     t.set("cwd", info.cwd.as_str())?;

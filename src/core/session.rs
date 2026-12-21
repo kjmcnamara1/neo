@@ -173,6 +173,10 @@ pub struct Window {
     pub image_previews: BTreeMap<PaneId, u32>,
     /// Preview pane -> image still converting off-thread for it.
     pub image_wanted: BTreeMap<PaneId, PathBuf>,
+    /// When viewed through a hub proxy, the hub's alias for this server.
+    pub peer_label: Option<String>,
+    /// When viewed through a hub proxy, the spaces visible on sibling peers.
+    pub peer_spaces: Vec<crate::core::remote::PeerSpace>,
     pub options: Options,
     pub layers: WindowLayers,
 }
@@ -508,6 +512,12 @@ pub struct Session {
     pub(crate) term_outbox: Vec<crate::term::TermOut>,
     /// Client window reassignments queued by space switches (`(from, to)`).
     pub(crate) window_switches: Vec<(WindowId, WindowId)>,
+    /// Known remote `neo` servers (configured or ad-hoc).
+    pub(crate) remotes: BTreeMap<String, crate::core::remote::RemoteEntry>,
+    /// Transport commands queued for the server's remote manager.
+    pub(crate) remote_outbox: Vec<crate::core::remote::RemoteOut>,
+    /// Peer-switch requests queued for the server proxy (`(from, target)`).
+    pub(crate) peer_switches: Vec<(WindowId, crate::core::remote::PeerTarget)>,
     clipboard_backend: crate::clipboard::ClipboardBackend,
     clipboard_outbox: Vec<(WindowId, bool, String)>,
     last_system_clipboard: HashMap<char, String>,
@@ -592,6 +602,9 @@ impl Session {
             term_spawns: Vec::new(),
             term_outbox: Vec::new(),
             window_switches: Vec::new(),
+            remotes: BTreeMap::new(),
+            remote_outbox: Vec::new(),
+            peer_switches: Vec::new(),
             clipboard_backend: crate::clipboard::ClipboardBackend::Memory,
             clipboard_outbox: Vec::new(),
             last_system_clipboard: HashMap::new(),
@@ -840,11 +853,31 @@ impl Session {
     }
 
     pub fn attach(&mut self, cwd: &Path, req: &SpaceRequest, width: u16, height: u16) -> WindowId {
-        let root = project_root(cwd);
-        let existing = match req {
-            SpaceRequest::Auto => self.spaces.values().find(|s| s.root == root).map(|s| s.id),
-            SpaceRequest::Named(n) => self.spaces.values().find(|s| &s.name == n).map(|s| s.id),
-            SpaceRequest::New => None,
+        let home_or_root = || {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| PathBuf::from("/"))
+        };
+        let (root, existing) = if cwd.as_os_str().is_empty() {
+            let existing = match req {
+                SpaceRequest::Auto => self
+                    .spaces
+                    .values()
+                    .max_by_key(|s| (self.space_last_used(s), std::cmp::Reverse(s.id)))
+                    .map(|s| s.id),
+                SpaceRequest::Named(n) => self.spaces.values().find(|s| &s.name == n).map(|s| s.id),
+                SpaceRequest::New => None,
+            };
+            (home_or_root(), existing)
+        } else {
+            let root = project_root(cwd);
+            let existing = match req {
+                SpaceRequest::Auto => self.spaces.values().find(|s| s.root == root).map(|s| s.id),
+                SpaceRequest::Named(n) => self.spaces.values().find(|s| &s.name == n).map(|s| s.id),
+                SpaceRequest::New => None,
+            };
+            (root, existing)
         };
         let space = existing.unwrap_or_else(|| {
             let name = match req {
@@ -942,6 +975,8 @@ impl Session {
                 image_wanted: BTreeMap::new(),
                 scroll_sync: Vec::new(),
                 cursor_seen: None,
+                peer_label: None,
+                peer_spaces: Vec::new(),
                 options: Options::default(),
                 layers: WindowLayers::default(),
             },
@@ -1579,6 +1614,7 @@ impl Session {
             self.config = c;
             Ok(())
         });
+        self.sync_config_remotes();
         remember(&mut self.config_error, "config", toml);
         let lua = crate::lua::load_init(self, &dir);
         remember(&mut self.init_error, "init.lua", lua);
@@ -2014,6 +2050,324 @@ impl Session {
         std::mem::take(&mut self.window_switches)
     }
 
+    pub fn remotes(&self) -> impl Iterator<Item = &crate::core::remote::RemoteEntry> {
+        self.remotes.values()
+    }
+
+    pub fn remote(&self, name: &str) -> Option<&crate::core::remote::RemoteEntry> {
+        self.remotes.get(name)
+    }
+
+    pub fn local_space_infos(&self) -> Vec<crate::core::remote::RemoteSpaceInfo> {
+        self.spaces
+            .values()
+            .map(|sp| crate::core::remote::RemoteSpaceInfo {
+                id: sp.id.0,
+                name: sp.name.clone(),
+                root: sp.root.display().to_string(),
+                modified: sp
+                    .buffers
+                    .iter()
+                    .any(|id| self.buffer(*id).is_some_and(|b| b.modified())),
+                windows: sp.windows.len(),
+                attached: sp
+                    .windows
+                    .iter()
+                    .filter(|wid| self.window(**wid).is_some_and(|x| x.is_attached()))
+                    .count(),
+                buffers: sp
+                    .buffers
+                    .iter()
+                    .filter(|id| self.buffer(**id).is_some_and(|b| b.items.is_none()))
+                    .count(),
+                branch: sp.git.as_ref().map(|g| g.branch.clone()),
+                last_used: self.space_last_used(sp),
+            })
+            .collect()
+    }
+
+    pub fn peer_spaces_for_remote(
+        &self,
+        target_remote: &str,
+    ) -> Vec<crate::core::remote::PeerSpace> {
+        use crate::core::remote::{PeerHost, PeerSpace};
+        let mut out = Vec::new();
+        for sp in self.local_space_infos() {
+            out.push(PeerSpace {
+                host: PeerHost::Local,
+                session: self.name.clone(),
+                space: sp,
+            });
+        }
+        for (name, entry) in &self.remotes {
+            if name == target_remote {
+                continue;
+            }
+            let session = entry
+                .remote_session
+                .clone()
+                .unwrap_or_else(|| entry.spec.session.clone());
+            for sp in &entry.spaces {
+                out.push(PeerSpace {
+                    host: PeerHost::Remote(name.clone()),
+                    session: session.clone(),
+                    space: sp.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn visible_peer_spaces(&self, w: WindowId) -> Vec<crate::core::remote::PeerSpace> {
+        use crate::core::remote::{PeerHost, PeerSpace};
+        if let Some(win) = self.window(w)
+            && win.peer_label.is_some()
+        {
+            return win.peer_spaces.clone();
+        }
+        let mut out = Vec::new();
+        for (name, entry) in &self.remotes {
+            let session = entry
+                .remote_session
+                .clone()
+                .unwrap_or_else(|| entry.spec.session.clone());
+            for sp in &entry.spaces {
+                out.push(PeerSpace {
+                    host: PeerHost::Remote(name.clone()),
+                    session: session.clone(),
+                    space: sp.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn set_window_peer_context(
+        &mut self,
+        w: WindowId,
+        label: Option<String>,
+        peers: Vec<crate::core::remote::PeerSpace>,
+    ) {
+        if let Some(win) = self.windows.get_mut(&w) {
+            win.peer_label = label;
+            win.peer_spaces = peers;
+        }
+    }
+
+    pub fn take_remote_outbox(&mut self) -> Vec<crate::core::remote::RemoteOut> {
+        std::mem::take(&mut self.remote_outbox)
+    }
+
+    pub fn take_peer_switches(&mut self) -> Vec<(WindowId, crate::core::remote::PeerTarget)> {
+        std::mem::take(&mut self.peer_switches)
+    }
+
+    pub(crate) fn sync_config_remotes(&mut self) {
+        use crate::core::remote::{RemoteEntry, RemoteState};
+        for (name, spec) in &self.config.remote {
+            match self.remotes.get_mut(name) {
+                Some(entry) => {
+                    if matches!(
+                        entry.state,
+                        RemoteState::Disconnected | RemoteState::Error(_)
+                    ) {
+                        entry.spec = spec.clone();
+                    }
+                }
+                None => {
+                    self.remotes.insert(
+                        name.clone(),
+                        RemoteEntry {
+                            name: name.clone(),
+                            spec: spec.clone(),
+                            state: RemoteState::Disconnected,
+                            remote_session: None,
+                            spaces: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn remote_input(&mut self, input: crate::core::remote::RemoteIn) {
+        use crate::core::remote::{RemoteIn, RemoteState};
+        match input {
+            RemoteIn::Connected { name, session } => {
+                if let Some(entry) = self.remotes.get_mut(&name) {
+                    entry.state = RemoteState::Connected;
+                    entry.remote_session = Some(session);
+                }
+            }
+            RemoteIn::Spaces {
+                name,
+                session,
+                spaces,
+            } => {
+                if let Some(entry) = self.remotes.get_mut(&name) {
+                    entry.state = RemoteState::Connected;
+                    entry.remote_session = Some(session);
+                    entry.spaces = spaces;
+                }
+            }
+            RemoteIn::Error { name, error } => {
+                if let Some(entry) = self.remotes.get_mut(&name) {
+                    entry.state = RemoteState::Error(error);
+                    entry.spaces.clear();
+                }
+            }
+            RemoteIn::Disconnected(name) => {
+                if let Some(entry) = self.remotes.get_mut(&name) {
+                    entry.state = RemoteState::Disconnected;
+                    entry.spaces.clear();
+                }
+            }
+        }
+    }
+
+    pub fn connect_remote(
+        &mut self,
+        target: &str,
+        session: Option<&str>,
+        command: Option<String>,
+    ) -> Result<String, String> {
+        use crate::core::remote::{
+            RemoteEntry, RemoteOut, RemoteSpec, RemoteState, sanitize_remote_name,
+        };
+        let target = target.trim();
+        if target.is_empty() {
+            return Err("usage: :connect <host> [session]".to_string());
+        }
+        let (name, mut spec) = if let Some(entry) = self.remotes.get(target) {
+            (entry.name.clone(), entry.spec.clone())
+        } else {
+            let name = sanitize_remote_name(target);
+            (name, RemoteSpec::new(target))
+        };
+        if let Some(s) = session {
+            spec.session = s.to_string();
+        }
+        if let Some(c) = command {
+            spec.command = Some(c);
+        }
+        spec.validate(&name)?;
+        match self.remotes.get_mut(&name) {
+            Some(entry) => {
+                entry.spec = spec.clone();
+                if !matches!(entry.state, RemoteState::Connected) {
+                    entry.state = RemoteState::Connecting;
+                }
+            }
+            None => {
+                self.remotes.insert(
+                    name.clone(),
+                    RemoteEntry {
+                        name: name.clone(),
+                        spec: spec.clone(),
+                        state: RemoteState::Connecting,
+                        remote_session: None,
+                        spaces: Vec::new(),
+                    },
+                );
+            }
+        }
+        self.remote_outbox.push(RemoteOut::Connect { name, spec });
+        let ret = self
+            .remote_outbox
+            .last()
+            .and_then(|o| match o {
+                RemoteOut::Connect { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .unwrap();
+        Ok(ret)
+    }
+
+    pub fn disconnect_remote(&mut self, name: &str) -> Result<(), String> {
+        use crate::core::remote::{RemoteOut, RemoteState};
+        let name = name.trim();
+        let Some(entry) = self.remotes.get_mut(name) else {
+            return Err(format!("unknown remote: {name}"));
+        };
+        entry.state = RemoteState::Disconnected;
+        entry.spaces.clear();
+        self.remote_outbox
+            .push(RemoteOut::Disconnect(name.to_string()));
+        Ok(())
+    }
+
+    pub fn refresh_remotes(&mut self, name: Option<&str>) {
+        use crate::core::remote::{RemoteOut, RemoteState};
+        match name {
+            Some(n) => {
+                let Some(entry) = self.remotes.get_mut(n) else {
+                    return;
+                };
+                match entry.state {
+                    RemoteState::Connected => {
+                        self.remote_outbox.push(RemoteOut::Refresh(n.to_string()));
+                    }
+                    RemoteState::Connecting => {}
+                    RemoteState::Disconnected | RemoteState::Error(_) => {
+                        entry.state = RemoteState::Connecting;
+                        self.remote_outbox.push(RemoteOut::Connect {
+                            name: n.to_string(),
+                            spec: entry.spec.clone(),
+                        });
+                    }
+                }
+            }
+            None => {
+                let actions: Vec<RemoteOut> = self
+                    .remotes
+                    .values_mut()
+                    .filter_map(|entry| match entry.state {
+                        RemoteState::Connected => Some(RemoteOut::Refresh(entry.name.clone())),
+                        RemoteState::Connecting => None,
+                        RemoteState::Disconnected | RemoteState::Error(_) => {
+                            entry.state = RemoteState::Connecting;
+                            Some(RemoteOut::Connect {
+                                name: entry.name.clone(),
+                                spec: entry.spec.clone(),
+                            })
+                        }
+                    })
+                    .collect();
+                self.remote_outbox.extend(actions);
+            }
+        }
+    }
+
+    pub fn request_peer_switch(
+        &mut self,
+        from: WindowId,
+        target: crate::core::remote::PeerTarget,
+    ) -> Result<(), String> {
+        use crate::core::remote::PeerHost;
+        let is_remote = self
+            .window(from)
+            .ok_or_else(|| "window closed".to_string())?
+            .peer_label
+            .is_some();
+        if !is_remote {
+            match &target.host {
+                PeerHost::Local => {
+                    if let Some(sp) = target.space {
+                        self.switch_space_target(from, &sp)?;
+                    }
+                    return Ok(());
+                }
+                PeerHost::Remote(name) => {
+                    if !self.remotes.contains_key(name) {
+                        return Err(format!("unknown remote: {name}"));
+                    }
+                }
+            }
+        }
+        self.peer_switches.push((from, target));
+        Ok(())
+    }
+
     pub(crate) fn window_after(&self, mut w: WindowId, since: usize) -> WindowId {
         for &(from, to) in &self.window_switches[since..] {
             if from == w {
@@ -2169,6 +2523,59 @@ impl Session {
             && self.spaces.contains_key(&SpaceId(n))
         {
             return self.switch_space(w, SpaceId(n));
+        }
+        let is_remote = self.window(w).is_some_and(|win| win.peer_label.is_some());
+        if let Some((prefix, space)) = crate::core::remote::parse_peer_target(arg) {
+            if prefix == "local" && is_remote {
+                self.request_peer_switch(
+                    w,
+                    crate::core::remote::PeerTarget {
+                        host: crate::core::remote::PeerHost::Local,
+                        space,
+                    },
+                )?;
+                return Ok(w);
+            }
+            let known_peer = (!is_remote && self.remotes.contains_key(&prefix))
+                || self
+                    .visible_peer_spaces(w)
+                    .iter()
+                    .any(|p| p.host.label() == prefix);
+            if known_peer {
+                self.request_peer_switch(
+                    w,
+                    crate::core::remote::PeerTarget {
+                        host: crate::core::remote::PeerHost::Remote(prefix),
+                        space,
+                    },
+                )?;
+                return Ok(w);
+            }
+        }
+        if arg == "local" && is_remote {
+            self.request_peer_switch(
+                w,
+                crate::core::remote::PeerTarget {
+                    host: crate::core::remote::PeerHost::Local,
+                    space: None,
+                },
+            )?;
+            return Ok(w);
+        }
+        let bare_peer = (!is_remote && self.remotes.contains_key(arg))
+            || self
+                .visible_peer_spaces(w)
+                .iter()
+                .any(|p| p.host.label() == arg);
+        if bare_peer {
+            self.request_peer_switch(
+                w,
+                crate::core::remote::PeerTarget {
+                    host: crate::core::remote::PeerHost::Remote(arg.to_string()),
+                    space: None,
+                },
+            )?;
+            return Ok(w);
         }
         let cur_root = self
             .windows

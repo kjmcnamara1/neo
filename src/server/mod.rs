@@ -14,11 +14,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod lsp;
+mod remote;
 mod term;
 
 use crate::core::action::Action;
-use crate::core::ids::{BufferId, WindowId};
-use crate::core::session::{InstallOutcome, InstallRequest, Session};
+use crate::core::ids::{BufferId, SpaceId, WindowId};
+use crate::core::remote::{PeerHost, PeerSpace, PeerTarget, RemoteIn, RemoteOut};
+use crate::core::session::{InstallOutcome, InstallRequest, Session, SpaceRequest};
 use crate::lsp::{self as lsp_model, LspIn};
 use crate::paths::normalize_path;
 use crate::protocol::{ClientMsg, ServerMsg, handshake, read_msg, write_msg};
@@ -59,10 +61,43 @@ enum Event {
     Term(crate::core::ids::BufferId, crate::term::TermIn),
     /// An image conversion ended.
     Image(crate::graphics::ImageLoad, Result<Vec<u8>, String>),
+    /// A remote `neo` server connection connected, sent a message, or died.
+    Remote(remote::RemoteEvent),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClientTarget {
+    Unattached,
+    Local(WindowId),
+    Remote {
+        conn: remote::ConnId,
+        name: String,
+        return_window: WindowId,
+        return_space: SpaceId,
+        width: u16,
+        height: u16,
+        graphics: bool,
+        scroll_margins: bool,
+        nested_mux: bool,
+        multi_cursors: bool,
+        needs_clear: bool,
+    },
+}
+
+impl ClientTarget {
+    fn local_window(&self) -> Option<WindowId> {
+        match self {
+            ClientTarget::Local(w) => Some(*w),
+            _ => None,
+        }
+    }
 }
 
 struct Client {
-    window: Option<WindowId>,
+    target: ClientTarget,
+    pending_peer_context: Option<(Option<String>, Vec<PeerSpace>)>,
+    raw_env: Vec<(String, String)>,
+    raw_cli: Vec<(String, String)>,
     tx: SyncSender<ServerMsg>,
     writer: JoinHandle<()>,
     /// A handle on the socket, to unblock a stuck writer at shutdown.
@@ -267,6 +302,8 @@ impl Server {
             .and_then(|s| s.parse::<u64>().ok())
             .map(Duration::from_millis);
         let mut clients: HashMap<ClientId, Client> = HashMap::new();
+        let mut remotes = remote::RemoteProcs::new(finders_tx.clone());
+        let mut pending_attaches: HashMap<String, Vec<(ClientId, Option<String>)>> = HashMap::new();
         let mut job_stdins: HashMap<u64, mpsc::Sender<Vec<u8>>> = HashMap::new();
         let mut job_threads: Vec<JoinHandle<()>> = Vec::new();
         let mut installs =
@@ -304,21 +341,34 @@ impl Server {
             let mut pending_out: Vec<Event> = Vec::new();
             let flush_out = |out: &mut Vec<Event>,
                              session: &mut Session,
-                             clients: &mut HashMap<ClientId, Client>| {
+                             clients: &mut HashMap<ClientId, Client>,
+                             remotes: &mut remote::RemoteProcs,
+                             pending_attaches: &mut HashMap<
+                String,
+                Vec<(ClientId, Option<String>)>,
+            >| {
                 if out.is_empty() {
                     return;
                 }
                 for event in out.drain(..) {
-                    handle_event(session, clients, event);
+                    handle_event(session, clients, remotes, pending_attaches, event);
                 }
                 apply_window_switches(session, clients);
+                drain_remote_outbox(session, clients, remotes, pending_attaches);
+                drain_peer_switches(session, clients, remotes, pending_attaches);
             };
             let mut finished = Vec::new();
             let mut next = first;
             let mut handled = 0;
             while let Some(event) = next.take() {
                 if let Some(event) = merge_output(&mut pending_out, event) {
-                    flush_out(&mut pending_out, &mut session, &mut clients);
+                    flush_out(
+                        &mut pending_out,
+                        &mut session,
+                        &mut clients,
+                        &mut remotes,
+                        &mut pending_attaches,
+                    );
                     if let Event::Job(id, _) = &event {
                         job_stdins.remove(id);
                     }
@@ -326,7 +376,13 @@ impl Server {
                         finished.push(lang.clone());
                     }
                     let t0 = slow_ms.map(|_| Instant::now());
-                    handle_event(&mut session, &mut clients, event);
+                    handle_event(
+                        &mut session,
+                        &mut clients,
+                        &mut remotes,
+                        &mut pending_attaches,
+                        event,
+                    );
                     if let (Some(limit), Some(t0)) = (slow_ms, t0) {
                         let d = t0.elapsed();
                         if d >= limit {
@@ -334,17 +390,47 @@ impl Server {
                         }
                     }
                     apply_window_switches(&mut session, &mut clients);
+                    drain_remote_outbox(
+                        &mut session,
+                        &mut clients,
+                        &mut remotes,
+                        &mut pending_attaches,
+                    );
+                    drain_peer_switches(
+                        &mut session,
+                        &mut clients,
+                        &mut remotes,
+                        &mut pending_attaches,
+                    );
                 }
                 handled += 1;
                 if handled < MAX_BATCH && !session.is_finished() {
                     next = events.try_recv().ok();
                 }
             }
-            flush_out(&mut pending_out, &mut session, &mut clients);
+            flush_out(
+                &mut pending_out,
+                &mut session,
+                &mut clients,
+                &mut remotes,
+                &mut pending_attaches,
+            );
             if disk_check_due.is_some_and(|d| d <= Instant::now()) {
                 session.check_disk_changes();
                 disk_check_due = None;
             }
+            drain_remote_outbox(
+                &mut session,
+                &mut clients,
+                &mut remotes,
+                &mut pending_attaches,
+            );
+            drain_peer_switches(
+                &mut session,
+                &mut clients,
+                &mut remotes,
+                &mut pending_attaches,
+            );
             let t0 = slow_ms.map(|_| Instant::now());
             let quit = reconcile(&mut session, &mut clients);
             if let (Some(limit), Some(t0)) = (slow_ms, t0) {
@@ -414,6 +500,19 @@ impl Server {
             }
             drain_lsp(&mut session, &mut procs);
             drain_term(&mut session, &mut terms);
+            drain_remote_outbox(
+                &mut session,
+                &mut clients,
+                &mut remotes,
+                &mut pending_attaches,
+            );
+            drain_peer_switches(
+                &mut session,
+                &mut clients,
+                &mut remotes,
+                &mut pending_attaches,
+            );
+            push_peer_spaces(&session, &mut remotes);
             if let Some(s) = &mut saver {
                 s.tick(&session, handled > 0);
             }
@@ -426,6 +525,7 @@ impl Server {
         session.lsp_shutdown_all();
         drain_lsp(&mut session, &mut procs);
         procs.shutdown();
+        remotes.shutdown();
         // Each job thread kills its process group once it sees `cancel`.
         for job in session.jobs.values() {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -797,13 +897,383 @@ fn client_writer(rx: Receiver<ServerMsg>, mut stream: UnixStream) {
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
-fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, event: Event) {
+fn push_peer_spaces(session: &Session, remotes: &mut remote::RemoteProcs) {
+    for (conn, name, _) in remotes.attached_conns() {
+        let peers = session.peer_spaces_for_remote(&name);
+        let label = Some(name);
+        let changed = remotes
+            .get(conn)
+            .is_some_and(|c| c.last_peer_context.as_ref() != Some(&(label.clone(), peers.clone())));
+        if changed {
+            let msg = ClientMsg::PeerSpaces {
+                label: label.clone(),
+                peers: peers.clone(),
+            };
+            if remotes.send(conn, msg)
+                && let Some(c) = remotes.get_mut(conn)
+            {
+                c.last_peer_context = Some((label, peers));
+            }
+        }
+    }
+}
+
+fn drain_remote_outbox(
+    session: &mut Session,
+    clients: &mut HashMap<ClientId, Client>,
+    remotes: &mut remote::RemoteProcs,
+    pending_attaches: &mut HashMap<String, Vec<(ClientId, Option<String>)>>,
+) {
+    for out in session.take_remote_outbox() {
+        match out {
+            RemoteOut::Connect { name, spec } => {
+                if remotes.standby_conn(&name).is_some() {
+                    remotes.refresh(&name);
+                    let r_session = session
+                        .remote(&name)
+                        .and_then(|e| e.remote_session.clone())
+                        .unwrap_or_else(|| spec.session.clone());
+                    session.remote_input(RemoteIn::Connected {
+                        name,
+                        session: r_session,
+                    });
+                } else if !remotes.is_connecting(&name) {
+                    remotes.connect(name, spec);
+                }
+            }
+            RemoteOut::Disconnect(name) => {
+                pending_attaches.remove(&name);
+                for (_, attached_cid) in remotes.disconnect(&name) {
+                    if let Some(cid) = attached_cid {
+                        let msg = format!("disconnected from {name}");
+                        return_client_to_local(session, clients, cid, None, Some(msg), false);
+                    }
+                }
+            }
+            RemoteOut::Refresh(name) => remotes.refresh(&name),
+            RemoteOut::RefreshAll => remotes.refresh_all(),
+        }
+    }
+}
+
+fn drain_peer_switches(
+    session: &mut Session,
+    clients: &mut HashMap<ClientId, Client>,
+    remotes: &mut remote::RemoteProcs,
+    pending_attaches: &mut HashMap<String, Vec<(ClientId, Option<String>)>>,
+) {
+    for (from_w, target) in session.take_peer_switches() {
+        let is_remote = session
+            .window(from_w)
+            .is_some_and(|w| w.peer_label.is_some());
+        let cids: Vec<ClientId> = clients
+            .iter()
+            .filter(|(_, c)| c.target.local_window() == Some(from_w))
+            .map(|(id, _)| *id)
+            .collect();
+        for cid in cids {
+            if is_remote {
+                if let Some(client) = clients.get_mut(&cid) {
+                    let _ = client.tx.try_send(ServerMsg::SwitchPeer(target.clone()));
+                    client.target = ClientTarget::Unattached;
+                    client.last = None;
+                    client.last_cursor = None;
+                    client.last_images.clear();
+                    client.sent_images.clear();
+                    client.last_extra_cursors.clear();
+                }
+                session.detach(from_w);
+            } else {
+                switch_client_to_peer(
+                    session,
+                    clients,
+                    remotes,
+                    pending_attaches,
+                    cid,
+                    target.clone(),
+                );
+            }
+        }
+    }
+}
+
+fn reset_client_frame(client: &mut Client) {
+    client.last = None;
+    client.last_cursor = None;
+    client.last_images.clear();
+    client.sent_images.clear();
+    client.last_extra_cursors.clear();
+}
+
+fn attach_client_to_remote(
+    session: &mut Session,
+    clients: &mut HashMap<ClientId, Client>,
+    remotes: &mut remote::RemoteProcs,
+    cid: ClientId,
+    conn: remote::ConnId,
+    name: String,
+    space: Option<String>,
+) {
+    let Some(client) = clients.get_mut(&cid) else {
+        return;
+    };
+    let (
+        return_window,
+        return_space,
+        width,
+        height,
+        graphics,
+        scroll_margins,
+        nested_mux,
+        multi_cursors,
+    ) = match std::mem::replace(&mut client.target, ClientTarget::Unattached) {
+        ClientTarget::Local(w) => {
+            let Some(win) = session.window(w) else {
+                client.target = ClientTarget::Local(w);
+                return;
+            };
+            let saved = (
+                w,
+                win.space,
+                win.width,
+                win.height,
+                win.graphics,
+                win.scroll_margins,
+                win.nested_mux,
+                win.multi_cursors,
+            );
+            session.detach(w);
+            saved
+        }
+        ClientTarget::Remote {
+            conn: old_conn,
+            return_window,
+            return_space,
+            width,
+            height,
+            graphics,
+            scroll_margins,
+            nested_mux,
+            multi_cursors,
+            ..
+        } => {
+            remotes.send(old_conn, ClientMsg::Detach);
+            remotes.send(old_conn, ClientMsg::ListSpaces);
+            remotes.set_standby(old_conn);
+            (
+                return_window,
+                return_space,
+                width,
+                height,
+                graphics,
+                scroll_margins,
+                nested_mux,
+                multi_cursors,
+            )
+        }
+        ClientTarget::Unattached => return,
+    };
+
+    let peers = session.peer_spaces_for_remote(&name);
+    let label = Some(name.clone());
+    remotes.send(
+        conn,
+        ClientMsg::PeerSpaces {
+            label: label.clone(),
+            peers: peers.clone(),
+        },
+    );
+    if let Some(c) = remotes.get_mut(conn) {
+        c.last_peer_context = Some((label, peers));
+    }
+    let req = match space {
+        Some(s) => SpaceRequest::Named(s),
+        None => SpaceRequest::Auto,
+    };
+    remotes.send(
+        conn,
+        ClientMsg::Hello {
+            cwd: PathBuf::new(),
+            space: req,
+            files: Vec::new(),
+            width,
+            height,
+            env: client.raw_env.clone(),
+            cli: client.raw_cli.clone(),
+            graphics,
+            scroll_margins,
+            nested_mux,
+            multi_cursors,
+        },
+    );
+    remotes.set_attached(conn, cid);
+    reset_client_frame(client);
+    client.target = ClientTarget::Remote {
+        conn,
+        name,
+        return_window,
+        return_space,
+        width,
+        height,
+        graphics,
+        scroll_margins,
+        nested_mux,
+        multi_cursors,
+        needs_clear: true,
+    };
+}
+
+fn return_client_to_local(
+    session: &mut Session,
+    clients: &mut HashMap<ClientId, Client>,
+    cid: ClientId,
+    space: Option<String>,
+    message: Option<String>,
+    is_error: bool,
+) {
+    let Some(client) = clients.get_mut(&cid) else {
+        return;
+    };
+    let (return_window, width, height, graphics, scroll_margins, nested_mux, multi_cursors) =
+        match std::mem::replace(&mut client.target, ClientTarget::Unattached) {
+            ClientTarget::Remote {
+                return_window,
+                width,
+                height,
+                graphics,
+                scroll_margins,
+                nested_mux,
+                multi_cursors,
+                ..
+            } => (
+                return_window,
+                width,
+                height,
+                graphics,
+                scroll_margins,
+                nested_mux,
+                multi_cursors,
+            ),
+            other => {
+                client.target = other;
+                return;
+            }
+        };
+
+    let mut w = if session.window(return_window).is_some() {
+        if let Some(win) = session.window_mut(return_window) {
+            win.detached_at = None;
+            win.width = width;
+            win.height = height;
+            win.graphics = graphics;
+            win.scroll_margins = scroll_margins;
+            win.nested_mux = nested_mux;
+            win.multi_cursors = multi_cursors;
+        }
+        session.recompute_options(return_window);
+        session.ensure_cursor_visible(return_window);
+        return_window
+    } else {
+        let req = match &space {
+            Some(s) => SpaceRequest::Named(s.clone()),
+            None => SpaceRequest::Auto,
+        };
+        let nw = session.attach(&PathBuf::new(), &req, width, height);
+        session.set_window_graphics(nw, graphics);
+        session.set_window_scroll_caps(nw, scroll_margins, nested_mux);
+        if let Some(win) = session.window_mut(nw) {
+            win.multi_cursors = multi_cursors;
+        }
+        session.set_overrides(nw, &client.raw_env, &client.raw_cli);
+        nw
+    };
+
+    if let Some(sp) = space {
+        match session.switch_space_target(w, &sp) {
+            Ok(nw) => w = nw,
+            Err(e) => session.push_error(w, e),
+        }
+    }
+    if let Some(msg) = message {
+        if is_error {
+            session.push_error(w, msg);
+        } else {
+            session.set_message(w, msg, false);
+        }
+    }
+    client.target = ClientTarget::Local(w);
+    reset_client_frame(client);
+}
+
+fn switch_client_to_peer(
+    session: &mut Session,
+    clients: &mut HashMap<ClientId, Client>,
+    remotes: &mut remote::RemoteProcs,
+    pending_attaches: &mut HashMap<String, Vec<(ClientId, Option<String>)>>,
+    cid: ClientId,
+    target: PeerTarget,
+) {
+    match target.host {
+        PeerHost::Local => {
+            if let Some(client) = clients.get(&cid) {
+                match &client.target {
+                    ClientTarget::Remote { conn, .. } => {
+                        let old_conn = *conn;
+                        remotes.send(old_conn, ClientMsg::Detach);
+                        remotes.send(old_conn, ClientMsg::ListSpaces);
+                        remotes.set_standby(old_conn);
+                        return_client_to_local(session, clients, cid, target.space, None, false);
+                    }
+                    ClientTarget::Local(w) => {
+                        let w = *w;
+                        if let Some(sp) = target.space
+                            && let Err(e) = session.switch_space_target(w, &sp)
+                        {
+                            session.push_error(w, e);
+                        }
+                    }
+                    ClientTarget::Unattached => {}
+                }
+            }
+        }
+        PeerHost::Remote(name) => {
+            if let Some(conn) = remotes.standby_conn(&name) {
+                attach_client_to_remote(session, clients, remotes, cid, conn, name, target.space);
+                return;
+            }
+            let Some(spec) = session.remote(&name).map(|e| e.spec.clone()) else {
+                if let Some(w) = clients.get(&cid).and_then(|c| c.target.local_window()) {
+                    session.push_error(w, format!("unknown remote: {name}"));
+                }
+                return;
+            };
+            pending_attaches
+                .entry(name.clone())
+                .or_default()
+                .push((cid, target.space));
+            if !remotes.is_connecting(&name) {
+                remotes.connect(name, spec);
+            }
+        }
+    }
+}
+
+fn handle_event(
+    session: &mut Session,
+    clients: &mut HashMap<ClientId, Client>,
+    remotes: &mut remote::RemoteProcs,
+    pending_attaches: &mut HashMap<String, Vec<(ClientId, Option<String>)>>,
+    event: Event,
+) {
     match event {
         Event::Connected(id, tx, writer, ctl) => {
             clients.insert(
                 id,
                 Client {
-                    window: None,
+                    target: ClientTarget::Unattached,
+                    pending_peer_context: None,
+                    raw_env: Vec::new(),
+                    raw_cli: Vec::new(),
                     tx,
                     writer,
                     ctl,
@@ -819,13 +1289,200 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
             );
         }
         Event::Gone(id) => {
-            if let Some(client) = clients.remove(&id)
-                && let Some(w) = client.window
-                && session.window(w).is_some()
-            {
-                session.detach(w);
+            if let Some(client) = clients.remove(&id) {
+                match client.target {
+                    ClientTarget::Local(w) => {
+                        if session.window(w).is_some() {
+                            session.detach(w);
+                        }
+                    }
+                    ClientTarget::Remote { conn, .. } => {
+                        remotes.send(conn, ClientMsg::Detach);
+                        remotes.send(conn, ClientMsg::ListSpaces);
+                        remotes.set_standby(conn);
+                    }
+                    ClientTarget::Unattached => {}
+                }
+            }
+            for queue in pending_attaches.values_mut() {
+                queue.retain(|(cid, _)| *cid != id);
             }
         }
+        Event::Remote(ev) => match ev {
+            remote::RemoteEvent::Connected {
+                conn,
+                name,
+                session: r_session,
+            } => {
+                if let Some(c) = remotes.get_mut(conn) {
+                    c.state = remote::ConnState::Standby;
+                    c.remote_session = Some(r_session.clone());
+                } else {
+                    return;
+                }
+                session.remote_input(RemoteIn::Connected {
+                    name: name.clone(),
+                    session: r_session,
+                });
+                if let Some(mut waiters) = pending_attaches.remove(&name) {
+                    if let Some((cid, space)) = waiters.first().cloned() {
+                        waiters.remove(0);
+                        if clients.contains_key(&cid) {
+                            attach_client_to_remote(
+                                session,
+                                clients,
+                                remotes,
+                                cid,
+                                conn,
+                                name.clone(),
+                                space,
+                            );
+                        }
+                    }
+                    if !waiters.is_empty()
+                        && let Some(spec) = session.remote(&name).map(|e| e.spec.clone())
+                    {
+                        pending_attaches.insert(name.clone(), waiters);
+                        remotes.connect(name, spec);
+                    }
+                }
+            }
+            remote::RemoteEvent::Msg(conn, msg) => {
+                let Some((name, attached_cid)) = remotes.get(conn).map(|c| {
+                    let cid = match c.state {
+                        remote::ConnState::Attached(cid) => Some(cid),
+                        _ => None,
+                    };
+                    (c.name.clone(), cid)
+                }) else {
+                    return;
+                };
+                match msg {
+                    ServerMsg::Spaces {
+                        session: r_session,
+                        spaces,
+                    } => {
+                        if let Some(c) = remotes.get_mut(conn) {
+                            c.remote_session = Some(r_session.clone());
+                        }
+                        session.remote_input(RemoteIn::Spaces {
+                            name,
+                            session: r_session,
+                            spaces,
+                        });
+                    }
+                    ServerMsg::Draw {
+                        mut clear,
+                        cells,
+                        cursor,
+                        cursor_shape,
+                        cursor_color,
+                        cursor_blink,
+                        images,
+                        uploads,
+                        scrolls,
+                        extra_cursors,
+                        extra_cursor_fg,
+                        extra_cursor_bg,
+                    } => {
+                        if let Some(cid) = attached_cid
+                            && let Some(client) = clients.get_mut(&cid)
+                        {
+                            if let ClientTarget::Remote { needs_clear, .. } = &mut client.target
+                                && *needs_clear
+                            {
+                                clear = true;
+                                *needs_clear = false;
+                            }
+                            let _ = client.tx.try_send(ServerMsg::Draw {
+                                clear,
+                                cells,
+                                cursor,
+                                cursor_shape,
+                                cursor_color,
+                                cursor_blink,
+                                images,
+                                uploads,
+                                scrolls,
+                                extra_cursors,
+                                extra_cursor_fg,
+                                extra_cursor_bg,
+                            });
+                        }
+                    }
+                    ServerMsg::ClipboardSet { primary, text } => {
+                        if let Some(cid) = attached_cid
+                            && let Some(client) = clients.get(&cid)
+                        {
+                            let _ = client
+                                .tx
+                                .try_send(ServerMsg::ClipboardSet { primary, text });
+                        }
+                    }
+                    ServerMsg::SwitchPeer(target) => {
+                        remotes.send(conn, ClientMsg::Detach);
+                        remotes.send(conn, ClientMsg::ListSpaces);
+                        remotes.set_standby(conn);
+                        if let Some(cid) = attached_cid {
+                            switch_client_to_peer(
+                                session,
+                                clients,
+                                remotes,
+                                pending_attaches,
+                                cid,
+                                target,
+                            );
+                        }
+                    }
+                    ServerMsg::Exit { error } => {
+                        remotes.remove(conn);
+                        if let Some(cid) = attached_cid {
+                            let (msg, is_err) = match &error {
+                                Some(e) => (format!("remote {name}: {e}"), true),
+                                None => (format!("remote {name}: closed connection"), false),
+                            };
+                            return_client_to_local(session, clients, cid, None, Some(msg), is_err);
+                        }
+                        if !remotes.has_conn(&name) {
+                            match error {
+                                Some(e) => session.remote_input(RemoteIn::Error { name, error: e }),
+                                None => session.remote_input(RemoteIn::Disconnected(name)),
+                            }
+                        }
+                    }
+                }
+            }
+            remote::RemoteEvent::Gone { conn, name, error } => {
+                let attached_cid = remotes.remove(conn).and_then(|c| match c.state {
+                    remote::ConnState::Attached(cid) => Some(cid),
+                    _ => None,
+                });
+                if let Some(cid) = attached_cid {
+                    return_client_to_local(
+                        session,
+                        clients,
+                        cid,
+                        None,
+                        Some(format!("remote {name}: {error}")),
+                        true,
+                    );
+                }
+                if !remotes.has_conn(&name) {
+                    session.remote_input(RemoteIn::Error {
+                        name: name.clone(),
+                        error: error.clone(),
+                    });
+                    if let Some(waiters) = pending_attaches.remove(&name) {
+                        for (cid, _) in waiters {
+                            if let Some(w) = clients.get(&cid).and_then(|c| c.target.local_window())
+                            {
+                                session.push_error(w, format!("remote {name}: {error}"));
+                            }
+                        }
+                    }
+                }
+            }
+        },
         Event::InstallDone(lang, outcome) => session.install_finished(&lang, outcome),
         Event::Lsp(id, input) => session.lsp_input(id, input),
         Event::Finder(id, msg) => session.finder_input(id, msg),
@@ -853,7 +1510,7 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     nested_mux,
                     multi_cursors,
                 } => {
-                    if client.window.is_some() {
+                    if !matches!(client.target, ClientTarget::Unattached) {
                         return;
                     }
                     let w = session.attach(&cwd, &space, width.min(MAX_DIM), height.min(MAX_DIM));
@@ -862,7 +1519,12 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     if let Some(win) = session.window_mut(w) {
                         win.multi_cursors = multi_cursors;
                     }
-                    client.window = Some(w);
+                    if let Some((label, peers)) = client.pending_peer_context.take() {
+                        session.set_window_peer_context(w, label, peers);
+                    }
+                    client.target = ClientTarget::Local(w);
+                    client.raw_env = env.clone();
+                    client.raw_cli = cli.clone();
                     // Errors are shown on the window by set_overrides.
                     session.set_overrides(w, &env, &cli);
                     client.last = None;
@@ -873,14 +1535,42 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                         }
                     }
                 }
-                ClientMsg::Key(key) => {
-                    let Some(w) = client.window else { return };
-                    session.handle_key(w, key);
+                ClientMsg::ListSpaces => {
+                    let _ = client.tx.try_send(ServerMsg::Spaces {
+                        session: session.name.clone(),
+                        spaces: session.local_space_infos(),
+                    });
                 }
-                ClientMsg::Mouse(m) => {
-                    let Some(w) = client.window else { return };
-                    session.handle_mouse(w, m);
+                ClientMsg::PeerSpaces { label, peers } => match client.target {
+                    ClientTarget::Local(w) => {
+                        session.set_window_peer_context(w, label, peers);
+                    }
+                    ClientTarget::Unattached => {
+                        client.pending_peer_context = Some((label, peers));
+                    }
+                    ClientTarget::Remote { .. } => {}
+                },
+                ClientMsg::Detach => {
+                    if let ClientTarget::Local(w) = client.target {
+                        session.detach(w);
+                        client.target = ClientTarget::Unattached;
+                        reset_client_frame(client);
+                    }
                 }
+                ClientMsg::Key(key) => match &client.target {
+                    ClientTarget::Local(w) => session.handle_key(*w, key),
+                    ClientTarget::Remote { conn, .. } => {
+                        remotes.send(*conn, ClientMsg::Key(key));
+                    }
+                    ClientTarget::Unattached => {}
+                },
+                ClientMsg::Mouse(m) => match &client.target {
+                    ClientTarget::Local(w) => session.handle_mouse(*w, m),
+                    ClientTarget::Remote { conn, .. } => {
+                        remotes.send(*conn, ClientMsg::Mouse(m));
+                    }
+                    ClientTarget::Unattached => {}
+                },
                 ClientMsg::Shutdown { force } => {
                     // The success reply is flushed by `shutdown`, which joins
                     // every writer before the server exits.
@@ -903,12 +1593,35 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     height,
                     images_lost,
                 } => {
-                    let Some(w) = client.window else { return };
-                    session.resize(w, width.min(MAX_DIM), height.min(MAX_DIM));
-                    client.last = None;
-                    if images_lost {
-                        client.sent_images.clear();
-                        client.last_images.clear();
+                    let width = width.min(MAX_DIM);
+                    let height = height.min(MAX_DIM);
+                    match &mut client.target {
+                        ClientTarget::Local(w) => {
+                            session.resize(*w, width, height);
+                            client.last = None;
+                            if images_lost {
+                                client.sent_images.clear();
+                                client.last_images.clear();
+                            }
+                        }
+                        ClientTarget::Remote {
+                            conn,
+                            width: cw,
+                            height: ch,
+                            ..
+                        } => {
+                            *cw = width;
+                            *ch = height;
+                            remotes.send(
+                                *conn,
+                                ClientMsg::Resize {
+                                    width,
+                                    height,
+                                    images_lost,
+                                },
+                            );
+                        }
+                        ClientTarget::Unattached => {}
                     }
                 }
             }
@@ -921,8 +1634,8 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
 fn apply_window_switches(session: &mut Session, clients: &mut HashMap<ClientId, Client>) {
     for (from, to) in session.take_window_switches() {
         for client in clients.values_mut() {
-            if client.window == Some(from) {
-                client.window = Some(to);
+            if client.target.local_window() == Some(from) {
+                client.target = ClientTarget::Local(to);
                 client.last = None;
                 client.last_images.clear();
             }
@@ -936,11 +1649,11 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         return true;
     }
     apply_window_switches(session, clients);
-    clients.retain(|_, c| match c.window {
+    clients.retain(|_, c| match c.target {
         // A window that exists but is no longer attached was detached by
         // `:detach`; the window stays in the session.
         // Dropping its sender makes the writer send `Exit`.
-        Some(w) if session.window(w).is_none_or(|win| !win.is_attached()) => false,
+        ClientTarget::Local(w) if session.window(w).is_none_or(|win| !win.is_attached()) => false,
         _ => true,
     });
     session.drop_stale_multis();
@@ -958,7 +1671,7 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
     crate::lua::fire_timers(session);
     for (w, primary, text) in session.take_clipboard_outbox() {
         for client in clients.values() {
-            if client.window == Some(w) {
+            if client.target.local_window() == Some(w) {
                 let _ = client.tx.try_send(ServerMsg::ClipboardSet {
                     primary,
                     text: text.clone(),
@@ -967,7 +1680,9 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         }
     }
     for client in clients.values_mut() {
-        let Some(w) = client.window else { continue };
+        let Some(w) = client.target.local_window() else {
+            continue;
+        };
         let frame = client.renderer.render_window(session, w);
         let clear = client.last.is_none();
         let win_caps = session
@@ -1544,7 +2259,10 @@ mod tests {
         clients.insert(
             1,
             Client {
-                window: Some(w),
+                target: ClientTarget::Local(w),
+                pending_peer_context: None,
+                raw_env: Vec::new(),
+                raw_cli: Vec::new(),
                 tx,
                 writer: thread::spawn(|| {}),
                 ctl,
@@ -1592,7 +2310,10 @@ mod tests {
         clients.insert(
             1,
             Client {
-                window: Some(w),
+                target: ClientTarget::Local(w),
+                pending_peer_context: None,
+                raw_env: Vec::new(),
+                raw_cli: Vec::new(),
                 tx,
                 writer: thread::spawn(|| {}),
                 ctl,

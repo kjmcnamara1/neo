@@ -5,11 +5,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::core::key::Key;
+use crate::core::remote::{PeerSpace, PeerTarget, RemoteSpaceInfo};
 use crate::core::session::SpaceRequest;
 use crate::render::{CellUpdate, Color, CursorShape, ScrollOp};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -54,6 +55,15 @@ pub enum ClientMsg {
         files: Vec<PathBuf>,
         term_buf: Option<u64>,
     },
+    /// Request the server's list of spaces without attaching.
+    ListSpaces,
+    /// Push visible peer spaces and host label for the attached window.
+    PeerSpaces {
+        label: Option<String>,
+        peers: Vec<PeerSpace>,
+    },
+    /// Detach the current window while keeping the transport open (standby).
+    Detach,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -84,6 +94,13 @@ pub enum ServerMsg {
         primary: bool,
         text: String,
     },
+    /// Reply to `ClientMsg::ListSpaces`.
+    Spaces {
+        session: String,
+        spaces: Vec<RemoteSpaceInfo>,
+    },
+    /// Ask the hub proxy to switch this client to another peer or back to local.
+    SwitchPeer(PeerTarget),
 }
 
 pub fn handshake(stream: &mut (impl Read + Write)) -> io::Result<()> {
@@ -226,6 +243,37 @@ mod tests {
             },
         )
         .unwrap();
+        let space_info = RemoteSpaceInfo {
+            id: 2,
+            name: "app".into(),
+            root: "/srv/app".into(),
+            modified: true,
+            windows: 1,
+            attached: 1,
+            buffers: 3,
+            branch: Some("main".into()),
+            last_used: Some(42),
+        };
+        let peer_space = PeerSpace {
+            host: crate::core::remote::PeerHost::Remote("dev".into()),
+            session: "work".into(),
+            space: space_info.clone(),
+        };
+        let switch = ServerMsg::SwitchPeer(PeerTarget {
+            host: crate::core::remote::PeerHost::Local,
+            space: Some("main".into()),
+        });
+        let spaces_msg = ServerMsg::Spaces {
+            session: "default".into(),
+            spaces: vec![space_info],
+        };
+        let peer_msg = ClientMsg::PeerSpaces {
+            label: Some("dev".into()),
+            peers: vec![peer_space],
+        };
+        write_msg(&mut buf, &peer_msg).unwrap();
+        write_msg(&mut buf, &ClientMsg::ListSpaces).unwrap();
+        write_msg(&mut buf, &ClientMsg::Detach).unwrap();
         write_msg(&mut buf, &draw).unwrap();
         write_msg(
             &mut buf,
@@ -242,6 +290,8 @@ mod tests {
             },
         )
         .unwrap();
+        write_msg(&mut buf, &spaces_msg).unwrap();
+        write_msg(&mut buf, &switch).unwrap();
         let mut cur = Cursor::new(buf);
         assert_eq!(
             read_msg::<ClientMsg>(&mut cur).unwrap(),
@@ -269,6 +319,15 @@ mod tests {
                 term_buf: Some(7),
             })
         );
+        assert_eq!(read_msg::<ClientMsg>(&mut cur).unwrap(), Some(peer_msg));
+        assert_eq!(
+            read_msg::<ClientMsg>(&mut cur).unwrap(),
+            Some(ClientMsg::ListSpaces)
+        );
+        assert_eq!(
+            read_msg::<ClientMsg>(&mut cur).unwrap(),
+            Some(ClientMsg::Detach)
+        );
         assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), Some(draw));
         assert_eq!(
             read_msg::<ServerMsg>(&mut cur).unwrap(),
@@ -283,13 +342,15 @@ mod tests {
                 text: "clip".into(),
             })
         );
+        assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), Some(spaces_msg));
+        assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), Some(switch));
         assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), None);
     }
 
     /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
     #[test]
     fn wire_format_snapshot() {
-        assert_eq!(PROTOCOL_VERSION, 17);
+        assert_eq!(PROTOCOL_VERSION, 18);
         let enc = |m: &dyn erased::Ser| m.bytes();
         let hello = ClientMsg::Hello {
             cwd: "/p".into(),
@@ -379,6 +440,32 @@ mod tests {
             }),
             &[2, 0, 2, 104, 105][..],
             "ClipboardSet"
+        );
+        assert_eq!(enc(&ClientMsg::ListSpaces), &[6][..], "ListSpaces");
+        assert_eq!(
+            enc(&ClientMsg::PeerSpaces {
+                label: None,
+                peers: vec![],
+            }),
+            &[7, 0, 0][..],
+            "PeerSpaces"
+        );
+        assert_eq!(enc(&ClientMsg::Detach), &[8][..], "Detach");
+        assert_eq!(
+            enc(&ServerMsg::Spaces {
+                session: "d".into(),
+                spaces: vec![],
+            }),
+            &[3, 1, 100, 0][..],
+            "Spaces"
+        );
+        assert_eq!(
+            enc(&ServerMsg::SwitchPeer(PeerTarget {
+                host: crate::core::remote::PeerHost::Local,
+                space: None,
+            })),
+            &[4, 0, 0][..],
+            "SwitchPeer"
         );
     }
 
