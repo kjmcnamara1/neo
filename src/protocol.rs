@@ -9,7 +9,7 @@ use crate::core::session::SpaceRequest;
 use crate::render::{CellUpdate, Color, CursorShape, ScrollOp};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -46,6 +46,14 @@ pub enum ClientMsg {
         force: bool,
     },
     Mouse(crate::core::mouse::Mouse),
+    /// `neo` invoked from inside a neo terminal buffer; may be the only
+    /// message on a connection.
+    Open {
+        cwd: PathBuf,
+        space: SpaceRequest,
+        files: Vec<PathBuf>,
+        term_buf: Option<u64>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -207,6 +215,17 @@ mod tests {
             },
         )
         .unwrap();
+        write_msg(&mut buf, &ClientMsg::Shutdown { force: true }).unwrap();
+        write_msg(
+            &mut buf,
+            &ClientMsg::Open {
+                cwd: "/tmp/x".into(),
+                space: SpaceRequest::Auto,
+                files: vec!["/tmp/x/a.rs".into()],
+                term_buf: Some(7),
+            },
+        )
+        .unwrap();
         write_msg(&mut buf, &draw).unwrap();
         write_msg(
             &mut buf,
@@ -237,6 +256,19 @@ mod tests {
                 images_lost: true
             })
         );
+        assert_eq!(
+            read_msg::<ClientMsg>(&mut cur).unwrap(),
+            Some(ClientMsg::Shutdown { force: true })
+        );
+        assert_eq!(
+            read_msg::<ClientMsg>(&mut cur).unwrap(),
+            Some(ClientMsg::Open {
+                cwd: "/tmp/x".into(),
+                space: SpaceRequest::Auto,
+                files: vec!["/tmp/x/a.rs".into()],
+                term_buf: Some(7),
+            })
+        );
         assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), Some(draw));
         assert_eq!(
             read_msg::<ServerMsg>(&mut cur).unwrap(),
@@ -257,7 +289,7 @@ mod tests {
     /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
     #[test]
     fn wire_format_snapshot() {
-        assert_eq!(PROTOCOL_VERSION, 16);
+        assert_eq!(PROTOCOL_VERSION, 17);
         let enc = |m: &dyn erased::Ser| m.bytes();
         let hello = ClientMsg::Hello {
             cwd: "/p".into(),
@@ -320,6 +352,16 @@ mod tests {
             })),
             &[4, 1, 5, 200, 1][..],
             "Mouse"
+        );
+        assert_eq!(
+            enc(&ClientMsg::Open {
+                cwd: "/p".into(),
+                space: SpaceRequest::Auto,
+                files: vec!["/p/a".into()],
+                term_buf: Some(7),
+            }),
+            &[5, 2, 47, 112, 0, 1, 4, 47, 112, 47, 97, 1, 7][..],
+            "Open"
         );
         assert_eq!(
             enc(&draw),

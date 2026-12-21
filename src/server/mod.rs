@@ -17,7 +17,7 @@ mod lsp;
 mod term;
 
 use crate::core::action::Action;
-use crate::core::ids::WindowId;
+use crate::core::ids::{BufferId, WindowId};
 use crate::core::session::{InstallOutcome, InstallRequest, Session};
 use crate::lsp::{self as lsp_model, LspIn};
 use crate::paths::normalize_path;
@@ -248,12 +248,19 @@ impl Server {
                 .unwrap_or_else(|e| e.into_inner())
                 .send(Event::Lsp(id, input));
         }));
-        let mut terms = term::TermProcs::new(Arc::new(move |id, input| {
-            let _ = term_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .send(Event::Term(id, input));
-        }));
+        let term_socket = std::env::current_dir()
+            .map(|cwd| normalize_path(&cwd, &socket))
+            .unwrap_or_else(|_| socket.clone());
+        let mut terms = term::TermProcs::new(
+            session.name.clone(),
+            term_socket,
+            Arc::new(move |id, input| {
+                let _ = term_tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send(Event::Term(id, input));
+            }),
+        );
 
         let slow_ms = std::env::var("NEO_TRACE_SLOW")
             .ok()
@@ -878,6 +885,17 @@ fn handle_event(session: &mut Session, clients: &mut HashMap<ClientId, Client>, 
                     // The success reply is flushed by `shutdown`, which joins
                     // every writer before the server exits.
                     let error = session.try_shutdown(force).err();
+                    let _ = client.tx.try_send(ServerMsg::Exit { error });
+                }
+                ClientMsg::Open {
+                    cwd,
+                    space,
+                    files,
+                    term_buf,
+                } => {
+                    let error = session
+                        .open_from_terminal(term_buf.map(BufferId), &cwd, &space, &files)
+                        .err();
                     let _ = client.tx.try_send(ServerMsg::Exit { error });
                 }
                 ClientMsg::Resize {
