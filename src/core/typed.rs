@@ -32,6 +32,7 @@ pub const COMMANDS: &[&str] = &[
     "PackUpdate",
     "inspect",
     "inspect-tree",
+    "kill-server",
     "later",
     "lsp-info",
     "lsp-restart",
@@ -60,6 +61,7 @@ pub const COMMANDS: &[&str] = &[
     "split",
     "term",
     "terminal",
+    "version",
     "vs",
     "vsplit",
     "w",
@@ -150,6 +152,7 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "enew" => Ok(vec![Action::NewBuffer { force }]),
         "cd" => Ok(vec![Action::ChangeDir(path())]),
         "pwd" => Ok(vec![Action::Pwd]),
+        "version" => Ok(vec![Action::Version]),
         "move" => match path() {
             Some(to) => Ok(vec![Action::MoveFile(to)]),
             None => Err("usage: :move <path>".to_string()),
@@ -170,6 +173,7 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
             tilde(args).to_string_lossy().into_owned(),
         )]),
         "detach" => Ok(vec![Action::Detach]),
+        "kill-server" => Ok(vec![Action::KillServer { force }]),
         "set" => {
             let usage = || "usage: :set <option> <value>".to_string();
             let (n, v) = match raw_args.split_once('=') {
@@ -389,6 +393,14 @@ mod tests {
             vec![CloseSpace { force: true }]
         );
         assert_eq!(parse("detach").unwrap(), vec![Detach]);
+        assert_eq!(
+            parse("kill-server").unwrap(),
+            vec![KillServer { force: false }]
+        );
+        assert_eq!(
+            parse("kill-server!").unwrap(),
+            vec![KillServer { force: true }]
+        );
         assert_eq!(parse("later").unwrap(), vec![Later(1)]);
         assert_eq!(
             parse("open x").unwrap(),
@@ -491,6 +503,7 @@ mod tests {
         );
         assert_eq!(parse("enew").unwrap(), vec![NewBuffer { force: false }]);
         assert_eq!(parse("enew!").unwrap(), vec![NewBuffer { force: true }]);
+        assert_eq!(parse("version").unwrap(), vec![Version]);
     }
 
     #[test]
