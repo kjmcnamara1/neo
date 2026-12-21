@@ -12,8 +12,10 @@ All notable changes to neo are documented here. The format is based on
   `--stdio`, `[remote.<name>]` in `config.toml`, `:connect`/`:disconnect`,
   `:space <remote>:<name>`, `neo.remotes()`/`neo.remote.*`, and remote entries
   in the `space w` workspaces picker) with standby connection reuse,
-  per-window peer space lists, statusline remote labels, and fallback to the
-  local window on disconnect. Protocol version 18.
+  live shared-window mirroring, `/run/user/<uid>` fallback when
+  `XDG_RUNTIME_DIR` is unset over SSH, per-window peer space lists,
+  statusline remote labels, `:qa` exiting the local client cleanly, and
+  fallback to the local window on remote server shutdown. Protocol version 19.
 - `:version` command prints the current version (e.g. `neo 0.2.1`).
 - `:kill-server` command stops the session server (`:kill-server!` discards
   unsaved changes).

@@ -357,8 +357,37 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
         "expected remote file to contain FROM_HUB, got: {remote_saved:?}"
     );
 
-    // Abruptly kill the remote server: hub must gracefully return client to local window!
+    // `:qa` on the remote must exit the hub client cleanly while keeping the remote client alive.
+    lc.send_cmd("qa");
+    let exited = loop {
+        match read_msg::<ServerMsg>(&mut lc.stream).unwrap() {
+            Some(ServerMsg::Exit { error }) => break error,
+            Some(ServerMsg::Draw { .. } | ServerMsg::ClipboardSet { .. }) => continue,
+            other => panic!("expected Exit after :qa, got {other:?}"),
+        }
+    };
+    assert_eq!(exited, None);
+    rc.send_key(Key::char('o'));
+    for c in "STILL_ALIVE_ON_REMOTE".chars() {
+        rc.send_key(Key::char(c));
+    }
+    rc.send_key(Key {
+        code: KeyCode::Esc,
+        mods: Modifiers::default(),
+    });
+    rc.wait_for("STILL_ALIVE_ON_REMOTE");
+
+    // Reconnect a second hub client and abruptly kill the remote server:
+    // hub must gracefully return client to local window!
+    let mut lc2 = TestClient::connect(
+        &_local.sock,
+        &local_proj,
+        SpaceRequest::Named("laptop".into()),
+    );
+    lc2.wait_for("HELLO_LOCAL_BUFFER");
+    lc2.send_cmd("space devbox:api");
+    lc2.wait_for("STILL_ALIVE_ON_REMOTE");
     remote.kill();
-    lc.wait_for("HELLO_LOCAL_BUFFER");
-    lc.wait_for("remote devbox:");
+    lc2.wait_for("HELLO_LOCAL_BUFFER");
+    lc2.wait_for("remote devbox:");
 }

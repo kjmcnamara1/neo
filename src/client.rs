@@ -1180,6 +1180,10 @@ where
                 let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
             }
             Ok(Some(ServerMsg::Spaces { .. } | ServerMsg::SwitchPeer(_))) => {}
+            Ok(Some(ServerMsg::DetachClient)) => {
+                restore_terminal();
+                return Ok(());
+            }
             Ok(Some(ServerMsg::Exit { error })) => {
                 restore_terminal();
                 return match error {

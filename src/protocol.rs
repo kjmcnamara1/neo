@@ -10,7 +10,7 @@ use crate::core::session::SpaceRequest;
 use crate::render::{CellUpdate, Color, CursorShape, ScrollOp};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -101,6 +101,9 @@ pub enum ServerMsg {
     },
     /// Ask the hub proxy to switch this client to another peer or back to local.
     SwitchPeer(PeerTarget),
+    /// The client explicitly detached (`:qa`, `:detach`, `:q` on last pane):
+    /// exit the local `neo` client while keeping the remote server running.
+    DetachClient,
 }
 
 pub fn handshake(stream: &mut (impl Read + Write)) -> io::Result<()> {
@@ -292,6 +295,7 @@ mod tests {
         .unwrap();
         write_msg(&mut buf, &spaces_msg).unwrap();
         write_msg(&mut buf, &switch).unwrap();
+        write_msg(&mut buf, &ServerMsg::DetachClient).unwrap();
         let mut cur = Cursor::new(buf);
         assert_eq!(
             read_msg::<ClientMsg>(&mut cur).unwrap(),
@@ -344,13 +348,17 @@ mod tests {
         );
         assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), Some(spaces_msg));
         assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), Some(switch));
+        assert_eq!(
+            read_msg::<ServerMsg>(&mut cur).unwrap(),
+            Some(ServerMsg::DetachClient)
+        );
         assert_eq!(read_msg::<ServerMsg>(&mut cur).unwrap(), None);
     }
 
     /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
     #[test]
     fn wire_format_snapshot() {
-        assert_eq!(PROTOCOL_VERSION, 18);
+        assert_eq!(PROTOCOL_VERSION, 19);
         let enc = |m: &dyn erased::Ser| m.bytes();
         let hello = ClientMsg::Hello {
             cwd: "/p".into(),
@@ -467,6 +475,7 @@ mod tests {
             &[4, 0, 0][..],
             "SwitchPeer"
         );
+        assert_eq!(enc(&ServerMsg::DetachClient), &[5][..], "DetachClient");
     }
 
     mod erased {

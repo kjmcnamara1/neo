@@ -976,10 +976,27 @@ fn detach_client_window(
         .iter()
         .any(|(&id, c)| id != cid && c.target.local_window() == Some(w));
     if others_attached {
+        if let Some(win) = session.window_mut(w) {
+            win.detached_at = None;
+        }
         sync_window_size(session, clients, w);
     } else if session.window(w).is_some() {
         session.detach(w);
     }
+}
+
+fn finish_remote_detach(
+    session: &mut Session,
+    clients: &mut HashMap<ClientId, Client>,
+    cid: ClientId,
+    w: WindowId,
+) {
+    if let Some(client) = clients.get_mut(&cid) {
+        let _ = client.tx.try_send(ServerMsg::DetachClient);
+        client.target = ClientTarget::Unattached;
+        reset_client_frame(client);
+    }
+    detach_client_window(session, clients, cid, w);
 }
 
 fn sync_window_size(session: &mut Session, clients: &mut HashMap<ClientId, Client>, w: WindowId) {
@@ -1473,6 +1490,14 @@ fn handle_event(
                             );
                         }
                     }
+                    ServerMsg::DetachClient => {
+                        remotes.set_standby(conn);
+                        remotes.send(conn, ClientMsg::ListSpaces);
+                        if let Some(cid) = attached_cid {
+                            // Explicit `:qa` / `:detach` on the remote exits the local client cleanly.
+                            clients.remove(&cid);
+                        }
+                    }
                     ServerMsg::Exit { error } => {
                         remotes.remove(conn);
                         if let Some(cid) = attached_cid {
@@ -1601,12 +1626,17 @@ fn handle_event(
                 ClientMsg::Key(key) => match &client.target {
                     ClientTarget::Local(w) => {
                         let w = *w;
+                        let is_proxy = client.peer_context.is_some();
                         let saved = client.peer_context.clone().map(|(label, peers)| {
                             session.swap_window_peer_context(w, label, peers)
                         });
                         session.handle_key(w, key);
                         if let Some((label, peers)) = saved {
                             session.set_window_peer_context(w, label, peers);
+                        }
+                        if is_proxy && session.window(w).is_none_or(|win| !win.is_attached()) {
+                            finish_remote_detach(session, clients, id, w);
+                            return None;
                         }
                         return Some(id);
                     }
@@ -1618,12 +1648,17 @@ fn handle_event(
                 ClientMsg::Mouse(m) => match &client.target {
                     ClientTarget::Local(w) => {
                         let w = *w;
+                        let is_proxy = client.peer_context.is_some();
                         let saved = client.peer_context.clone().map(|(label, peers)| {
                             session.swap_window_peer_context(w, label, peers)
                         });
                         session.handle_mouse(w, m);
                         if let Some((label, peers)) = saved {
                             session.set_window_peer_context(w, label, peers);
+                        }
+                        if is_proxy && session.window(w).is_none_or(|win| !win.is_attached()) {
+                            finish_remote_detach(session, clients, id, w);
+                            return None;
                         }
                         return Some(id);
                     }
