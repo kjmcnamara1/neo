@@ -1160,6 +1160,23 @@ impl Session {
                         p.hscroll = 0;
                     }
                 }
+            } else {
+                let live_wins: Vec<WindowId> = self
+                    .windows_iter()
+                    .filter(|win| {
+                        win.is_attached()
+                            && win.mode == Mode::Insert
+                            && self.pane(win.focus).is_some_and(|p| p.buffer == buf)
+                            && self
+                                .buffer(buf)
+                                .and_then(|b| b.term.as_ref())
+                                .is_some_and(|t| !t.local_insert && !t.draft_dirty)
+                    })
+                    .map(|win| win.id)
+                    .collect();
+                for wid in live_wins {
+                    self.ensure_cursor_visible(wid);
+                }
             }
         }
     }

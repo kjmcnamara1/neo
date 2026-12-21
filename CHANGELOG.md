@@ -15,6 +15,11 @@ All notable changes to neo are documented here. The format is based on
 
 ### Fixed
 
+- Terminal scrollback and primary-screen rows are no longer truncated when a
+  pane or window narrows (overflow cells are kept across resizes, shrinking
+  during alt-screen preserves used primary rows, and `EL`/`ED` clear hidden
+  overflow cleanly). Primary-screen terminal panes now respect `wrap`,
+  `linebreak`, and `breakindent` (alt-screen TUIs remain unwrapped).
 - Scrolling (`ctrl-d`/`ctrl-u`, PageUp/PageDown, mouse wheel), view alignment
   (`zz`/`zt`/`zb`), `gt`/`gm`/`gb`, `neo.win.visible_rows`, and mouse clicks
   now account for soft-wrapped rows, closed folds, virtual lines, sticky

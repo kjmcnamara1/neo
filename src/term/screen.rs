@@ -103,6 +103,23 @@ impl Row {
             }
         }
     }
+
+    /// Resizes a primary/scrollback row without dropping non-blank overflow
+    /// cells past `cols`, so narrowing a pane never destroys hidden text.
+    fn resize_lossless(&mut self, cols: usize) {
+        if self.cells.len() < cols {
+            self.cells.resize(cols, TermCell::default());
+        } else if self.cells.len() > cols {
+            let mut keep = cols;
+            for i in (cols..self.cells.len()).rev() {
+                if !self.cells[i].is_default_blank() {
+                    keep = i + 1;
+                    break;
+                }
+            }
+            self.cells.truncate(keep);
+        }
+    }
 }
 
 /// Absolute primary-buffer position (`row` counts from the start of history).
@@ -448,13 +465,17 @@ impl ScreenState {
 
     fn clear_cells_range(&mut self, r: usize, from_col: usize, to_col: usize) {
         let cols = self.cols as usize;
+        let to_eol = to_col == usize::MAX;
         let to_col = to_col.min(cols);
         let style = self.style;
         let row = &mut self.active_grid_mut()[r];
+        if to_eol && row.cells.len() > cols {
+            row.cells.truncate(cols);
+        }
         if from_col < cols && row.cells[from_col].width == 0 && from_col > 0 {
             row.cells[from_col - 1] = TermCell::default();
         }
-        if to_col > 0 && to_col < cols && row.cells[to_col].width == 0 {
+        if to_col > 0 && to_col < row.cells.len() && row.cells[to_col].width == 0 {
             row.cells[to_col] = TermCell::default();
         }
         for cell in row.cells.iter_mut().take(to_col).skip(from_col) {
@@ -788,14 +809,19 @@ impl ScreenState {
             row.cells[c - 1] = TermCell::default();
             row.cells[c] = TermCell::default();
         }
+        let end = cols.min(row.cells.len());
+        if end < row.cells.len() && row.cells[end].width == 0 {
+            if end > 0 {
+                row.cells[end - 1] = TermCell::default();
+            }
+            row.cells[end] = TermCell::default();
+        }
         for _ in 0..n {
-            row.cells.pop();
+            row.cells.remove(end - 1);
             row.cells.insert(c, TermCell::default());
         }
-        if let Some(last) = row.cells.last_mut()
-            && last.width == 2
-        {
-            *last = TermCell::default();
+        if end > 0 && row.cells[end - 1].width == 2 {
+            row.cells[end - 1] = TermCell::default();
         }
     }
 
@@ -811,10 +837,17 @@ impl ScreenState {
         if c < cols && row.cells[c].width == 0 && c > 0 {
             row.cells[c - 1] = TermCell::default();
         }
+        let end = cols.min(row.cells.len());
+        if end < row.cells.len() && row.cells[end].width == 0 {
+            if end > 0 {
+                row.cells[end - 1] = TermCell::default();
+            }
+            row.cells[end] = TermCell::default();
+        }
         for _ in 0..n {
-            if c < row.cells.len() {
+            if c < end {
                 row.cells.remove(c);
-                row.cells.push(TermCell::default());
+                row.cells.insert(end - 1, TermCell::default());
             }
         }
         if c < row.cells.len() && row.cells[c].width == 0 {
@@ -830,21 +863,23 @@ impl ScreenState {
             return;
         }
         for r in &mut self.primary {
-            r.resize(new_cols);
+            r.resize_lossless(new_cols);
         }
         for r in &mut self.alt {
             r.resize(new_cols);
         }
         for r in &mut self.scrollback {
-            r.resize(new_cols);
+            r.resize_lossless(new_cols);
         }
         if new_rows < old_rows {
-            let max_drop = if !self.in_alt_screen {
-                let keep_bottom = self.cur_row + 1;
-                keep_bottom.saturating_sub(new_rows)
+            let primary_cur = if !self.in_alt_screen {
+                self.cur_row
             } else {
-                0
+                self.saved_primary.as_ref().map_or(0, |s| s.row)
             };
+            let max_drop = self
+                .used_primary_rows_with(primary_cur)
+                .saturating_sub(new_rows);
             let drop_primary = max_drop.min(old_rows - new_rows);
             for _ in 0..drop_primary {
                 let removed = self.primary.remove(0);
@@ -854,6 +889,8 @@ impl ScreenState {
             self.alt.truncate(new_rows);
             if !self.in_alt_screen {
                 self.cur_row = self.cur_row.saturating_sub(drop_primary);
+            } else if let Some(saved) = &mut self.saved_primary {
+                saved.row = saved.row.saturating_sub(drop_primary);
             }
         } else if new_rows > old_rows {
             let add = new_rows - old_rows;
@@ -886,7 +923,11 @@ impl ScreenState {
     }
 
     fn used_primary_rows(&self) -> usize {
-        let mut last = self.cur_row;
+        self.used_primary_rows_with(self.cur_row)
+    }
+
+    fn used_primary_rows_with(&self, cur_row: usize) -> usize {
+        let mut last = cur_row;
         for (i, r) in self.primary.iter().enumerate() {
             if r.cells.iter().any(|c| !c.is_default_blank()) {
                 last = last.max(i);
@@ -1491,20 +1532,20 @@ impl Perform for ScreenState {
                 self.pending_wrap = false;
                 match first_z(0, 0) {
                     0 => {
-                        self.clear_cells_range(self.cur_row, self.cur_col, cols);
+                        self.clear_cells_range(self.cur_row, self.cur_col, usize::MAX);
                         for r in self.cur_row + 1..rows {
-                            self.clear_cells_range(r, 0, cols);
+                            self.clear_cells_range(r, 0, usize::MAX);
                         }
                     }
                     1 => {
                         for r in 0..self.cur_row {
-                            self.clear_cells_range(r, 0, cols);
+                            self.clear_cells_range(r, 0, usize::MAX);
                         }
                         self.clear_cells_range(self.cur_row, 0, self.cur_col + 1);
                     }
                     2 => {
                         for r in 0..rows {
-                            self.clear_cells_range(r, 0, cols);
+                            self.clear_cells_range(r, 0, usize::MAX);
                         }
                         if !self.in_alt_screen {
                             let grid_base = self.scrollback_dropped + self.scrollback.len() as u64;
@@ -1522,9 +1563,9 @@ impl Perform for ScreenState {
             (b"", b'K') => {
                 self.pending_wrap = false;
                 match first_z(0, 0) {
-                    0 => self.clear_cells_range(self.cur_row, self.cur_col, cols),
+                    0 => self.clear_cells_range(self.cur_row, self.cur_col, usize::MAX),
                     1 => self.clear_cells_range(self.cur_row, 0, self.cur_col + 1),
-                    2 => self.clear_cells_range(self.cur_row, 0, cols),
+                    2 => self.clear_cells_range(self.cur_row, 0, usize::MAX),
                     _ => {}
                 }
             }
@@ -1989,6 +2030,107 @@ mod tests {
         assert_eq!(s.scrollback_len(), 0);
         let txt = s.project_text(false);
         assert_eq!(txt, "a\nb\nc\nd\ne");
+    }
+
+    #[test]
+    fn narrow_and_widen_preserves_scrollback_and_primary_text_and_styles() {
+        let mut s = Screen::new(20, 3);
+        // Line 0 goes into scrollback; lines 1-2 stay in primary.
+        // Wide char '世' sits at cols 9..11, straddling a narrow width of 10.
+        s.feed(
+            "\x1b[31m012345678世ABCDEFGHI\x1b[0m\r\n\
+             \x1b[32mabcdefghijklmnopqrst\x1b[0m\r\n\
+             \x1b[34mLINE_TWO_OVERFLOW_XY\x1b[0m\r\n\
+             $ "
+            .as_bytes(),
+        );
+        assert_eq!(s.scrollback_len(), 1);
+        let before_text = s.project_text(false);
+        let before_lines: Vec<&str> = before_text.lines().collect();
+        let before_s0 = s.row_styles(0, before_lines[0].chars().count(), Style::default());
+        let before_s1 = s.row_styles(1, before_lines[1].chars().count(), Style::default());
+        let before_s2 = s.row_styles(2, before_lines[2].chars().count(), Style::default());
+
+        // Narrow both width and height (pushes line 1 into scrollback).
+        s.resize(10, 2);
+        assert_eq!(s.project_text(false), before_text);
+        let narrow_lines: Vec<&str> = before_text.lines().collect();
+        assert_eq!(
+            s.row_styles(0, narrow_lines[0].chars().count(), Style::default()),
+            before_s0
+        );
+        assert_eq!(
+            s.row_styles(1, narrow_lines[1].chars().count(), Style::default()),
+            before_s1
+        );
+        assert_eq!(
+            s.row_styles(2, narrow_lines[2].chars().count(), Style::default()),
+            before_s2
+        );
+
+        // Grow height while still narrow (pulls scrollback back into primary).
+        s.resize(10, 6);
+        assert_eq!(s.scrollback_len(), 0);
+        assert_eq!(s.project_text(false), before_text);
+        assert_eq!(
+            s.row_styles(0, narrow_lines[0].chars().count(), Style::default()),
+            before_s0
+        );
+
+        // Widen back to 20 cols: everything must remain identical.
+        s.resize(20, 3);
+        assert_eq!(s.project_text(false), before_text);
+        assert_eq!(
+            s.row_styles(0, before_lines[0].chars().count(), Style::default()),
+            before_s0
+        );
+        assert_eq!(
+            s.row_styles(1, before_lines[1].chars().count(), Style::default()),
+            before_s1
+        );
+        assert_eq!(
+            s.row_styles(2, before_lines[2].chars().count(), Style::default()),
+            before_s2
+        );
+    }
+
+    #[test]
+    fn narrow_during_alt_screen_preserves_primary_rows() {
+        let mut s = Screen::new(20, 4);
+        s.feed(b"row0_xxxxxxxxxxxxxxx\r\nrow1_yyyyyyyyyyyyyyy\r\nrow2_zzzzzzzzzzzzzzz\r\nrow3_wwwwwwwwwwwwwww");
+        s.feed(b"\x1b[?1049h\x1b[1;1HALT_SCREEN_12345678");
+        s.resize(10, 2);
+        // Alt screen truncates strictly to the new width.
+        assert_eq!(s.project_text(false), "ALT_SCREEN\n");
+        s.feed(b"\x1b[?1049l");
+        let after = s.project_text(false);
+        assert!(after.contains("row0_xxxxxxxxxxxxxxx"), "{after:?}");
+        assert!(after.contains("row1_yyyyyyyyyyyyyyy"), "{after:?}");
+        assert!(after.contains("row2_zzzzzzzzzzzzzzz"), "{after:?}");
+        assert!(after.contains("row3_wwwwwwwwwwwwwww"), "{after:?}");
+    }
+
+    #[test]
+    fn erase_to_eol_clears_hidden_overflow_without_styled_tail() {
+        let mut s = Screen::new(20, 2);
+        s.feed(b"0123456789abcdefghij\r\nOLD_OVERFLOW_1234567");
+        s.resize(10, 2);
+        // ECH (`\x1b[X`) inside row 0 leaves overflow intact.
+        s.feed(b"\x1b[1;1H\x1b[2X");
+        assert_eq!(
+            s.project_text(false).lines().next().unwrap(),
+            "  23456789abcdefghij"
+        );
+        // EL (`\x1b[K`) with a background color drops hidden overflow instead of leaving stale text or styled spaces past cols.
+        s.feed(b"\x1b[2;1H\x1b[44m$ \x1b[K\x1b[0m");
+        assert_eq!(s.project_text(false).lines().nth(1).unwrap(), "$         ");
+        s.resize(20, 2);
+        assert_eq!(s.project_text(false).lines().nth(1).unwrap(), "$         ");
+        // Row 0 still has its overflow.
+        assert_eq!(
+            s.project_text(false).lines().next().unwrap(),
+            "  23456789abcdefghij"
+        );
     }
 
     #[test]
