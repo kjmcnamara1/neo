@@ -6,6 +6,8 @@ All notable changes to neo are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
 ### Added
 
 - Remote `neo` server connections over SSH stdio tunnels (`--remote HOST`,
