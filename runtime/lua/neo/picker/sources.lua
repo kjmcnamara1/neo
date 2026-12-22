@@ -129,9 +129,14 @@ local function delete_spaces(p, force)
   if #items == 0 then
     return
   end
-  local rest, current = {}, {}
+  local rest, current, remote_entries = {}, {}, {}
+  local saw_peer = false
   for _, item in ipairs(items) do
-    if item.space then
+    if item.remote_entry then
+      remote_entries[#remote_entries + 1] = item
+    elseif item.peer then
+      saw_peer = true
+    elseif item.space then
       if item.current then
         current[#current + 1] = item
       else
@@ -144,6 +149,14 @@ local function delete_spaces(p, force)
   end
   local errs = {}
   local any = false
+  for _, item in ipairs(remote_entries) do
+    local ok, err = pcall(neo.remote.disconnect, item.remote)
+    if ok then
+      any = true
+    else
+      errs[#errs + 1] = tostring(err):gsub("^lua: ", "")
+    end
+  end
   for _, item in ipairs(rest) do
     local ok, err = pcall(neo.space.close, item.space, { force = force })
     if ok then
@@ -151,6 +164,9 @@ local function delete_spaces(p, force)
     else
       errs[#errs + 1] = tostring(err):gsub("^lua: ", "")
     end
+  end
+  if saw_peer then
+    errs[#errs + 1] = "cannot delete remote space from here"
   end
   if any and p.panel and neo.win.valid(p.panel) then
     p:refresh()
@@ -163,7 +179,11 @@ end
 M.workspaces = {
   title = "Workspaces",
   layout = "select",
-  items = function()
+  items = function(p)
+    if p and not p._remotes_refreshed then
+      p._remotes_refreshed = true
+      pcall(neo.remote.refresh)
+    end
     local list = neo.spaces()
     table.sort(list, function(a, b)
       if a.current ~= b.current then
@@ -177,7 +197,11 @@ M.workspaces = {
     end)
     local out = {}
     for _, s in ipairs(list) do
-      local segs = { { s.name } }
+      local segs = {}
+      if s.peer and s.host then
+        segs[#segs + 1] = { s.host .. ":", "StatusLineSession" }
+      end
+      segs[#segs + 1] = { s.name }
       if s.current then
         segs[#segs + 1] = { " *", "PickerKind" }
       end
@@ -190,18 +214,54 @@ M.workspaces = {
       segs[#segs + 1] = { "  " .. pretty_path(s.root), "PickerDir" }
       out[#out + 1] = {
         segments = segs,
-        space = s.id,
+        space = (not s.peer) and s.id or nil,
+        peer = s.peer or false,
+        remote = s.remote,
         name = s.name,
         root = s.root,
         current = s.current,
       }
     end
+    for _, r in ipairs(neo.remotes()) do
+      if r.state ~= "connected" or #(r.spaces or {}) == 0 then
+        local segs = {
+          { r.name .. ":", "StatusLineSession" },
+          { r.state, r.state == "error" and "DiagnosticError" or "PickerDir" },
+        }
+        if r.error then
+          segs[#segs + 1] = { "  " .. r.error, "DiagnosticError" }
+        else
+          segs[#segs + 1] = { "  " .. r.host, "PickerDir" }
+        end
+        out[#out + 1] = {
+          segments = segs,
+          remote_entry = true,
+          remote = r.name,
+          name = r.name,
+          root = r.host,
+          current = false,
+        }
+      end
+    end
     return out
   end,
   confirm = function(p, item)
     p:close()
-    if item and item.space then
-      neo.space.switch(item.space)
+    if not item then
+      return
+    end
+    local ok, err
+    if item.remote_entry then
+      ok, err = pcall(neo.remote.connect, item.remote)
+    elseif item.peer then
+      ok, err = pcall(neo.space.switch, { remote = item.remote, space = item.name })
+    elseif item.space then
+      ok, err = pcall(neo.space.switch, item.space)
+    else
+      return
+    end
+    if not ok then
+      neo.notify(tostring(err):gsub("^lua: ", ""), true)
     end
   end,
   keys = {
@@ -210,6 +270,25 @@ M.workspaces = {
     end,
     D = function(p)
       delete_spaces(p, true)
+    end,
+    c = function(p)
+      p:close()
+      neo.prompt("Remote host ([user@]host): ", function(host)
+        host = host:match("^%s*(.-)%s*$")
+        if host == "" then
+          return
+        end
+        local ok, err = pcall(neo.remote.connect, host)
+        if not ok then
+          neo.notify(tostring(err):gsub("^lua: ", ""), true)
+        end
+      end)
+    end,
+    r = function(p)
+      pcall(neo.remote.refresh)
+      if p.panel and neo.win.valid(p.panel) then
+        p:refresh()
+      end
     end,
     a = function(p)
       p:close()

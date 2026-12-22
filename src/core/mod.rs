@@ -35,6 +35,7 @@ pub mod persist;
 pub mod popup;
 pub mod prompt;
 pub mod registers;
+pub mod remote;
 pub mod search;
 pub mod select;
 pub mod selection;

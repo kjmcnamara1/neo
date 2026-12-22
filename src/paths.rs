@@ -56,10 +56,30 @@ fn absolute_env_dir(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
     v.map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
+/// Picks `xdg_runtime` when set, else `run_user` if it exists as a private
+/// directory owned by `uid`, else falls back to `/tmp/neo-<uid>` via
+/// [`runtime_dir_in`]. Non-interactive SSH (including Tailscale SSH) often
+/// omits `XDG_RUNTIME_DIR`, while the desktop server listens under `/run/user/<uid>`.
+fn runtime_dir_with_fallback(
+    xdg_runtime: Option<&Path>,
+    run_user: Option<&Path>,
+    uid: u32,
+) -> io::Result<PathBuf> {
+    if xdg_runtime.is_some() {
+        return runtime_dir_in(xdg_runtime, uid);
+    }
+    let fallback = run_user.filter(|dir| {
+        std::fs::symlink_metadata(dir)
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0)
+    });
+    runtime_dir_in(fallback, uid)
+}
+
 pub fn runtime_dir() -> io::Result<PathBuf> {
     let xdg = absolute_env_dir(std::env::var_os("XDG_RUNTIME_DIR"));
     let uid = rustix::process::getuid().as_raw();
-    runtime_dir_in(xdg.as_deref(), uid)
+    let run_user = PathBuf::from(format!("/run/user/{uid}"));
+    runtime_dir_with_fallback(xdg.as_deref(), Some(&run_user), uid)
 }
 
 pub fn socket_path(session: &str) -> io::Result<PathBuf> {
@@ -318,6 +338,40 @@ mod tests {
         let d = runtime_dir_in(Some(tmp.path()), uid()).unwrap();
         assert_eq!(d, tmp.path().join("neo"));
         assert_eq!(mode(&d) & 0o777, 0o700);
+    }
+
+    #[test]
+    fn runtime_dir_falls_back_to_private_run_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg = tmp.path().join("xdg");
+        let run_user = tmp.path().join("run-user");
+        std::fs::create_dir(&xdg).unwrap();
+        std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(&run_user).unwrap();
+        std::fs::set_permissions(&run_user, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Explicit XDG_RUNTIME_DIR wins over run_user.
+        assert_eq!(
+            runtime_dir_with_fallback(Some(&xdg), Some(&run_user), uid()).unwrap(),
+            xdg.join("neo")
+        );
+        // Unset XDG_RUNTIME_DIR uses private run_user when present.
+        assert_eq!(
+            runtime_dir_with_fallback(None, Some(&run_user), uid()).unwrap(),
+            run_user.join("neo")
+        );
+        // Group-accessible run_user is ignored (falls back to /tmp/neo-<uid>).
+        std::fs::set_permissions(&run_user, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(
+            runtime_dir_with_fallback(None, Some(&run_user), uid()).unwrap(),
+            PathBuf::from(format!("/tmp/neo-{}", uid()))
+        );
+        // Missing run_user also falls back to /tmp/neo-<uid>.
+        let missing = tmp.path().join("missing");
+        assert_eq!(
+            runtime_dir_with_fallback(None, Some(&missing), uid()).unwrap(),
+            PathBuf::from(format!("/tmp/neo-{}", uid()))
+        );
     }
 
     #[test]

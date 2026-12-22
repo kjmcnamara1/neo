@@ -1,11 +1,12 @@
 use std::ffi::OsString;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
@@ -39,6 +40,98 @@ pub struct ClientArgs {
     pub files: Vec<PathBuf>,
     /// Raw `--set name=value` flags.
     pub set: Vec<String>,
+}
+
+pub struct RemoteClientArgs {
+    pub host: String,
+    pub session: String,
+    pub space: SpaceRequest,
+    pub files: Vec<PathBuf>,
+    /// Raw `--set name=value` flags.
+    pub set: Vec<String>,
+}
+
+struct PairStream<R, W> {
+    r: R,
+    w: W,
+}
+
+impl<R: Read, W> Read for PairStream<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.r.read(buf)
+    }
+}
+
+impl<R, W: Write> Write for PairStream<R, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.w.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
+}
+
+fn copy_chunks(mut r: impl Read, mut w: impl Write) -> io::Result<()> {
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                w.write_all(&buf[..n])?;
+                w.flush()?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Relays raw bytes between stdin/stdout and the local `neo` session socket.
+/// Used as the remote end of an SSH tunnel (`neo --stdio`).
+pub fn run_stdio(session: &str) -> anyhow::Result<()> {
+    let socket = socket_path(session)?;
+    let stream = connect_or_spawn(session, &socket)?;
+    let mut write_stream = stream.try_clone()?;
+    let read_stream = stream;
+    std::thread::spawn(move || {
+        let _ = copy_chunks(io::stdin().lock(), &mut write_stream);
+        let _ = write_stream.shutdown(Shutdown::Write);
+    });
+    let _ = copy_chunks(read_stream, io::stdout().lock());
+    Ok(())
+}
+
+/// Spawns `ssh` running `neo --stdio --session <session>` on `host`.
+pub fn spawn_ssh_stdio(
+    host: &str,
+    session: &str,
+    command: Option<&str>,
+    interactive: bool,
+) -> io::Result<Child> {
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-T");
+    if !interactive {
+        cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
+    }
+    let bin = command
+        .map(crate::core::remote::shell_quote)
+        .unwrap_or_else(|| "neo".into());
+    let remote_cmd = format!(
+        "{bin} --stdio --session {}",
+        crate::core::remote::shell_quote(session)
+    );
+    cmd.arg("--")
+        .arg(host)
+        .arg(remote_cmd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(if interactive {
+            Stdio::inherit()
+        } else {
+            Stdio::piped()
+        });
+    cmd.spawn()
 }
 
 /// Connection info injected into neo terminal buffers (`NEO_TERMINAL=1`,
@@ -852,12 +945,73 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
     let (palette, graphics, scroll_margins, multi_cursors) = query_terminal();
     GRAPHICS.store(graphics, Ordering::SeqCst);
     let nested_mux = in_multiplexer();
+    let mut writer = stream.try_clone()?;
+    let shutdown_handle = stream.try_clone()?;
+    let hello = ClientMsg::Hello {
+        cwd,
+        space: args.space,
+        files,
+        width,
+        height,
+        env,
+        cli,
+        graphics,
+        scroll_margins,
+        nested_mux,
+        multi_cursors,
+    };
+    write_msg(&mut writer, &hello)?;
+    run_loop(
+        width,
+        height,
+        palette,
+        graphics,
+        multi_cursors,
+        stream,
+        writer,
+        move || {
+            let _ = shutdown_handle.shutdown(Shutdown::Both);
+        },
+    )
+}
+
+/// Connects directly to a remote `neo` server over interactive SSH (`neo --remote`).
+pub fn run_remote(args: RemoteClientArgs) -> anyhow::Result<()> {
+    if args.host.is_empty()
+        || args
+            .host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        || args.host.starts_with('-')
+    {
+        return Err(anyhow!("invalid remote host: {:?}", args.host));
+    }
+    let cli = split_set_flags(&args.set).map_err(|e| anyhow!(e))?;
+    let env = collect_env(std::env::vars_os());
+    let mut child = spawn_ssh_stdio(&args.host, &args.session, None, true)
+        .with_context(|| format!("cannot spawn ssh for {}", args.host))?;
+    let stdin = child.stdin.take().context("ssh stdin unavailable")?;
+    let stdout = child.stdout.take().context("ssh stdout unavailable")?;
+    let mut pair = PairStream {
+        r: stdout,
+        w: stdin,
+    };
+    if let Err(e) = handshake(&mut pair) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(anyhow!(e));
+    }
+    let (width, height) = crossterm::terminal::size().context("cannot read terminal size")?;
+    let _guard = TerminalGuard::enter()?;
+    let (palette, graphics, scroll_margins, multi_cursors) = query_terminal();
+    GRAPHICS.store(graphics, Ordering::SeqCst);
+    let nested_mux = in_multiplexer();
     write_msg(
-        &mut stream,
+        &mut pair.w,
         &ClientMsg::Hello {
-            cwd,
+            cwd: PathBuf::new(),
             space: args.space,
-            files,
+            files: args.files,
             width,
             height,
             env,
@@ -868,14 +1022,55 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
             multi_cursors,
         },
     )?;
+    let child_slot = Arc::new(Mutex::new(Some(child)));
+    let child_for_exit = Arc::clone(&child_slot);
+    let res = run_loop(
+        width,
+        height,
+        palette,
+        graphics,
+        multi_cursors,
+        pair.r,
+        pair.w,
+        move || {
+            if let Ok(mut g) = child_for_exit.lock()
+                && let Some(mut c) = g.take()
+            {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        },
+    );
+    if let Ok(mut g) = child_slot.lock()
+        && let Some(mut c) = g.take()
+    {
+        let _ = c.wait();
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_loop<R, W>(
+    width: u16,
+    height: u16,
+    palette: Palette,
+    graphics: bool,
+    multi_cursors: bool,
+    mut reader: R,
+    mut writer: W,
+    on_input_exit: impl FnOnce() + Send + 'static,
+) -> anyhow::Result<()>
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    let _ = height;
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
         default_hook(info);
     }));
 
-    let mut writer = stream.try_clone()?;
-    let shutdown_handle = stream.try_clone()?;
     // Exits with the process; no join needed.
     std::thread::spawn(move || {
         while let Ok(ev) = crossterm::event::read() {
@@ -912,8 +1107,9 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 break;
             }
         }
+        drop(writer);
         // Wake the main loop's blocking read so it sees EOF and exits.
-        let _ = shutdown_handle.shutdown(Shutdown::Both);
+        on_input_exit();
     });
 
     let mut placed: Vec<crate::graphics::ImagePlacement> = Vec::new();
@@ -921,7 +1117,7 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
     let mut shown_extra: Vec<(u16, u16)> = Vec::new();
     let mut shown_extra_colors = (Color::Reset, Color::Reset);
     loop {
-        match read_msg::<ServerMsg>(&mut stream) {
+        match read_msg::<ServerMsg>(&mut reader) {
             Ok(Some(ServerMsg::Draw {
                 clear,
                 cells,
@@ -982,6 +1178,11 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
                 let seq = crate::clipboard::osc52_sequence(primary, &text);
                 let mut out = io::stdout().lock();
                 let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+            }
+            Ok(Some(ServerMsg::Spaces { .. } | ServerMsg::SwitchPeer(_))) => {}
+            Ok(Some(ServerMsg::DetachClient)) => {
+                restore_terminal();
+                return Ok(());
             }
             Ok(Some(ServerMsg::Exit { error })) => {
                 restore_terminal();

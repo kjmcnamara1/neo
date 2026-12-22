@@ -143,6 +143,15 @@ pub enum Action {
     },
     /// `:space <name-or-path>` / `:workspace <name-or-path>`.
     SwitchSpace(String),
+    /// `:connect <host> [session]`.
+    ConnectRemote {
+        target: String,
+        session: Option<String>,
+        command: Option<String>,
+    },
+    /// `:disconnect <name>`.
+    DisconnectRemote(String),
+    RefreshRemotes,
     Detach,
     /// `:kill-server`: stops the session server (refuses unsaved buffers unless forced).
     KillServer {
@@ -940,6 +949,30 @@ impl Session {
             }
             Action::SwitchSpace(target) => {
                 self.switch_space_target(w, &target).map_err(failed)?;
+            }
+            Action::ConnectRemote {
+                target,
+                session,
+                command,
+            } => {
+                let name = self
+                    .connect_remote(&target, session.as_deref(), command)
+                    .map_err(failed)?;
+                self.request_peer_switch(
+                    w,
+                    crate::core::remote::PeerTarget {
+                        host: crate::core::remote::PeerHost::Remote(name.clone()),
+                        space: None,
+                    },
+                )
+                .map_err(failed)?;
+                self.set_message(w, format!("connecting to {name}…"), false);
+            }
+            Action::DisconnectRemote(name) => {
+                self.disconnect_remote(&name).map_err(failed)?;
+            }
+            Action::RefreshRemotes => {
+                self.refresh_remotes(None);
             }
             Action::Detach => self.detach(w),
             Action::KillServer { force } => {
