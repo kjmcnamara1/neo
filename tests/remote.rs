@@ -85,6 +85,16 @@ struct TestClient {
 
 impl TestClient {
     fn connect(sock: &Path, cwd: &Path, space: SpaceRequest) -> Self {
+        Self::connect_sized(sock, cwd, space, 80, 24)
+    }
+
+    fn connect_sized(
+        sock: &Path,
+        cwd: &Path,
+        space: SpaceRequest,
+        width: u16,
+        height: u16,
+    ) -> Self {
         let mut stream = UnixStream::connect(sock).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -96,8 +106,8 @@ impl TestClient {
                 cwd: cwd.to_path_buf(),
                 space,
                 files: vec![],
-                width: 80,
-                height: 24,
+                width,
+                height,
                 env: vec![],
                 cli: vec![],
                 graphics: false,
@@ -109,7 +119,7 @@ impl TestClient {
         .unwrap();
         Self {
             stream,
-            grid: Grid::new(80, 24),
+            grid: Grid::new(width, height),
         }
     }
 
@@ -133,7 +143,7 @@ impl TestClient {
             match read_msg::<ServerMsg>(&mut self.stream) {
                 Ok(Some(ServerMsg::Draw { clear, cells, .. })) => {
                     if clear {
-                        self.grid = Grid::new(80, 24);
+                        self.grid = Grid::new(self.grid.width, self.grid.height);
                     }
                     for u in cells {
                         if u.x < self.grid.width && u.y < self.grid.height {
@@ -254,12 +264,14 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
     )
     .unwrap();
 
-    // Start remote server and keep its local client attached with a split layout.
+    // Start remote server with a larger terminal (100x30) and a split layout.
     let mut remote = RunningServer::start(&remote_rt, &remote_st, &bin_dir, &remote_cfg, "work");
-    let mut rc = TestClient::connect(
+    let mut rc = TestClient::connect_sized(
         &remote.sock,
         &remote_proj,
         SpaceRequest::Named("api".into()),
+        100,
+        30,
     );
     rc.wait_for("api");
     rc.send_cmd("e remote.txt");
@@ -267,12 +279,14 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
     rc.send_cmd("vs other.txt");
     rc.wait_for("OTHER_REMOTE_SPLIT");
 
-    // Start local hub server and open local file.
+    // Start local hub server with a smaller terminal (60x20).
     let _local = RunningServer::start(&local_rt, &local_st, &bin_dir, &local_cfg, "hub");
-    let mut lc = TestClient::connect(
+    let mut lc = TestClient::connect_sized(
         &_local.sock,
         &local_proj,
         SpaceRequest::Named("laptop".into()),
+        60,
+        20,
     );
     lc.wait_for("laptop");
     lc.send_cmd("e local.txt");
@@ -303,6 +317,24 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
     );
 
     // Live edit on remote appears in hub immediately without saving or reopening.
+    // Both clients must keep their own full viewport size (not min 60x20):
+    // remote's statusline stays on row 28 (30-2), hub's on row 18 (20-2), and
+    // remote's split divider sits near col 50 while hub's sits near col 30.
+    let lc_div = (0..60u16)
+        .find(|&x| lc.grid.get(x, 2).symbol == "│")
+        .expect("hub vertical split divider");
+    assert!(
+        (25..=35).contains(&lc_div),
+        "expected hub 50% divider near col 30, got {lc_div}"
+    );
+    assert!(
+        lc.grid
+            .lines()
+            .get(18)
+            .is_some_and(|l| l.contains("devbox/work:")),
+        "expected hub statusline on row 18:\n{}",
+        lc.screen_text()
+    );
     rc.send_key(Key::char('o'));
     for c in "LIVE_FROM_REMOTE".chars() {
         rc.send_key(Key::char(c));
@@ -312,6 +344,19 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
         mods: Modifiers::default(),
     });
     lc.wait_for("LIVE_FROM_REMOTE");
+    rc.wait_for("LIVE_FROM_REMOTE");
+    let rc_div = (0..100u16)
+        .find(|&x| rc.grid.get(x, 2).symbol == "│")
+        .expect("remote vertical split divider");
+    assert!(
+        (45..=55).contains(&rc_div),
+        "expected remote 50% divider near col 50, got {rc_div}"
+    );
+    assert!(
+        rc.grid.lines().get(28).is_some_and(|l| l.contains("api")),
+        "expected remote statusline on row 28 (unclipped):\n{}",
+        rc.screen_text()
+    );
 
     // Switch back to local space `local:laptop`: remote local client must stay attached!
     lc.send_cmd("space local:laptop");

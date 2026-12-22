@@ -972,14 +972,15 @@ fn detach_client_window(
     cid: ClientId,
     w: WindowId,
 ) {
-    let others_attached = clients
+    let other_size = clients
         .iter()
-        .any(|(&id, c)| id != cid && c.target.local_window() == Some(w));
-    if others_attached {
+        .find(|(id, c)| **id != cid && c.target.local_window() == Some(w))
+        .map(|(_, c)| c.term_size);
+    if let Some(size) = other_size {
         if let Some(win) = session.window_mut(w) {
             win.detached_at = None;
         }
-        sync_window_size(session, clients, w);
+        set_active_window_size(session, w, size);
     } else if session.window(w).is_some() {
         session.detach(w);
     }
@@ -999,25 +1000,18 @@ fn finish_remote_detach(
     detach_client_window(session, clients, cid, w);
 }
 
-fn sync_window_size(session: &mut Session, clients: &mut HashMap<ClientId, Client>, w: WindowId) {
-    let Some((width, height)) = clients
-        .values()
-        .filter(|c| c.target.local_window() == Some(w))
-        .map(|c| c.term_size)
-        .reduce(|(aw, ah), (bw, bh)| (aw.min(bw), ah.min(bh)))
-    else {
+/// Sets `w`'s logical dimensions to the last-active client's size (used for
+/// scrolling/motions and PTY terminal resizing). Each client still renders at
+/// its own `term_size` in `reconcile`.
+fn set_active_window_size(session: &mut Session, w: WindowId, (width, height): (u16, u16)) {
+    if width == 0 || height == 0 {
         return;
-    };
+    }
     let changed = session
         .window(w)
         .is_some_and(|win| win.width != width || win.height != height);
     if changed {
         session.resize(w, width, height);
-        for c in clients.values_mut() {
-            if c.target.local_window() == Some(w) {
-                c.last = None;
-            }
-        }
     }
 }
 
@@ -1596,7 +1590,7 @@ fn handle_event(
                     }
                     client.target = ClientTarget::Local(w);
                     client.last = None;
-                    sync_window_size(session, clients, w);
+                    set_active_window_size(session, w, (width, height));
                     for f in files {
                         let path = normalize_path(&cwd, &f);
                         if let Err(e) = session.apply(w, Action::OpenFile { path, force: false }) {
@@ -1627,6 +1621,7 @@ fn handle_event(
                     ClientTarget::Local(w) => {
                         let w = *w;
                         let is_proxy = client.peer_context.is_some();
+                        set_active_window_size(session, w, client.term_size);
                         let saved = client.peer_context.clone().map(|(label, peers)| {
                             session.swap_window_peer_context(w, label, peers)
                         });
@@ -1649,6 +1644,7 @@ fn handle_event(
                     ClientTarget::Local(w) => {
                         let w = *w;
                         let is_proxy = client.peer_context.is_some();
+                        set_active_window_size(session, w, client.term_size);
                         let saved = client.peer_context.clone().map(|(label, peers)| {
                             session.swap_window_peer_context(w, label, peers)
                         });
@@ -1700,7 +1696,7 @@ fn handle_event(
                                 client.sent_images.clear();
                                 client.last_images.clear();
                             }
-                            sync_window_size(session, clients, w);
+                            set_active_window_size(session, w, (width, height));
                         }
                         ClientTarget::Remote {
                             conn,
@@ -1791,7 +1787,23 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
                     .window_mut(w)
                     .map(|win| win.peer_label.replace(label))
             });
+        let saved_size = (client.term_size.0 > 0 && client.term_size.1 > 0)
+            .then(|| {
+                session.window_mut(w).map(|win| {
+                    (
+                        std::mem::replace(&mut win.width, client.term_size.0),
+                        std::mem::replace(&mut win.height, client.term_size.1),
+                    )
+                })
+            })
+            .flatten();
         let frame = client.renderer.render_window(session, w);
+        if let Some((pw, ph)) = saved_size
+            && let Some(win) = session.window_mut(w)
+        {
+            win.width = pw;
+            win.height = ph;
+        }
         if let Some(prev) = saved_label
             && let Some(win) = session.window_mut(w)
         {
