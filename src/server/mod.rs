@@ -986,18 +986,31 @@ fn detach_client_window(
     }
 }
 
-fn finish_remote_detach(
+fn finish_client_detach(
     session: &mut Session,
     clients: &mut HashMap<ClientId, Client>,
+    pending_attaches: &mut HashMap<String, Vec<(ClientId, Option<String>)>>,
     cid: ClientId,
     w: WindowId,
+    is_proxy: bool,
 ) {
-    if let Some(client) = clients.get_mut(&cid) {
-        let _ = client.tx.try_send(ServerMsg::DetachClient);
-        client.target = ClientTarget::Unattached;
-        reset_client_frame(client);
+    if is_proxy {
+        if let Some(client) = clients.get_mut(&cid) {
+            let _ = client.tx.try_send(ServerMsg::DetachClient);
+            client.target = ClientTarget::Unattached;
+            reset_client_frame(client);
+        }
+        detach_client_window(session, clients, cid, w);
+    } else if clients
+        .iter()
+        .any(|(id, c)| *id != cid && c.target.local_window() == Some(w))
+    {
+        clients.remove(&cid);
+        for queue in pending_attaches.values_mut() {
+            queue.retain(|(id, _)| *id != cid);
+        }
+        detach_client_window(session, clients, cid, w);
     }
-    detach_client_window(session, clients, cid, w);
 }
 
 /// Sets `w`'s logical dimensions to the last-active client's size (used for
@@ -1629,8 +1642,15 @@ fn handle_event(
                         if let Some((label, peers)) = saved {
                             session.set_window_peer_context(w, label, peers);
                         }
-                        if is_proxy && session.window(w).is_none_or(|win| !win.is_attached()) {
-                            finish_remote_detach(session, clients, id, w);
+                        if session.window(w).is_none_or(|win| !win.is_attached()) {
+                            finish_client_detach(
+                                session,
+                                clients,
+                                pending_attaches,
+                                id,
+                                w,
+                                is_proxy,
+                            );
                             return None;
                         }
                         return Some(id);
@@ -1652,8 +1672,15 @@ fn handle_event(
                         if let Some((label, peers)) = saved {
                             session.set_window_peer_context(w, label, peers);
                         }
-                        if is_proxy && session.window(w).is_none_or(|win| !win.is_attached()) {
-                            finish_remote_detach(session, clients, id, w);
+                        if session.window(w).is_none_or(|win| !win.is_attached()) {
+                            finish_client_detach(
+                                session,
+                                clients,
+                                pending_attaches,
+                                id,
+                                w,
+                                is_proxy,
+                            );
                             return None;
                         }
                         return Some(id);

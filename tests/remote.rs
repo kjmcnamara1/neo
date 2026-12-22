@@ -422,8 +422,8 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
     });
     rc.wait_for("STILL_ALIVE_ON_REMOTE");
 
-    // Reconnect a second hub client and abruptly kill the remote server:
-    // hub must gracefully return client to local window!
+    // Reconnect a second hub client and verify `:detach`/`:qa` on the remote
+    // local client exits only that local client, leaving the hub attached!
     let mut lc2 = TestClient::connect(
         &_local.sock,
         &local_proj,
@@ -432,6 +432,31 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
     lc2.wait_for("HELLO_LOCAL_BUFFER");
     lc2.send_cmd("space devbox:api");
     lc2.wait_for("STILL_ALIVE_ON_REMOTE");
+    rc.send_cmd("detach");
+    let rc_exited = loop {
+        match read_msg::<ServerMsg>(&mut rc.stream).unwrap() {
+            Some(ServerMsg::Exit { error }) => break error,
+            Some(ServerMsg::Draw { .. } | ServerMsg::ClipboardSet { .. }) => continue,
+            other => panic!("expected Exit for rc after :detach, got {other:?}"),
+        }
+    };
+    assert_eq!(rc_exited, None);
+    lc2.send_key(Key::char('o'));
+    for c in "HUB_SURVIVED_REMOTE_DETACH".chars() {
+        lc2.send_key(Key::char(c));
+    }
+    lc2.send_key(Key {
+        code: KeyCode::Esc,
+        mods: Modifiers::default(),
+    });
+    lc2.wait_for("HUB_SURVIVED_REMOTE_DETACH");
+    assert!(
+        lc2.screen_text().contains("devbox/work:"),
+        "hub should still be attached to remote:\n{}",
+        lc2.screen_text()
+    );
+
+    // Abruptly kill the remote server: hub must gracefully return client to local window!
     remote.kill();
     lc2.wait_for("HELLO_LOCAL_BUFFER");
     lc2.wait_for("remote devbox:");
