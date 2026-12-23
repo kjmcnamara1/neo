@@ -6,6 +6,11 @@ All notable changes to neo are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- `o`/`O` open a line after the last / before the first line of each
+  selection, not next to its cursor.
+
 ## [0.3.0] - 2026-12-22
 
 ### Added

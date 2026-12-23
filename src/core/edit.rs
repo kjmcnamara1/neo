@@ -809,7 +809,13 @@ pub fn open_line(
         .ranges()
         .iter()
         .map(|r| {
-            let line = text.char_to_line(r.cursor());
+            // `o` opens after the selection's last line, `O` before its first.
+            let at = match below {
+                true if !r.is_empty() => r.to() - 1,
+                true => r.to(),
+                false => r.from(),
+            };
+            let line = text.char_to_line(at.min(text.len_chars()));
             let indent = indent_of(text, line, usize::MAX);
             indent_lens.push(indent.chars().count());
             if below {
@@ -1122,6 +1128,17 @@ mod tests {
         let (cs2, s2) = open_line(&t, &sel(&[(2, 3)]), false, LineEnding::Lf);
         assert_eq!(apply(&t, &cs2), "  \n  ab\ncd");
         assert_eq!(s2.primary(), Range::new(2, 2));
+    }
+    #[test]
+    fn open_line_spans_whole_selection() {
+        let t = Rope::from("ab\ncd\nef");
+        // Forward and backward selections over lines 0..=1, cursor on either end.
+        for r in [(1, 4), (4, 1), (0, 6), (6, 0)] {
+            let (cs, _) = open_line(&t, &sel(&[r]), true, LineEnding::Lf);
+            assert_eq!(apply(&t, &cs), "ab\ncd\n\nef", "o on {r:?}");
+            let (cs, _) = open_line(&t, &sel(&[r]), false, LineEnding::Lf);
+            assert_eq!(apply(&t, &cs), "\nab\ncd\nef", "O on {r:?}");
+        }
     }
     #[test]
     fn x_selects_and_extends_lines() {

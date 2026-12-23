@@ -921,7 +921,9 @@ impl Session {
         sel.ranges()
             .iter()
             .map(|r| {
-                let row = b.text.char_to_line(r.cursor().min(b.text.len_chars()));
+                // The selection's last line: where `o` opens.
+                let last = if r.is_empty() { r.to() } else { r.to() - 1 };
+                let row = b.text.char_to_line(last.min(b.text.len_chars()));
                 let line = line_without_eol(&b.text, row);
                 let pl = parse_line(&line);
                 pl.dir && pl.open
