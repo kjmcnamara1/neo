@@ -369,8 +369,8 @@ Paths are relative to the file that has the `include`; `~`, `$VAR` and `${VAR}` 
 | `bufferline` | on/off | on | show a tab per file and terminal buffer on the top row; click a tab to show its buffer |
 | `bufferline_auto_hide` | on/off | on | hide the bufferline while there is only one tab |
 | `auto_close_terminal` | on/off | on | close terminal buffers and panes/panels automatically when their process exits |
-| `statusline` | on/off | on | show a statusline: mode, `session:` space (cwd when it differs), branch, git status, file | filetype, selections, progress, position |
-| `pane_statusline` | on/off | off | one statusline per tiled pane (Helix style) instead of one above the message row |
+| `statusline` | on/off | on | show a statusline on the window's last row: mode, `session:` space (cwd when it differs), branch, git status, file | filetype, selections, progress, position. Messages and the `:`/`/` prompt show right above it, over the panes' last row, only while there is one |
+| `pane_statusline` | on/off | off | one statusline per tiled pane (Helix style) instead of one for the window; messages and the prompt then show on the very bottom row |
 | `cursorblink` | on/off | off | blink the cursor |
 | `which_key_columns` | 0-20 | 1 | most columns of entries in the which-key popup; `0` fits as many as the popup's width allows |
 

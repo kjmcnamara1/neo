@@ -494,7 +494,7 @@ pub struct Options {
     pub bufferline: bool,
     /// Hide the bufferline while it would hold one tab or none.
     pub bufferline_auto_hide: bool,
-    /// Show a statusline: one above the message row, or one per tiled
+    /// Show a statusline: one on the window's last row, or one per tiled
     /// pane with `pane_statusline`.
     pub statusline: bool,
     pub pane_statusline: bool,

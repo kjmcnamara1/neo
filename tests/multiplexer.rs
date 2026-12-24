@@ -504,7 +504,7 @@ fn hello_open_error_shown_as_message() {
     // A file that isn't UTF-8 cannot be opened as a buffer.
     std::fs::write(a.join("d"), b"\xff\xfe").unwrap();
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["d"]);
-    c1.expect_draw_until(|g| g.lines()[23].starts_with("open d:"));
+    c1.expect_draw_until(|g| g.lines()[22].starts_with("open d:"));
 }
 
 #[test]
@@ -523,7 +523,7 @@ fn hello_open_error_keeps_config_error() {
     std::fs::write(a.join("d"), b"\xff\xfe").unwrap();
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["d"]);
     c1.expect_draw_until(|g| {
-        let l = &g.lines()[23];
+        let l = &g.lines()[22];
         l.starts_with("config:") && l.contains("open d:")
     });
 }
@@ -575,11 +575,9 @@ fn hello_invalid_env_shows_error_in_draw() {
         false,
     );
     let g = c.expect_draw_until(|g| {
-        g.lines()
-            .last()
-            .is_some_and(|l| l.contains("NEO_TAB_WIDTH: invalid value for tab_width: abc"))
+        g.lines()[22].contains("NEO_TAB_WIDTH: invalid value for tab_width: abc")
     });
-    assert!(g.lines().last().unwrap().contains("NEO_TAB_WIDTH"));
+    assert!(g.lines()[22].contains("NEO_TAB_WIDTH"));
 }
 
 fn send_shutdown(sock: &Path, force: bool) -> ServerMsg {
@@ -649,7 +647,7 @@ fn language_server_traffic_flows_through_the_server() {
     let a = proj(tmp.path(), "a");
     std::fs::write(a.join("x.fk"), "hi\n").unwrap();
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["x.fk"]);
-    c1.expect_draw_until(|g| g.lines()[23].starts_with("lsp: echo: initialize:"));
+    c1.expect_draw_until(|g| g.lines()[22].starts_with("lsp: echo: initialize:"));
 }
 
 /// A client that never reads (a suspended terminal) is neither cut off
@@ -727,7 +725,7 @@ fn explorer_renames_a_file_through_the_server() {
             .any(|l| l.contains("MOVE    README.md → README.mdx"))
     });
     c.send_keys("y");
-    c.expect_draw_until(|g| g.lines()[23].contains("applied 1 change"));
+    c.expect_draw_until(|g| g.lines()[22].contains("applied 1 change"));
     assert!(a.join("README.mdx").exists() && !a.join("README.md").exists());
 }
 
@@ -820,7 +818,7 @@ fn workspace_picker_switches_client_between_spaces() {
     c1.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("Workspaces")));
     c1.send_key(esc());
     c1.send_keys("a");
-    c1.expect_draw_until(|g| g.lines()[23].contains("Workspace path:"));
+    c1.expect_draw_until(|g| g.lines()[22].contains("Workspace path:"));
     c1.send_keys(&format!("{}\r", c_dir.display()));
     c1.expect_draw_until(|g| {
         g.lines().iter().any(|l| l.contains("proj_c"))

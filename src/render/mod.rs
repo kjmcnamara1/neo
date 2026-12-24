@@ -256,10 +256,9 @@ fn render_window_inner(
     }
 
     if let Some(p) = &win.subst_preview {
-        // Above the prompt row, which overlaps the area without a statusline.
-        let bottom = (area.y + area.height).min(win.height.saturating_sub(1));
+        // Above the prompt's row, which overlays the panes' last row.
         let area = Rect {
-            height: bottom.saturating_sub(area.y),
+            height: win.message_row().saturating_sub(area.y),
             ..area
         };
         occluders.push(area);
@@ -325,11 +324,11 @@ fn render_window_inner(
     }
 
     if win.global_statusline()
-        && win.height >= 2
+        && win.height >= 1
         && let Some(info) = session.status_info(w, win.focus)
     {
         let ns = session.pane(win.focus).map_or(0, |p| p.hl_ns);
-        let row = (0, win.height - 2, win.width);
+        let row = (0, win.height - 1, win.width);
         statusline::draw(
             &mut grid,
             row,
@@ -390,8 +389,9 @@ fn render_window_inner(
         cursor_shape = CursorShape::Bar;
     }
 
+    let message_shown = win.message.is_some() || (win.prompt.is_some() && in_row.is_none());
     if win.height >= 1 {
-        let y = win.height - 1;
+        let y = win.message_row();
         if let Some(prompt) = win.prompt.as_ref().filter(|_| in_row.is_none()) {
             let prefix = prompt.prefix_text();
             let shown_line = if prompt.secret {
@@ -459,8 +459,17 @@ fn render_window_inner(
         render_bufferline(&mut grid, session, w, tab_width);
     }
 
-    render_lsp_progress(&mut grid, session, w, area, &mut occluders);
-    render_toasts(&mut grid, win, area, &session.highlights, &mut occluders);
+    // Corner boxes stay above the message row while it shows.
+    let corner = Rect {
+        height: if message_shown {
+            win.message_row().saturating_sub(area.y)
+        } else {
+            area.height
+        },
+        ..area
+    };
+    render_lsp_progress(&mut grid, session, w, corner, &mut occluders);
+    render_toasts(&mut grid, win, corner, &session.highlights, &mut occluders);
 
     if let Some(c) = &win.confirm
         && let Some(r) = render_confirm(&mut grid, win.width, win.height, c, &session.highlights)
@@ -486,6 +495,16 @@ fn render_window_inner(
         Vec::new()
     };
     images.extend(preview_images);
+    if message_shown {
+        // Images draw over text: keep pane images off the shown message row.
+        let y = win.message_row();
+        images.retain_mut(|img| {
+            if img.y < y {
+                img.rows = img.rows.min(y - img.y);
+            }
+            img.y != y
+        });
+    }
     for img in &images {
         occluders.push(Rect {
             x: img.x,
@@ -498,7 +517,16 @@ fn render_window_inner(
     let scroll_regions = scroll_candidates
         .into_iter()
         .filter(|(pane_rect, _)| !occluders.iter().any(|o| pane_rect.intersects(*o)))
-        .map(|(_, reg)| reg)
+        .map(|(_, mut reg)| {
+            // The message row overlays the panes' last row: scroll only above it.
+            if message_shown {
+                let y = win.message_row();
+                for r in [&mut reg.rect, &mut reg.text_rect] {
+                    r.height = r.height.min(y.saturating_sub(r.y));
+                }
+            }
+            reg
+        })
         .collect();
 
     if let Some(caches) = caches {
@@ -986,10 +1014,6 @@ fn fit(s: &str, width: usize) -> String {
     out
 }
 
-/// The keys that may follow the pending prefix, boxed at the bottom right
-/// above the message line, sorted by key.
-/// The which-key popup at the bottom right, above the message row; a
-/// scrollable one ends in a footer with its position.
 /// `pane`'s breadcrumbs in `bar`, `WinBar` with `WinBarSeparator`
 /// separators; crumbs that don't fit are dropped from the left.
 fn draw_winbar(grid: &mut Grid, session: &Session, w: WindowId, pane: PaneId, bar: Rect) {
@@ -1097,6 +1121,9 @@ fn render_toasts(
     }
 }
 
+/// The which-key popup at the bottom right, above the window's last row
+/// (the statusline or the message row); a scrollable one ends in a footer
+/// with its position.
 fn render_which_key(
     grid: &mut Grid,
     win: &Window,
@@ -4160,45 +4187,71 @@ mod tests {
     }
 
     #[test]
-    fn global_statusline_sits_above_the_message_row() {
+    fn global_statusline_is_the_last_row() {
         let mut f = fx(60, 5, "one\ntwo\nthree\nfour\n");
         set_opt(&mut f, "statusline", "true");
         f.s.apply(f.w, Action::Move(crate::core::motion::Motion::LineDown))
             .unwrap();
         let fr = frame(&f);
-        // Rows 0-2 are text, 3 the statusline, 4 the message row.
-        assert_eq!(row_of(&fr, 2).trim_end(), "1 three");
-        let bar = row_of(&fr, 3);
+        // Rows 0-3 are text, 4 the statusline: no message, no message row.
+        assert_eq!(f.s.window_area(f.w).height, 4);
+        assert_eq!(row_of(&fr, 3).trim_end(), "2 four");
+        let bar = row_of(&fr, 4);
         assert!(bar.starts_with(" NOR  t: proj  f.txt"), "{bar:?}");
         assert!(bar.trim_end().ends_with("text  1 sel  40%  2:1"), "{bar:?}");
         let ui = |g| f.s.highlights.ui(g);
         assert_eq!(
-            fr.grid.get(1, 3).style,
+            fr.grid.get(1, 4).style,
             ui("StatusLine").overlaid(ui("ModeNormal"))
         );
         let plain = ui("StatusLine");
         assert_eq!(
-            fr.grid.get(6, 3).style,
+            fr.grid.get(6, 4).style,
             plain.overlaid(ui("StatusLineSession"))
         );
         assert_eq!(
-            fr.grid.get(9, 3).style,
+            fr.grid.get(9, 4).style,
             plain.overlaid(ui("StatusLineSpace"))
         );
-        assert_eq!(fr.grid.get(9, 3).style.fg, Color::Indexed(1), "red space");
+        assert_eq!(fr.grid.get(9, 4).style.fg, Color::Indexed(1), "red space");
         // A space named apart from its folder shows the folder too.
         f.s.spaces.values_mut().next().unwrap().name = "web".into();
-        let bar = row_of(&frame(&f), 3);
+        let bar = row_of(&frame(&f), 4);
         assert!(bar.starts_with(" NOR  t: web (proj)  f.txt"), "{bar:?}");
         f.s.spaces.values_mut().next().unwrap().name = "proj".into();
         f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
             .unwrap();
-        assert!(row_of(&frame(&f), 3).starts_with(" INS "));
-        // The message row stays its own.
+        assert!(row_of(&frame(&f), 4).starts_with(" INS "));
+        // A message shows right above the bar, over the panes' last row,
+        // which comes back once it is gone.
         f.s.push_error(f.w, "boom");
-        assert_eq!(row_of(&frame(&f), 4).trim_end(), "boom");
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 3).trim_end(), "boom");
+        assert!(row_of(&fr, 4).starts_with(" INS "));
+        assert_eq!(f.s.window_area(f.w).height, 4, "the layout stays put");
+        let bottoms = |fr: &Frame| -> Vec<u16> {
+            let r = fr.scroll_regions.iter();
+            r.flat_map(|r| [r.rect.y + r.rect.height, r.text_rect.y + r.text_rect.height])
+                .collect()
+        };
+        assert_eq!(bottoms(&fr), [3, 3], "scroll ops stay off the message");
+        f.s.window_mut(f.w).unwrap().message = None;
+        assert_eq!(bottoms(&frame(&f)), [4, 4]);
+        assert_eq!(row_of(&frame(&f), 3).trim_end(), "2 four");
+        // So does the prompt, with the cursor in it.
+        f.s.apply(f.w, Action::ExitInsert).unwrap();
+        f.s.apply(f.w, Action::OpenPrompt(PromptKind::Command))
+            .unwrap();
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 3).trim_end(), ":");
+        assert_eq!(fr.cursor, Some((1, 3)));
+        assert!(row_of(&fr, 4).starts_with(" NOR "));
+        f.s.window_mut(f.w).unwrap().prompt = None;
+        // Without a statusline the message takes the last row.
         set_opt(&mut f, "statusline", "false");
         assert_eq!(row_of(&frame(&f), 3).trim_end(), "2 four");
+        f.s.push_error(f.w, "boom");
+        assert_eq!(row_of(&frame(&f), 4).trim_end(), "boom");
     }
 
     #[test]
@@ -4208,22 +4261,30 @@ mod tests {
         set_opt(&mut f, "pane_statusline", "true");
         f.s.apply(f.w, Action::SplitPane(Axis::Row)).unwrap();
         let fr = frame(&f);
-        // Rows 0-2 text, 3 each pane's bar, 4 the message row.
+        // Rows 0-3 text, 4 each pane's bar: no message, no message row.
         assert_eq!(
-            row_of(&fr, 2).trim_end(),
-            format!("2 c{}│2 c", " ".repeat(27))
+            row_of(&fr, 3).trim_end(),
+            format!("3 d{}│3 d", " ".repeat(27))
         );
-        let (left, right) = (fr.grid.get(0, 3), fr.grid.get(59, 3));
+        let (left, right) = (fr.grid.get(0, 4), fr.grid.get(59, 4));
         let ui = |g| f.s.highlights.ui(g);
         assert_eq!(left.style.bg, ui("StatusLineNC").bg);
         assert_eq!(right.style.bg, ui("StatusLine").bg);
-        let bar = row_of(&fr, 3);
+        let bar = row_of(&fr, 4);
         let (l, r) = bar.split_at(30);
         assert!(
             l.starts_with(" t: proj  f.txt") && !l.contains("NOR"),
             "{bar:?}"
         );
         assert!(r.contains(" NOR  t: proj  f.txt"), "{bar:?}");
+        // A message takes the very bottom row while it shows.
+        f.s.push_error(f.w, "boom");
+        let fr = frame(&f);
+        assert_eq!(row_of(&fr, 4).trim_end(), "boom");
+        assert_eq!(
+            row_of(&fr, 3).trim_end(),
+            format!("3 d{}│3 d", " ".repeat(27))
+        );
     }
 
     #[test]
@@ -4241,10 +4302,10 @@ mod tests {
         )
         .unwrap();
         let fr = frame(&f);
-        assert_eq!(row_of(&fr, 1).trim_end(), "NOR f.txt                  1:1");
+        assert_eq!(row_of(&fr, 2).trim_end(), "NOR f.txt                  1:1");
         let ui = |g| f.s.highlights.ui(g);
         assert_eq!(
-            fr.grid.get(0, 1).style,
+            fr.grid.get(0, 2).style,
             ui("StatusLine").overlaid(ui("ModeInsert"))
         );
         // An error shows in the bar; nil restores the default.
@@ -4253,10 +4314,10 @@ mod tests {
             Action::EvalLua("neo.api.set_statusline(function() error('x') end)".into()),
         )
         .unwrap();
-        assert!(row_of(&frame(&f), 1).starts_with(" statusline:"));
+        assert!(row_of(&frame(&f), 2).starts_with(" statusline:"));
         f.s.apply(f.w, Action::EvalLua("neo.api.set_statusline(nil)".into()))
             .unwrap();
-        assert!(row_of(&frame(&f), 1).starts_with(" NOR "));
+        assert!(row_of(&frame(&f), 2).starts_with(" NOR "));
     }
 
     #[test]

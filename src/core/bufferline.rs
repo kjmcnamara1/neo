@@ -132,7 +132,7 @@ impl Session {
     }
 
     /// The panes' area of window `w`: between the bufferline (if shown) and
-    /// the statusline/message rows.
+    /// the global statusline (the message row draws over its last row).
     pub fn window_area(&self, w: WindowId) -> Rect {
         let Some(win) = self.window(w) else {
             return Rect {
