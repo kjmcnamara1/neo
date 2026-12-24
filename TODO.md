@@ -23,8 +23,8 @@
     - e.g. Action = goto_next_buffer, Command/alias = :bnext or :bn, Keymap = gn
     - Actions should be callable directly from cmdline or lua (or in config.toml)
   - Picker for actions/commands/aliases
-- [ ] Git sign column to right of num col
-- [ ] Diagnostic signs and fold markers to left of num col
+- [x] Git sign column to right of num col
+- [x] Diagnostic signs and fold markers to left of num col
 - [ ] Default core only use ascii chars (no nerd font required)
   - autodetect?
 - [ ] Winbar

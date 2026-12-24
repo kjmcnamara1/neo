@@ -18,6 +18,10 @@ pub struct Extmark {
     pub hl: Option<String>,
     pub sign: Option<String>,
     pub sign_hl: Option<String>,
+    /// The sign goes in the 1-cell column right of the line numbers
+    /// (`sign_pos = "right"`, gitsigns) instead of the sign column left
+    /// of them.
+    pub sign_right: bool,
     pub number_hl: Option<String>,
     pub line_hl: Option<String>,
     /// `(text, group)` chunks drawn after the line's end.
@@ -59,11 +63,12 @@ pub struct Extmarks {
     marks: Vec<Extmark>,
     next: u32,
     rev: u64,
-    /// Marks with `virt_lines`, marks with a `sign`, and the longest
-    /// `end - start`: kept by [`Extmarks::changed`] so render can skip
-    /// work when there are none.
+    /// Marks with `virt_lines`, marks with a left and a right `sign`, and
+    /// the longest `end - start`: kept by [`Extmarks::changed`] so render
+    /// can skip work when there are none.
     virt: usize,
     signs: usize,
+    right_signs: usize,
     max_len: usize,
 }
 
@@ -85,7 +90,9 @@ impl Extmarks {
             .iter()
             .filter(|m| !m.virt_lines.is_empty())
             .count();
-        self.signs = self.marks.iter().filter(|m| m.sign.is_some()).count();
+        let signs = || self.marks.iter().filter(|m| m.sign.is_some());
+        self.right_signs = signs().filter(|m| m.sign_right).count();
+        self.signs = signs().count() - self.right_signs;
         self.max_len = self
             .marks
             .iter()
@@ -162,8 +169,14 @@ impl Extmarks {
         }
     }
 
+    /// Whether any mark has a sign for the column left of the numbers.
     pub fn has_sign(&self) -> bool {
         self.signs > 0
+    }
+
+    /// Whether any mark has a sign for the column right of the numbers.
+    pub fn has_right_sign(&self) -> bool {
+        self.right_signs > 0
     }
 
     /// Marks whose `start` falls in `chars` (`O(log M)` seek).
@@ -243,10 +256,16 @@ mod tests {
             sign: Some("!".into()),
             ..mark(1, 0, 0)
         });
-        assert!(m.has_sign());
+        assert!(m.has_sign() && !m.has_right_sign());
+        m.set(Extmark {
+            sign: Some("|".into()),
+            sign_right: true,
+            ..mark(1, 2, 2)
+        });
+        assert!(m.has_sign() && m.has_right_sign());
         m.clear(0, 0..usize::MAX);
         assert!(m.all().is_empty());
-        assert!(!m.has_sign());
+        assert!(!m.has_sign() && !m.has_right_sign());
     }
 
     #[test]

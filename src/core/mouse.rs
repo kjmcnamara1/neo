@@ -284,6 +284,28 @@ mod tests {
         assert_eq!(f.focus(), first);
     }
 
+    /// With every gutter column shown (`fold | signs | number | git`), a
+    /// click lands on the text cell under the pointer and one in the
+    /// gutter (the git column here) moves nothing.
+    #[test]
+    fn click_maps_past_the_fold_sign_number_and_git_columns() {
+        let mut f = fx(40, 10);
+        f.open_text("hello world\nsecond line\n");
+        let o = &mut f.s.window_mut(f.w).unwrap().options;
+        (o.number, o.relativenumber) = (true, false);
+        o.signcolumn = crate::core::options::SignColumn::Yes;
+        o.bufferline = false;
+        let c = f.s.pane_chrome_of(f.w, f.focus()).unwrap();
+        // fold 1 + signs 2 + "1 " + git 1.
+        assert_eq!(c.text.x, 6);
+        f.s.handle_mouse(f.w, click(MouseKind::Down, 6 + 3, 1));
+        assert_eq!(f.sel().primary().cursor(), 12 + 3);
+        f.s.handle_mouse(f.w, click(MouseKind::Down, 6, 0));
+        assert_eq!(f.sel().primary().cursor(), 0);
+        f.s.handle_mouse(f.w, click(MouseKind::Down, 5, 1));
+        assert_eq!(f.sel().primary().cursor(), 0);
+    }
+
     #[test]
     fn wheel_scrolls_up_from_the_bottom_of_a_file() {
         let mut f = fx(80, 20);

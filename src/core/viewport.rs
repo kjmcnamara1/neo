@@ -98,7 +98,15 @@ impl<F: Fn(usize) -> usize> RowIndent for F {
 #[derive(Clone, Copy)]
 pub enum PaneKind<'a> {
     Normal {
+        /// Some line has a sign for the column left of the numbers
+        /// (diagnostic, mark or extmark `sign_text`).
         has_signs: bool,
+        /// Some line has a `sign_pos = "right"` sign (the git column).
+        has_right_signs: bool,
+        /// `foldenable` is on, and some fold is closed (the fold column's
+        /// `signcolumn=auto` rule).
+        foldenable: bool,
+        has_closed_folds: bool,
         bigfile: bool,
     },
     Explorer {
@@ -143,8 +151,12 @@ pub struct Chrome {
     pub filter_box: Option<Rect>,
     /// Single-row input area inside `filter_box` for the Filter prompt cursor.
     pub filter_input: Option<Rect>,
+    /// The left gutter, left to right: fold markers (`fold_width`), signs,
+    /// line numbers (digits plus a space), the git column (`git_width`).
+    pub fold_width: u16,
     pub sign_width: u16,
     pub number_width: u16,
+    pub git_width: u16,
     pub gutter_width: u16,
     pub has_scrollbar: bool,
 }
@@ -187,38 +199,43 @@ impl Chrome {
             }
             _ => (None, None, 0),
         };
-        let (sign_width, number_width, gutter_width) = match inputs.kind {
-            PaneKind::Explorer { .. } => {
-                let g = EXPLORER_GUTTER.min(body.width);
-                (0, g, g)
-            }
-            PaneKind::Multi { gutter } => {
-                let g = gutter.min(body.width);
-                (0, g, g)
-            }
-            PaneKind::Item | PaneKind::Terminal { .. } => (0, 0, 0),
-            PaneKind::Normal { has_signs, .. } => {
-                let sign = match inputs.signcolumn {
-                    SignColumn::No => 0,
-                    SignColumn::Yes => 2,
-                    SignColumn::Auto => {
-                        if has_signs {
-                            2
-                        } else {
-                            0
-                        }
-                    }
+        let (fold_width, sign_width, number_width, git_width) = match inputs.kind {
+            PaneKind::Explorer { .. } => (0, 0, EXPLORER_GUTTER.min(body.width), 0),
+            PaneKind::Multi { gutter } => (0, 0, gutter.min(body.width), 0),
+            PaneKind::Item | PaneKind::Terminal { .. } => (0, 0, 0, 0),
+            PaneKind::Normal {
+                has_signs,
+                has_right_signs,
+                foldenable,
+                has_closed_folds,
+                ..
+            } => {
+                let shown = |auto: bool| match inputs.signcolumn {
+                    SignColumn::No => false,
+                    SignColumn::Yes => true,
+                    SignColumn::Auto => auto,
                 };
                 let num = if inputs.number || inputs.relativenumber {
                     (inputs.line_count.to_string().len() + 1) as u16
                 } else {
                     0
                 };
-                let total = (sign + num).min(body.width);
-                let sw = sign.min(total);
-                (sw, total - sw, total)
+                // Columns claim the width left to right until it runs out.
+                let mut room = body.width;
+                let mut take = |w: u16| {
+                    let w = w.min(room);
+                    room -= w;
+                    w
+                };
+                (
+                    take(u16::from(foldenable && shown(has_closed_folds))),
+                    take(if shown(has_signs) { 2 } else { 0 }),
+                    take(num),
+                    take(u16::from(shown(has_right_signs))),
+                )
             }
         };
+        let gutter_width = fold_width + sign_width + number_width + git_width;
         let text = Rect {
             x: body.x + gutter_width,
             y: body.y + top,
@@ -237,8 +254,10 @@ impl Chrome {
             winbar,
             filter_box,
             filter_input,
+            fold_width,
             sign_width,
             number_width,
+            git_width,
             gutter_width,
             has_scrollbar,
         }
@@ -364,6 +383,9 @@ impl ViewportSpec<'static> {
             chrome: ChromeInputs {
                 kind: PaneKind::Normal {
                     has_signs: false,
+                    has_right_signs: false,
+                    foldenable: true,
+                    has_closed_folds: false,
                     bigfile: false,
                 },
                 line_count: 1,
@@ -1988,8 +2010,22 @@ impl Session {
             let has_signs = !buffer.diagnostics().is_empty()
                 || buffer.extmarks.has_sign()
                 || !self.buffer_marks(buffer.id).is_empty();
+            // Only `auto` asks, so `yes`/`no` never derive folds here.
+            let has_closed_folds = opts.foldenable
+                && opts.signcolumn == SignColumn::Auto
+                && if p.fold_init_for == Some(p.buffer) {
+                    !p.folded.is_empty()
+                } else {
+                    self.all_fold_ranges(buffer.id, opts).depth > opts.foldlevel
+                };
             let bigfile = buffer.text.len_bytes() > opts.bigfile_threshold;
-            PaneKind::Normal { has_signs, bigfile }
+            PaneKind::Normal {
+                has_signs,
+                has_right_signs: buffer.extmarks.has_right_sign(),
+                foldenable: opts.foldenable,
+                has_closed_folds,
+                bigfile,
+            }
         };
         let has_statusline = self.pane_has_statusline(w, pane);
         let has_winbar = self.pane_has_winbar(w, pane);
@@ -2260,6 +2296,69 @@ mod tests {
         );
     }
 
+    /// `fold | signs | number | git` widths under `signcolumn`: `auto`
+    /// opens each column on its own content, `yes` reserves all three
+    /// (the fold column only with `foldenable`), `no` none; a narrow pane
+    /// gives out from the left.
+    #[test]
+    fn chrome_gutter_columns_follow_signcolumn() {
+        let widths = |signcolumn, number, (signs, right, foldenable, closed), width| {
+            let c = Chrome::compute(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height: 5,
+                },
+                &ChromeInputs {
+                    kind: PaneKind::Normal {
+                        has_signs: signs,
+                        has_right_signs: right,
+                        foldenable,
+                        has_closed_folds: closed,
+                        bigfile: false,
+                    },
+                    line_count: 100,
+                    has_statusline: false,
+                    has_winbar: false,
+                    signcolumn,
+                    number,
+                    relativenumber: false,
+                    scrollbar: false,
+                },
+            );
+            assert_eq!(c.text.x, c.gutter_width);
+            (c.fold_width, c.sign_width, c.number_width, c.git_width)
+        };
+        use SignColumn::{Auto, No, Yes};
+        let none = (false, false, true, false);
+        assert_eq!(widths(Auto, true, none, 40), (0, 0, 4, 0));
+        assert_eq!(widths(Auto, false, none, 40), (0, 0, 0, 0));
+        assert_eq!(
+            widths(Auto, true, (false, true, true, false), 40),
+            (0, 0, 4, 1)
+        );
+        assert_eq!(
+            widths(Auto, true, (true, false, true, false), 40),
+            (0, 2, 4, 0)
+        );
+        assert_eq!(
+            widths(Auto, true, (false, false, true, true), 40),
+            (1, 0, 4, 0)
+        );
+        assert_eq!(
+            widths(Auto, true, (false, false, false, true), 40),
+            (0, 0, 4, 0)
+        );
+        assert_eq!(widths(Yes, true, none, 40), (1, 2, 4, 1));
+        assert_eq!(
+            widths(Yes, false, (false, false, false, false), 40),
+            (0, 2, 0, 1)
+        );
+        assert_eq!(widths(No, true, (true, true, true, true), 40), (0, 0, 4, 0));
+        assert_eq!(widths(Yes, true, none, 5), (1, 2, 2, 0));
+    }
+
     #[test]
     fn chrome_carves_statusline_winbar_filter_gutter_and_scrollbar() {
         let outer = Rect {
@@ -2273,6 +2372,9 @@ mod tests {
             &ChromeInputs {
                 kind: PaneKind::Normal {
                     has_signs: true,
+                    has_right_signs: false,
+                    foldenable: true,
+                    has_closed_folds: false,
                     bigfile: false,
                 },
                 line_count: 100,
@@ -2332,6 +2434,9 @@ mod tests {
             &ChromeInputs {
                 kind: PaneKind::Normal {
                     has_signs: false,
+                    has_right_signs: false,
+                    foldenable: true,
+                    has_closed_folds: false,
                     bigfile: false,
                 },
                 line_count: 1,
@@ -2368,6 +2473,9 @@ mod tests {
                     chrome: ChromeInputs {
                         kind: PaneKind::Normal {
                             has_signs: false,
+                            has_right_signs: false,
+                            foldenable: true,
+                            has_closed_folds: false,
                             bigfile: false,
                         },
                         line_count: text.len_lines(),
@@ -2461,6 +2569,9 @@ mod tests {
                 chrome: ChromeInputs {
                     kind: PaneKind::Normal {
                         has_signs: false,
+                        has_right_signs: false,
+                        foldenable: true,
+                        has_closed_folds: false,
                         bigfile: false,
                     },
                     line_count: text.len_lines(),

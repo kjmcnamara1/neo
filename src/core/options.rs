@@ -31,7 +31,8 @@ impl ClipboardMode {
     }
 }
 
-/// When to reserve the 2-cell sign column in file buffers.
+/// When to reserve the gutter's sign columns in file buffers: the 2-cell
+/// sign column, the fold column and the git column.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignColumn {
