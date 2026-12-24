@@ -61,6 +61,7 @@
   - Still have multi-select
   - More like helix pickers
 - [x] Dim/Modal for floating pickers
+- [x] explorer folders should fold just like any editor fold (zc, zo, za, zC, zO, zr, zm, zR, zM)
 
 ## Plugins
 
