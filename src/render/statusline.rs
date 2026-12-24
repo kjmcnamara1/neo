@@ -5,6 +5,7 @@ use mlua::{Lua, Value};
 
 use super::grid::Grid;
 use super::style::Style;
+use crate::core::icons;
 use crate::core::mode::Mode;
 use crate::core::statusline::StatusInfo;
 use crate::core::visual::layout_line;
@@ -107,7 +108,7 @@ fn builtin(info: &StatusInfo, group: &dyn Fn(&str) -> Style) -> (Segments, Segme
         left.push((format!(" ({})", info.cwd), plain));
     }
     if let Some(g) = info.git {
-        let mut branch = format!(" \u{e0a0} {}", g.branch);
+        let mut branch = format!(" {}{}", icons::BRANCH.get(info.nerd_font), g.branch);
         if g.ahead > 0 {
             branch.push_str(&format!(" ⇡{}", g.ahead));
         }
@@ -130,9 +131,9 @@ fn builtin(info: &StatusInfo, group: &dyn Fn(&str) -> Style) -> (Segments, Segme
         left.push((" [+]".into(), plain));
     }
     if info.readonly {
-        left.push((" \u{f023}".into(), plain));
+        left.push((format!(" {}", icons::READONLY.get(info.nerd_font)), plain));
     } else if info.sudo {
-        left.push((" \u{f09c}".into(), plain));
+        left.push((format!(" {}", icons::SUDO.get(info.nerd_font)), plain));
     }
     if let Some((added, removed)) = info.diff {
         if added > 0 {

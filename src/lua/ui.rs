@@ -10,7 +10,7 @@ use super::{
     FNS, Host, ICONS_REG, add_pending, focused_buf_id, get_buf_option, rt, set_buf_option,
 };
 use crate::core::bindings::{Scope, binding_by_name};
-use crate::core::explorer::{Preview, devicon, folder_icon};
+use crate::core::explorer::{Preview, devicon};
 use crate::core::extmark::Extmark;
 use crate::core::ids::{BufferId, PaneId, PanelId, SpaceId, WindowId};
 use crate::core::items::{Item, ItemPos, Live, Span, Target, one_line};
@@ -1899,11 +1899,14 @@ fn lookup_icon(tbl: &Table, name: &str, kind: Option<&str>) -> mlua::Result<(Str
                 read_icon_override(tbl, &lower).or_else(|| read_icon_override(tbl, "directory"))
             {
                 return Ok((
-                    og.unwrap_or_else(|| folder_icon(false).to_string()),
+                    og.unwrap_or_else(|| crate::core::icons::folder(false, true).to_string()),
                     oc.unwrap_or_else(|| "#7aa2f7".to_string()),
                 ));
             }
-            Ok((folder_icon(false).to_string(), "#7aa2f7".to_string()))
+            Ok((
+                crate::core::icons::folder(false, true).to_string(),
+                "#7aa2f7".to_string(),
+            ))
         }
         Some("extension") => Ok(apply_ov(&lower, devicon(&format!("_.{lower}")))),
         Some("filetype") => {
@@ -2088,6 +2091,7 @@ fn walk_opts(s: &Session, w: WindowId, opts: Option<&Table>) -> mlua::Result<Wal
         ignored: get_bool("ignored")?,
         exclude,
         filename_first: get_bool("filename_first")?,
+        icons: s.window(w).is_some_and(|win| win.options.nerd_font),
     })
 }
 

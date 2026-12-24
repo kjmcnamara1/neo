@@ -45,6 +45,8 @@ pub struct StatusInfo<'a> {
     pub git: Option<&'a RepoInfo>,
     /// Lines added and deleted in this file against `HEAD`.
     pub diff: Option<(u32, u32)>,
+    /// Draw Nerd Font icons (the `nerd_font` option).
+    pub nerd_font: bool,
 }
 
 impl StatusInfo<'_> {
@@ -126,6 +128,7 @@ impl Session {
                 .path
                 .as_ref()
                 .and_then(|path| space.git.as_ref()?.diff.get(path).copied()),
+            nerd_font: win.options.nerd_font,
         })
     }
 }

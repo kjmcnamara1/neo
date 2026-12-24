@@ -20,17 +20,19 @@ pub enum GitStatus {
 }
 
 impl GitStatus {
-    /// snacks.explorer's icon for the status.
-    pub fn icon(self) -> char {
-        match self {
-            GitStatus::Unmerged => '\u{e727}',
-            GitStatus::Deleted => '\u{f458}',
-            GitStatus::Modified => '○',
-            GitStatus::Renamed => '\u{f45a}',
-            GitStatus::Added => '\u{f457}',
-            GitStatus::Staged => '●',
-            GitStatus::Untracked => '?',
-        }
+    /// snacks.explorer's icon for the status; without `nerd_font`, the
+    /// Nerd Font ones are `git status --short` letters.
+    pub fn icon(self, nerd_font: bool) -> char {
+        let (nerd, plain) = match self {
+            GitStatus::Unmerged => ('\u{e727}', 'U'),
+            GitStatus::Deleted => ('\u{f458}', 'D'),
+            GitStatus::Modified => ('○', '○'),
+            GitStatus::Renamed => ('\u{f45a}', 'R'),
+            GitStatus::Added => ('\u{f457}', 'A'),
+            GitStatus::Staged => ('●', '●'),
+            GitStatus::Untracked => ('?', '?'),
+        };
+        if nerd_font { nerd } else { plain }
     }
 
     pub fn group(self) -> &'static str {

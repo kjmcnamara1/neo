@@ -201,6 +201,7 @@ impl Session {
                 ignored: opts.ignored,
                 exclude: opts.exclude.clone(),
                 filename_first: false,
+                icons: false,
             };
             self.start_finder(buf, crate::finder::FinderSpec::Files(walk));
         }

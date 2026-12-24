@@ -26,6 +26,8 @@ pub struct WalkOpts {
     pub exclude: Vec<String>,
     /// Show `icon filename  dir` instead of the relative path (files only).
     pub filename_first: bool,
+    /// Draw that icon (the `nerd_font` option); else `filename  dir`.
+    pub icons: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -336,6 +338,7 @@ mod tests {
             ignored,
             exclude: Vec::new(),
             filename_first: false,
+            icons: false,
         }
     }
 

@@ -283,7 +283,9 @@ fn options_picker_lists_toggles_edits_and_steps() {
     assert_eq!(panel.panes().len(), 1);
     assert_eq!(
         f.text().lines().count(),
-        crate::core::options::OPTION_INFOS.len()
+        crate::core::options::OPTION_INFOS
+            .len()
+            .min(crate::core::items::TEXT_ROWS)
     );
 
     // Filter to cursorline and toggle it twice in place (even over an earlier :set).
@@ -980,4 +982,73 @@ fn gitsigns_signs_stage_and_reset_hunks() {
     )
     .unwrap();
     assert_eq!(f.text(), "alpha\ngamma\n");
+}
+
+/// Every rendered line of `f`'s window.
+fn screen(f: &Fx) -> String {
+    crate::render::render_window(&f.s, f.w)
+        .grid
+        .lines()
+        .join("\n")
+}
+
+fn has_private_use(s: &str) -> bool {
+    s.chars().any(crate::core::icons::is_private_use)
+}
+
+#[test]
+fn without_nerd_font_no_private_use_glyph_is_drawn() {
+    use crate::git::{GitQuery, GitReply, GitStatus};
+    let mut f = px();
+    let root = f._tmp.path().join("proj");
+    lua(&mut f, "neo.o.bufferline_auto_hide = false").unwrap();
+    // Statusline: branch and a read-only buffer; bufferline: a pinned tab.
+    let space = f.win().space;
+    f.s.space_mut(space).unwrap().git = Some(crate::git::RepoInfo {
+        branch: "main".into(),
+        ..Default::default()
+    });
+    let buf = f.s.pane(f.win().focus).unwrap().buffer;
+    f.s.buffer_mut(buf).unwrap().readonly = true;
+    f.do_(crate::core::action::Action::TogglePin);
+    // Explorer with a git status on `a.txt`.
+    keys(&mut f, "space e");
+    for job in f.s.take_git_spawns() {
+        if job.query == GitQuery::Status {
+            let map = std::collections::HashMap::from([(root.join("a.txt"), GitStatus::Added)]);
+            f.s.git_done(job.id, GitReply::Status(Ok(map)));
+        }
+    }
+    let plain = screen(&f);
+    assert!(!has_private_use(&plain), "{plain}");
+    assert!(
+        plain.contains("git:main") && plain.contains(" ^ "),
+        "{plain}"
+    );
+    keys(&mut f, "space e");
+    let plain = screen(&f);
+    assert!(plain.contains("a.txt [RO]"), "{plain}");
+    // A files picker with `filename_first`.
+    lua(
+        &mut f,
+        "require('neo.picker').pick('files', { filename_first = true })",
+    )
+    .unwrap();
+    run_finders(&mut f);
+    let plain = screen(&f);
+    assert!(!has_private_use(&plain), "{plain}");
+    assert!(plain.contains("b.rs  src"), "{plain}");
+    close_picker(&mut f);
+
+    // With it, devicons and the other glyphs come back.
+    lua(&mut f, "neo.o.nerd_font = true").unwrap();
+    keys(&mut f, "space e");
+    let nerd = screen(&f);
+    let rs = crate::core::explorer::devicon("a.txt").0;
+    assert!(nerd.contains(rs), "{nerd}");
+    assert!(nerd.contains(crate::core::icons::PIN.get(true)), "{nerd}");
+    assert!(
+        nerd.contains(crate::core::icons::BRANCH.get(true)),
+        "{nerd}"
+    );
 }

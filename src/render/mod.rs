@@ -146,6 +146,7 @@ fn render_window_inner(
         diagnostics: win.options.diagnostics,
         treesitter: win.options.treesitter,
         multi_cursors: win.multi_cursors,
+        nerd_font: win.options.nerd_font,
     };
 
     let floats: Vec<_> = win
@@ -1473,6 +1474,8 @@ struct PaneCtx<'a> {
     treesitter: bool,
     /// The client terminal draws secondary cursors itself.
     multi_cursors: bool,
+    /// Draw Nerd Font icons (explorer rows).
+    nerd_font: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1540,6 +1543,7 @@ fn render_pane(
         diagnostics,
         treesitter,
         multi_cursors,
+        nerd_font,
     } = *ctx;
     let yanked: &[(usize, usize)] = yank_flash
         .filter(|f| f.pane == pane.id && f.buffer == buffer.id && f.version == buffer.version)
@@ -1762,7 +1766,7 @@ fn render_pane(
     let decors = buffer
         .explorer
         .as_ref()
-        .map(|ex| crate::core::explorer::decor_rows(&buffer.text, ex, first..last));
+        .map(|ex| crate::core::explorer::decor_rows(&buffer.text, ex, first..last, nerd_font));
 
     // Indent guides and the cursor's indent block (scope): contiguous
     // lines at or deeper than the cursor line, blanks included.
@@ -1832,6 +1836,7 @@ fn render_pane(
             bigfile,
             treesitter,
             diagnostics_on: ctx.diagnostics,
+            nerd_font,
             wrap: wrap_active,
             linebreak,
             breakindent,
@@ -2777,6 +2782,7 @@ struct CacheKey {
     bigfile: bool,
     treesitter: bool,
     diagnostics_on: bool,
+    nerd_font: bool,
     wrap: bool,
     linebreak: bool,
     breakindent: bool,
@@ -4411,6 +4417,12 @@ mod tests {
         assert_eq!(text.lines().count(), 4, "{text}");
         // Rows: root, `src/` (open, depth 1), `main.rs` (depth 2), `odd`.
         set_sel(&mut f, vec![Range::point(0, 0)], 0);
+        // Without `nerd_font`: arrows for directories, no file icons.
+        let fr = frame(&f);
+        assert!(row_of(&fr, 0).starts_with("▾ /"), "{}", row_of(&fr, 0));
+        assert_eq!(row_of(&fr, 1).trim_end(), "├╴▾ src/");
+        assert_eq!(row_of(&fr, 2).trim_end(), "│ ╰╴  main.rs");
+        f.s.window_mut(f.w).unwrap().options.nerd_font = true;
         let fr = frame(&f);
         let dir = f.s.highlights.ui("Directory");
         let tree = f.s.highlights.ui("ExplorerTree");
