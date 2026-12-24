@@ -710,6 +710,94 @@ impl Syntax {
         path.reverse();
         path
     }
+
+    /// The smallest named node containing bytes `from..to` among the layers
+    /// shallower than `below` whose ranges cover them, with its layer's
+    /// depth; on a tie the deeper layer wins.
+    fn node_covering(&self, from: usize, to: usize, below: u32) -> Option<(u32, Node<'_>)> {
+        let mut best: Option<(u32, Node)> = None;
+        for l in &self.layers {
+            let covers = l.ranges.is_empty()
+                || l.ranges
+                    .iter()
+                    .any(|r| r.start_byte <= from && to <= r.end_byte);
+            if l.depth >= below || !covers {
+                continue;
+            }
+            let Some(n) = l.tree.root_node().named_descendant_for_byte_range(from, to) else {
+                continue;
+            };
+            if n.start_byte() > from || n.end_byte() < to {
+                continue;
+            }
+            let len = n.end_byte() - n.start_byte();
+            if best.is_none_or(|(d, b)| {
+                let blen = b.end_byte() - b.start_byte();
+                len < blen || (len == blen && l.depth > d)
+            }) {
+                best = Some((l.depth, n));
+            }
+        }
+        best
+    }
+
+    /// `n`'s parent, or for an injection's root the host node around it.
+    fn parent_across<'a>(&'a self, depth: u32, n: Node<'a>) -> Option<(u32, Node<'a>)> {
+        match n.parent() {
+            Some(p) => Some((depth, p)),
+            None => self.node_covering(n.start_byte(), n.end_byte(), depth),
+        }
+    }
+
+    /// Helix's `expand_selection`: the smallest node strictly containing
+    /// bytes `from..to`, in the innermost layer (climbing out of
+    /// injections).
+    pub fn expand_node(&self, from: usize, to: usize) -> Option<std::ops::Range<usize>> {
+        let (mut d, mut n) = self.node_covering(from, to, u32::MAX)?;
+        while n.byte_range() == (from..to) {
+            (d, n) = self.parent_across(d, n)?;
+        }
+        Some(n.byte_range())
+    }
+
+    /// Helix's `shrink_selection`: the first non-empty named child of the
+    /// smallest node containing bytes `from..to`.
+    pub fn shrink_node(&self, from: usize, to: usize) -> Option<std::ops::Range<usize>> {
+        let (_, n) = self.node_covering(from, to, u32::MAX)?;
+        let mut c = n.walk();
+        n.named_children(&mut c)
+            .map(|c| c.byte_range())
+            .find(|r| !r.is_empty())
+    }
+
+    /// Helix's `select_next_sibling`/`select_prev_sibling`: the next or
+    /// previous non-empty named sibling of the smallest node containing
+    /// bytes `from..to`, else of its nearest ancestor that has one.
+    pub fn sibling_node(
+        &self,
+        from: usize,
+        to: usize,
+        forward: bool,
+    ) -> Option<std::ops::Range<usize>> {
+        fn step(n: Node<'_>, forward: bool) -> Option<Node<'_>> {
+            if forward {
+                n.next_named_sibling()
+            } else {
+                n.prev_named_sibling()
+            }
+        }
+        let (mut d, mut n) = self.node_covering(from, to, u32::MAX)?;
+        loop {
+            let mut s = step(n, forward);
+            while let Some(x) = s.filter(|x| x.byte_range().is_empty()) {
+                s = step(x, forward);
+            }
+            if let Some(s) = s {
+                return Some(s.byte_range());
+            }
+            (d, n) = self.parent_across(d, n)?;
+        }
+    }
 }
 
 /// One entry of [`Syntax::node_path`]: node kind, layer language, and

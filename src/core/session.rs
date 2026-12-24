@@ -286,6 +286,8 @@ pub struct Pane {
     /// shows `fold_init_for`'s buffer.
     pub folded: Vec<(usize, usize)>,
     pub fold_init_for: Option<crate::core::ids::BufferId>,
+    /// The selections `alt-o` expanded from, newest last, for `alt-i`.
+    pub(crate) node_history: Vec<(BufferId, Selection)>,
 }
 
 impl Pane {
@@ -675,6 +677,7 @@ impl Session {
                 frozen: None,
                 folded: Vec::new(),
                 fold_init_for: None,
+                node_history: Vec::new(),
             },
         );
         id
@@ -4860,6 +4863,92 @@ mod tests {
         f.do_(Earlier(1));
         assert_in_sync(&mut f);
         assert_eq!(f.text(), "(let x 1)\n(neo \"(if y 2)\")\n");
+    }
+
+    /// Opens `body` as `f.nt` (parsed) with the cursor on char `at`.
+    fn open_nodes(f: &mut crate::core::action::tests::Fx, body: &str, at: usize) {
+        let p = f._tmp.path().join("proj/f.nt");
+        std::fs::write(&p, body).unwrap();
+        f.do_(crate::core::action::Action::OpenFile {
+            path: p,
+            force: false,
+        });
+        f.s.update_syntax();
+        f.set_sel(Range::point(at, body.chars().count()));
+    }
+
+    /// Feeds `keys` and returns each selection's `(anchor, head)`.
+    fn node_keys(f: &mut crate::core::action::tests::Fx, keys: &str) -> Vec<(usize, usize)> {
+        for k in crate::core::keyparse::parse_keys(keys).unwrap() {
+            f.s.handle_key(f.w, k);
+        }
+        f.sel()
+            .ranges()
+            .iter()
+            .map(|r| (r.anchor, r.head))
+            .collect()
+    }
+
+    // `é` is two bytes, so char and byte offsets differ after it.
+    const NODES: &str = "(let \"é\" (x 1))\n(neo \"(if y 2)\")\n";
+
+    #[test]
+    fn expand_and_shrink_selection_walk_the_tree() {
+        let Some(mut f) = syntax_fx() else { return };
+        open_nodes(&mut f, NODES, 10); // `x`
+        assert_eq!(node_keys(&mut f, "alt-o"), [(9, 14)]); // (x 1)
+        assert_eq!(node_keys(&mut f, "alt-o"), [(0, 15)]); // the outer list
+        assert_eq!(node_keys(&mut f, "alt-i"), [(9, 14)]); // history
+        assert_eq!(node_keys(&mut f, "alt-i"), [(10, 11)]);
+        assert_eq!(node_keys(&mut f, "alt-i"), [(10, 11)]); // a leaf: stays
+        // Without history, shrink selects the first named child.
+        f.set_sel(Range::new(0, 15));
+        assert_eq!(node_keys(&mut f, "alt-i"), [(1, 4)]); // let
+        // A count expands that many times; a backward range stays backward.
+        f.set_sel(Range::new(11, 10));
+        assert_eq!(node_keys(&mut f, "2 alt-o"), [(15, 0)]);
+        // Moving away drops the history: shrink falls back to the child.
+        f.set_sel(Range::new(16, 32));
+        assert_eq!(node_keys(&mut f, "alt-i"), [(17, 20)]); // neo
+    }
+
+    #[test]
+    fn select_siblings_climb_to_the_parent() {
+        let Some(mut f) = syntax_fx() else { return };
+        open_nodes(&mut f, NODES, 1); // `let`
+        assert_eq!(node_keys(&mut f, "alt-n"), [(5, 8)]); // "é"
+        assert_eq!(node_keys(&mut f, "alt-n"), [(9, 14)]); // (x 1)
+        // The last child: the parent's next sibling, the second line.
+        assert_eq!(node_keys(&mut f, "alt-n"), [(16, 32)]);
+        assert_eq!(node_keys(&mut f, "alt-n"), [(16, 32)]); // no more
+        assert_eq!(node_keys(&mut f, "alt-p"), [(15, 0)]); // backward
+        // Extend mode binds them too.
+        f.set_sel(Range::point(1, NODES.chars().count()));
+        assert_eq!(node_keys(&mut f, "v alt-n"), [(5, 8)]);
+    }
+
+    #[test]
+    fn select_node_moves_every_range_and_crosses_injections() {
+        let Some(mut f) = syntax_fx() else { return };
+        open_nodes(&mut f, NODES, 26); // `y`, inside the injected string
+        f.s.set_selection(
+            f.w,
+            Selection::new(vec![Range::new(1, 2), Range::new(26, 27)], 1),
+        );
+        assert_eq!(node_keys(&mut f, "alt-o"), [(1, 4), (22, 30)]);
+        // Out of the injected root into the host's string node.
+        assert_eq!(node_keys(&mut f, "alt-o"), [(0, 15), (21, 31)]);
+        assert_eq!(node_keys(&mut f, "alt-i alt-i"), [(1, 2), (26, 27)]);
+        assert_eq!(node_keys(&mut f, "alt-n"), [(5, 8), (28, 29)]);
+    }
+
+    #[test]
+    fn select_node_without_syntax_reports_it() {
+        let mut f = crate::core::action::tests::fx(40, 10);
+        f.open_text("(a b)\n");
+        assert_eq!(node_keys(&mut f, "alt-o"), [(0, 1)]);
+        let m = f.message().unwrap();
+        assert!(m.error && m.text.contains("no syntax tree"), "{m:?}");
     }
 
     /// Plan 17.5 timing: `update_syntax` per keystroke and one frame on

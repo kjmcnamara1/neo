@@ -26,9 +26,17 @@ All notable changes to neo are documented here. The format is based on
   colours). The explorer's git groups (`ExplorerGitAdded`/`Modified`/`Deleted`),
   gitsigns' and the statusline's diff counts link to them by default, so a
   theme sets them once.
+- Syntax-tree selection motions, as in Helix: `alt-o` expands each selection
+  to the enclosing syntax node, `alt-i` shrinks it back (or to the node's
+  first child), `alt-n`/`alt-p` select the next/previous sibling node, in
+  Normal and Extend mode and across language injections
+  (`expand_selection`, `shrink_selection`, `select_next_sibling`,
+  `select_prev_sibling`).
 
 ### Changed
 
+- `pin_buffer` moved from `alt-p` to `alt-P`; `alt-p` is now
+  `select_prev_sibling`.
 - `g n`/`g p` (`:bn`/`:bp`) cycle through buffers in the bufferline's tab
   order (pinned tabs first, then moved tabs), not the order they were opened.
 

@@ -79,6 +79,9 @@ pub enum Action {
     AlignView(Align),
     /// `za`/`zc`/`zo`/`zC`/`zO`/`zM`/`zR`: fold operations.
     Fold(FoldOp),
+    /// `alt-o`/`alt-i`/`alt-n`/`alt-p`: each selection moved over the
+    /// syntax tree.
+    SelectNode(NodeOp),
     /// `gt`/`gc`/`gb`: the cursor to the top, middle or bottom visible line.
     GotoWindow(Align),
     /// `X`: selections grown to whole lines.
@@ -387,6 +390,20 @@ pub enum FoldOp {
     OpenAll,
 }
 
+/// A syntax-tree selection move (Helix's `expand_selection` …).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeOp {
+    /// The smallest node strictly containing the selection.
+    Expand,
+    /// Back through the expand history, else the first named child.
+    Shrink,
+    /// The next named sibling.
+    Next,
+    /// The previous named sibling.
+    Prev,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Case {
@@ -656,6 +673,7 @@ impl Session {
             Action::Fold(op) => {
                 self.fold_op(w, op);
             }
+            Action::SelectNode(op) => self.select_node(w, op, count)?,
             Action::GotoWindow(align) => {
                 let Some(u) = self
                     .focused_viewport(w)
@@ -1929,6 +1947,81 @@ impl Session {
         self.pane(self.focused_pane_id(w))
             .expect("focused pane exists")
             .buffer
+    }
+
+    /// Every selection moved over the focused buffer's syntax tree,
+    /// `count` times. Expanding records the selection it left, which
+    /// shrinking restores while the selection still contains it (Helix).
+    /// A range with no such node stays put.
+    fn select_node(&mut self, w: WindowId, op: NodeOp, count: usize) -> Result<(), ActionError> {
+        let focus = self.window(w).expect("window exists").focus;
+        let buf = self.focused_buffer(w);
+        for _ in 0..count {
+            let v = self.view(w);
+            if op == NodeOp::Shrink {
+                let hist = &mut self
+                    .pane_mut(focus)
+                    .expect("focused pane exists")
+                    .node_history;
+                match hist.pop() {
+                    Some((b, prev))
+                        if b == buf
+                            && prev.ranges().iter().all(|p| {
+                                v.sel
+                                    .ranges()
+                                    .iter()
+                                    .any(|c| c.from() <= p.from() && p.to() <= c.to())
+                            }) =>
+                    {
+                        self.set_selection(w, prev);
+                        continue;
+                    }
+                    Some(_) => hist.clear(),
+                    None => {}
+                }
+            }
+            let syn = self
+                .buffer(buf)
+                .and_then(|b| b.syntax.as_ref())
+                .filter(|s| !s.layers.is_empty())
+                .ok_or_else(|| failed("no syntax tree"))?;
+            let t = &v.text;
+            let sel = v.sel.clone().transform(|r| {
+                let (from, to) = (t.char_to_byte(r.from()), t.char_to_byte(r.to()));
+                let node = match op {
+                    NodeOp::Expand => syn.expand_node(from, to),
+                    NodeOp::Shrink => syn.shrink_node(from, to),
+                    NodeOp::Next => syn.sibling_node(from, to, true),
+                    NodeOp::Prev => syn.sibling_node(from, to, false),
+                };
+                let Some(n) = node else {
+                    return r;
+                };
+                // The tree may lag the text until the next reparse.
+                let char_at = |b: usize| t.byte_to_char(b.min(t.len_bytes()));
+                let (start, end) = (char_at(n.start), char_at(n.end));
+                let forward = match op {
+                    NodeOp::Next => true,
+                    NodeOp::Prev => false,
+                    _ => r.head >= r.anchor,
+                };
+                if forward {
+                    Range::new(start, end)
+                } else {
+                    Range::new(end, start)
+                }
+            });
+            let sel = crlf_safe(t, sel);
+            if sel == v.sel {
+                break;
+            }
+            if op == NodeOp::Expand {
+                let pane = self.pane_mut(focus).expect("focused pane exists");
+                pane.node_history.push((buf, v.sel));
+            }
+            self.set_selection(w, sel);
+        }
+        Ok(())
     }
 
     fn view(&self, w: WindowId) -> View {
