@@ -290,6 +290,12 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
                 args: raw_args.to_string(),
             }])
         }
+        // Any action name runs as a command: `:goto_next_buffer`.
+        _ if args.is_empty() && !force => match crate::core::bindings::binding_by_name(name) {
+            Ok(crate::core::keymap::Binding::Action(a)) => Ok(vec![a]),
+            Ok(_) => Err(format!("{name} reads the next key: bind it to a key")),
+            Err(_) => Err(format!("unknown command: {name}")),
+        },
         _ => Err(format!("unknown command: {name}")),
     }
 }
@@ -330,6 +336,19 @@ mod tests {
         );
         assert_eq!(parse("e").unwrap_err(), "missing path");
         assert_eq!(parse("frob").unwrap_err(), "unknown command: frob");
+        // Action names are commands too, without arguments.
+        assert_eq!(
+            parse("goto_next_buffer").unwrap(),
+            vec![CycleBuffer { forward: true }]
+        );
+        assert_eq!(
+            parse("goto_next_buffer x").unwrap_err(),
+            "unknown command: goto_next_buffer"
+        );
+        assert_eq!(
+            parse("find_to_forward").unwrap_err(),
+            "find_to_forward reads the next key: bind it to a key"
+        );
     }
 
     #[test]

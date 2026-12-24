@@ -5,7 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::core::action::ActionError;
+use crate::core::action::{Action, ActionError};
 use crate::core::bindings::Keymaps;
 use crate::core::buffer::{Buffer, OpenError};
 use crate::core::changeset::ChangeSet;
@@ -13,7 +13,7 @@ use crate::core::explorer_buffers::ExplorerPreview;
 use crate::core::fold::Folds;
 use crate::core::ids::{BufferId, PaneId, PanelId, SpaceId, WindowId};
 use crate::core::jumplist::Jumplist;
-use crate::core::keymap::KeyState;
+use crate::core::keymap::{Binding, KeyState};
 use crate::core::layout::{Layout, PanelSpec};
 use crate::core::menu::Menu;
 use crate::core::mode::Mode;
@@ -1079,6 +1079,31 @@ impl Session {
         }
     }
 
+    /// The first `config.toml` key naming an action that is neither built
+    /// in nor added by `init.lua` (`Config` takes those on trust).
+    fn unknown_config_action(&self) -> Option<String> {
+        self.config
+            .keys
+            .iter()
+            .find_map(|(scope, keys, b)| match b {
+                Some(Binding::Action(Action::Custom(n)))
+                    if !self.lua_layer.actions.contains_key(n) =>
+                {
+                    let table = crate::core::bindings::SCOPES
+                        .iter()
+                        .find(|(_, s)| s == scope)
+                        .map_or("", |(t, _)| t);
+                    let keys: Vec<String> =
+                        keys.iter().map(crate::core::keyparse::key_name).collect();
+                    Some(format!(
+                        "keys.{table}.\"{}\": unknown action: {n}",
+                        keys.join(" ")
+                    ))
+                }
+                _ => None,
+            })
+    }
+
     /// `rebuild_config` with the highlight error unlabeled.
     /// Highlights are built and validated first: on error nothing changes.
     pub(crate) fn rebuild_config_raw(&mut self) -> Result<(), String> {
@@ -1091,7 +1116,7 @@ impl Session {
         for (scope, keys, binding) in self.config.keys.iter().chain(&self.lua_layer.keys) {
             keymaps.bind(*scope, keys, binding.clone());
         }
-        for (scope, keys, label) in &self.lua_layer.labels {
+        for (scope, keys, label) in self.config.labels.iter().chain(&self.lua_layer.labels) {
             keymaps.set_label(*scope, keys, label.clone());
         }
         self.keymaps = keymaps;
@@ -1708,14 +1733,23 @@ impl Session {
         // the Lua layer.
         let (loaded, includes) = Config::load_tree(&dir.join("config.toml"));
         self.config_includes = includes;
+        let prev = self.config.clone();
         let toml = loaded.and_then(|c| {
             self.build_highlights(&c, &LuaLayer::default())?;
             self.config = c;
             Ok(())
         });
+        let lua = crate::lua::load_init(self, &dir);
+        // So does a key naming an action `init.lua` didn't add, judged once it ran.
+        let toml = toml.and_then(|()| match self.unknown_config_action() {
+            Some(e) => {
+                self.config = prev;
+                Err(e)
+            }
+            None => Ok(()),
+        });
         self.sync_config_remotes();
         remember(&mut self.config_error, "config", toml);
-        let lua = crate::lua::load_init(self, &dir);
         remember(&mut self.init_error, "init.lua", lua);
         errors.extend(self.runtime_messages());
         let rebuild = self.rebuild_config();

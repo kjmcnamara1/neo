@@ -42,6 +42,16 @@ impl Scope {
     }
 }
 
+/// Whether `name` can name a custom action: a lowercase letter, then
+/// lowercase letters, digits, `_`, `-` or `.` (a capitalised `:Name` is a
+/// plugin command).
+pub fn valid_action_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '-' | '.'))
+}
+
 /// Checks a user binding against its scope's key rules. `name` names the
 /// bound action in the error.
 pub fn check_entry(
@@ -367,6 +377,7 @@ pub fn binding_label(b: &Binding) -> String {
     match b {
         Binding::Prefix(_) => "+prefix".to_string(),
         Binding::Action(Action::CallLua(_)) => "lua".to_string(),
+        Binding::Action(Action::Custom(name)) => name.clone(),
         _ => match ACTIONS.iter().map(|(n, _)| n).find(|n| same(n)) {
             Some(n) => n.to_string(),
             None => match b {

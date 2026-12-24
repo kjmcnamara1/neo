@@ -6,7 +6,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::bindings::{KeyEntry, SCOPES, binding_by_name, check_entry};
+use crate::core::action::Action;
+use crate::core::bindings::{
+    KeyEntry, SCOPES, Scope, binding_by_name, check_entry, valid_action_name,
+};
+use crate::core::key::Key;
+use crate::core::keymap::Binding;
 use crate::core::keyparse::parse_keys;
 use crate::core::options::OptionsLayer;
 use crate::core::remote::RemoteSpec;
@@ -18,6 +23,8 @@ use crate::syntax::filetype::Filetypes;
 pub struct Config {
     pub options: OptionsLayer,
     pub keys: Vec<KeyEntry>,
+    /// Which-key labels from `{ action, desc }` / `{ group }` key tables.
+    pub labels: Vec<(Scope, Vec<Key>, Option<String>)>,
     pub theme: Option<String>,
     pub highlight: Groups,
     pub runtimepath: Vec<PathBuf>,
@@ -173,6 +180,7 @@ impl Config {
             ));
         }
         let mut keys = Vec::new();
+        let mut labels = Vec::new();
         for (table, scope) in SCOPES {
             let Some(entries) = raw.keys.get(table) else {
                 continue;
@@ -180,9 +188,46 @@ impl Config {
             for (keystr, value) in entries {
                 let at = |e: &str| format!("keys.{table}.\"{keystr}\": {e}");
                 let seq = parse_keys(keystr).map_err(|e| at(&e))?;
+                // `{ action = "…", desc = "…" }`, or `{ group = "…" }` to name a prefix.
+                let value = match value {
+                    toml::Value::Table(t) => {
+                        if let Some(k) = t
+                            .keys()
+                            .find(|k| !["action", "desc", "group"].contains(&&***k))
+                        {
+                            return Err(at(&format!(
+                                "unknown key {k} (expected action, desc or group)"
+                            )));
+                        }
+                        let label = match t.get("desc").or(t.get("group")) {
+                            Some(toml::Value::String(d)) => Some(d.clone()),
+                            None => None,
+                            Some(_) => return Err(at("desc must be a string")),
+                        };
+                        match (t.get("action"), label) {
+                            (Some(v), label) => {
+                                labels.push((scope, seq.clone(), label));
+                                v
+                            }
+                            (None, Some(label)) => {
+                                labels.push((scope, seq, Some(label)));
+                                continue;
+                            }
+                            (None, None) => return Err(at("a table needs action or group")),
+                        }
+                    }
+                    v => v,
+                };
                 let binding = match value {
                     toml::Value::Boolean(false) => None,
-                    toml::Value::String(name) => Some(binding_by_name(name).map_err(|e| at(&e))?),
+                    toml::Value::String(name) => Some(match binding_by_name(name) {
+                        Ok(b) => b,
+                        // Maybe an `init.lua` action: `Session::read_config` checks it once that ran.
+                        Err(_) if valid_action_name(name) => {
+                            Binding::Action(Action::Custom(name.clone()))
+                        }
+                        Err(e) => return Err(at(&e)),
+                    }),
                     _ => return Err(at("expected an action name or false")),
                 };
                 let name = if let toml::Value::String(n) = value {
@@ -230,6 +275,7 @@ impl Config {
         Ok(Config {
             options: raw.options,
             keys,
+            labels,
             theme: raw.theme,
             highlight,
             runtimepath,
@@ -554,9 +600,18 @@ tab_width = 2
         );
         assert!(err("[options]\nbogus = 1").contains("bogus"));
         assert_eq!(err("[options]\ntab_width = 0"), "tab_width must be 1-16");
+        // A lowercase name may be an `init.lua` action: `read_config` checks it.
         assert_eq!(
-            err("[keys.normal]\n\"x\" = \"nope\""),
-            "keys.normal.\"x\": unknown action: nope"
+            err("[keys.normal]\n\"x\" = \"No pe\""),
+            "keys.normal.\"x\": unknown action: No pe"
+        );
+        assert_eq!(
+            err("[keys.normal]\n\"x\" = { action = \"undo\", label = \"u\" }"),
+            "keys.normal.\"x\": unknown key label (expected action, desc or group)"
+        );
+        assert_eq!(
+            err("[keys.normal]\n\"x\" = {}"),
+            "keys.normal.\"x\": a table needs action or group"
         );
         assert!(err("[keys.normal]\n\"\" = \"undo\"").starts_with("keys.normal.\"\": "));
         assert!(err("[keys.bogus]\n\"x\" = \"undo\"").starts_with("keys.bogus"));
@@ -600,6 +655,35 @@ tab_width = 2
             Some(crate::render::Color::Indexed(1))
         );
         assert_eq!(c.highlight["@comment"].italic, Some(true));
+    }
+
+    #[test]
+    fn key_tables_take_descriptions() {
+        let c = Config::parse(
+            "[keys.normal]\n\"space x\" = { action = \"undo\", desc = \"Undo it\" }\n\"space\" = { group = \"leader\" }\n\"m y\" = \"my-act\"\n",
+        )
+        .unwrap();
+        let k = |s: &str| parse_keys(s).unwrap();
+        assert_eq!(
+            c.labels,
+            vec![
+                (Scope::Normal, k("space"), Some("leader".to_string())),
+                (Scope::Normal, k("space x"), Some("Undo it".to_string())),
+            ]
+        );
+        let bound = |ks: &str| {
+            c.keys
+                .iter()
+                .find(|(_, s, _)| *s == k(ks))
+                .unwrap()
+                .2
+                .clone()
+        };
+        assert!(matches!(
+            bound("space x"),
+            Some(Binding::Action(Action::Undo))
+        ));
+        assert!(matches!(bound("m y"), Some(Binding::Action(Action::Custom(n))) if n == "my-act"));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::path::Path;
 use nucleo::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo::{Config, Matcher, Utf32Str};
 
+use crate::core::bindings::ACTIONS;
 use crate::core::options::{self, Options};
 use crate::core::prompt::CompletionItem;
 use crate::core::typed;
@@ -20,15 +21,17 @@ pub fn complete_command_line(
     root: &Path,
     options: &Options,
 ) -> Option<(usize, Vec<CompletionItem>)> {
-    complete_command_line_with(before, root, options, &[])
+    complete_command_line_with(before, root, options, &[], &[])
 }
 
-/// `complete_command_line`, with `buffers` (names) for `:bd`.
+/// `complete_command_line`, with `buffers` (names) for `:bd` and the custom
+/// `actions` (name, description) besides the built-in ones.
 pub fn complete_command_line_with(
     before: &str,
     root: &Path,
     options: &Options,
     buffers: &[String],
+    actions: &[(String, String)],
 ) -> Option<(usize, Vec<CompletionItem>)> {
     let lead = before.len() - before.trim_start().len();
     let rest = &before[lead..];
@@ -38,7 +41,14 @@ pub fn complete_command_line_with(
             rest,
             typed::COMMANDS
                 .iter()
-                .map(|c| (c.to_string(), String::new())),
+                .map(|c| (c.to_string(), String::new()))
+                .chain(
+                    ACTIONS
+                        .iter()
+                        .filter(|(n, _)| !typed::COMMANDS.contains(n))
+                        .map(|(n, d)| (n.to_string(), d.to_string())),
+                )
+                .chain(actions.iter().cloned()),
             false,
         );
         return Some((start, items));
@@ -199,19 +209,21 @@ mod tests {
     fn completes_command_names_fuzzily() {
         let root = Path::new("/");
         let opts = Options::default();
+        let (start, wr) = texts(complete_command_line("  wr", root, &opts)).unwrap();
+        assert_eq!(start, 2);
+        // Commands, then action names (on a tie), then fuzzy: `w`, `r` in order.
         assert_eq!(
-            texts(complete_command_line("  wr", root, &opts)),
-            Some((
-                2,
-                vec![
-                    "write".to_string(),
-                    "write-all".to_string(),
-                    "write-raw".to_string(),
-                    "write-quit".to_string(),
-                    // Fuzzy: `w`, `r` in order.
-                    "workspace".to_string(),
-                ]
-            ))
+            wr[..8],
+            [
+                "write",
+                "write-all",
+                "write-raw",
+                "write_all",
+                "write-quit",
+                "write_quit",
+                "write_no_format",
+                "workspace",
+            ]
         );
         let (start, items) = complete_command_line("rc", root, &opts).unwrap();
         assert_eq!(start, 0);
@@ -229,7 +241,7 @@ mod tests {
         let (_, suffix) = complete_command_line("quit$", root, &opts).unwrap();
         assert_eq!(
             suffix.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
-            vec!["quit", "write-quit"]
+            vec!["quit", "write-quit", "write_quit"]
         );
 
         let (_, negated) = complete_command_line("!w", root, &opts).unwrap();
@@ -360,5 +372,19 @@ mod tests {
             texts(complete_command_line("e nope/", root, &opts)),
             Some((2, Vec::new()))
         );
+    }
+
+    #[test]
+    fn completes_action_names_with_descriptions() {
+        let opts = Options::default();
+        let custom = [("my-act".to_string(), "Mine".to_string())];
+        let (_, items) =
+            complete_command_line_with("goto_next_buf", Path::new("/"), &opts, &[], &custom)
+                .unwrap();
+        assert_eq!(items[0].text, "goto_next_buffer");
+        assert_eq!(items[0].detail, "Go to the next buffer");
+        let (_, items) =
+            complete_command_line_with("my-a", Path::new("/"), &opts, &[], &custom).unwrap();
+        assert_eq!((&*items[0].text, &*items[0].detail), ("my-act", "Mine"));
     }
 }

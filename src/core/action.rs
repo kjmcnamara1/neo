@@ -164,6 +164,9 @@ pub enum Action {
     ReloadConfig,
     /// Calls the Lua function registered at this index, passing the count.
     CallLua(usize),
+    /// A custom action (`neo.api.add_action`), looked up by name when run,
+    /// so a `config.toml` key can name one that `init.lua` defines.
+    Custom(String),
     /// Runs a Lua chunk (`:lua <code>`).
     EvalLua(String),
     /// `:Name args` with a capitalised name no built-in claims: the Lua
@@ -988,6 +991,12 @@ impl Session {
             Action::RestartServer => self.restart(),
             Action::ReloadConfig => self.reload_config(w),
             Action::CallLua(f) => self.run_lua(w, LuaCall::Function(f, count))?,
+            Action::Custom(name) => {
+                let Some(a) = self.lua_layer.actions.get(&name) else {
+                    return Err(ActionError::Failed(format!("unknown action: {name}")));
+                };
+                self.run_lua(w, LuaCall::Function(a.func, count))?
+            }
             Action::EvalLua(code) => self.run_lua(w, LuaCall::Chunk(code))?,
             Action::PluginCommand { name, args } => self.run_lua(
                 w,
