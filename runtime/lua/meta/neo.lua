@@ -41,6 +41,7 @@
 ---@field dim_scope boolean
 ---@field rainbow_delimiters boolean
 ---@field scrollbar boolean
+---@field mouse boolean
 ---@field winbar boolean
 ---@field diagnostic_lines boolean
 ---@field inlay_hints boolean

@@ -113,6 +113,10 @@ struct Client {
     last_cursor_look: (CursorShape, Color, bool),
     last_extra_cursors: Vec<(u16, u16)>,
     last_extra_cursor_colors: (Color, Color),
+    /// Whether the client process captures the mouse: it starts out
+    /// capturing and follows each `ServerMsg::MouseCapture` sent or
+    /// forwarded to it.
+    last_mouse: bool,
     /// Image ids already transmitted to this terminal.
     sent_images: std::collections::HashSet<u32>,
     /// Placements sent with the last draw.
@@ -1190,6 +1194,10 @@ fn attach_client_to_remote(
     );
     remotes.set_attached(conn, cid);
     reset_client_frame(client);
+    // The peer assumes a capturing client, like a fresh connection.
+    if !client.last_mouse && client.tx.try_send(ServerMsg::MouseCapture(true)).is_ok() {
+        client.last_mouse = true;
+    }
     client.target = ClientTarget::Remote {
         conn,
         name,
@@ -1365,6 +1373,7 @@ fn handle_event(
                     last_cursor_look: (CursorShape::default(), Color::Reset, false),
                     last_extra_cursors: Vec::new(),
                     last_extra_cursor_colors: (Color::Reset, Color::Reset),
+                    last_mouse: true,
                     sent_images: std::collections::HashSet::new(),
                     last_images: Vec::new(),
                     renderer: crate::render::Renderer::new(),
@@ -1493,6 +1502,14 @@ fn handle_event(
                             let _ = client
                                 .tx
                                 .try_send(ServerMsg::ClipboardSet { primary, text });
+                        }
+                    }
+                    ServerMsg::MouseCapture(on) => {
+                        if let Some(cid) = attached_cid
+                            && let Some(client) = clients.get_mut(&cid)
+                            && client.tx.try_send(ServerMsg::MouseCapture(on)).is_ok()
+                        {
+                            client.last_mouse = on;
                         }
                     }
                     ServerMsg::SwitchPeer(target) => {
@@ -1819,6 +1836,11 @@ fn reconcile(session: &mut Session, clients: &mut HashMap<ClientId, Client>) -> 
         let Some(w) = client.target.local_window() else {
             continue;
         };
+        let mouse = session.window(w).is_none_or(|win| win.options.mouse);
+        if client.last_mouse != mouse && client.tx.try_send(ServerMsg::MouseCapture(mouse)).is_ok()
+        {
+            client.last_mouse = mouse;
+        }
         let saved_label = client
             .peer_context
             .as_ref()
@@ -2438,6 +2460,7 @@ mod tests {
                 last_cursor_look: (CursorShape::default(), Color::Reset, false),
                 last_extra_cursors: Vec::new(),
                 last_extra_cursor_colors: (Color::Reset, Color::Reset),
+                last_mouse: true,
                 sent_images: std::collections::HashSet::new(),
                 last_images: Vec::new(),
                 renderer: crate::render::Renderer::new(),
@@ -2490,6 +2513,7 @@ mod tests {
                 last_cursor_look: (CursorShape::default(), Color::Reset, false),
                 last_extra_cursors: Vec::new(),
                 last_extra_cursor_colors: (Color::Reset, Color::Reset),
+                last_mouse: true,
                 sent_images: std::collections::HashSet::new(),
                 last_images: Vec::new(),
                 renderer: crate::render::Renderer::new(),

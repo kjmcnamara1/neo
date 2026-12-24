@@ -304,7 +304,8 @@ fn mouse_from_crossterm(ev: MouseEvent) -> Option<Mouse> {
         MouseEventKind::Drag(MouseButton::Left) => MouseKind::Drag,
         MouseEventKind::ScrollUp => MouseKind::ScrollUp,
         MouseEventKind::ScrollDown => MouseKind::ScrollDown,
-        MouseEventKind::Down(MouseButton::Middle | MouseButton::Right) => MouseKind::Close,
+        MouseEventKind::Down(MouseButton::Middle) => MouseKind::Middle,
+        MouseEventKind::Down(MouseButton::Right) => MouseKind::Right,
         _ => return None,
     };
     Some(Mouse {
@@ -317,6 +318,9 @@ fn mouse_from_crossterm(ev: MouseEvent) -> Option<Mouse> {
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The terminal answered the Kitty graphics query (set once at startup).
 static GRAPHICS: AtomicBool = AtomicBool::new(false);
+/// The window's `mouse` option, from `ServerMsg::MouseCapture`; entering
+/// the terminal (startup, resume after suspend) captures only when set.
+static MOUSE_CAPTURE: AtomicBool = AtomicBool::new(true);
 
 /// Restores the terminal. Idempotent: only the first call after entering acts.
 fn restore_terminal() {
@@ -340,6 +344,14 @@ fn restore_terminal() {
     }
 }
 
+fn set_mouse_capture(out: &mut impl Write, on: bool) -> io::Result<()> {
+    if on {
+        queue!(out, EnableMouseCapture)
+    } else {
+        queue!(out, DisableMouseCapture)
+    }
+}
+
 struct TerminalGuard;
 
 /// Raw mode, the alternate screen and the kitty keyboard protocol's
@@ -358,9 +370,9 @@ fn enter_terminal() -> io::Result<()> {
     if let Err(e) = queue!(
         out,
         EnterAlternateScreen,
-        PushKeyboardEnhancementFlags(flags),
-        EnableMouseCapture
+        PushKeyboardEnhancementFlags(flags)
     )
+    .and_then(|()| set_mouse_capture(&mut out, MOUSE_CAPTURE.load(Ordering::SeqCst)))
     .and_then(|()| out.flush())
     {
         restore_terminal();
@@ -1220,6 +1232,14 @@ where
                 let seq = crate::clipboard::osc52_sequence(primary, &text);
                 let mut out = io::stdout().lock();
                 let _ = out.write_all(seq.as_bytes()).and_then(|()| out.flush());
+            }
+            Ok(Some(ServerMsg::MouseCapture(on))) => {
+                MOUSE_CAPTURE.store(on, Ordering::SeqCst);
+                if TERMINAL_ACTIVE.load(Ordering::SeqCst) {
+                    let mut out = io::stdout().lock();
+                    set_mouse_capture(&mut out, on)?;
+                    out.flush()?;
+                }
             }
             Ok(Some(ServerMsg::Spaces { .. } | ServerMsg::SwitchPeer(_))) => {}
             Ok(Some(ServerMsg::DetachClient)) => {

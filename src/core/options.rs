@@ -191,7 +191,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 50] = [
+pub const OPTION_INFOS: [OptionInfo; 51] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -341,6 +341,11 @@ pub const OPTION_INFOS: [OptionInfo; 50] = [
         description: "characters used by list (tab, trail, nbsp, extends, precedes)",
     },
     OptionInfo {
+        name: "mouse",
+        kind: OptionKind::Bool,
+        description: "capture the mouse (off: the terminal's own selection works)",
+    },
+    OptionInfo {
         name: "number",
         kind: OptionKind::Bool,
         description: "show line numbers in the gutter",
@@ -451,8 +456,8 @@ pub const OPTION_INFOS: [OptionInfo; 50] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 50] = {
-    let mut out = [""; 50];
+pub const OPTION_NAMES: [&str; 51] = {
+    let mut out = [""; 51];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -540,6 +545,8 @@ pub struct Options {
     pub scroll_ops: bool,
     /// Show a scrollbar on the pane's right edge.
     pub scrollbar: bool,
+    /// Capture the mouse; off leaves selection to the terminal emulator.
+    pub mouse: bool,
     /// A breadcrumbs row atop each tiled file pane.
     pub winbar: bool,
     pub diagnostic_lines: bool,
@@ -597,6 +604,7 @@ impl Default for Options {
             rainbow_delimiters: false,
             scroll_ops: true,
             scrollbar: true,
+            mouse: true,
             winbar: false,
             diagnostic_lines: false,
             diagnostics: true,
@@ -655,6 +663,7 @@ pub struct OptionsLayer {
     pub rainbow_delimiters: Option<bool>,
     pub scroll_ops: Option<bool>,
     pub scrollbar: Option<bool>,
+    pub mouse: Option<bool>,
     pub winbar: Option<bool>,
     pub diagnostic_lines: Option<bool>,
     pub diagnostics: Option<bool>,
@@ -719,6 +728,7 @@ impl OptionsLayer {
             "rainbow_delimiters" => Some(&mut self.rainbow_delimiters),
             "scroll_ops" => Some(&mut self.scroll_ops),
             "scrollbar" => Some(&mut self.scrollbar),
+            "mouse" => Some(&mut self.mouse),
             "winbar" => Some(&mut self.winbar),
             "diagnostic_lines" => Some(&mut self.diagnostic_lines),
             "diagnostics" => Some(&mut self.diagnostics),
@@ -784,6 +794,7 @@ impl OptionsLayer {
         ov!(rainbow_delimiters);
         ov!(scroll_ops);
         ov!(scrollbar);
+        ov!(mouse);
         ov!(winbar);
         ov!(diagnostic_lines);
         ov!(diagnostics);
@@ -939,6 +950,7 @@ impl Options {
             "rainbow_delimiters" => Some(OptionValue::Bool(self.rainbow_delimiters)),
             "scroll_ops" => Some(OptionValue::Bool(self.scroll_ops)),
             "scrollbar" => Some(OptionValue::Bool(self.scrollbar)),
+            "mouse" => Some(OptionValue::Bool(self.mouse)),
             "winbar" => Some(OptionValue::Bool(self.winbar)),
             "diagnostic_lines" => Some(OptionValue::Bool(self.diagnostic_lines)),
             "diagnostics" => Some(OptionValue::Bool(self.diagnostics)),
@@ -1042,6 +1054,7 @@ impl Options {
         self.rainbow_delimiters = l.rainbow_delimiters.unwrap_or(self.rainbow_delimiters);
         self.scroll_ops = l.scroll_ops.unwrap_or(self.scroll_ops);
         self.scrollbar = l.scrollbar.unwrap_or(self.scrollbar);
+        self.mouse = l.mouse.unwrap_or(self.mouse);
         self.winbar = l.winbar.unwrap_or(self.winbar);
         self.diagnostic_lines = l.diagnostic_lines.unwrap_or(self.diagnostic_lines);
         self.diagnostics = l.diagnostics.unwrap_or(self.diagnostics);

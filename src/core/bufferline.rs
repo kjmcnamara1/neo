@@ -293,7 +293,7 @@ mod tests {
         f.s.handle_mouse(
             f.w,
             Mouse {
-                kind: MouseKind::Close,
+                kind: MouseKind::Middle,
                 x: a.x + 1,
                 y: 0,
             },

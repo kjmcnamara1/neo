@@ -11,9 +11,9 @@
 - [x] A `NormalNC` group for unfocused panes (nvim's inactive-window background, onenord's `fade_nc`).
 - [x] `Added`, `Removed` and `Changed` groups for the explorer's git colours to link to by default, as snacks does.
 - [x] LSP semantic tokens drawn with `@lsp.type.*` / `@lsp.mod.*` / `@lsp.typemod.*` groups.
-- [ ] Mouse: right and middle clicks, double-click to select a word, and middle-click to close a bufferline tab.
-- [x] Mouse: clicks, drags and the wheel are forwarded to programs running in a terminal buffer that turn on mouse reporting (htop, vim); middle/right buttons are not (they close tabs).
-- [ ] Mouse: a way to turn off mouse capture, so the terminal emulator's own selection works without shift-drag.
+- [x] Mouse: right and middle clicks, double-click to select a word, and middle-click to close a bufferline tab.
+- [x] Mouse: clicks, drags and the wheel are forwarded to programs running in a terminal buffer that turn on mouse reporting (htop, vim); middle/right buttons too.
+- [x] Mouse: a way to turn off mouse capture, so the terminal emulator's own selection works without shift-drag.
 - [x] Terminal buffer names: follow the foreground process outside Linux (it is read from `/proc` now).
 - [x] Search buffer with "/"
 - [ ] Filter buffer lines with "\"

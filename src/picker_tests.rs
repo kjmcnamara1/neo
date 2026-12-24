@@ -281,8 +281,9 @@ fn options_picker_lists_toggles_edits_and_steps() {
     assert!(panel.is_float());
     assert_eq!(panel.title.as_deref(), Some("Options"));
     assert_eq!(panel.panes().len(), 1);
+    let items = f.s.buffer(f.s.focused_buffer(f.w)).unwrap().items.as_ref();
     assert_eq!(
-        f.text().lines().count(),
+        items.unwrap().shown_len(),
         crate::core::options::OPTION_INFOS.len()
     );
 
@@ -734,6 +735,10 @@ fn scratch_and_toggles_keys() {
     assert!(f.win().options.wrap);
     keys(&mut f, "space u w");
     assert!(!f.win().options.wrap);
+    keys(&mut f, "space u m");
+    assert!(!f.win().options.mouse);
+    keys(&mut f, "space u m");
+    assert!(f.win().options.mouse);
 }
 
 #[test]

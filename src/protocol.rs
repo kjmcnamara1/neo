@@ -10,7 +10,7 @@ use crate::core::session::SpaceRequest;
 use crate::render::{CellUpdate, Color, CursorShape, ScrollOp};
 
 /// Wire protocol version. Bump on any wire-type change.
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 pub const MAX_FRAME: u32 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -109,6 +109,9 @@ pub enum ServerMsg {
     Restart {
         space: String,
     },
+    /// The window's `mouse` option: capture the mouse, or leave it to the
+    /// terminal emulator (its own selection). Sent when it changes.
+    MouseCapture(bool),
 }
 
 pub fn handshake(stream: &mut (impl Read + Write)) -> io::Result<()> {
@@ -363,7 +366,7 @@ mod tests {
     /// If this fails, the wire format changed: bump PROTOCOL_VERSION and update these bytes.
     #[test]
     fn wire_format_snapshot() {
-        assert_eq!(PROTOCOL_VERSION, 20);
+        assert_eq!(PROTOCOL_VERSION, 21);
         let enc = |m: &dyn erased::Ser| m.bytes();
         let hello = ClientMsg::Hello {
             cwd: "/p".into(),
@@ -428,6 +431,15 @@ mod tests {
             "Mouse"
         );
         assert_eq!(
+            enc(&ClientMsg::Mouse(crate::core::mouse::Mouse {
+                kind: crate::core::mouse::MouseKind::Right,
+                x: 0,
+                y: 0,
+            })),
+            &[4, 5, 0, 0][..],
+            "Mouse right"
+        );
+        assert_eq!(
             enc(&ClientMsg::Open {
                 cwd: "/p".into(),
                 space: SpaceRequest::Auto,
@@ -481,6 +493,11 @@ mod tests {
             "SwitchPeer"
         );
         assert_eq!(enc(&ServerMsg::DetachClient), &[5][..], "DetachClient");
+        assert_eq!(
+            enc(&ServerMsg::MouseCapture(false)),
+            &[7, 0][..],
+            "MouseCapture"
+        );
     }
 
     mod erased {
