@@ -2430,7 +2430,7 @@ impl Session {
 
     fn collect_yank(&self, w: WindowId, register: char) -> Result<Vec<String>, ActionError> {
         // Validate register name before applying the edit (matches Registers::set).
-        if !matches!(register, '_' | '"' | '/' | '@' | '+' | '*' | 'a'..='z') {
+        if !matches!(register, '_' | '"' | '/' | '@' | '+' | '*' | 'a'..='z' | '0'..='9') {
             return Err(failed(format!("invalid register: {register}")));
         }
         let v = self.view(w);
@@ -2448,6 +2448,13 @@ impl Session {
         values: Vec<String>,
         is_yank: bool,
     ) -> Result<(), ActionError> {
+        // vim: an unnamed yank also lands in `0`; every delete or change
+        // (to any register but the black hole) shifts into `1`-`9`.
+        if is_yank && register == '"' {
+            let _ = self.registers_mut().set('0', values.clone());
+        } else if !is_yank && register != '_' {
+            self.registers_mut().push_delete(values.clone());
+        }
         self.write_clipboard(w, register, values.clone())
             .map_err(|c| failed(format!("invalid register: {c}")))?;
         if register == '"' {

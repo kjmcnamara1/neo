@@ -244,6 +244,8 @@ impl Session {
                 '+' => "system clipboard",
                 '*' => "primary selection",
                 'a'..='z' => "named register",
+                '0' => "last yank",
+                '1'..='9' => "recent delete (1 newest)",
                 _ => "register",
             }
         }

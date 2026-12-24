@@ -142,7 +142,7 @@ neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.ne
 | `>` / `<` | indent / unindent the selected lines (`indent_width` spaces) |
 | `"<r>` | use register `<r>` for the next `y`/`d`/`c`/`p` |
 
-The registers are `"` (default), `a`–`z`, `_` (black hole, discards), `%` (the current file's absolute path, read-only), `/` (last search), `@` (the last macro, as key names such as `i h i esc`), `+` and `*` (clipboard, see the `clipboard` option). They are shared across every terminal in the session. Waiting for a register after `"` lists each one's description and contents (the black hole and `%` always list).
+The registers are `"` (default), `a`–`z`, `0` (the last yank to `"`), `1`–`9` (the last nine deletes and changes, newest in `1`; each shifts the others up, whatever register it used, except `_`), `_` (black hole, discards), `%` (the current file's absolute path, read-only), `/` (last search), `@` (the last macro, as key names such as `i h i esc`), `+` and `*` (clipboard, see the `clipboard` option). They are shared across every terminal in the session. Waiting for a register after `"` lists each one's description and contents (the black hole and `%` always list).
 
 **History**
 

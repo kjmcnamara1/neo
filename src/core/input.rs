@@ -901,6 +901,28 @@ mod tests {
         assert_eq!(cursor_line(&f), 5, "z moved from line 4 to 5");
     }
     #[test]
+    fn numbered_registers_keep_the_last_yank_and_deletes() {
+        let mut f = with_text("abcd");
+        k(&mut f.s, f.w, "y");
+        k(&mut f.s, f.w, "\"ay");
+        assert_eq!(
+            f.s.registers().get('0').unwrap(),
+            ["a"],
+            "named yanks skip 0"
+        );
+        k(&mut f.s, f.w, "d");
+        k(&mut f.s, f.w, "\"bd");
+        k(&mut f.s, f.w, "\"_d");
+        assert_eq!(f.text(), "d");
+        let r = f.s.registers();
+        assert_eq!(r.get('1').unwrap(), ["b"], "named deletes still shift in");
+        assert_eq!(r.get('2').unwrap(), ["a"]);
+        assert!(r.get('3').is_none(), "the black hole doesn't shift");
+        assert_eq!(r.get('0').unwrap(), ["a"]);
+        k(&mut f.s, f.w, "\"2P\"0p");
+        assert_eq!(f.text(), "aad");
+    }
+    #[test]
     fn register_prefix_then_yank() {
         let mut f = with_text("ab");
         k(&mut f.s, f.w, "\"ay");

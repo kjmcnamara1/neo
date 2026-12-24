@@ -8,6 +8,8 @@ All notable changes to neo are documented here. The format is based on
 
 ### Added
 
+- Numbered registers: `0` holds the last yank to `"`, `1`–`9` the last nine
+  deletes and changes (newest in `1`).
 - A per-buffer changelist: `g;` / `g,` go to older / newer change positions
   (with counts), vim style.
 - `[include] files` and `[include.optional] files` in `config.toml` split the
