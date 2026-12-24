@@ -695,16 +695,10 @@ impl Session {
             }
             Action::CycleBuffer { forward } => {
                 let buf = self.focused_buffer(w);
-                let list = self
-                    .space(space)
-                    .map(|sp| sp.buffers.clone())
-                    .unwrap_or_default();
-                // Unlisted buffers (the toggle terminal) are skipped.
-                let list: Vec<BufferId> = list
-                    .into_iter()
-                    .filter(|b| self.buffer(*b).is_some_and(|x| x.listed || *b == buf))
-                    .collect();
-                if list.len() < 2 {
+                // The bufferline's tab order (unlisted buffers, like the
+                // toggle terminal, have no tab and are skipped).
+                let list = self.tab_buffers(w);
+                if list.iter().all(|b| *b == buf) {
                     return Err(failed("no other buffer"));
                 }
                 let n = list.len();
@@ -4034,6 +4028,27 @@ pub(crate) mod tests {
         assert_eq!(f.s.focused_buffer(f.w), c, "skips b");
         f.do_(CycleBuffer { forward: true });
         assert_eq!(f.s.focused_buffer(f.w), a);
+    }
+
+    #[test]
+    fn cycle_buffer_follows_the_bufferline_order() {
+        let mut f = fx(80, 24);
+        let mut ids = Vec::new();
+        for n in ["a", "b", "c"] {
+            let p = f._tmp.path().join(format!("proj/{n}.txt"));
+            std::fs::write(&p, n).unwrap();
+            f.s.open_file(f.w, &p).unwrap();
+            ids.push(f.s.focused_buffer(f.w));
+        }
+        let [a, b, c] = ids[..] else { unreachable!() };
+        // c moves to the front: c a b.
+        f.s.move_tab(f.w, -2);
+        assert_eq!(f.s.tab_buffers(f.w), vec![c, a, b]);
+        f.do_(CycleBuffer { forward: true });
+        assert_eq!(f.s.focused_buffer(f.w), a);
+        f.do_(CycleBuffer { forward: false });
+        f.do_(CycleBuffer { forward: false });
+        assert_eq!(f.s.focused_buffer(f.w), b, "wraps from the first tab");
     }
 
     #[test]

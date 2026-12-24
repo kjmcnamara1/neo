@@ -10,7 +10,7 @@
 - [x] Undercurl and underline colour (`sp`) in `Style`, so diagnostics can draw a coloured squiggle instead of a plain underline.
 - [x] A `NormalNC` group for unfocused panes (nvim's inactive-window background, onenord's `fade_nc`).
 - [x] `Added`, `Removed` and `Changed` groups for the explorer's git colours to link to by default, as snacks does.
-- [ ] LSP semantic tokens drawn with `@lsp.type.*` / `@lsp.mod.*` / `@lsp.typemod.*` groups.
+- [x] LSP semantic tokens drawn with `@lsp.type.*` / `@lsp.mod.*` / `@lsp.typemod.*` groups.
 - [ ] Mouse: right and middle clicks, double-click to select a word, and middle-click to close a bufferline tab.
 - [x] Mouse: clicks, drags and the wheel are forwarded to programs running in a terminal buffer that turn on mouse reporting (htop, vim); middle/right buttons are not (they close tabs).
 - [ ] Mouse: a way to turn off mouse capture, so the terminal emulator's own selection works without shift-drag.
@@ -32,7 +32,7 @@
   - Breadcrumbs for file buffer
   - Current `filter` on right edge
 - [ ] Allow creating custom actions via lua api
-- [ ] Cycling through buffers (gn/gp) is always in same (custom) order as the bufferline tabs
+- [x] Cycling through buffers (gn/gp) is always in same (custom) order as the bufferline tabs
 - [ ] Put statusline all the way at the bottom. Command line and messages should be right above it when there is something to display
 - [ ] Simplify bufferline (just file names: fish style relative path 1 char per dir. abs path if outside cwd)
   - No file icons

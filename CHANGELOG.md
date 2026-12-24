@@ -27,6 +27,11 @@ All notable changes to neo are documented here. The format is based on
   gitsigns' and the statusline's diff counts link to them by default, so a
   theme sets them once.
 
+### Changed
+
+- `g n`/`g p` (`:bn`/`:bp`) cycle through buffers in the bufferline's tab
+  order (pinned tabs first, then moved tabs), not the order they were opened.
+
 ### Fixed
 
 - `o`/`O` open a line after the last / before the first line of each
