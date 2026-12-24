@@ -938,9 +938,12 @@ fn gitsigns_signs_stage_and_reset_hunks() {
                 .extmarks
                 .all()
                 .iter()
-                .filter(|m| m.ns == ns)
+                .filter(|m| m.ns == ns && m.sign_right)
                 .count();
-        assert!(signs > 0, "restored buffer has gitsigns signs");
+        assert!(
+            signs > 0,
+            "restored buffer has gitsigns signs, in the git column"
+        );
     }
     lua(&mut f, "require('neo.gitsigns').refresh(0)").unwrap();
     lua(

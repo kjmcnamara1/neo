@@ -212,11 +212,23 @@ pub(super) fn install<'s>(
                     }
                 }
                 let sign: Option<String> = opts.get("sign_text")?;
+                let sign_right = match opts.get::<Option<String>>("sign_pos")?.as_deref() {
+                    None | Some("left") => false,
+                    Some("right") => true,
+                    Some(other) => {
+                        return Err(rt(format!(
+                            "set_extmark: sign_pos must be left or right, got {other:?}"
+                        )));
+                    }
+                };
                 if let Some(ref st) = sign {
                     let w: usize = crate::core::visual::layout_line(st, 1)
                         .iter()
                         .map(|g| g.width)
                         .sum();
+                    if sign_right && w != 1 {
+                        return Err(rt("set_extmark: a right sign_text must be 1 cell"));
+                    }
                     if w == 0 || w > 2 {
                         return Err(rt("set_extmark: sign_text must be 1-2 cells"));
                     }
@@ -232,6 +244,7 @@ pub(super) fn install<'s>(
                     hl: opts.get("hl_group")?,
                     sign,
                     sign_hl: opts.get("sign_hl_group")?,
+                    sign_right,
                     number_hl: opts.get("number_hl_group")?,
                     line_hl: opts.get("line_hl_group")?,
                     virt_text,
@@ -3054,6 +3067,30 @@ mod tests {
                 "local ns = neo.api.create_namespace('e'); neo.buf.set_extmark(0, ns, 0, 0, { sign_text = '界x' })"
             )
             .is_err()
+        );
+        // Right signs (the git column) are 1 cell; sign_pos is left or right.
+        for (pos, text, ok) in [
+            ("right", "|", true),
+            ("right", "界", false),
+            ("right", "ab", false),
+            ("left", "ab", true),
+            ("middle", "|", false),
+        ] {
+            let code = format!(
+                "local ns = neo.api.create_namespace('e'); neo.buf.set_extmark(0, ns, 0, 0, {{ sign_text = '{text}', sign_pos = '{pos}' }})"
+            );
+            assert_eq!(lua(&mut f, &code).is_ok(), ok, "{pos} {text}");
+        }
+        let marks = f.s.buffer(f.buffer_of(f.focus())).unwrap().extmarks.all();
+        assert!(
+            marks
+                .iter()
+                .any(|m| m.sign_right && m.sign.as_deref() == Some("|"))
+        );
+        assert!(
+            marks
+                .iter()
+                .any(|m| !m.sign_right && m.sign.as_deref() == Some("ab"))
         );
     }
 

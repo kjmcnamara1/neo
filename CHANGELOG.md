@@ -80,6 +80,13 @@ All notable changes to neo are documented here. The format is based on
 
 - `pin_buffer` moved from `alt-p` to `alt-P`; `alt-p` is now
   `select_prev_sibling`.
+- The gutter reads `fold | signs | number | git`. A 1-cell fold column left
+  of the signs shows `›` on closed folds and `⌄` on an open fold starting on
+  the cursor's line. Extmark signs set with `sign_pos = "right"` go in a
+  1-cell git column right of the line numbers, and gitsigns uses it.
+  `signcolumn` governs all three columns (`auto` shows each one only while it
+  has content), and the `FoldColumn` group colours the markers.
+
 - `g n`/`g p` (`:bn`/`:bp`) cycle through buffers in the bufferline's tab
   order (pinned tabs first, then moved tabs), not the order they were opened.
 - The bufferline is plain: each tab is the file's path shortened fish-style

@@ -193,6 +193,7 @@ function M.scan(buf)
         end_col = 0,
         sign_text = s.glyph,
         sign_hl_group = s.group,
+        sign_pos = "right",
       })
     end
   end

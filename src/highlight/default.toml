@@ -289,6 +289,9 @@ fg = "bright_black"
 [LineNr]
 fg = "bright_black"
 
+[FoldColumn]
+fg = "bright_black"
+
 [Whitespace]
 fg = "bright_black"
 
