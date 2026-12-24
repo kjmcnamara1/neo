@@ -54,8 +54,6 @@ pub fn fish_path(path: &Path, root: &Path, home: Option<&Path>) -> String {
     format!("{prefix}{}", short.join("/"))
 }
 
-const PIN: &str = "\u{f0403}";
-
 impl Session {
     /// The buffers with a tab in window `w`, oldest first.
     pub(crate) fn tab_buffers(&self, w: WindowId) -> Vec<BufferId> {
@@ -176,7 +174,7 @@ impl Session {
                 };
                 let mut text = String::from(" ");
                 if self.pinned.contains(&b.id) {
-                    text.push_str(PIN);
+                    text.push_str(crate::core::icons::PIN.get(win.options.nerd_font));
                     text.push(' ');
                 }
                 text.push_str(&name);
@@ -288,7 +286,11 @@ mod tests {
         });
         f.do_(Action::TogglePin);
         assert_eq!(names(&f), ["b.rs", "c.txt", "a.rs"]);
-        assert!(f.s.bufferline(f.w)[0].text.contains(super::PIN));
+        assert!(
+            f.s.bufferline(f.w)[0].text.starts_with(" ^ "),
+            "{:?}",
+            f.s.bufferline(f.w)[0]
+        );
         let a = f.s.bufferline(f.w)[2].clone();
         f.s.handle_mouse(
             f.w,

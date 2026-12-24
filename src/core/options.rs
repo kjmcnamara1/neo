@@ -192,7 +192,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 51] = [
+pub const OPTION_INFOS: [OptionInfo; 52] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -347,6 +347,11 @@ pub const OPTION_INFOS: [OptionInfo; 51] = [
         description: "capture the mouse (off: the terminal's own selection works)",
     },
     OptionInfo {
+        name: "nerd_font",
+        kind: OptionKind::Bool,
+        description: "draw Nerd Font icons (devicons, git, pin, lock); off: plain text",
+    },
+    OptionInfo {
         name: "number",
         kind: OptionKind::Bool,
         description: "show line numbers in the gutter",
@@ -457,8 +462,8 @@ pub const OPTION_INFOS: [OptionInfo; 51] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 51] = {
-    let mut out = [""; 51];
+pub const OPTION_NAMES: [&str; 52] = {
+    let mut out = [""; 52];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -548,6 +553,8 @@ pub struct Options {
     pub scrollbar: bool,
     /// Capture the mouse; off leaves selection to the terminal emulator.
     pub mouse: bool,
+    /// Draw Nerd Font glyphs; off, every icon has a plain-text fallback.
+    pub nerd_font: bool,
     /// A breadcrumbs row atop each tiled file pane.
     pub winbar: bool,
     pub diagnostic_lines: bool,
@@ -606,6 +613,7 @@ impl Default for Options {
             scroll_ops: true,
             scrollbar: true,
             mouse: true,
+            nerd_font: false,
             winbar: false,
             diagnostic_lines: false,
             diagnostics: true,
@@ -665,6 +673,7 @@ pub struct OptionsLayer {
     pub scroll_ops: Option<bool>,
     pub scrollbar: Option<bool>,
     pub mouse: Option<bool>,
+    pub nerd_font: Option<bool>,
     pub winbar: Option<bool>,
     pub diagnostic_lines: Option<bool>,
     pub diagnostics: Option<bool>,
@@ -730,6 +739,7 @@ impl OptionsLayer {
             "scroll_ops" => Some(&mut self.scroll_ops),
             "scrollbar" => Some(&mut self.scrollbar),
             "mouse" => Some(&mut self.mouse),
+            "nerd_font" => Some(&mut self.nerd_font),
             "winbar" => Some(&mut self.winbar),
             "diagnostic_lines" => Some(&mut self.diagnostic_lines),
             "diagnostics" => Some(&mut self.diagnostics),
@@ -796,6 +806,7 @@ impl OptionsLayer {
         ov!(scroll_ops);
         ov!(scrollbar);
         ov!(mouse);
+        ov!(nerd_font);
         ov!(winbar);
         ov!(diagnostic_lines);
         ov!(diagnostics);
@@ -952,6 +963,7 @@ impl Options {
             "scroll_ops" => Some(OptionValue::Bool(self.scroll_ops)),
             "scrollbar" => Some(OptionValue::Bool(self.scrollbar)),
             "mouse" => Some(OptionValue::Bool(self.mouse)),
+            "nerd_font" => Some(OptionValue::Bool(self.nerd_font)),
             "winbar" => Some(OptionValue::Bool(self.winbar)),
             "diagnostic_lines" => Some(OptionValue::Bool(self.diagnostic_lines)),
             "diagnostics" => Some(OptionValue::Bool(self.diagnostics)),
@@ -1056,6 +1068,7 @@ impl Options {
         self.scroll_ops = l.scroll_ops.unwrap_or(self.scroll_ops);
         self.scrollbar = l.scrollbar.unwrap_or(self.scrollbar);
         self.mouse = l.mouse.unwrap_or(self.mouse);
+        self.nerd_font = l.nerd_font.unwrap_or(self.nerd_font);
         self.winbar = l.winbar.unwrap_or(self.winbar);
         self.diagnostic_lines = l.diagnostic_lines.unwrap_or(self.diagnostic_lines);
         self.diagnostics = l.diagnostics.unwrap_or(self.diagnostics);

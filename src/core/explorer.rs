@@ -7,6 +7,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use crate::core::icons;
 use crate::core::items::ItemLayer;
 use crate::fsops::Op;
 use crate::git::GitStatus;
@@ -194,11 +195,6 @@ pub fn root_label(root: &Path) -> String {
     }
 }
 
-/// A directory's nerd-font folder icon.
-pub fn folder_icon(open: bool) -> &'static str {
-    if open { "\u{f07c}" } else { "\u{f07b}" }
-}
-
 /// nvim-web-devicons' icon and colour for a file `name`: the lowercased
 /// name, then each compound extension (`a.test.ts`: `test.ts`, `ts`),
 /// else its default.
@@ -221,7 +217,7 @@ pub fn devicon(name: &str) -> (&'static str, u32) {
         }
         rest = ext;
     }
-    ("\u{f0f6}", 0x6d8086)
+    (crate::core::icons::FILE, 0x6d8086)
 }
 
 /// How a decorated cell is coloured.
@@ -267,11 +263,13 @@ fn row_depth(line: &str) -> Option<usize> {
         .map(|n| n / 2)
 }
 
-/// The decoration of `rows` of an explorer's text.
+/// The decoration of `rows` of an explorer's text; without `nerd_font`,
+/// directories get a plain arrow and files no icon.
 pub fn decor_rows(
     text: &ropey::Rope,
     ex: &Explorer,
     rows: std::ops::Range<usize>,
+    nerd_font: bool,
 ) -> Vec<RowDecor> {
     let lines = text.len_lines();
     let end = rows.end.min(lines);
@@ -319,7 +317,7 @@ pub fn decor_rows(
         if depth.is_some() {
             next_depth = depth;
         }
-        let mut d = row_decor(&l, r == 0, depth, &later, ex);
+        let mut d = row_decor(&l, r == 0, depth, &later, ex, nerd_font);
         if let Some(walk) = walk
             && r > 0
         {
@@ -354,12 +352,17 @@ fn name_hits(line: &str, d: &RowDecor, ex: &Explorer, walk: &ItemLayer) -> Vec<u
         .collect()
 }
 
+fn first_char(s: &str) -> char {
+    s.chars().next().unwrap_or(' ')
+}
+
 fn row_decor(
     line: &str,
     root: bool,
     depth: Option<usize>,
     later: &[bool],
     ex: &Explorer,
+    nerd_font: bool,
 ) -> RowDecor {
     let pl = parse_line(line);
     let mut d = RowDecor {
@@ -369,7 +372,7 @@ fn row_decor(
     let dir = Paint::Group("Directory");
     if root {
         d.prefix = vec![
-            (folder_icon(true).chars().next().unwrap_or(' '), Some(dir)),
+            (first_char(icons::folder(true, nerd_font)), Some(dir)),
             (' ', None),
         ];
         d.name = 0..pl.visible;
@@ -391,13 +394,14 @@ fn row_decor(
     let entry = pl.id.and_then(|id| ex.entries.get(&id));
     let base = pl.name.rsplit('/').next().unwrap_or(pl.name);
     let (icon, paint) = if pl.dir {
-        (folder_icon(pl.open), dir)
-    } else {
+        (icons::folder(pl.open, nerd_font), dir)
+    } else if nerd_font {
         let (i, c) = devicon(base);
         (i, Paint::Rgb(c))
+    } else {
+        (" ", dir)
     };
-    d.prefix
-        .push((icon.chars().next().unwrap_or(' '), Some(paint)));
+    d.prefix.push((first_char(icon), Some(paint)));
     d.prefix.push((' ', None));
     d.name = 2 * depth..pl.visible;
     let (link, exec, ignored) =
@@ -418,7 +422,7 @@ fn row_decor(
     }
     if let Some(st) = entry.and_then(|e| ex.git_of(&e.path, e.dir)) {
         d.name_paint.push(Paint::Group(st.group()));
-        d.right = Some((st.icon(), Paint::Group(st.group())));
+        d.right = Some((st.icon(nerd_font), Paint::Group(st.group())));
     }
     if ex.opts.classify {
         d.mark = if link {
@@ -1027,7 +1031,7 @@ mod tests {
     /// The prefix symbols of each row of the fixture.
     fn prefixes(ex: &Explorer, text: &str) -> Vec<String> {
         let rope = ropey::Rope::from_str(text);
-        decor_rows(&rope, ex, 0..rope.len_lines())
+        decor_rows(&rope, ex, 0..rope.len_lines(), true)
             .iter()
             .map(|d| d.prefix.iter().map(|(c, _)| *c).collect::<String>())
             .collect()
@@ -1053,14 +1057,14 @@ mod tests {
         // A window of rows alone draws the same as the whole.
         let rope = ropey::Rope::from_str(&text);
         assert_eq!(
-            decor_rows(&rope, &ex, 2..3),
-            decor_rows(&rope, &ex, 0..7)[2..3]
+            decor_rows(&rope, &ex, 2..3, true),
+            decor_rows(&rope, &ex, 0..7, true)[2..3]
         );
-        let d = &decor_rows(&rope, &ex, 5..6)[0];
+        let d = &decor_rows(&rope, &ex, 5..6, true)[0];
         assert_eq!((d.name.clone(), d.visible), (4..11, 11));
         // Odd indentation draws nothing but the text.
         let odd = ropey::Rope::from_str("/r/ /1+\n   x");
-        assert!(decor_rows(&odd, &ex, 1..2)[0].prefix.is_empty());
+        assert!(decor_rows(&odd, &ex, 1..2, true)[0].prefix.is_empty());
     }
 
     #[test]
@@ -1071,7 +1075,7 @@ mod tests {
         ex.entries.get_mut(&3).unwrap().ignored = true;
         let text = "/r/ /1+\n  docs/ /2+\n    a.md /3\n  src/ /4+\n    lib/ /5\n    main.rs /6\n  README.md /7\n  .env";
         let rope = ropey::Rope::from_str(text);
-        let d = decor_rows(&rope, &ex, 0..8);
+        let d = decor_rows(&rope, &ex, 0..8, true);
         let g = Paint::Group;
         assert_eq!(d[5].mark, Some(('*', g("ExplorerExec"))));
         assert_eq!(d[5].name_paint, [g("ExplorerExec")]);
@@ -1080,14 +1084,14 @@ mod tests {
         assert_eq!(d[7].name_paint, [g("ExplorerHidden")]);
         assert_eq!(d[1].name_paint, [g("Directory")]);
         ex.opts.classify = false;
-        assert_eq!(decor_rows(&rope, &ex, 5..6)[0].mark, None);
+        assert_eq!(decor_rows(&rope, &ex, 5..6, true)[0].mark, None);
         // Git status: own, a directory's most important descendant, and
         // everything under an untracked directory.
         ex.git.insert(p("src/main.rs"), GitStatus::Staged);
         ex.git.insert(p("src/lib/x.rs"), GitStatus::Modified);
         ex.git.insert(p("docs"), GitStatus::Untracked);
-        let d = decor_rows(&rope, &ex, 0..8);
-        let git = |s: GitStatus| Some((s.icon(), g(s.group())));
+        let d = decor_rows(&rope, &ex, 0..8, true);
+        let git = |s: GitStatus| Some((s.icon(true), g(s.group())));
         assert_eq!(d[5].right, git(GitStatus::Staged));
         assert_eq!(d[5].name_paint.last(), Some(&g("ExplorerGitStaged")));
         assert_eq!(
@@ -1177,20 +1181,18 @@ mod tests {
         walk.set_query("srm");
         ex.walk = Some(walk);
         let rope = ropey::Rope::from_str(&text);
-        let d = decor_rows(&rope, &ex, 0..7);
+        let d = decor_rows(&rope, &ex, 0..7, true);
         // `src/main.rs`: `s`, `r` in `src/`, `m` of `main.rs` (col 4).
         assert_eq!(d[5].hits, vec![4]);
         assert!(d[3].hits.is_empty(), "`src` alone doesn't match");
         ex.walk.as_mut().unwrap().set_regex(true);
         ex.walk.as_mut().unwrap().set_query("a.n");
-        let d = decor_rows(&rope, &ex, 0..7);
+        let d = decor_rows(&rope, &ex, 0..7, true);
         assert_eq!(d[5].hits, vec![5, 6, 7]);
     }
 
     #[test]
     fn icons_and_label() {
-        assert_eq!(folder_icon(false), "\u{f07b}");
-        assert_eq!(folder_icon(true), "\u{f07c}");
         assert_eq!(root_label(Path::new("/")), "/");
         assert_eq!(root_label(Path::new("/opt/x")), "/opt/x/");
     }

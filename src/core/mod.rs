@@ -14,6 +14,7 @@ pub mod explorer_buffers;
 pub mod extmark;
 pub mod fold;
 pub mod history;
+pub mod icons;
 pub mod ids;
 pub mod input;
 pub mod item_buffers;

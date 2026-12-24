@@ -26,6 +26,12 @@ M.keywords = {
 
 local lookup = {}
 
+-- Does `s` hold a Private Use Area char (U+E000-U+F8FF, U+F0000-U+10FFFF),
+-- where Nerd Fonts put their glyphs? Without `nerd_font` those signs are "●".
+local function nerd_glyph(s)
+  return s:find("\238") or s:find("\239[\128-\163]") or s:find("\243[\176-\191]") or s:find("\244")
+end
+
 local function rebuild_lookup()
   lookup = {}
   for kind, spec in pairs(M.keywords) do
@@ -99,12 +105,13 @@ function M.scan(buf)
   local ns = neo.api.create_namespace("todo")
   neo.buf.clear_namespace(buf, ns)
   local lines = neo.buf.lines(buf)
+  local nerd_font = neo.o.nerd_font
   for _, m in ipairs(M.find(lines)) do
     neo.buf.set_extmark(buf, ns, m.row, m.col, {
       end_row = m.row,
       end_col = m.end_col,
       hl_group = "TodoBg" .. m.kind,
-      sign_text = m.icon,
+      sign_text = (nerd_font or not nerd_glyph(m.icon)) and m.icon or "●",
       sign_hl_group = "TodoSign" .. m.kind,
       priority = 4097,
     })

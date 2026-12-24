@@ -42,6 +42,7 @@
 ---@field rainbow_delimiters boolean
 ---@field scrollbar boolean
 ---@field mouse boolean
+---@field nerd_font boolean draw Nerd Font icons (default false: plain-text fallbacks)
 ---@field winbar boolean
 ---@field diagnostic_lines boolean
 ---@field inlay_hints boolean

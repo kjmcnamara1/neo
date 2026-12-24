@@ -87,6 +87,12 @@ All notable changes to neo are documented here. The format is based on
   `signcolumn` governs all three columns (`auto` shows each one only while it
   has content), and the `FoldColumn` group colours the markers.
 
+- Nerd Font glyphs are opt-in: the new `nerd_font` option (default off)
+  gates devicons, folder, git, branch, pin, lock and completion-kind icons
+  and todo signs; off, neo draws plain stand-ins (`▾`/`▸`, git status
+  letters, `git:`, `^`, `[RO]`, `[sudo]`, `●`), so it looks right without a
+  Nerd Font. Set `nerd_font = true` to get the icons back.
+  `scripts/nerd-glyphs.sh` lists every glyph left in the source.
 - `g n`/`g p` (`:bn`/`:bp`) cycle through buffers in the bufferline's tab
   order (pinned tabs first, then moved tabs), not the order they were opened.
 - The bufferline is plain: each tab is the file's path shortened fish-style

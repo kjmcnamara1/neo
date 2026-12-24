@@ -121,8 +121,8 @@ pub fn filter(items: &[Value], prefix: &str) -> Vec<usize> {
 }
 
 /// The row text of an item: its label (plus label details) and, as
-/// detail, its kind or else its `detail`.
-fn row(item: &Value) -> MenuItem {
+/// detail, its kind (after its icon with `nerd_font`) or else its `detail`.
+fn row(item: &Value, nerd_font: bool) -> MenuItem {
     let mut label = str_of(item, "label").unwrap_or("").to_string();
     if let Some(d) = item.get("labelDetails").and_then(|d| str_of(d, "detail")) {
         label.push_str(d);
@@ -132,7 +132,8 @@ fn row(item: &Value) -> MenuItem {
         .and_then(Value::as_u64)
         .map(|k| (k as usize).wrapping_sub(1));
     let detail = match i.and_then(|i| Some((ICONS.get(i)?, KINDS.get(i)?))) {
-        Some((icon, k)) => format!("{icon} {k}"),
+        Some((icon, k)) if nerd_font => format!("{icon} {k}"),
+        Some((_, k)) => k.to_string(),
         None => str_of(item, "detail")
             .and_then(|d| d.lines().next())
             .unwrap_or("")
@@ -418,6 +419,7 @@ impl Session {
             .buffer(buf)
             .map(|b| b.text.slice(start..head).to_string())
             .unwrap_or_default();
+        let nerd_font = self.window(w).is_some_and(|win| win.options.nerd_font);
         let Some(st) = self.completion_menu(w) else {
             return false;
         };
@@ -427,7 +429,10 @@ impl Session {
         }
         st.shown = filter(&st.items, &prefix);
         let (rows, incomplete): (Vec<MenuItem>, bool) = (
-            st.shown.iter().map(|&i| row(&st.items[i])).collect(),
+            st.shown
+                .iter()
+                .map(|&i| row(&st.items[i], nerd_font))
+                .collect(),
             !st.incomplete.is_empty(),
         );
         let win = self.window_mut(w).expect("window exists");
@@ -639,14 +644,21 @@ mod tests {
     #[test]
     fn rows_show_kind_or_detail() {
         assert_eq!(
-            row(&json!({"label": "len", "kind": 2, "labelDetails": {"detail": "()"}})),
+            row(
+                &json!({"label": "len", "kind": 2, "labelDetails": {"detail": "()"}}),
+                true
+            ),
             MenuItem {
                 label: "len()".into(),
                 detail: "\u{f0a7} method".into()
             }
         );
         assert_eq!(
-            row(&json!({"label": "x", "detail": "i32\nmore"})).detail,
+            row(&json!({"label": "len", "kind": 2}), false).detail,
+            "method"
+        );
+        assert_eq!(
+            row(&json!({"label": "x", "detail": "i32\nmore"}), false).detail,
             "i32"
         );
     }

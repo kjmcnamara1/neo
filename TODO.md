@@ -25,7 +25,7 @@
   - Picker for actions/commands/aliases
 - [x] Git sign column to right of num col
 - [x] Diagnostic signs and fold markers to left of num col
-- [ ] Default core only use ascii chars (no nerd font required)
+- [x] Default core only use ascii chars (no nerd font required)
   - autodetect?
 - [ ] Winbar
   - Title for pickers (e.g. Explorer - h i r)

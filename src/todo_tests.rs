@@ -102,7 +102,8 @@ fn scans_all_kinds_and_renders_signs_and_highlights() {
     assert_eq!(f.s.pane_sign_width(f.w, focus), 2);
     let fr = render_window(&f.s, f.w);
     // Row 0: sign at x=0 (red=1), "// " at x=2..5, "FIX" at x=5..8 (TodoBgFIX: fg=0, bg=1, bold), ": one" at x=8.. (TodoFgFIX: fg=1).
-    assert_eq!(fr.grid.get(0, 0).symbol, "");
+    // Without `nerd_font` the default glyph gives way to a plain dot.
+    assert_eq!(fr.grid.get(0, 0).symbol, "●");
     assert_eq!(fr.grid.get(0, 0).style.fg, Color::Indexed(1));
     assert_eq!(fr.grid.get(5, 0).style.fg, Color::Indexed(0));
     assert_eq!(fr.grid.get(5, 0).style.bg, Color::Indexed(1));
@@ -111,6 +112,12 @@ fn scans_all_kinds_and_renders_signs_and_highlights() {
     // Non-matching lines 12 and 13 have no sign or todo highlight.
     assert_eq!(fr.grid.get(0, 12).symbol, " ");
     assert_eq!(fr.grid.get(5, 13).style.bg, Color::Reset);
+    lua(
+        &mut f,
+        "neo.o.nerd_font = true; require('neo.todo').scan(0)",
+    );
+    let fr = render_window(&f.s, f.w);
+    assert_eq!(fr.grid.get(0, 0).symbol, "\u{f188}");
 }
 
 #[test]

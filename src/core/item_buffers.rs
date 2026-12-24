@@ -668,6 +668,7 @@ mod tests {
             ignored: false,
             exclude: Vec::new(),
             filename_first: false,
+            icons: false,
         }
     }
 
