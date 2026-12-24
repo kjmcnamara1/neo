@@ -266,6 +266,11 @@ pub(crate) fn key_from_crossterm(ev: KeyEvent) -> Option<Key> {
         // The kitty protocol reports ctrl-shift-s as 's' plus shift; neo
         // spells shift on a letter as the uppercase letter.
         C::Char(c) if shift => KeyCode::Char(c.to_uppercase().next().unwrap_or(c)),
+        // A legacy terminal sends ctrl-\ ] ^ _ as 0x1c..0x1f, which crossterm
+        // reads as ctrl-4..7; without this `ctrl-\ ctrl-n` never fires there.
+        C::Char(c @ '4'..='7') if ev.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(['\\', ']', '^', '_'][c as usize - '4' as usize])
+        }
         C::Char(c) => KeyCode::Char(c),
         C::Enter => KeyCode::Enter,
         C::Esc => KeyCode::Esc,
@@ -1614,6 +1619,14 @@ mod tests {
             key_from_crossterm(ev),
             Some(crate::core::keyparse::parse_keys("alt-enter").unwrap()[0])
         );
+    }
+
+    #[test]
+    fn legacy_ctrl_backslash_is_not_ctrl_4() {
+        let ev = KeyEvent::new(C::Char('4'), KeyModifiers::CONTROL);
+        assert_eq!(key_from_crossterm(ev), Some(Key::ctrl('\\')));
+        let ev = KeyEvent::new(C::Char('4'), KeyModifiers::NONE);
+        assert_eq!(key_from_crossterm(ev), Some(Key::char('4')));
     }
 
     #[test]

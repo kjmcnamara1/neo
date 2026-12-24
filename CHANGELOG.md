@@ -106,6 +106,9 @@ All notable changes to neo are documented here. The format is based on
 
 ### Fixed
 
+- `ctrl-\ ctrl-n` leaves a terminal's Insert mode in terminals without the
+  kitty keyboard protocol (and inside tmux), where `ctrl-\` used to arrive
+  as `ctrl-4`.
 - `o`/`O` open a line after the last / before the first line of each
   selection, not next to its cursor.
 - External formatters run in the file's directory (unless the formatter sets
