@@ -6,7 +6,6 @@ pub use grid::{Cell, CellUpdate, Grid, ScrollOp, ScrollRegion, detect_scroll_ops
 pub use style::{Color, Style};
 
 use crate::core::buffer::Buffer;
-use crate::core::bufferline::TabPaint;
 use crate::core::diagnostic::{Diagnostic, Severity};
 use crate::core::explorer::Paint;
 use crate::core::ids::PaneId;
@@ -533,17 +532,6 @@ fn render_bufferline(grid: &mut Grid, session: &Session, w: WindowId, tab_width:
     for t in session.bufferline(w) {
         let style = hl.ui(if t.current { "TabLineSel" } else { "TabLine" });
         grid.put_line(t.x, 0, t.width, &t.text, style, tab_width);
-        for (dx, n, paint) in t.paints {
-            let fg = match paint {
-                TabPaint::Rgb(c) => Color::Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8),
-                TabPaint::Group(g) => hl.ui(g).fg,
-            };
-            for x in t.x + dx..(t.x + dx + n).min(t.x + t.width) {
-                let mut s = grid.get(x, 0).style;
-                s.fg = fg;
-                grid.set_style(x, 0, s);
-            }
-        }
     }
 }
 

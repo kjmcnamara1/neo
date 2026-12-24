@@ -34,7 +34,7 @@
 - [ ] Allow creating custom actions via lua api
 - [x] Cycling through buffers (gn/gp) is always in same (custom) order as the bufferline tabs
 - [ ] Put statusline all the way at the bottom. Command line and messages should be right above it when there is something to display
-- [ ] Simplify bufferline (just file names: fish style relative path 1 char per dir. abs path if outside cwd)
+- [x] Simplify bufferline (just file names: fish style relative path 1 char per dir. abs path if outside cwd)
   - No file icons
   - No diagnostics
   - Leave that to a bufferline plugin

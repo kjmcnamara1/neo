@@ -1,25 +1,17 @@
 //! The bufferline: one tab per file buffer of a window's space, on the
 //! window's top row (unlisted buffers, like the toggle terminal, have no tab). Pinned tabs come
 //! first, then the order tabs were moved into (`tab_order`), then the
-//! rest oldest first.
+//! rest oldest first. A tab is the file's path, fish-style; icons and
+//! diagnostics are left to a bufferline plugin.
 
-use crate::core::diagnostic::Severity;
+use std::path::{Component, Path};
+
 use crate::core::ids::{BufferId, WindowId};
 use crate::core::layout::Rect;
 use crate::core::session::Session;
 use crate::core::visual::char_col;
 
-/// How a span of a tab is coloured over the tab's own style.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TabPaint {
-    /// A devicon's colour.
-    Rgb(u32),
-    /// A highlight group's foreground (`DiagnosticSignError`, …).
-    Group(&'static str),
-}
-
-/// One tab as drawn: its buffer, text, first column and width, plus
-/// `(column offset, width, paint)` spans.
+/// One tab as drawn: its buffer, text, first column and width.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab {
     pub buf: BufferId,
@@ -27,7 +19,39 @@ pub struct Tab {
     pub x: u16,
     pub width: u16,
     pub current: bool,
-    pub paints: Vec<(u16, u16, TabPaint)>,
+}
+
+/// `path` as fish's prompt shows a directory: relative to `root` when inside
+/// it, else absolute (`~` for `home`), with every directory but the file cut
+/// to its first character (two for a dotted one).
+pub fn fish_path(path: &Path, root: &Path, home: Option<&Path>) -> String {
+    let (prefix, rest) = match path.strip_prefix(root) {
+        Ok(rel) => ("", rel),
+        Err(_) => match home.and_then(|h| path.strip_prefix(h).ok()) {
+            Some(rel) => ("~/", rel),
+            None => ("/", path.strip_prefix("/").unwrap_or(path)),
+        },
+    };
+    let parts: Vec<String> = rest
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let last = parts.len().saturating_sub(1);
+    let short: Vec<String> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if i == last {
+                return p.clone();
+            }
+            let n = if p.starts_with('.') { 2 } else { 1 };
+            p.chars().take(n).collect()
+        })
+        .collect();
+    format!("{prefix}{}", short.join("/"))
 }
 
 const PIN: &str = "\u{f0403}";
@@ -136,62 +160,37 @@ impl Session {
         };
         let focused = self.pane(win.focus).map(|p| p.buffer);
         let tw = win.options.tab_width;
+        let root = self
+            .space(win.space)
+            .map(|sp| sp.root.clone())
+            .unwrap_or_default();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
         let tabs: Vec<Tab> = self
             .tab_buffers(w)
             .into_iter()
             .filter_map(|id| self.buffer(id))
             .map(|b| {
                 let name = match (&b.path, &b.term) {
-                    (Some(p), None) => p
-                        .file_name()
-                        .map_or_else(|| b.display_name(), |n| n.to_string_lossy().into_owned()),
+                    (Some(p), None) => fish_path(p, &root, home.as_deref()),
                     _ => b.display_name(),
                 };
                 let mut text = String::from(" ");
-                let mut paints = Vec::new();
-                let col = |t: &str| char_col(t, usize::MAX, tw).min(u16::MAX as usize) as u16;
-                let mut paint = |text: &mut String, s: &str, p: TabPaint| {
-                    let x = col(text);
-                    text.push_str(s);
-                    paints.push((x, col(text) - x, p));
-                };
-                if let (Some(p), None) = (&b.path, &b.term) {
-                    let file = p.file_name().map(|n| n.to_string_lossy());
-                    let (icon, rgb) = crate::core::explorer::devicon(file.as_deref().unwrap_or(""));
-                    paint(&mut text, icon, TabPaint::Rgb(rgb));
-                    text.push(' ');
-                } else if b.term.is_some() {
-                    // nf-dev-terminal in nvim-web-devicons' terminal green.
-                    paint(&mut text, "\u{e795}", TabPaint::Rgb(0x31b53e));
-                    text.push(' ');
-                }
                 if self.pinned.contains(&b.id) {
                     text.push_str(PIN);
                     text.push(' ');
                 }
                 text.push_str(&name);
                 text.push(' ');
-                for (sev, sign, group) in [
-                    (Severity::Error, "E", "DiagnosticSignError"),
-                    (Severity::Warn, "W", "DiagnosticSignWarn"),
-                ] {
-                    let n = b.diagnostics().iter().filter(|d| d.severity == sev).count();
-                    if n > 0 {
-                        paint(&mut text, &format!("{sign}{n}"), TabPaint::Group(group));
-                        text.push(' ');
-                    }
-                }
                 if b.modified() {
                     text.push_str("[+] ");
                 }
-                let width = col(&text);
+                let width = char_col(&text, usize::MAX, tw).min(u16::MAX as usize) as u16;
                 Tab {
                     buf: b.id,
                     text,
                     x: 0,
                     width,
                     current: focused == Some(b.id),
-                    paints,
                 }
             })
             .collect();
@@ -261,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn pin_reorder_icons_and_middle_click_close() {
+    fn pin_reorder_and_middle_click_close() {
         let mut f = fx(120, 10);
         let root = f.root();
         for n in ["a.rs", "b.rs", "c.txt"] {
@@ -278,9 +277,6 @@ mod tests {
                 .collect()
         };
         assert_eq!(names(&f), ["a.rs", "b.rs", "c.txt"]);
-        // An icon with its colour leads each file tab.
-        let tab = &f.s.bufferline(f.w)[0];
-        assert!(matches!(tab.paints[0], (1, 1, super::TabPaint::Rgb(_))));
         f.do_(Action::MoveTab(-1));
         assert_eq!(names(&f), ["a.rs", "c.txt", "b.rs"]);
         f.do_(Action::MoveTab(-5));
@@ -303,5 +299,18 @@ mod tests {
             },
         );
         assert_eq!(names(&f), ["b.rs", "c.txt"]);
+    }
+
+    #[test]
+    fn fish_paths() {
+        use std::path::Path;
+        let (root, home) = (Path::new("/home/u/proj"), Some(Path::new("/home/u")));
+        let fp = |p: &str| super::fish_path(Path::new(p), root, home);
+        assert_eq!(fp("/home/u/proj/main.rs"), "main.rs");
+        assert_eq!(fp("/home/u/proj/src/core/session.rs"), "s/c/session.rs");
+        assert_eq!(fp("/home/u/proj/.config/neo/a.lua"), ".c/n/a.lua");
+        assert_eq!(fp("/home/u/notes/todo.md"), "~/n/todo.md");
+        assert_eq!(fp("/etc/nginx/nginx.conf"), "/e/n/nginx.conf");
+        assert_eq!(super::fish_path(Path::new("/etc/x"), root, None), "/e/x");
     }
 }

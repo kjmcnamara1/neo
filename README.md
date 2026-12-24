@@ -288,7 +288,7 @@ After a prefix key such as `g` or `ctrl-w`, a which-key popup at the bottom righ
 
 ### UI and LSP extras
 
-- **Bufferline:** tabs show a devicon, `E3 W1` diagnostic counts and a pin. `alt-p` pins the buffer (pinned tabs come first), `ctrl-H` / `ctrl-L` move the tab, and a middle or right click closes it.
+- **Bufferline:** each tab is the file's path shortened fish-style (`s/c/session.rs`: relative to the space root, absolute with `~` outside it), a pin and `[+]` when modified. `alt-p` pins the buffer (pinned tabs come first), `ctrl-H` / `ctrl-L` move the tab, and a middle or right click closes it.
 - **Breadcrumbs:** `:set winbar` puts `path ❯ symbol ❯ symbol` atop each file pane (tree-sitter nodes with a `name` field); `space ;` picks one to jump to. Lua: `neo.breadcrumbs()`.
 - **Toasts:** `neo.toast(msg, { level, title, timeout })` shows a box top-right; LSP info/warning messages arrive as toasts and `$/progress` shows bottom-right. `space n` dismisses, `space N` lists the history. `dd(...)` toasts inspected values, `bt()` a traceback, `dc(...)` pastes them below the cursor line, `ds(...)` shows them in a float.
 - **Which-key:** `f1` lists this context's keys, `shift-f1` every binding. Lua bindings take labels: `neo.keys.normal["space x"] = { group = "extras" }`, `neo.keys.normal["space x a"] = { fn, desc = "do it" }`.

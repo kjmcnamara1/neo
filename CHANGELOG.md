@@ -31,6 +31,9 @@ All notable changes to neo are documented here. The format is based on
 
 - `g n`/`g p` (`:bn`/`:bp`) cycle through buffers in the bufferline's tab
   order (pinned tabs first, then moved tabs), not the order they were opened.
+- The bufferline is plain: each tab is the file's path shortened fish-style
+  (`s/c/session.rs`, relative to the space root, absolute with `~` for home
+  outside it), without devicons or diagnostic counts.
 
 ### Fixed
 
