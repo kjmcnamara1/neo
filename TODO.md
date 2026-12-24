@@ -39,6 +39,7 @@
   - No diagnostics
   - Leave that to a bufferline plugin
 - [ ] Benchmark speed vs helix and neovim
+- [ ] Syntax highlighting for .desktop files (treesitter?)
 
   ### Config
 
@@ -52,6 +53,7 @@
   - Buffer local keymaps?
   - Should be able to define keymap via cmdline, config.toml, or lua
 - [ ] Ability to add descriptions to keymaps and actions
+- [ ] Config option for keymap preset (neovim/vim, helix, neo)
 
   ### Pickers
 
