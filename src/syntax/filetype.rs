@@ -51,6 +51,8 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("volume", "ini"),
     ("pod", "ini"),
     ("kube", "ini"),
+    // freedesktop entries are INI-style too.
+    ("desktop", "ini"),
     ("gitconfig", "git_config"),
 ];
 
@@ -291,6 +293,7 @@ mod tests {
             "/etc/systemd/system/neo.service",
             "x.timer",
             "web.container",
+            "/usr/share/applications/firefox.desktop",
         ] {
             assert_eq!(u.detect(Path::new(p), None).as_deref(), Some("ini"), "{p}");
         }

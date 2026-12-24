@@ -26,6 +26,7 @@ All notable changes to neo are documented here. The format is based on
   colours). The explorer's git groups (`ExplorerGitAdded`/`Modified`/`Deleted`),
   gitsigns' and the statusline's diff counts link to them by default, so a
   theme sets them once.
+- `.desktop` files are detected as INI (freedesktop entries).
 
 ### Changed
 

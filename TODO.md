@@ -39,7 +39,7 @@
   - No diagnostics
   - Leave that to a bufferline plugin
 - [ ] Benchmark speed vs helix and neovim
-- [ ] Syntax highlighting for .desktop files (treesitter?)
+- [x] Syntax highlighting for .desktop files (treesitter?)
 
   ### Config
 
