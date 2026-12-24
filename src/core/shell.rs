@@ -250,6 +250,25 @@ mod tests {
     }
 
     #[test]
+    fn dot_repeats_a_pipe() {
+        let mut f = fx(40, 10);
+        f.open_text("ab cd\n");
+        f.s.set_selection(f.w, sel(&[(0, 2)]));
+        for c in "|sed s/^/x/".chars() {
+            f.s.handle_key(f.w, Key::char(c));
+        }
+        let enter = Key {
+            code: KeyCode::Enter,
+            mods: Default::default(),
+        };
+        f.s.handle_key(f.w, enter);
+        assert_eq!(f.text(), "xab cd\n");
+        f.s.set_selection(f.w, sel(&[(4, 6)]));
+        f.s.handle_key(f.w, Key::char('.'));
+        assert_eq!(f.text(), "xab xcd\n");
+    }
+
+    #[test]
     fn insert_and_append_run_once_without_stdin() {
         let mut f = fx(40, 10);
         f.open_text("ab cd\n");

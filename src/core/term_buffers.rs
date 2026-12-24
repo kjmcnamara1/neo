@@ -562,6 +562,7 @@ impl Session {
             if let Some(t) = b.term.as_mut() {
                 t.draft_dirty = true;
             }
+            self.change_tick += 1;
         }
         self.sync_panes(Some((focus, after)), buf, &changes);
         true

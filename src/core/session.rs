@@ -90,6 +90,23 @@ pub struct WindowLayers {
     pub set: OptionsLayer,
 }
 
+/// A change `.` repeats: a command's keys after its count/register prefix.
+#[derive(Clone, Debug, Default)]
+pub struct Change {
+    pub keys: Vec<crate::core::key::Key>,
+    pub count: Option<usize>,
+    pub register: Option<char>,
+}
+
+/// The command being typed: `edited` once a key of it changed text, `skip`
+/// when it can't be a change (a `:` command, or a key that replayed keys).
+#[derive(Debug, Default)]
+pub struct ChangeRec {
+    pub change: Change,
+    pub edited: bool,
+    pub skip: bool,
+}
+
 pub struct Window {
     pub id: WindowId,
     pub space: SpaceId,
@@ -110,10 +127,9 @@ pub struct Window {
     pub signature: Option<Popup>,
     /// A macro being recorded: its register and the keys so far.
     pub recording: Option<(char, Vec<crate::core::key::Key>)>,
-    /// The keys of the insert session in progress (from the key that
-    /// entered Insert mode), and of the last finished one, for `.`.
-    pub insert_keys: Option<Vec<crate::core::key::Key>>,
-    pub last_insert: Vec<crate::core::key::Key>,
+    /// The command being typed, and the last one that edited text, for `.`.
+    pub change: Option<ChangeRec>,
+    pub last_change: Option<Change>,
     /// The last `f`/`t`/`F`/`T`, for `alt-.`.
     pub last_find: Option<crate::core::motion::Motion>,
     /// Register `/` matches are highlighted (set by a search, cleared by
@@ -509,6 +525,11 @@ pub struct Session {
     /// Nonzero while a macro replays (keys aren't recorded then, and a
     /// macro can't replay another).
     pub(crate) replaying: usize,
+    /// `.` is replaying a change (its keys aren't recorded as a new one).
+    pub(crate) repeating: bool,
+    /// Bumped by every tracked edit (not undo/redo), so a key can tell
+    /// whether it changed text.
+    pub(crate) change_tick: u64,
     /// The options new explorers start with.
     pub(crate) explorer_opts: crate::core::explorer::ExplorerOpts,
     /// Git queries not yet taken by the server, and what each one is for.
@@ -608,6 +629,8 @@ impl Session {
             system_runtime: None,
             lsp: crate::lsp::Lsp::default(),
             replaying: 0,
+            repeating: false,
+            change_tick: 0,
             explorer_opts: Default::default(),
             git_spawns: Vec::new(),
             git_jobs: HashMap::new(),
@@ -1008,8 +1031,8 @@ impl Session {
                 menu: None,
                 signature: None,
                 recording: None,
-                insert_keys: None,
-                last_insert: Vec::new(),
+                change: None,
+                last_change: None,
                 last_find: None,
                 hlsearch: false,
                 search_labels: true,
@@ -3935,6 +3958,7 @@ impl Session {
             && let Some(b) = self.buffers.get_mut(&buf)
         {
             b.edit(changes.clone(), &before, &after, group);
+            self.change_tick += 1;
         }
         self.trim_buffer_history(Some(w), buf);
         self.sync_panes(Some((focus, after)), buf, &changes);
@@ -3968,6 +3992,7 @@ impl Session {
         let after = changes.map_selection(&before);
         if let Some(b) = self.buffers.get_mut(&buf) {
             b.edit(changes.clone(), &before, &after, group);
+            self.change_tick += 1;
         }
         self.trim_buffer_history(None, buf);
         self.sync_panes(None, buf, &changes);

@@ -156,7 +156,7 @@ The registers are `"` (default), `a`–`z`, `0` (the last yank to `"`), `1`–`9
 | `alt-u` / `alt-U` | step backward / forward in time, across undo branches |
 | `Q` | start / stop recording a macro (into register `@`, or `"<r>Q`) |
 | `q` | replay the macro (count times; `"<r>q` for another register) |
-| `.` | repeat the last insert (the key that entered Insert mode and what you typed; count times) |
+| `.` | repeat the last change on the current selections: the keys of the last command that edited text (`d`, `c` and what you typed, `r`, `p`, `>`, `ctrl-a`, surround, comments …; not selection moves or `:` commands). A count replaces the change's own, or repeats a change that had none count times |
 
 Each buffer has its own undo tree. One insert session, or one normal-mode command, counts as one step. Undo is per buffer, not per terminal: if two terminals edit the same file, `u` undoes the most recent change to that file, whoever made it.
 
@@ -408,7 +408,7 @@ A key string is a whitespace-separated sequence, e.g. `"g g"` or `"ctrl-w v"`. E
 
 Action names:
 
-**Motion:** `move_char_left` `move_char_right` `move_line_down` `move_line_up` `move_next_word_start` `move_prev_word_start` `move_next_word_end` `move_next_long_word_start` `move_prev_long_word_start` `move_next_long_word_end` `move_line_start` `move_line_end` `move_file_start` `move_file_end` `move_first_non_whitespace` `scroll_half_page_down` `scroll_half_page_up` `page_down` `page_up` `scroll_down` `scroll_up` `align_view_center` `align_view_top` `align_view_bottom` `goto_window_top` `goto_window_center` `goto_window_bottom` `save_selection` `goto_next_buffer` `goto_previous_buffer` `goto_last_accessed_file` `repeat_last_motion` `match_brackets` `record_macro` `replay_macro` `repeat_last_insert`
+**Motion:** `move_char_left` `move_char_right` `move_line_down` `move_line_up` `move_next_word_start` `move_prev_word_start` `move_next_word_end` `move_next_long_word_start` `move_prev_long_word_start` `move_next_long_word_end` `move_line_start` `move_line_end` `move_file_start` `move_file_end` `move_first_non_whitespace` `scroll_half_page_down` `scroll_half_page_up` `page_down` `page_up` `scroll_down` `scroll_up` `align_view_center` `align_view_top` `align_view_bottom` `goto_window_top` `goto_window_center` `goto_window_bottom` `save_selection` `goto_next_buffer` `goto_previous_buffer` `goto_last_accessed_file` `repeat_last_motion` `match_brackets` `record_macro` `replay_macro` `repeat_last_change`
 
 **Find and replace (wait for one more key):** `find_to_forward` `find_till_forward` `find_to_backward` `find_till_backward` `replace_char` `select_register`
 
