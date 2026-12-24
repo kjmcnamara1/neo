@@ -199,6 +199,7 @@ impl Session {
         let history_kind = match kind {
             PromptKind::Command => Some(':'),
             PromptKind::Search { .. } => Some('/'),
+            PromptKind::Shell(_) => Some('|'),
             _ => None,
         };
         if let Some(h) = history_kind
@@ -398,6 +399,7 @@ impl Session {
                     PromptKind::Rename => self.apply(w, Action::LspRename(s)),
                     PromptKind::RenameSpace => self.apply(w, Action::RenameSpace(Some(s))),
                     PromptKind::Regex(op) => self.apply(w, Action::SelectRegex { op, pattern: s }),
+                    PromptKind::Shell(op) => self.apply(w, Action::Shell { op, cmd: s }),
                     PromptKind::Search { forward } => {
                         let a = if s.is_empty() {
                             if forward {

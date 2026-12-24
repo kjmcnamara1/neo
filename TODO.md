@@ -113,6 +113,6 @@ plugin rather than core. Neo's Lua runtime (`runtime/`) ships with neo, so it co
 ### Missing in neo (vs Helix/Neovim)
 
 - [ ] Syntax-tree selection motions (Helix `alt-o`/`alt-i`/`alt-n`/`alt-p`); only flash node labels (`m n`) exist.
-- [ ] Shell pipe/insert/append (`|`, `!`, `alt-!`, `alt-|`).
+- [x] Shell pipe/insert/append (`|`, `!`, `alt-!`, `alt-|`).
 - [ ] Changelist (`g;`/`g,`), numbered/yank-history registers, expression register.
 - [ ] `.` repeating non-insert changes (Neovim).

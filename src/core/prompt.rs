@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::key::{Key, KeyCode};
+use crate::core::shell::ShellOp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +24,8 @@ pub enum PromptKind {
     SaveAs,
     /// The sudo password for `Window.sudo` (secret, never kept).
     Sudo,
+    /// A shell command for `|`, `alt-|`, `!` or `alt-!`.
+    Shell(ShellOp),
 }
 
 /// What a regex prompt does with the selections.
@@ -143,6 +146,7 @@ impl Prompt {
             | PromptKind::SaveAs
             | PromptKind::Sudo => self.label.clone(),
             PromptKind::Regex(op) => op.label().to_string(),
+            PromptKind::Shell(op) => op.label().to_string(),
             PromptKind::Filter => "filter: ".to_string(),
             _ => self.prefix().to_string(),
         }
@@ -154,6 +158,7 @@ impl Prompt {
             | PromptKind::Rename
             | PromptKind::RenameSpace
             | PromptKind::Regex(_)
+            | PromptKind::Shell(_)
             | PromptKind::Filter
             | PromptKind::SaveAs
             | PromptKind::Sudo => ':',

@@ -243,7 +243,14 @@ pub fn replace_with(text: &Rope, sel: &Selection, values: &[String]) -> (ChangeS
         .enumerate()
         .map(|(i, r)| (r.from(), r.to(), values[i.min(last)].clone()))
         .collect();
-    let (cs, placed) = build(text.len_chars(), &edits);
+    place(text, sel, &edits)
+}
+
+/// Applies `edits[i]` for each selection `i` as one change; each selection
+/// then covers its inserted text (a point when it is empty), keeping its
+/// direction.
+pub(crate) fn place(text: &Rope, sel: &Selection, edits: &[Edit]) -> (ChangeSet, Selection) {
+    let (cs, placed) = build(text.len_chars(), edits);
     let len = cs.len_after();
     let out = sel
         .ranges()

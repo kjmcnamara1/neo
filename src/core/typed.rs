@@ -2,9 +2,11 @@ use std::path::Path;
 
 use crate::core::action::Action;
 use crate::core::layout::Axis;
+use crate::core::shell::ShellOp;
 
 /// Every command name `parse` accepts, aliases included, for completion.
 pub const COMMANDS: &[&str] = &[
+    "append-output",
     "bd",
     "bdelete",
     "bn",
@@ -32,6 +34,7 @@ pub const COMMANDS: &[&str] = &[
     "PackRestore",
     "PackSync",
     "PackUpdate",
+    "insert-output",
     "inspect",
     "inspect-tree",
     "kill-server",
@@ -46,6 +49,8 @@ pub const COMMANDS: &[&str] = &[
     "nohlsearch",
     "o",
     "open",
+    "pipe",
+    "pipe-to",
     "pwd",
     "q",
     "qa",
@@ -58,7 +63,9 @@ pub const COMMANDS: &[&str] = &[
     "rename",
     "rename-space",
     "rename-terminal",
+    "run-shell-command",
     "set",
+    "sh",
     "sp",
     "space",
     "split",
@@ -130,6 +137,12 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         Ok(v)
     };
     let name_arg = || (!args.is_empty()).then(|| args.to_string());
+    let shell = |op| {
+        Ok(vec![Action::Shell {
+            op,
+            cmd: args.to_string(),
+        }])
+    };
     let count = || {
         if args.is_empty() {
             Ok(1)
@@ -229,6 +242,16 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
                 value: v.to_string(),
             }])
         }
+        "pipe" | "pipe-to" | "insert-output" | "append-output" | "run-shell-command" | "sh"
+            if args.is_empty() =>
+        {
+            Err(format!("usage: :{name} <command>"))
+        }
+        "pipe" => shell(ShellOp::Pipe),
+        "pipe-to" => shell(ShellOp::PipeTo),
+        "insert-output" => shell(ShellOp::Insert),
+        "append-output" => shell(ShellOp::Append),
+        "run-shell-command" | "sh" => shell(ShellOp::Run),
         "reload-config" => Ok(vec![Action::ReloadConfig]),
         "noh" | "nohlsearch" => Ok(vec![Action::ClearSearchHighlight]),
         "reload" => Ok(vec![Action::Reload { force }]),
@@ -315,6 +338,21 @@ mod tests {
             ]
         );
         assert_eq!(parse("earlier 3").unwrap(), vec![Earlier(3)]);
+        assert_eq!(
+            parse("pipe sort -u | tr a b").unwrap(),
+            vec![Shell {
+                op: ShellOp::Pipe,
+                cmd: "sort -u | tr a b".into()
+            }]
+        );
+        assert_eq!(
+            parse("sh ls").unwrap(),
+            vec![Shell {
+                op: ShellOp::Run,
+                cmd: "ls".into()
+            }]
+        );
+        assert_eq!(parse("pipe-to").unwrap_err(), "usage: :pipe-to <command>");
         assert_eq!(parse("rename-space").unwrap(), vec![RenameSpace(None)]);
         assert_eq!(
             parse("rename-space my space").unwrap(),

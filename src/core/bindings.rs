@@ -7,6 +7,7 @@ use crate::core::layout::{Axis, Direction};
 use crate::core::mode::Mode;
 use crate::core::motion::{FindKind, Motion};
 use crate::core::prompt::{PromptKind, RegexOp};
+use crate::core::shell::ShellOp;
 use crate::core::typed;
 use crate::lsp::GotoKind;
 
@@ -167,6 +168,16 @@ pub const ACTIONS: &[(&str, &str)] = &[
     (
         "replace_with_yanked",
         "Replace the selections with yanked text",
+    ),
+    ("shell_pipe", "Pipe the selections through a shell command"),
+    ("shell_pipe_to", "Pipe the selections to a shell command"),
+    (
+        "shell_insert_output",
+        "Insert a shell command's output before the selections",
+    ),
+    (
+        "shell_append_output",
+        "Append a shell command's output after the selections",
     ),
     ("undo", "Undo"),
     ("redo", "Redo"),
@@ -456,6 +467,10 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "trim_selections" => act(Action::TrimSelections),
         "align_selections" => act(Action::AlignSelections),
         "replace_with_yanked" => act(Action::ReplaceWithYanked),
+        "shell_pipe" => act(Action::OpenPrompt(PromptKind::Shell(ShellOp::Pipe))),
+        "shell_pipe_to" => act(Action::OpenPrompt(PromptKind::Shell(ShellOp::PipeTo))),
+        "shell_insert_output" => act(Action::OpenPrompt(PromptKind::Shell(ShellOp::Insert))),
+        "shell_append_output" => act(Action::OpenPrompt(PromptKind::Shell(ShellOp::Append))),
         "undo" => act(Action::Undo),
         "redo" => act(Action::Redo),
         "earlier" => act(Action::Earlier(1)),
@@ -658,6 +673,10 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Normal, "_", "trim_selections"),
     (Scope::Normal, "&", "align_selections"),
     (Scope::Normal, "R", "replace_with_yanked"),
+    (Scope::Normal, "|", "shell_pipe"),
+    (Scope::Normal, "alt-|", "shell_pipe_to"),
+    (Scope::Normal, "!", "shell_insert_output"),
+    (Scope::Normal, "alt-!", "shell_append_output"),
     (Scope::Normal, "d", "delete"),
     (Scope::Normal, "c", "change"),
     (Scope::Normal, "y", "yank"),
