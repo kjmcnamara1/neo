@@ -239,21 +239,32 @@ fg = 245
 [ExplorerIgnored]
 fg = "bright_black"
 
+# Generic diff colours (nvim's), which the explorer's and gitsigns' git
+# groups link to, so a theme sets them once.
+[Added]
+fg = "green"
+
+[Changed]
+fg = "yellow"
+
+[Removed]
+fg = "red"
+
 [ExplorerGitUnmerged]
 fg = "red"
 bold = true
 
 [ExplorerGitDeleted]
-fg = "red"
+link = "Removed"
 
 [ExplorerGitModified]
-fg = "yellow"
+link = "Changed"
 
 [ExplorerGitRenamed]
 fg = "blue"
 
 [ExplorerGitAdded]
-fg = "green"
+link = "Added"
 
 [ExplorerGitStaged]
 fg = "cyan"
@@ -445,13 +456,13 @@ fg = "red"
 fg = "magenta"
 
 [StatusLineAdded]
-fg = "green"
+link = "Added"
 
 [StatusLineChanged]
-fg = "yellow"
+link = "Changed"
 
 [StatusLineRemoved]
-fg = "red"
+link = "Removed"
 
 [TodoBgFIX]
 fg = "black"
@@ -542,19 +553,19 @@ fg = "magenta"
 fg = "magenta"
 
 [GitSignsAdd]
-fg = "green"
+link = "Added"
 
 [GitSignsChange]
-fg = "yellow"
+link = "Changed"
 
 [GitSignsDelete]
-fg = "red"
+link = "Removed"
 
 [GitSignsTopdelete]
-fg = "red"
+link = "Removed"
 
 [GitSignsChangedelete]
-fg = "yellow"
+link = "Changed"
 
 [GitSignsCurrentLineBlame]
 fg = "bright_black"

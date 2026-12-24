@@ -22,6 +22,10 @@ All notable changes to neo are documented here. The format is based on
   included) and exits, and each local client re-runs `neo` (the binary on disk,
   so a rebuild takes over), which starts a new server and reattaches to its
   space.
+- `Added`, `Changed` and `Removed` highlight groups (nvim's generic diff
+  colours). The explorer's git groups (`ExplorerGitAdded`/`Modified`/`Deleted`),
+  gitsigns' and the statusline's diff counts link to them by default, so a
+  theme sets them once.
 
 ### Fixed
 

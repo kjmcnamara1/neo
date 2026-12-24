@@ -310,6 +310,22 @@ mod tests {
     }
 
     #[test]
+    fn git_groups_follow_added_changed_removed() {
+        let h = hl(
+            Some(theme(&[
+                ("Added", r##"fg = "#00ff00""##),
+                ("Removed", "fg = 5"),
+            ])),
+            Groups::new(),
+        );
+        assert_eq!(h.ui("ExplorerGitAdded").fg, Color::Rgb(0, 0xff, 0));
+        assert_eq!(h.ui("GitSignsAdd").fg, Color::Rgb(0, 0xff, 0));
+        assert_eq!(h.ui("ExplorerGitDeleted").fg, idx(5));
+        assert_eq!(h.ui("ExplorerGitModified").fg, idx(3), "default Changed");
+        assert_eq!(h.ui("GitSignsStagedAdd").fg, Color::Rgb(0, 0x7f, 0));
+    }
+
+    #[test]
     fn colors() {
         let p = |s: &str| parse_color(&toml::Value::String(s.into()));
         assert_eq!(p("#c678dd"), Ok(Color::Rgb(0xc6, 0x78, 0xdd)));
