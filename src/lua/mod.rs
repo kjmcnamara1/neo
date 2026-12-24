@@ -66,6 +66,8 @@ pub enum LuaCall {
     Key(u32, String),
     /// A `neo.prompt` callback (pending id) and the submitted text.
     Prompt(u32, String),
+    /// A `"=` expression; its value becomes register `=`.
+    Expr(String),
 }
 
 /// Registry table holding the functions bound to keys.
@@ -1650,7 +1652,7 @@ impl Session {
         };
         let chunk = match call {
             LuaCall::Function(..) | LuaCall::Key(..) | LuaCall::Prompt(..) => INIT,
-            LuaCall::Chunk(_) => CHUNK,
+            LuaCall::Chunk(_) | LuaCall::Expr(_) => CHUNK,
         };
         let switch_pos = self.window_switches.len();
         self.in_lua = true;
@@ -1665,19 +1667,47 @@ impl Session {
                 LuaCall::Function(i, count) => {
                     let fns: Table = lua.named_registry_value(FNS)?;
                     let f: Function = fns.raw_get(i)?;
-                    f.call::<()>(count)
+                    f.call::<()>(count).map(|()| None)
                 }
                 LuaCall::Key(id, name) | LuaCall::Prompt(id, name) => match take_pending(&lua, id)?
                 {
-                    Some(f) => f.call::<()>(name),
-                    None => Ok(()),
+                    Some(f) => f.call::<()>(name).map(|()| None),
+                    None => Ok(None),
                 },
-                LuaCall::Chunk(code) => lua.load(code).set_name(format!("={CHUNK}")).exec(),
+                LuaCall::Chunk(code) => lua
+                    .load(code)
+                    .set_name(format!("={CHUNK}"))
+                    .exec()
+                    .map(|()| None),
+                LuaCall::Expr(code) => expr_values(&lua, &code).map(Some),
             },
         );
         self.in_lua = false;
         flush_events(self);
-        result.map_err(|e| fail(flatten(&e, chunk)))
+        if let Some(values) = result.map_err(|e| fail(flatten(&e, chunk)))? {
+            self.registers_mut()
+                .set('=', values)
+                .expect("= is a register");
+        }
+        Ok(())
+    }
+}
+
+/// The value of a `"=` expression: a table's sequence gives one string per
+/// selection, anything else its `tostring`, nil nothing.
+fn expr_values(lua: &Lua, code: &str) -> mlua::Result<Vec<String>> {
+    let value: Value = lua
+        .load(format!("return {code}"))
+        .set_name(format!("={CHUNK}"))
+        .eval()?;
+    let tostring: Function = lua.globals().get("tostring")?;
+    match value {
+        Value::Nil => Ok(Vec::new()),
+        Value::Table(t) => t
+            .sequence_values::<Value>()
+            .map(|v| tostring.call::<String>(v?))
+            .collect(),
+        v => Ok(vec![tostring.call::<String>(v)?]),
     }
 }
 

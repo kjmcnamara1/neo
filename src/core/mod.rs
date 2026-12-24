@@ -3,6 +3,7 @@ pub mod bindings;
 pub mod breadcrumbs;
 pub mod buffer;
 pub mod bufferline;
+pub mod changelist;
 pub mod changeset;
 pub mod complete;
 pub mod devicons;

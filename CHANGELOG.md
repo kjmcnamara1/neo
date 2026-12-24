@@ -16,6 +16,12 @@ All notable changes to neo are documented here. The format is based on
   popup. Commands run with `sh -c` in the space root, are killed after 10s, and
   a failure shows its stderr and changes nothing. The prompt keeps its own
   history.
+- The expression register: `"=` asks for a Lua expression and the next
+  `p`/`P`/`R` pastes its value (a list table gives one value per selection).
+- Numbered registers: `0` holds the last yank to `"`, `1`–`9` the last nine
+  deletes and changes (newest in `1`).
+- A per-buffer changelist: `g;` / `g,` go to older / newer change positions
+  (with counts), vim style.
 - `[include] files` and `[include.optional] files` in `config.toml` split the
   config over several files (relative to the including file; `~`, `$VAR`
   expand, globs like `conf.d/*.toml` match in path order), merged in list

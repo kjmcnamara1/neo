@@ -26,6 +26,8 @@ pub enum PromptKind {
     Sudo,
     /// A shell command for `|`, `alt-|`, `!` or `alt-!`.
     Shell(ShellOp),
+    /// `"=`: a Lua expression whose value becomes register `=`.
+    Expression,
 }
 
 /// What a regex prompt does with the selections.
@@ -165,6 +167,7 @@ impl Prompt {
             PromptKind::Command => ':',
             PromptKind::Search { forward: true } => '/',
             PromptKind::Search { forward: false } => '?',
+            PromptKind::Expression => '=',
         }
     }
 

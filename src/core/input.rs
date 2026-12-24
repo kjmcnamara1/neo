@@ -10,7 +10,7 @@ use crate::core::keyparse::key_name;
 use crate::core::menu::{Menu, MenuKey, MenuSource};
 use crate::core::mode::Mode;
 use crate::core::motion::Motion;
-use crate::core::prompt::{PromptEvent, PromptKind};
+use crate::core::prompt::{Prompt, PromptEvent, PromptKind};
 use crate::core::session::Session;
 use crate::core::typed;
 use crate::lua::LuaCall;
@@ -200,6 +200,7 @@ impl Session {
             PromptKind::Command => Some(':'),
             PromptKind::Search { .. } => Some('/'),
             PromptKind::Shell(_) => Some('|'),
+            PromptKind::Expression => Some('='),
             _ => None,
         };
         if let Some(h) = history_kind
@@ -347,6 +348,9 @@ impl Session {
                 if let Some(id) = id {
                     self.drop_pending(id);
                 }
+                if kind == PromptKind::Expression {
+                    self.window_mut(w).expect("window exists").keys = KeyState::default();
+                }
                 Ok(())
             }
             PromptEvent::Submit(s) => {
@@ -383,6 +387,12 @@ impl Session {
                     }
                     PromptKind::Lua(id) => self.run_lua(w, LuaCall::Prompt(id, s)),
                     PromptKind::Sudo => self.sudo_submit(w, &s).map_err(ActionError::Failed),
+                    // Register `=` stays selected for the `p`/`P`/`R` that
+                    // follows; an empty line reuses the last value.
+                    PromptKind::Expression if s.trim().is_empty() => Ok(()),
+                    PromptKind::Expression => self.run_lua(w, LuaCall::Expr(s)).inspect_err(|_| {
+                        self.window_mut(w).expect("window exists").keys = KeyState::default();
+                    }),
                     PromptKind::SaveAs => {
                         let p = s.trim();
                         if p.is_empty() {
@@ -502,6 +512,9 @@ impl Session {
             win.keys.pending.clear();
             win.keys.count = None;
             win.keys.register = ch.or(register);
+            if ch == Some('=') {
+                win.prompt = Some(Prompt::new(PromptKind::Expression));
+            }
             return Ok(());
         }
         win.keys = KeyState::default();
@@ -870,6 +883,92 @@ mod tests {
         let mut f = with_text("a,b");
         k(&mut f.s, f.w, "f,");
         assert_eq!(f.sel().primary(), Range::new(0, 2));
+    }
+    #[test]
+    fn changelist_walks_back_and_forth_with_counts() {
+        // One change per line 0, 2 and 4, then g; / g, move between them.
+        let mut f = with_text("a\nb\nc\nd\ne\n");
+        k(&mut f.s, f.w, "ix");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "jjiy");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "jjiz");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "gg");
+        assert_eq!(cursor_line(&f), 0);
+        k(&mut f.s, f.w, "g;");
+        assert_eq!(cursor_line(&f), 4);
+        k(&mut f.s, f.w, "g;");
+        assert_eq!(cursor_line(&f), 2);
+        k(&mut f.s, f.w, "g,");
+        assert_eq!(cursor_line(&f), 4);
+        k(&mut f.s, f.w, "2g;");
+        assert_eq!(cursor_line(&f), 0);
+        k(&mut f.s, f.w, "g;");
+        assert!(f.win().message.as_ref().is_some_and(|m| m.error));
+        assert_eq!(cursor_line(&f), 0);
+        // An edit above shifts the recorded positions down a line.
+        k(&mut f.s, f.w, "O");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "jjjg;");
+        assert_eq!(cursor_line(&f), 0, "the newest change is the O line");
+        k(&mut f.s, f.w, "g;");
+        assert_eq!(cursor_line(&f), 5, "z moved from line 4 to 5");
+    }
+    #[test]
+    fn numbered_registers_keep_the_last_yank_and_deletes() {
+        let mut f = with_text("abcd");
+        k(&mut f.s, f.w, "y");
+        k(&mut f.s, f.w, "\"ay");
+        assert_eq!(
+            f.s.registers().get('0').unwrap(),
+            ["a"],
+            "named yanks skip 0"
+        );
+        k(&mut f.s, f.w, "d");
+        k(&mut f.s, f.w, "\"bd");
+        k(&mut f.s, f.w, "\"_d");
+        assert_eq!(f.text(), "d");
+        let r = f.s.registers();
+        assert_eq!(r.get('1').unwrap(), ["b"], "named deletes still shift in");
+        assert_eq!(r.get('2').unwrap(), ["a"]);
+        assert!(r.get('3').is_none(), "the black hole doesn't shift");
+        assert_eq!(r.get('0').unwrap(), ["a"]);
+        k(&mut f.s, f.w, "\"2P\"0p");
+        assert_eq!(f.text(), "aad");
+    }
+    #[test]
+    fn expression_register_pastes_the_lua_value() {
+        let mut f = with_text("a\nb\n");
+        k(&mut f.s, f.w, "\"=");
+        assert_eq!(f.win().prompt.as_ref().unwrap().prefix_text(), "=");
+        k(&mut f.s, f.w, "1 + 2");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        k(&mut f.s, f.w, "p");
+        assert_eq!(f.text(), "a3\nb\n");
+        assert_eq!(f.s.registers().get('=').unwrap(), ["3"]);
+        // An empty line reuses the last value.
+        k(&mut f.s, f.w, "\"=");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        k(&mut f.s, f.w, "P");
+        assert_eq!(f.text(), "a33\nb\n");
+        // A table gives one value per selection.
+        k(&mut f.s, f.w, "%");
+        f.s.handle_key(f.w, crate::core::keyparse::parse_keys("alt-s").unwrap()[0]);
+        k(&mut f.s, f.w, "\"={'x', 'y'}");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        k(&mut f.s, f.w, "R");
+        assert_eq!(f.text(), "x\ny\n");
+        // A bad expression reports and drops the register; Esc does too.
+        k(&mut f.s, f.w, "\"=nope(");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        let m = f.win().message.clone().unwrap();
+        assert!(m.error && m.text.starts_with("lua:"), "{}", m.text);
+        assert_eq!(f.win().keys.register, None);
+        k(&mut f.s, f.w, "\"=");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert!(f.win().prompt.is_none());
+        assert_eq!(f.win().keys.register, None);
     }
     #[test]
     fn register_prefix_then_yank() {

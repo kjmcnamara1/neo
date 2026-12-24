@@ -290,6 +290,10 @@ pub enum Action {
     JumpAlternate,
     /// `ctrl-f`: forward again after `JumpBackward`.
     JumpForward,
+    /// `g;` / `g,`: to an older / newer entry of the buffer's changelist.
+    GotoChange {
+        older: bool,
+    },
     /// Asks a language server where the symbol at the cursor is defined
     /// (declared, typed, implemented) and goes there.
     LspGoto(crate::lsp::GotoKind),
@@ -1563,6 +1567,20 @@ impl Session {
             Action::SetMark(c) => self.set_mark(w, c).map_err(failed)?,
             Action::GotoMark(c) => self.goto_mark(w, c).map_err(failed)?,
             Action::JumpAlternate => self.jump_alternate(w).map_err(failed)?,
+            Action::GotoChange { older } => {
+                let buf = self.focused_buffer(w);
+                let sel = self
+                    .buffer_mut(buf)
+                    .and_then(|b| b.changelist.step(older, count))
+                    .ok_or_else(|| {
+                        failed(if older {
+                            "at start of changelist"
+                        } else {
+                            "at end of changelist"
+                        })
+                    })?;
+                self.go_to(w, buf, sel);
+            }
             Action::JumpForward => self.jump(w, false)?,
             Action::LspGoto(kind) => self.lsp_goto(w, kind).map_err(failed)?,
             Action::Hover => self.lsp_hover(w).map_err(failed)?,
@@ -2512,7 +2530,7 @@ impl Session {
 
     fn collect_yank(&self, w: WindowId, register: char) -> Result<Vec<String>, ActionError> {
         // Validate register name before applying the edit (matches Registers::set).
-        if !matches!(register, '_' | '"' | '/' | '@' | '+' | '*' | 'a'..='z') {
+        if !matches!(register, '_' | '"' | '/' | '@' | '+' | '*' | 'a'..='z' | '0'..='9') {
             return Err(failed(format!("invalid register: {register}")));
         }
         let v = self.view(w);
@@ -2530,6 +2548,13 @@ impl Session {
         values: Vec<String>,
         is_yank: bool,
     ) -> Result<(), ActionError> {
+        // vim: an unnamed yank also lands in `0`; every delete or change
+        // (to any register but the black hole) shifts into `1`-`9`.
+        if is_yank && register == '"' {
+            let _ = self.registers_mut().set('0', values.clone());
+        } else if !is_yank && register != '_' {
+            self.registers_mut().push_delete(values.clone());
+        }
         self.write_clipboard(w, register, values.clone())
             .map_err(|c| failed(format!("invalid register: {c}")))?;
         if register == '"' {

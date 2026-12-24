@@ -89,6 +89,7 @@ Any motion can take a count prefix, e.g. `3w`.
 | `'`*x* / `' '` | restore mark *x*'s selections (recording a jump) / swap with where the last jump left (the jumplist is untouched); `'`, `` ` `` and `"` list the marks or registers in which-key |
 | `gn` / `gp` | show the space's next / previous buffer in this pane |
 | `ga` | show the buffer this pane showed before |
+| `g;` / `g,` | go to an older / newer change in the buffer's changelist (counts work; each change keeps the selections it left, nearby changes on one line merge, at most 100 per buffer, kept until the server stops) |
 | `ctrl-z` | suspend neo to the shell (`fg` resumes; the window stays in the server) |
 
 neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (its "disambiguate" level), so keys a legacy terminal encoding loses still arrive: `ctrl-i` apart from `tab`, `alt-enter` through multiplexers such as tuios. Terminals without it ignore the request.
@@ -143,9 +144,9 @@ neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.ne
 | `m s<c>` / `m d<c>` / `m r<c><c>` | surround: add `<c>` around the selections / delete the surrounding `<c>` / replace it |
 | `m f<c>` / `m F<c>` / `m h<c>` | surround: move to the right / left edge of the surrounding `<c>` / highlight its delimiters |
 | `>` / `<` | indent / unindent the selected lines (`indent_width` spaces) |
-| `"<r>` | use register `<r>` for the next `y`/`d`/`c`/`p` |
+| `"<r>` | use register `<r>` for the next `y`/`d`/`c`/`p` (`"=` first asks for a Lua expression) |
 
-The registers are `"` (default), `a`–`z`, `_` (black hole, discards), `%` (the current file's absolute path, read-only), `/` (last search), `@` (the last macro, as key names such as `i h i esc`), `+` and `*` (clipboard, see the `clipboard` option). They are shared across every terminal in the session. Waiting for a register after `"` lists each one's description and contents (the black hole and `%` always list).
+The registers are `"` (default), `a`–`z`, `0` (the last yank to `"`), `1`–`9` (the last nine deletes and changes, newest in `1`; each shifts the others up, whatever register it used, except `_`), `_` (black hole, discards), `%` (the current file's absolute path, read-only), `/` (last search), `@` (the last macro, as key names such as `i h i esc`), `=` (expression: `"=` opens an `=` prompt for a Lua expression, evaluated with the `neo` API, whose value the following `p`/`P`/`R` pastes; a list table gives one value per selection, anything else its `tostring`; an empty line reuses the last value), `+` and `*` (clipboard, see the `clipboard` option). They are shared across every terminal in the session. Waiting for a register after `"` lists each one's description and contents (the black hole and `%` always list).
 
 **History**
 
