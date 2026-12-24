@@ -8,6 +8,8 @@ All notable changes to neo are documented here. The format is based on
 
 ### Added
 
+- A per-buffer changelist: `g;` / `g,` go to older / newer change positions
+  (with counts), vim style.
 - `[include] files` and `[include.optional] files` in `config.toml` split the
   config over several files (relative to the including file; `~`, `$VAR`
   expand, globs like `conf.d/*.toml` match in path order), merged in list

@@ -286,6 +286,10 @@ pub enum Action {
     JumpAlternate,
     /// `ctrl-f`: forward again after `JumpBackward`.
     JumpForward,
+    /// `g;` / `g,`: to an older / newer entry of the buffer's changelist.
+    GotoChange {
+        older: bool,
+    },
     /// Asks a language server where the symbol at the cursor is defined
     /// (declared, typed, implemented) and goes there.
     LspGoto(crate::lsp::GotoKind),
@@ -1538,6 +1542,20 @@ impl Session {
             Action::SetMark(c) => self.set_mark(w, c).map_err(failed)?,
             Action::GotoMark(c) => self.goto_mark(w, c).map_err(failed)?,
             Action::JumpAlternate => self.jump_alternate(w).map_err(failed)?,
+            Action::GotoChange { older } => {
+                let buf = self.focused_buffer(w);
+                let sel = self
+                    .buffer_mut(buf)
+                    .and_then(|b| b.changelist.step(older, count))
+                    .ok_or_else(|| {
+                        failed(if older {
+                            "at start of changelist"
+                        } else {
+                            "at end of changelist"
+                        })
+                    })?;
+                self.go_to(w, buf, sel);
+            }
             Action::JumpForward => self.jump(w, false)?,
             Action::LspGoto(kind) => self.lsp_goto(w, kind).map_err(failed)?,
             Action::Hover => self.lsp_hover(w).map_err(failed)?,

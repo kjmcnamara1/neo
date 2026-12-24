@@ -89,6 +89,7 @@ Any motion can take a count prefix, e.g. `3w`.
 | `'`*x* / `' '` | restore mark *x*'s selections (recording a jump) / swap with where the last jump left (the jumplist is untouched); `'`, `` ` `` and `"` list the marks or registers in which-key |
 | `gn` / `gp` | show the space's next / previous buffer in this pane |
 | `ga` | show the buffer this pane showed before |
+| `g;` / `g,` | go to an older / newer change in the buffer's changelist (counts work; each change keeps the selections it left, nearby changes on one line merge, at most 100 per buffer, kept until the server stops) |
 | `ctrl-z` | suspend neo to the shell (`fg` resumes; the window stays in the server) |
 
 neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (its "disambiguate" level), so keys a legacy terminal encoding loses still arrive: `ctrl-i` apart from `tab`, `alt-enter` through multiplexers such as tuios. Terminals without it ignore the request.

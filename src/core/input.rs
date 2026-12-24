@@ -870,6 +870,37 @@ mod tests {
         assert_eq!(f.sel().primary(), Range::new(0, 2));
     }
     #[test]
+    fn changelist_walks_back_and_forth_with_counts() {
+        // One change per line 0, 2 and 4, then g; / g, move between them.
+        let mut f = with_text("a\nb\nc\nd\ne\n");
+        k(&mut f.s, f.w, "ix");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "jjiy");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "jjiz");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "gg");
+        assert_eq!(cursor_line(&f), 0);
+        k(&mut f.s, f.w, "g;");
+        assert_eq!(cursor_line(&f), 4);
+        k(&mut f.s, f.w, "g;");
+        assert_eq!(cursor_line(&f), 2);
+        k(&mut f.s, f.w, "g,");
+        assert_eq!(cursor_line(&f), 4);
+        k(&mut f.s, f.w, "2g;");
+        assert_eq!(cursor_line(&f), 0);
+        k(&mut f.s, f.w, "g;");
+        assert!(f.win().message.as_ref().is_some_and(|m| m.error));
+        assert_eq!(cursor_line(&f), 0);
+        // An edit above shifts the recorded positions down a line.
+        k(&mut f.s, f.w, "O");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        k(&mut f.s, f.w, "jjjg;");
+        assert_eq!(cursor_line(&f), 0, "the newest change is the O line");
+        k(&mut f.s, f.w, "g;");
+        assert_eq!(cursor_line(&f), 5, "z moved from line 4 to 5");
+    }
+    #[test]
     fn register_prefix_then_yank() {
         let mut f = with_text("ab");
         k(&mut f.s, f.w, "\"ay");

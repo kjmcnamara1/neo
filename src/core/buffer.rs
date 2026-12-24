@@ -98,6 +98,8 @@ pub struct Buffer {
     /// Bumped on every change to `diagnostics`; render keys on it.
     diag_rev: u64,
     pub extmarks: crate::core::extmark::Extmarks,
+    /// Where recent changes left the selections (`g;` / `g,`).
+    pub changelist: crate::core::changelist::Changelist,
     /// The snippet being filled in (Tab / Shift-Tab jump between stops).
     pub snippet: Option<crate::core::snippet::Active>,
     /// Shown for a pathless buffer instead of `[scratch]`.
@@ -174,6 +176,7 @@ impl Buffer {
             diagnostics: Vec::new(),
             diag_rev: 0,
             extmarks: Default::default(),
+            changelist: Default::default(),
             snippet: None,
             name: None,
             nofile: false,
@@ -228,6 +231,7 @@ impl Buffer {
             diagnostics: Vec::new(),
             diag_rev: 0,
             extmarks: Default::default(),
+            changelist: Default::default(),
             snippet: None,
             name: None,
             nofile: false,
@@ -330,6 +334,7 @@ impl Buffer {
         self.lsp_sync = None;
         self.diagnostics_mut().clear();
         self.extmarks.clear_all();
+        self.changelist = Default::default();
         self.snippet = None;
     }
 
@@ -356,6 +361,7 @@ impl Buffer {
         let inversion = changes.invert(&self.text);
         self.note_change(&changes);
         changes.apply(&mut self.text);
+        self.changelist.push(&self.text, after.clone());
         if let (Some(w), Some(p)) = (group, self.pending.as_mut())
             && p.owner == w
         {
@@ -399,6 +405,7 @@ impl Buffer {
             diagnostic::map(self.diagnostics_mut(), cs);
         }
         self.extmarks.map(cs);
+        self.changelist.map(cs);
         if let Some(f) = self.folds.get_mut().indent.as_mut() {
             f.note(&self.text, cs, self.version);
         }
@@ -434,36 +441,36 @@ impl Buffer {
         }
     }
 
+    /// Applies an undo/redo step; vim's changelist records those too.
+    fn apply_step(&mut self, step: (ChangeSet, Selection)) -> (ChangeSet, Selection) {
+        self.note_change(&step.0);
+        step.0.apply(&mut self.text);
+        self.changelist.push(&self.text, step.1.clone());
+        step
+    }
+
     pub fn undo(&mut self) -> Option<(ChangeSet, Selection)> {
         self.commit_pending();
         let step = self.history.undo()?;
-        self.note_change(&step.0);
-        step.0.apply(&mut self.text);
-        Some(step)
+        Some(self.apply_step(step))
     }
 
     pub fn redo(&mut self) -> Option<(ChangeSet, Selection)> {
         self.commit_pending();
         let step = self.history.redo()?;
-        self.note_change(&step.0);
-        step.0.apply(&mut self.text);
-        Some(step)
+        Some(self.apply_step(step))
     }
 
     pub fn earlier(&mut self, n: usize) -> Option<(ChangeSet, Selection)> {
         self.commit_pending();
         let step = self.history.earlier(n)?;
-        self.note_change(&step.0);
-        step.0.apply(&mut self.text);
-        Some(step)
+        Some(self.apply_step(step))
     }
 
     pub fn later(&mut self, n: usize) -> Option<(ChangeSet, Selection)> {
         self.commit_pending();
         let step = self.history.later(n)?;
-        self.note_change(&step.0);
-        step.0.apply(&mut self.text);
-        Some(step)
+        Some(self.apply_step(step))
     }
 
     /// What reloading from disk would change: the one span between the
