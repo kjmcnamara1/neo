@@ -30,6 +30,9 @@ All notable changes to neo are documented here. The format is based on
 - Terminal buffer names follow the foreground process outside Linux too
   (macOS, the BSDs): without `/proc`, neo asks `ps` for its name and `lsof`
   for its directory.
+- Floating pickers (and every `neo.win.open` float) dim the window beneath
+  them with the new `Backdrop` group; `backdrop = false` in the spec turns it
+  off.
 
 ### Changed
 

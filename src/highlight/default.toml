@@ -135,6 +135,10 @@ fg = 243
 [Dim]
 fg = 243
 
+# Over everything beneath a float with a backdrop (pickers).
+[Backdrop]
+fg = 243
+
 [FlashMatch]
 link = "Search"
 

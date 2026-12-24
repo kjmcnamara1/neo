@@ -188,6 +188,8 @@ pub struct Panel {
     pub hidden: BTreeSet<PaneId>,
     /// The pane focused when the panel opened, refocused when it closes.
     pub return_focus: Option<PaneId>,
+    /// Floats only: dim everything beneath while it is shown (`Backdrop`).
+    pub backdrop: bool,
     root: Node,
 }
 
@@ -672,6 +674,7 @@ impl Layout {
             input: spec.input.filter(|_| float),
             hidden: BTreeSet::new(),
             return_focus,
+            backdrop: false,
             root,
         });
     }

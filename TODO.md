@@ -60,7 +60,7 @@
 - [ ] Simplified pickers and explorer -- no preview, fancy border, or complex actions
   - Still have multi-select
   - More like helix pickers
-- [ ] Dim/Modal for floating pickers
+- [x] Dim/Modal for floating pickers
 
 ## Plugins
 

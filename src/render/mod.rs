@@ -245,6 +245,18 @@ fn render_window_inner(
     let sep_style = session.highlights.ui("WinSeparator");
     draw_separators(&mut grid, &win.layout.separators(area), sep_style);
     let mut occluders: Vec<Rect> = Vec::new();
+    if floats
+        .iter()
+        .any(|f| win.layout.panel(f.panel).is_some_and(|p| p.backdrop))
+    {
+        let dim = session.highlights.ui("Backdrop");
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                let st = grid.get(x, y).style.overlaid(dim);
+                grid.set_style(x, y, st);
+            }
+        }
+    }
     for f in &floats {
         occluders.push(f.outer);
         draw_float_frame(&mut grid, session, win, f);
@@ -4334,6 +4346,43 @@ mod tests {
             " ".repeat(10)
         );
         assert_eq!(fr.grid.get(0, 3).symbol, "x");
+    }
+
+    #[test]
+    fn float_backdrop_dims_what_is_beneath() {
+        use crate::core::layout::{Dim, PanelSpec, Place, Tree};
+        let mut f = fx(20, 8, "xxxxxxxxxxxxxxxxxxxx\n".repeat(8).as_str());
+        let buf = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        let p = f.s.new_pane(buf);
+        let spec = PanelSpec {
+            place: Place::Float {
+                width: Dim::Cells(8),
+                height: Dim::Cells(3),
+                row: Some(Dim::Cells(2)),
+                col: Some(Dim::Cells(4)),
+            },
+            border: true,
+            title: None,
+            input: None,
+            tree: Tree::Pane(p),
+        };
+        let id = f.s.open_panel(f.w, spec, p);
+        let dim = f.s.highlights.ui("Backdrop").fg;
+        assert_ne!(
+            frame(&f).grid.get(0, 6).style.fg,
+            dim,
+            "no backdrop by default"
+        );
+        let win = f.s.window_mut(f.w).unwrap();
+        win.layout.panel_mut(id).unwrap().backdrop = true;
+        let fr = frame(&f);
+        assert_eq!(fr.grid.get(0, 6).style.fg, dim);
+        assert_eq!(fr.grid.get(0, 6).symbol, "x", "the text stays");
+        assert_ne!(
+            fr.grid.get(5, 3).style.fg,
+            dim,
+            "the float itself is not dimmed"
+        );
     }
 
     #[test]

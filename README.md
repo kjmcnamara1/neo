@@ -724,7 +724,7 @@ The functions underneath (like the plugin API, they need a window):
 | `neo.buf.get_extmarks(buf, ns, first?, last?)` | list marks (`{ id, ns, row, col, end_row, end_col }`) in `ns` (or all for `0`) starting in rows `[first, last)` |
 | `neo.buf.keys(buf, mode, keys, fn \| action \| false)` | bind keys in that buffer only (`"normal"`, `"insert"`, `"extend"`) |
 | `neo.buf.delete(buf[, { force? }])` / `neo.buf.valid(buf)` | delete any buffer (closing panels, keeping splits open; `force` discards unsaved changes) / check one exists |
-| `neo.win.open(spec)` | a panel: `{ float = { width, height, row?, col? } }` or `{ dock = "left", size = 40 }`, plus `title`, `border`, `box = "row"\|"column"`, panes in the list part (`{ buf, name?, title?, input?, hidden? }`, or a nested box) and `enter = name`. Returns `{ id, panes = { [name] = pane } }`. Closing any of its panes closes it |
+| `neo.win.open(spec)` | a panel: `{ float = { width, height, row?, col? } }` or `{ dock = "left", size = 40 }`, plus `title`, `border`, `backdrop` (floats: dim what is beneath with `Backdrop`, default on), `box = "row"\|"column"`, panes in the list part (`{ buf, name?, title?, input?, hidden? }`, or a nested box) and `enter = name`. Returns `{ id, panes = { [name] = pane } }`. Closing any of its panes closes it |
 | `neo.win.close(id)` / `neo.win.valid(id)` | close / check a panel; focus returns where it was |
 | `neo.win.focus(pane)` / `neo.win.current()` / `neo.win.buf(pane)` | focus a pane / the focused pane / a pane's buffer |
 | `neo.win.list()` | the window's shown tiled and docked panes (no floats), focused first |

@@ -2314,9 +2314,13 @@ fn open_panel(lua: &Lua, s: &mut Session, w: WindowId, spec: &Table) -> mlua::Re
         input: made.input,
         tree,
     };
+    let backdrop = spec
+        .get::<Option<bool>>("backdrop")?
+        .unwrap_or(float.is_some());
     let id = s.open_panel(w, panel, focus);
     if let Some(p) = s.window_mut(w).and_then(|x| x.layout.panel_mut(id)) {
         p.hidden.extend(made.hidden.iter().copied());
+        p.backdrop = backdrop && p.is_float();
     }
     let out = lua.create_table()?;
     out.set("id", id.0)?;
