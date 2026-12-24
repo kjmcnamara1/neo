@@ -318,7 +318,7 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
 
     // Live edit on remote appears in hub immediately without saving or reopening.
     // Both clients must keep their own full viewport size (not min 60x20):
-    // remote's statusline stays on row 28 (30-2), hub's on row 18 (20-2), and
+    // remote's statusline stays on row 29 (30-1), hub's on row 19 (20-1), and
     // remote's split divider sits near col 50 while hub's sits near col 30.
     let lc_div = (0..60u16)
         .find(|&x| lc.grid.get(x, 2).symbol == "│")
@@ -330,9 +330,9 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
     assert!(
         lc.grid
             .lines()
-            .get(18)
+            .get(19)
             .is_some_and(|l| l.contains("devbox/work:")),
-        "expected hub statusline on row 18:\n{}",
+        "expected hub statusline on row 19:\n{}",
         lc.screen_text()
     );
     rc.send_key(Key::char('o'));
@@ -353,8 +353,8 @@ fn hub_connects_switches_reuses_standby_and_falls_back_on_drop() {
         "expected remote 50% divider near col 50, got {rc_div}"
     );
     assert!(
-        rc.grid.lines().get(28).is_some_and(|l| l.contains("api")),
-        "expected remote statusline on row 28 (unclipped):\n{}",
+        rc.grid.lines().get(29).is_some_and(|l| l.contains("api")),
+        "expected remote statusline on row 29 (unclipped):\n{}",
         rc.screen_text()
     );
 

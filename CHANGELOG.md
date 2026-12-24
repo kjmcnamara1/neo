@@ -63,6 +63,11 @@ All notable changes to neo are documented here. The format is based on
 - The bufferline is plain: each tab is the file's path shortened fish-style
   (`s/c/session.rs`, relative to the space root, absolute with `~` for home
   outside it), without devicons or diagnostic counts.
+- The statusline is the window's last row, and the message row is gone while
+  there is nothing to show: the panes get that row back, and a message, the
+  `:`/`/` prompt or a confirm draw over the panes' last row, right above the
+  statusline (with `pane_statusline` or no statusline, over the very bottom
+  row), so the layout never moves.
 
 ### Fixed
 

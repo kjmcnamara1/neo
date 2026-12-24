@@ -35,7 +35,7 @@ impl Popup {
 
 /// The popup's largest size in a `width`×`height` window: two thirds of
 /// the width (at least 40) and half the height (at least 8), above the
-/// message row.
+/// window's last row.
 pub fn max_size(width: u16, height: u16) -> (u16, u16) {
     let avail = height.saturating_sub(1);
     (

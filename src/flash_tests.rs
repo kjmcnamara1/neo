@@ -260,14 +260,14 @@ fn f_labels_backward_and_visible_matches_equally() {
     keys(&mut f, "f");
     typed(&mut f, "foo");
     let ms = flash(&f);
-    assert_eq!(ms.len(), 8, "only visible rows 45..53 should match");
+    assert_eq!(ms.len(), 9, "only visible rows 45..54 should match");
     assert!(ms.iter().all(|m| {
         let l =
             f.s.buffer(f.buffer_of(f.focus()))
                 .unwrap()
                 .text
                 .char_to_line(m.start);
-        (45..53).contains(&l)
+        (45..54).contains(&l)
     }));
     // Row 49 (above) and row 51 (below) are both row-distance 1 -> labeled before row 48/52.
     let line49 = text.find("foo line 49").unwrap();
