@@ -17,7 +17,7 @@
 - [x] Terminal buffer names: follow the foreground process outside Linux (it is read from `/proc` now).
 - [x] Search buffer with "/"
 - [ ] Filter buffer lines with "\"
-- [ ] Actions vs commands
+- [x] Actions vs commands
   - Everything should be an action in the editor that can be invoked via cmdline or lua scripting
   - What are currently "commands" should be aliases
     - e.g. Action = goto_next_buffer, Command/alias = :bnext or :bn, Keymap = gn
@@ -31,7 +31,7 @@
   - Title for pickers (e.g. Explorer - h i r)
   - Breadcrumbs for file buffer
   - Current `filter` on right edge
-- [ ] Allow creating custom actions via lua api
+- [x] Allow creating custom actions via lua api
 - [x] Cycling through buffers (gn/gp) is always in same (custom) order as the bufferline tabs
 - [x] Put statusline all the way at the bottom. Command line and messages should be right above it when there is something to display
 - [x] Simplify bufferline (just file names: fish style relative path 1 char per dir. abs path if outside cwd)
@@ -52,7 +52,7 @@
   - Autocommands?
   - Buffer local keymaps?
   - Should be able to define keymap via cmdline, config.toml, or lua
-- [ ] Ability to add descriptions to keymaps and actions
+- [x] Ability to add descriptions to keymaps and actions
 - [ ] Config option for keymap preset (neovim/vim, helix, neo)
 
   ### Pickers

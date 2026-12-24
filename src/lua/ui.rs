@@ -9,7 +9,7 @@ use mlua::{Lua, Table, Value};
 use super::{
     FNS, Host, ICONS_REG, add_pending, focused_buf_id, get_buf_option, rt, set_buf_option,
 };
-use crate::core::bindings::{Scope, binding_by_name};
+use crate::core::bindings::Scope;
 use crate::core::explorer::{Preview, devicon, folder_icon};
 use crate::core::extmark::Extmark;
 use crate::core::ids::{BufferId, PaneId, PanelId, SpaceId, WindowId};
@@ -348,7 +348,9 @@ pub(super) fn install<'s>(
                 let seq = parse_keys(&keys).map_err(rt)?;
                 let binding = match v {
                     Value::Nil | Value::Boolean(false) => None,
-                    Value::String(name) => Some(binding_by_name(&name.to_str()?).map_err(rt)?),
+                    Value::String(name) => {
+                        Some(s.lua_layer.binding_by_name(&name.to_str()?).map_err(rt)?)
+                    }
                     Value::Function(f) => {
                         let fns: Table = lua.named_registry_value(FNS)?;
                         let i = fns.raw_len() + 1;

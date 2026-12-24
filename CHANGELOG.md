@@ -22,6 +22,13 @@ All notable changes to neo are documented here. The format is based on
   deletes and changes (newest in `1`).
 - A per-buffer changelist: `g;` / `g,` go to older / newer change positions
   (with counts), vim style.
+- Every action runs from the `:` line by name (`:goto_next_buffer`), and `:`
+  completion offers action names with their descriptions.
+- `neo.api.add_action(name, fn, { desc = … })` adds a custom action, usable by
+  name in `config.toml` and `neo.keys` bindings, from `:` and `neo.action`, and
+  listed in the `actions` picker with its description.
+- `config.toml` key tables: `{ action = "…", desc = "…" }` labels a key in
+  which-key and `{ group = "…" }` names a prefix.
 - `[include] files` and `[include.optional] files` in `config.toml` split the
   config over several files (relative to the including file; `~`, `$VAR`
   expand, globs like `conf.d/*.toml` match in path order), merged in list

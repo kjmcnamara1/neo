@@ -255,6 +255,7 @@ impl Session {
             if plain && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
                 let root = self.space(space).expect("space exists").root.clone();
                 let names = self.buffer_names(w);
+                let actions = self.custom_action_names();
                 let prompt = self
                     .window_mut(w)
                     .expect("window exists")
@@ -262,7 +263,7 @@ impl Session {
                     .as_mut()
                     .expect("prompt open");
                 prompt.complete(key.code == KeyCode::Tab, |before| {
-                    complete_command_line_with(before, &root, &options, &names)
+                    complete_command_line_with(before, &root, &options, &names, &actions)
                 });
                 return Ok(());
             }
@@ -322,11 +323,12 @@ impl Session {
                 if kind == PromptKind::Command && is_edit_key {
                     let root = self.space(space).expect("space exists").root.clone();
                     let names = self.buffer_names(w);
+                    let actions = self.custom_action_names();
                     let win = self.window_mut(w).expect("window exists");
                     let options = win.options.clone();
                     let prompt = win.prompt.as_mut().expect("prompt open");
                     prompt.auto_complete(|before| {
-                        complete_command_line_with(before, &root, &options, &names)
+                        complete_command_line_with(before, &root, &options, &names, &actions)
                     });
                 }
                 if matches!(kind, PromptKind::Search { .. }) {
@@ -377,8 +379,12 @@ impl Session {
                         if s.trim().is_empty() {
                             return Ok(());
                         }
+                        let actions = match self.lua_layer.actions.contains_key(s.trim()) {
+                            true => vec![Action::Custom(s.trim().to_string())],
+                            false => typed::parse(&s).map_err(ActionError::Failed)?,
+                        };
                         let mut cur = w;
-                        for a in typed::parse(&s).map_err(ActionError::Failed)? {
+                        for a in actions {
                             let sw = self.window_switches.len();
                             self.apply(cur, a)?;
                             cur = self.window_after(cur, sw);
@@ -614,6 +620,14 @@ impl Session {
     /// The one-key level of what `binding_for` resolves in the focused
     /// pane: the mode's keys, then the explorer/terminal scope's, then the
     /// buffer's own, later ones winning.
+    /// The custom actions as (name, description), for `:` completion.
+    fn custom_action_names(&self) -> Vec<(String, String)> {
+        let acts = &self.lua_layer.actions;
+        acts.iter()
+            .map(|(n, a)| (n.clone(), a.desc.clone()))
+            .collect()
+    }
+
     /// Names `:bd` completes: the window's tabs, as paths under the space root.
     fn buffer_names(&self, w: WindowId) -> Vec<String> {
         let root = self

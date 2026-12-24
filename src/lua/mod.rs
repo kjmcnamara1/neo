@@ -55,6 +55,26 @@ pub struct LuaLayer {
     /// Language servers configured from Lua; win over `config.toml`'s per
     /// field.
     pub lsp: std::collections::BTreeMap<String, crate::lsp::config::ServerLayer>,
+    /// Custom actions (`neo.api.add_action`) by name.
+    pub actions: BTreeMap<String, CustomAction>,
+}
+
+/// A `neo.api.add_action` action.
+#[derive(Clone, Debug)]
+pub struct CustomAction {
+    /// The function's index in the `FNS` registry table.
+    pub func: usize,
+    pub desc: String,
+}
+
+impl LuaLayer {
+    /// `binding_by_name`, falling back to this layer's custom actions.
+    pub fn binding_by_name(&self, name: &str) -> Result<Binding, String> {
+        binding_by_name(name).or_else(|e| match self.actions.contains_key(name) {
+            true => Ok(Binding::Action(Action::Custom(name.to_string()))),
+            false => Err(e),
+        })
+    }
 }
 
 pub enum LuaCall {
@@ -441,10 +461,14 @@ fn with_host<R>(
 
         neo.set(
             "cmd",
-            scope.create_function(move |_, line: String| {
+            scope.create_function(move |lua, line: String| {
+                let line = line.strip_prefix(':').unwrap_or(&line);
+                let custom = custom_action_fn(lua, &mut *borrow()?, line.trim())?;
+                if let Some(f) = custom {
+                    return f.call(1);
+                }
                 let mut h = borrow()?;
                 let (s, mut w) = h.run()?;
-                let line = line.strip_prefix(':').unwrap_or(&line);
                 for a in typed::parse(line).map_err(rt)? {
                     let sw = s.window_switches.len();
                     s.apply_with(w, a, Ctx::default())
@@ -489,19 +513,24 @@ fn with_host<R>(
                     }
                 }
                 let out = lua.create_table()?;
-                for (name, desc) in ACTIONS {
+                let custom = s
+                    .lua_layer
+                    .actions
+                    .iter()
+                    .map(|(n, a)| (n.as_str(), a.desc.as_str()));
+                for (name, desc) in ACTIONS.iter().copied().chain(custom) {
                     let e = lua.create_table()?;
-                    e.set("name", *name)?;
-                    e.set("desc", *desc)?;
+                    e.set("name", name)?;
+                    e.set("desc", desc)?;
                     let ks = lua.create_table()?;
-                    for (mode, seq) in keys.get(*name).into_iter().flatten() {
+                    for (mode, seq) in keys.get(name).into_iter().flatten() {
                         let t = lua.create_table()?;
                         t.set("mode", *mode)?;
                         t.set("keys", seq.as_str())?;
                         ks.push(t)?;
                     }
                     e.set("keys", ks)?;
-                    let cs = cmds.get(*name).cloned().unwrap_or_default();
+                    let cs = cmds.get(name).cloned().unwrap_or_default();
                     e.set("commands", lua.create_sequence_from(cs)?)?;
                     out.push(e)?;
                 }
@@ -546,7 +575,11 @@ fn with_host<R>(
         )?;
         neo.set(
             "action",
-            scope.create_function(move |_, name: String| {
+            scope.create_function(move |lua, name: String| {
+                let custom = custom_action_fn(lua, &mut *borrow()?, &name)?;
+                if let Some(f) = custom {
+                    return f.call(1);
+                }
                 let mut h = borrow()?;
                 let (s, w) = h.run()?;
                 match binding_by_name(&name).map_err(rt)? {
@@ -1181,6 +1214,37 @@ fn with_host<R>(
             })?,
         )?;
         api.set(
+            "add_action",
+            scope.create_function(
+                move |lua, (name, f, opts): (String, Function, Option<Table>)| {
+                    let builtin =
+                        binding_by_name(&name).is_ok() || typed::COMMANDS.contains(&&*name);
+                    if builtin {
+                        return Err(rt(format!(
+                            "add_action: {name} is a built-in action or command"
+                        )));
+                    }
+                    if !crate::core::bindings::valid_action_name(&name) {
+                        return Err(rt(format!(
+                            "add_action: invalid name \"{name}\" (lowercase letters, digits, _ - .)"
+                        )));
+                    }
+                    let desc = match opts {
+                        Some(t) => t.get::<Option<String>>("desc")?.unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    let fns: Table = lua.named_registry_value(FNS)?;
+                    let func = fns.raw_len() + 1;
+                    fns.raw_set(func, f)?;
+                    borrow()?
+                        .layer()
+                        .actions
+                        .insert(name, CustomAction { func, desc });
+                    Ok(())
+                },
+            )?,
+        )?;
+        api.set(
             "set_auto_install",
             scope.create_function(move |_, on: bool| {
                 borrow()?.layer().auto_install = Some(on);
@@ -1433,6 +1497,19 @@ fn focused_buffer(s: &Session, w: WindowId) -> mlua::Result<&crate::core::buffer
     s.buffer(pane.buffer).ok_or_else(|| rt("no buffer"))
 }
 
+/// The function of custom action `name`, for `neo.action`/`neo.cmd` to
+/// call directly: running it through `apply` would re-enter Lua.
+fn custom_action_fn(lua: &Lua, h: &mut Host, name: &str) -> mlua::Result<Option<Function>> {
+    let (s, _) = h.run()?;
+    match s.lua_layer.actions.get(name) {
+        Some(a) => lua
+            .named_registry_value::<Table>(FNS)?
+            .raw_get(a.func)
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
 /// `neo.keys.<scope>[keystr] = v`: an action name or `:command`, a
 /// function, or nil/false to unbind.
 fn bind_key(lua: &Lua, scope: Scope, keystr: &str, v: Value, h: &mut Host) -> Result<(), String> {
@@ -1462,7 +1539,7 @@ fn bind_key(lua: &Lua, scope: Scope, keystr: &str, v: Value, h: &mut Host) -> Re
         Value::Nil | Value::Boolean(false) => (None, String::new()),
         Value::String(name) => {
             let name = name.to_str().map_err(lua_err)?.to_string();
-            (Some(binding_by_name(&name)?), name)
+            (Some(h.layer().binding_by_name(&name)?), name)
         }
         // Checked as a plain action; registered only once the rules pass.
         Value::Function(_) => (Some(Binding::Action(Action::CallLua(0))), String::new()),
@@ -2413,6 +2490,79 @@ mod tests {
             f.s.attach(&root, &crate::core::session::SpaceRequest::New, 80, 24);
         let m = f.s.window(w2).unwrap().message.clone().unwrap();
         assert_eq!(m.text, "init.lua: no window while init.lua runs");
+    }
+
+    #[test]
+    fn custom_actions_run_from_keys_commands_and_lua() {
+        let mut f = fx(80, 24);
+        f.open_text("a\nb\n");
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        // `config.toml` is parsed before `init.lua` defines the action.
+        let toml = "[keys.normal]\n\"m y\" = { action = \"bump\", desc = \"Bump n\" }\n";
+        std::fs::write(dir.join("config.toml"), toml).unwrap();
+        init(
+            &mut f,
+            "n = 0\n\
+             neo.api.add_action('bump', function(c) n = n + c; neo.notify('n ' .. n) end, { desc = 'Add the count to n' })\n\
+             neo.keys.normal['m z'] = 'bump'",
+        );
+        let n_is = |f: &mut Fx, want: u32| lua(f, &format!("assert(n == {want}, n)")).unwrap();
+        press_keys(&mut f, "m y");
+        n_is(&mut f, 1);
+        press_keys(&mut f, "3 m z");
+        n_is(&mut f, 4);
+        lua(&mut f, "neo.action('bump'); neo.cmd(':bump')").unwrap();
+        n_is(&mut f, 6);
+        assert_eq!(msg(&f), Some(("n 6".to_string(), false)));
+        press_keys(&mut f, ": b u m p enter");
+        n_is(&mut f, 7);
+        // Built-in action names run from `:` too.
+        press_keys(&mut f, ": m o v e _ l i n e _ d o w n enter");
+        assert_eq!(f.sel().primary().cursor(), 2);
+        let labels = f.s.keymaps.mode(Mode::Normal);
+        let k = crate::core::keyparse::parse_keys("m y").unwrap();
+        assert_eq!(labels.label_at(&k), Some("Bump n"));
+        lua(
+            &mut f,
+            "for _, a in ipairs(neo.actions()) do if a.name == 'bump' then \
+               assert(a.desc == 'Add the count to n', a.desc); assert(#a.keys == 4, #a.keys); found = true end end \
+             assert(found)",
+        )
+        .unwrap();
+        // (`m y` and `m z`, each in normal and extend.) Rebuilt when
+        // `init.lua` runs again.
+        f.do_(ReloadConfig);
+        assert_eq!(msg(&f), Some(("config reloaded".to_string(), false)));
+        press_keys(&mut f, "m y");
+        n_is(&mut f, 1);
+    }
+
+    #[test]
+    fn custom_action_errors() {
+        let mut f = fx(80, 24);
+        let e = |f: &mut Fx, code: &str| lua(f, code).unwrap_err();
+        assert_eq!(
+            e(&mut f, "neo.api.add_action('undo', function() end)"),
+            "lua: add_action: undo is a built-in action or command"
+        );
+        assert_eq!(
+            e(&mut f, "neo.api.add_action('w', function() end)"),
+            "lua: add_action: w is a built-in action or command"
+        );
+        assert!(e(&mut f, "neo.api.add_action('My Act', function() end)").contains("invalid name"));
+        // A `config.toml` key naming an action nobody added.
+        let dir = f._tmp.path().join("cfg");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[keys.normal]\n\"m y\" = \"nope\"\n",
+        )
+        .unwrap();
+        init(&mut f, "");
+        f.do_(ReloadConfig);
+        let want = "config: keys.normal.\"m y\": unknown action: nope";
+        assert_eq!(msg(&f), Some((want.to_string(), true)));
     }
 
     #[test]

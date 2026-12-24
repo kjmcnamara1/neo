@@ -290,7 +290,9 @@ With a language server, completions pop up as you type (see [Language servers](#
 
 Inside the prompt, these keys edit the line: `←`, `→`, `Home`, `End`, `Backspace`, `Delete` and `ctrl-u` (clear). `Enter` runs the command. `Esc` cancels, as does `Backspace` on an empty line.
 
-In the `:` prompt, a popup of fuzzy matches (fzf-style: `'exact`, `^prefix`, `suffix$`, `!not`, smart case) for the word before the cursor opens as you type: a command name, an [option](#options) name (with its current value and range) or boolean value (`true`/`false`) after `:set`, a buffer name after `:bd`, or a file path (relative to the space root) after `w`, `e`, `o`, `sp`, `vs` and their long forms. Matched characters are highlighted (`PickerMatch`). Nothing is picked at first, so `Enter` runs the line as typed and `↑` / `↓` still walk history. `Tab` / `shift-Tab` or `ctrl-n` / `ctrl-p` pick a match (then `↑` / `↓` move too), `Enter` accepts the pick, `ctrl-y` accepts the pick or the first match, `Tab` on a single match inserts it, and `Esc` or `ctrl-e` closes the popup without leaving the prompt. Dotfiles are offered only once you type the leading `.`.
+Every [action name](#key-bindings) is a command too: `:goto_next_buffer` does what `:bn` and `g n` do (no count or arguments; actions that read the next key, such as `find_to_forward`, need a key). So are custom actions added with `neo.api.add_action`. The `actions` picker (`space s a`) lists each action with its `:` aliases and keys.
+
+In the `:` prompt, a popup of fuzzy matches (fzf-style: `'exact`, `^prefix`, `suffix$`, `!not`, smart case) for the word before the cursor opens as you type: a command or action name (with the action's description), an [option](#options) name (with its current value and range) or boolean value (`true`/`false`) after `:set`, a buffer name after `:bd`, or a file path (relative to the space root) after `w`, `e`, `o`, `sp`, `vs` and their long forms. Matched characters are highlighted (`PickerMatch`). Nothing is picked at first, so `Enter` runs the line as typed and `↑` / `↓` still walk history. `Tab` / `shift-Tab` or `ctrl-n` / `ctrl-p` pick a match (then `↑` / `↓` move too), `Enter` accepts the pick, `ctrl-y` accepts the pick or the first match, `Tab` on a single match inserts it, and `Esc` or `ctrl-e` closes the popup without leaving the prompt. Dotfiles are offered only once you type the leading `.`.
 
 After a prefix key such as `g` or `ctrl-w`, a which-key popup at the bottom right lists the keys that can follow and the action each runs. `?` shows it for the current mode and pane (the explorer's, a terminal's and the buffer's own keys included), `ctrl-?` (or `f1` in the `:` / `/` prompt) for every bound sequence of every mode, plus the prompt's own keys when a prompt is open; either closes on the next key, which still runs. The popup is at most two thirds of the screen wide and half its height; when there is more, its last row shows the position and `ctrl-d` / `ctrl-u` scroll it half a page (also after a prefix, unless the prefix binds them). `ctrl-?` needs the kitty keyboard protocol (neo asks for its alternate keys). The `keymaps` picker (`require("neo.picker").pick("keymaps")`) lists every binding; Enter runs it.
 
@@ -322,6 +324,9 @@ tab_width = 2
 "ctrl-s" = "write"
 "space w" = ":w"         # a ":" prefix runs a typed command, if it yields exactly one action
 "g d" = false            # false removes a default binding
+"space x" = { action = "undo", desc = "Undo it" }   # desc labels the key in which-key
+"space g" = { group = "git" }                       # names a prefix
+"space y" = "my_action"  # an action init.lua adds with neo.api.add_action
 
 [keys.extend]            # Extend mode only; applied after [keys.normal]
 [keys.insert]
@@ -643,6 +648,7 @@ These go in `init.lua` (rebuilt on every `:reload-config`) or run at runtime (th
 | `neo.api.filetype_add({extension = {...}, filename = {...}})` | add filetype entries, like `vim.filetype.add` |
 | `neo.api.add_grammar(lang, spec)` | a user grammar; `spec` takes `[grammar.<lang>]`'s keys |
 | `neo.api.set_auto_install(bool)` | turn auto-install on or off |
+| `neo.api.add_action(name, fn, { desc = "…" })` | a custom action: `fn(count)` runs from keys (`config.toml` too), `:name`, `neo.action(name)` and the `actions` picker, which shows `desc`. `name` is lowercase letters, digits, `_`, `-` and `.`, and may not be a built-in action or command. A `config.toml` key naming an action `init.lua` doesn't add rejects the file |
 | `neo.api.add_predicate(name, fn)` | a custom query predicate (see [Queries](#queries)) |
 | `neo.api.add_directive(name, fn)` | a custom query directive; `fn(ctx, args)` may return a properties table merged into the match (string values set, `false` removes) |
 | `neo.api.set_statusline(fn)` | replace the built-in statusline (`nil` restores it). `fn(s)` returns the left and right parts, each a string or a list of strings and `{ text, hl = "Group" }`. `s` has `mode` (`normal`/`insert`/`extend`), `mode_label`, `focused`, `width`, `session`, `space`, `cwd` (basename), `name` (basename), `modified`, `readonly` (also true for a file neo can't write), `sudo`, `filetype`, `selections`, `primary`, `line`, `col`, `lines`, `progress`, `git` (`branch`, `ahead`, `behind`, `staged`, `modified`, `untracked`, `conflicts`) and `diff` (`added`, `removed`). It runs while drawing: keep it fast, and it can't call other `neo.*` functions |
