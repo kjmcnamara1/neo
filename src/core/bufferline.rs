@@ -1,9 +1,11 @@
 //! The bufferline: one tab per file buffer of a window's space, on the
 //! window's top row (unlisted buffers, like the toggle terminal, have no tab). Pinned tabs come
 //! first, then the order tabs were moved into (`tab_order`), then the
-//! rest oldest first. A tab is the file's path, fish-style; icons and
-//! diagnostics are left to a bufferline plugin.
+//! rest oldest first. A tab is the file's name, after its fish-style
+//! directory when another tab has the same name; icons and diagnostics are
+//! left to a bufferline plugin.
 
+use std::collections::HashMap;
 use std::path::{Component, Path};
 
 use crate::core::ids::{BufferId, WindowId};
@@ -11,20 +13,21 @@ use crate::core::layout::Rect;
 use crate::core::session::Session;
 use crate::core::visual::char_col;
 
-/// One tab as drawn: its buffer, text, first column and width.
+/// One tab as drawn: its buffer, text, first column and width. `dir` is the
+/// column offset and width of the directory before the file name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab {
     pub buf: BufferId,
     pub text: String,
     pub x: u16,
     pub width: u16,
+    pub dir: (u16, u16),
     pub current: bool,
 }
 
-/// `path` as fish's prompt shows a directory: relative to `root` when inside
-/// it, else absolute (`~` for `home`), with every directory but the file cut
-/// to its first character (two for a dotted one).
-pub fn fish_path(path: &Path, root: &Path, home: Option<&Path>) -> String {
+/// `path` as a tab shows it, in full: relative to `root` when inside it, else
+/// absolute (`~` for `home`). Returns what it starts with and its components.
+fn shown_parts(path: &Path, root: &Path, home: Option<&Path>) -> (&'static str, Vec<String>) {
     let (prefix, rest) = match path.strip_prefix(root) {
         Ok(rel) => ("", rel),
         Err(_) => match home.and_then(|h| path.strip_prefix(h).ok()) {
@@ -32,12 +35,26 @@ pub fn fish_path(path: &Path, root: &Path, home: Option<&Path>) -> String {
             None => ("/", path.strip_prefix("/").unwrap_or(path)),
         },
     };
-    let parts: Vec<String> = rest
+    let parts = rest
         .components()
         .filter_map(|c| match c {
             Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
             _ => None,
         })
+        .collect();
+    (prefix, parts)
+}
+
+/// `path` as fish's prompt shows a directory: every directory but the file
+/// cut to its first character (two for a dotted one), or to as many as tell
+/// it from the paths in `others`.
+pub fn fish_path(path: &Path, root: &Path, home: Option<&Path>, others: &[&Path]) -> String {
+    let (prefix, parts) = shown_parts(path, root, home);
+    let others: Vec<Vec<String>> = others
+        .iter()
+        .map(|o| shown_parts(o, root, home))
+        .filter(|(p, _)| *p == prefix)
+        .map(|(_, parts)| parts)
         .collect();
     let last = parts.len().saturating_sub(1);
     let short: Vec<String> = parts
@@ -47,7 +64,20 @@ pub fn fish_path(path: &Path, root: &Path, home: Option<&Path>) -> String {
             if i == last {
                 return p.clone();
             }
-            let n = if p.starts_with('.') { 2 } else { 1 };
+            // Two paths need telling apart only where they first differ.
+            let n = others
+                .iter()
+                .filter(|o| o.len() > i && o[..i] == parts[..i] && o[i] != *p)
+                .map(|o| {
+                    1 + p
+                        .chars()
+                        .zip(o[i].chars())
+                        .take_while(|(a, b)| a == b)
+                        .count()
+                })
+                .max()
+                .unwrap_or(1)
+                .max(if p.starts_with('.') { 2 } else { 1 });
             p.chars().take(n).collect()
         })
         .collect();
@@ -163,31 +193,50 @@ impl Session {
             .map(|sp| sp.root.clone())
             .unwrap_or_default();
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let tabs: Vec<Tab> = self
+        let col = |t: &str| char_col(t, usize::MAX, tw).min(u16::MAX as usize) as u16;
+        let shown: Vec<_> = self
             .tab_buffers(w)
             .into_iter()
             .filter_map(|id| self.buffer(id))
-            .map(|b| {
-                let name = match (&b.path, &b.term) {
-                    (Some(p), None) => fish_path(p, &root, home.as_deref()),
-                    _ => b.display_name(),
+            .map(|b| (b, b.display_name()))
+            .collect();
+        let mut same_name: HashMap<&str, Vec<&Path>> = HashMap::new();
+        for (b, name) in &shown {
+            if let (Some(p), None) = (&b.path, &b.term) {
+                same_name.entry(name).or_default().push(p);
+            }
+        }
+        let tabs: Vec<Tab> = shown
+            .iter()
+            .map(|(b, name)| {
+                let dir = match (&b.path, &b.term) {
+                    (Some(p), None) if same_name[name.as_str()].len() > 1 => {
+                        let others = &same_name[name.as_str()];
+                        let path = fish_path(p, &root, home.as_deref(), others);
+                        path.strip_suffix(name.as_str()).unwrap_or("").to_string()
+                    }
+                    _ => String::new(),
                 };
                 let mut text = String::from(" ");
                 if self.pinned.contains(&b.id) {
                     text.push_str(crate::core::icons::PIN.get(win.options.nerd_font));
                     text.push(' ');
                 }
-                text.push_str(&name);
+                let dir_x = col(&text);
+                text.push_str(&dir);
+                let dir = (dir_x, col(&text) - dir_x);
+                text.push_str(name);
                 text.push(' ');
                 if b.modified() {
                     text.push_str("[+] ");
                 }
-                let width = char_col(&text, usize::MAX, tw).min(u16::MAX as usize) as u16;
+                let width = col(&text);
                 Tab {
                     buf: b.id,
                     text,
                     x: 0,
                     width,
+                    dir,
                     current: focused == Some(b.id),
                 }
             })
@@ -304,15 +353,89 @@ mod tests {
     }
 
     #[test]
+    fn directories_show_only_for_shared_names() {
+        let mut f = fx(120, 10);
+        let root = f.root();
+        for n in ["src/core/mod.rs", "src/main.rs", "lib/mod.rs"] {
+            std::fs::create_dir_all(root.join(n).parent().unwrap()).unwrap();
+            std::fs::write(root.join(n), "x\n").unwrap();
+        }
+        let open = |f: &mut crate::core::action::tests::Fx, n: &str| {
+            f.do_(Action::OpenFile {
+                path: root.join(n),
+                force: false,
+            });
+        };
+        let tabs = |f: &crate::core::action::tests::Fx| -> Vec<(String, (u16, u16))> {
+            f.s.bufferline(f.w)
+                .into_iter()
+                .map(|t| (t.text, t.dir))
+                .collect()
+        };
+        open(&mut f, "src/core/mod.rs");
+        open(&mut f, "src/main.rs");
+        assert_eq!(
+            tabs(&f),
+            [(" mod.rs ".into(), (1, 0)), (" main.rs ".into(), (1, 0))]
+        );
+        open(&mut f, "lib/mod.rs");
+        f.do_(Action::TogglePin);
+        assert_eq!(
+            tabs(&f),
+            [
+                (" ^ l/mod.rs ".into(), (3, 2)),
+                (" s/c/mod.rs ".into(), (1, 4)),
+                (" main.rs ".into(), (1, 0)),
+            ]
+        );
+    }
+
+    #[test]
     fn fish_paths() {
         use std::path::Path;
         let (root, home) = (Path::new("/home/u/proj"), Some(Path::new("/home/u")));
-        let fp = |p: &str| super::fish_path(Path::new(p), root, home);
+        let fp = |p: &str| super::fish_path(Path::new(p), root, home, &[]);
         assert_eq!(fp("/home/u/proj/main.rs"), "main.rs");
         assert_eq!(fp("/home/u/proj/src/core/session.rs"), "s/c/session.rs");
         assert_eq!(fp("/home/u/proj/.config/neo/a.lua"), ".c/n/a.lua");
         assert_eq!(fp("/home/u/notes/todo.md"), "~/n/todo.md");
         assert_eq!(fp("/etc/nginx/nginx.conf"), "/e/n/nginx.conf");
-        assert_eq!(super::fish_path(Path::new("/etc/x"), root, None), "/e/x");
+        assert_eq!(
+            super::fish_path(Path::new("/etc/x"), root, None, &[]),
+            "/e/x"
+        );
+    }
+
+    #[test]
+    fn fish_paths_that_collide_grow_until_they_differ() {
+        use std::path::Path;
+        let (root, home) = (Path::new("/home/u/proj"), Some(Path::new("/home/u")));
+        let check = |cases: &[(&str, &str)]| {
+            let all: Vec<&Path> = cases.iter().map(|(p, _)| Path::new(*p)).collect();
+            for (p, want) in cases {
+                assert_eq!(super::fish_path(Path::new(p), root, home, &all), *want);
+            }
+        };
+        // Only the directory that differs grows; `render` needs no more.
+        check(&[
+            ("/home/u/proj/src/lsp/mod.rs", "s/ls/mod.rs"),
+            ("/home/u/proj/src/lua/mod.rs", "s/lu/mod.rs"),
+            ("/home/u/proj/src/render/mod.rs", "s/r/mod.rs"),
+        ]);
+        // One name starting another, dotted names, and a parent that differs.
+        check(&[
+            ("/home/u/proj/co/a", "co/a"),
+            ("/home/u/proj/core/a", "cor/a"),
+        ]);
+        check(&[
+            ("/home/u/proj/.config/a", ".co/a"),
+            ("/home/u/proj/.cache/a", ".ca/a"),
+        ]);
+        check(&[
+            ("/home/u/proj/apps/web/a", "ap/w/a"),
+            ("/home/u/proj/assets/web/a", "as/w/a"),
+        ]);
+        // Different starts already tell paths apart.
+        check(&[("/home/u/proj/src/a", "s/a"), ("/home/u/src/a", "~/s/a")]);
     }
 }

@@ -376,11 +376,11 @@ mod tests {
         assert_eq!(f.focus(), first);
     }
 
-    /// With every gutter column shown (`fold | signs | number | git`), a
+    /// With every gutter column shown (`signs | number | git | fold`), a
     /// click lands on the text cell under the pointer and one in the
-    /// gutter (the git column here) moves nothing.
+    /// gutter (the fold column here) moves nothing.
     #[test]
-    fn click_maps_past_the_fold_sign_number_and_git_columns() {
+    fn click_maps_past_the_sign_number_git_and_fold_columns() {
         let mut f = fx(40, 10);
         f.open_text("hello world\nsecond line\n");
         let o = &mut f.s.window_mut(f.w).unwrap().options;
@@ -388,13 +388,13 @@ mod tests {
         o.signcolumn = crate::core::options::SignColumn::Yes;
         o.bufferline = false;
         let c = f.s.pane_chrome_of(f.w, f.focus()).unwrap();
-        // fold 1 + signs 2 + "1 " + git 1.
-        assert_eq!(c.text.x, 6);
-        f.s.handle_mouse(f.w, click(MouseKind::Down, 6 + 3, 1));
+        // signs 2 + "1 " + git 1 + fold 2.
+        assert_eq!(c.text.x, 7);
+        f.s.handle_mouse(f.w, click(MouseKind::Down, 7 + 3, 1));
         assert_eq!(f.sel().primary().cursor(), 12 + 3);
-        f.s.handle_mouse(f.w, click(MouseKind::Down, 6, 0));
+        f.s.handle_mouse(f.w, click(MouseKind::Down, 7, 0));
         assert_eq!(f.sel().primary().cursor(), 0);
-        f.s.handle_mouse(f.w, click(MouseKind::Down, 5, 1));
+        f.s.handle_mouse(f.w, click(MouseKind::Down, 6, 1));
         assert_eq!(f.sel().primary().cursor(), 0);
     }
 

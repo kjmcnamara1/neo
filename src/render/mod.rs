@@ -140,6 +140,8 @@ fn render_window_inner(
         breakindent: win.options.breakindent,
         indent_width: win.options.indent_width,
         indent_guides: win.options.indent_guides,
+        foldenable: win.options.foldenable,
+        fold_icons_cursorline: win.options.fold_icons_cursorline,
         dim_scope: win.options.dim_scope,
         rainbow_delimiters: win.options.rainbow_delimiters,
         bigfile: false,
@@ -204,6 +206,8 @@ fn render_window_inner(
             fold_ranges: &all_folds.ranges,
             indent_width: opts.indent_width,
             indent_guides: opts.indent_guides,
+            foldenable: opts.foldenable,
+            fold_icons_cursorline: opts.fold_icons_cursorline,
             dim_scope: opts.dim_scope,
             rainbow_delimiters: opts.rainbow_delimiters,
             bigfile,
@@ -573,6 +577,18 @@ fn render_bufferline(grid: &mut Grid, session: &Session, w: WindowId, tab_width:
     for t in session.bufferline(w) {
         let style = hl.ui(if t.current { "TabLineSel" } else { "TabLine" });
         grid.put_line(t.x, 0, t.width, &t.text, style, tab_width);
+        let mut dim = style;
+        // A reversed tab's text is drawn in its background colour.
+        let text_color = if dim.reverse {
+            &mut dim.bg
+        } else {
+            &mut dim.fg
+        };
+        *text_color = hl.ui("PickerDir").fg;
+        let (dx, n) = t.dir;
+        for x in t.x + dx..(t.x + dx + n).min(t.x + t.width) {
+            grid.set_style(x, 0, dim);
+        }
     }
 }
 
@@ -1490,6 +1506,8 @@ struct PaneCtx<'a> {
     /// All fold ranges (for `dim_scope`).
     fold_ranges: &'a [(usize, usize)],
     indent_width: usize,
+    foldenable: bool,
+    fold_icons_cursorline: bool,
     indent_guides: bool,
     dim_scope: bool,
     rainbow_delimiters: bool,
@@ -1564,6 +1582,8 @@ fn render_pane(
         fold_ranges,
         indent_width,
         indent_guides,
+        foldenable,
+        fold_icons_cursorline,
         dim_scope,
         rainbow_delimiters,
         bigfile,
@@ -1680,12 +1700,6 @@ fn render_pane(
     let line_nr = normal.overlaid(hl.resolve(pane.hl_ns, "LineNr"));
     let sign_col = normal.overlaid(hl.resolve(pane.hl_ns, "SignColumn"));
     let fold_col = hl.resolve(pane.hl_ns, "FoldColumn");
-    // The open-fold marker shows on the cursor's line only: indent folds
-    // start on nearly every block header, so marking them all is noise.
-    let cursor_fold_open = fold_w > 0
-        && fold_ranges
-            .binary_search_by_key(&num_cursor, |r| r.0)
-            .is_ok();
     let separator = normal.overlaid(hl.resolve(pane.hl_ns, "MultiSeparator"));
     // Search matches, or the `:s` preview's (painted `Search` alike).
     let subst = subst.filter(|p| p.pane == pane.id && p.buffer == buffer.id);
@@ -2085,7 +2099,8 @@ fn render_pane(
             live_term,
             sign_col,
             fold_col,
-            cursor_fold_open,
+            fold_ranges: if foldenable { fold_ranges } else { &[] },
+            fold_icons_cursorline,
             line_nr,
             cursorline_style,
             dim_style,
@@ -2923,8 +2938,9 @@ struct OverlayCtx<'a> {
     live_term: bool,
     sign_col: Style,
     fold_col: Style,
-    /// An open fold starts on the cursor's line.
-    cursor_fold_open: bool,
+    /// The folds to draw icons for (none without `foldenable`).
+    fold_ranges: &'a [(usize, usize)],
+    fold_icons_cursorline: bool,
     line_nr: Style,
     cursorline_style: Style,
     dim_style: Style,
@@ -3157,6 +3173,7 @@ fn build_base_row(ctx: &BaseRowCtx<'_>, drow: crate::core::viewport::Row) -> Bas
                 .unwrap_or_default(),
         );
         let guide_glyph = guide_row
+            && gcol > 0
             && g.char_start < leading_chars
             && ctx.buffer.text.char(abs_start) == ' '
             && gcol.is_multiple_of(ctx.indent_w);
@@ -3428,21 +3445,20 @@ fn build_base_row(ctx: &BaseRowCtx<'_>, drow: crate::core::viewport::Row) -> Bas
 }
 
 /// Gutter markers, kept together so a plainer set can replace them: a
-/// closed fold's start line, the open fold starting on the cursor's line,
-/// and a line's most severe diagnostic.
+/// closed fold's start line, an open fold's start line, and a line's most severe diagnostic.
 const FOLD_CLOSED: &str = "›";
 const FOLD_OPEN: &str = "⌄";
 const DIAG_SIGN: &str = "●";
 
-/// Paints the fold, sign and git columns of row `y` blank in `style`.
+/// Paints the sign, git and fold columns of row `y` blank in `style`.
 fn paint_sign_bands(grid: &mut Grid, ctx: &OverlayCtx<'_>, y: u16, style: Style) {
     let x = ctx.full.x;
-    if ctx.fold_w + ctx.sign_w > 0 {
-        grid.put_line(x, y, ctx.fold_w + ctx.sign_w, "", style, ctx.tab_width);
+    if ctx.sign_w > 0 {
+        grid.put_line(x, y, ctx.sign_w, "", style, ctx.tab_width);
     }
-    if ctx.git_w > 0 {
-        let git_x = x + ctx.fold_w + ctx.sign_w + ctx.num_w;
-        grid.put_line(git_x, y, ctx.git_w, "", style, ctx.tab_width);
+    if ctx.git_w + ctx.fold_w > 0 {
+        let git_x = x + ctx.sign_w + ctx.num_w;
+        grid.put_line(git_x, y, ctx.git_w + ctx.fold_w, "", style, ctx.tab_width);
     }
 }
 
@@ -3632,18 +3648,16 @@ fn paint_base_row_with_overlays(
             ctx.sign_col
         };
         paint_sign_bands(grid, ctx, y, sign_base);
-        let marker = if base.is_fold {
+        let marker = if ctx.fold_icons_cursorline && idx != ctx.num_cursor {
+            ""
+        } else if base.is_fold {
             FOLD_CLOSED
-        } else if ctx.cursor_fold_open && idx == ctx.num_cursor {
+        } else if ctx.fold_ranges.binary_search_by_key(&idx, |r| r.0).is_ok() {
             FOLD_OPEN
         } else {
             ""
         };
-        if ctx.fold_w > 0 && !marker.is_empty() {
-            let st = sign_base.overlaid(ctx.fold_col);
-            grid.put_line(ctx.full.x, y, ctx.fold_w, marker, st, ctx.tab_width);
-        }
-        let sign_x = ctx.full.x + ctx.fold_w;
+        let sign_x = ctx.full.x;
         if ctx.sign_w == 0 {
         } else if let Some((text, st)) = ctx.mark_signs.get(&idx).or(base.ext_sign.as_ref()) {
             let st = sign_base.overlaid(*st);
@@ -3656,6 +3670,10 @@ fn paint_base_row_with_overlays(
         if let Some((text, st)) = base.ext_right_sign.as_ref().filter(|_| ctx.git_w > 0) {
             let st = sign_base.overlaid(*st);
             grid.put_line(git_x, y, ctx.git_w, text, st, ctx.tab_width);
+        }
+        if ctx.fold_w > 0 && !marker.is_empty() {
+            let st = sign_base.overlaid(ctx.fold_col);
+            grid.put_line(git_x + ctx.git_w, y, ctx.fold_w, marker, st, ctx.tab_width);
         }
     }
 
@@ -3675,7 +3693,7 @@ fn paint_base_row_with_overlays(
             style = style.overlaid(ctx.cursorline_style);
         }
         grid.put_line(
-            ctx.full.x + ctx.fold_w + ctx.sign_w,
+            ctx.full.x + ctx.sign_w,
             y,
             ctx.num_w,
             &format!("{n:>w$} "),
@@ -4900,7 +4918,7 @@ mod tests {
         win.options.wrap = true;
         win.options.breakindent = true;
         let fr = frame(&f);
-        assert_eq!(row_of(&fr, 0).trim_end(), "│ abcdef");
+        assert_eq!(row_of(&fr, 0).trim_end(), "  abcdef");
         assert_eq!(row_of(&fr, 1).trim_end(), "  ghij");
     }
 
@@ -4954,27 +4972,31 @@ mod tests {
         assert_eq!(row_of(&fr, 1).trim_end(), "let b = 1;");
         f.s.apply(f.w, Action::Fold(FoldOp::Toggle)).unwrap();
         let fr = frame(&f);
-        assert_eq!(row_of(&fr, 1).trim_end(), "│   x();");
+        assert_eq!(row_of(&fr, 1).trim_end(), "    x();");
     }
 
-    /// The gutter reads `fold | signs | number | git`: a closed fold's
-    /// marker on every closed fold, the open marker on the cursor's line
-    /// only, and right signs in their own 1-cell column after the digits.
+    /// The gutter reads `signs | number | git | fold`: every fold's first
+    /// line has an icon, or just the cursor's with `fold_icons_cursorline`.
     #[test]
-    fn gutter_orders_fold_sign_number_and_git_columns() {
+    fn gutter_orders_sign_number_git_and_fold_columns() {
         use crate::core::action::FoldOp;
         use crate::core::extmark::Extmark;
         let mut f = fx(24, 8, FOLD_SRC);
-        let buf = f.s.window(f.w).unwrap().focus;
-        let buf = f.s.pane(buf).unwrap().buffer;
+        let focus = f.s.window(f.w).unwrap().focus;
+        let buf = f.s.pane(focus).unwrap().buffer;
+        let (open, closed) = (FOLD_OPEN, FOLD_CLOSED);
+        let line = |f: &Fx, n| row_of(&frame(f), n).trim_end().to_string();
         set_sel(&mut f, vec![Range::point(0, 1)], 0);
         set_opt(&mut f, "number", "false");
         set_opt(&mut f, "relativenumber", "false");
         set_opt(&mut f, "signcolumn", "auto");
-        // `auto` with no signs and no closed folds: no columns at all.
-        assert_eq!(row_of(&frame(&f), 0).trim_end(), "fn a() {");
 
-        // A right sign opens just the git column (1 cell before the text).
+        // `auto` with folds and no signs: the fold column alone, 2 cells.
+        assert_eq!(line(&f, 0), format!("{open} fn a() {{"));
+        assert_eq!(line(&f, 1), "      x();");
+        assert_eq!(line(&f, 2), format!("{open}     if y {{"));
+
+        // A right sign opens the git column before it, numbers before that.
         let l1 = f.s.buffer(buf).unwrap().text.line_to_char(1);
         f.s.buffer_mut(buf).unwrap().extmarks.set(Extmark {
             ns: 1,
@@ -4984,63 +5006,41 @@ mod tests {
             sign_right: true,
             ..Default::default()
         });
-        let fr = frame(&f);
-        assert_eq!(row_of(&fr, 0).trim_end(), " fn a() {");
-        assert_eq!(row_of(&fr, 1).trim_end(), "|│   x();");
-
-        // Numbers sit between the sign columns and the git column.
         set_opt(&mut f, "number", "true");
-        let fr = frame(&f);
-        assert_eq!(row_of(&fr, 0).trim_end(), "1  fn a() {");
-        assert_eq!(row_of(&fr, 1).trim_end(), "2 |│   x();");
+        assert_eq!(line(&f, 0), format!("1  {open} fn a() {{"));
+        assert_eq!(line(&f, 1), "2 |      x();");
 
-        // A closed fold opens the fold column; the cursor's open fold gets
-        // its marker, other open folds none.
+        // Without `foldenable` the column stays for the git sign, blank.
+        set_opt(&mut f, "foldenable", "false");
+        assert_eq!(line(&f, 0), "1    fn a() {");
+        set_opt(&mut f, "foldenable", "true");
+
+        // A closed fold has its own icon.
         let l2 = f.s.buffer(buf).unwrap().text.line_to_char(2);
         set_sel(&mut f, vec![Range::point(l2, l2 + 1)], 0);
         f.s.apply(f.w, Action::Fold(FoldOp::Close)).unwrap();
-        set_sel(&mut f, vec![Range::point(0, 1)], 0);
-        let fr = frame(&f);
-        assert_eq!(
-            row_of(&fr, 0).trim_end(),
-            format!("{FOLD_OPEN}1  fn a() {{")
-        );
-        assert_eq!(row_of(&fr, 1).trim_end(), " 2 |│   x();");
-        assert!(
-            row_of(&fr, 2).starts_with(&format!("{FOLD_CLOSED}3  ")),
-            "{:?}",
-            row_of(&fr, 2)
-        );
-        set_sel(&mut f, vec![Range::point(l1, l1 + 1)], 0);
-        assert!(row_of(&frame(&f), 0).starts_with(" 1  fn"));
+        assert_eq!(line(&f, 0), format!("1  {open} fn a() {{"));
+        assert!(line(&f, 2).starts_with(&format!("3  {closed}  ")));
 
-        // `yes` adds the 2-cell sign column after the fold column; `no`
+        // Icons on the cursor's line only, open or closed; same width.
+        set_opt(&mut f, "fold_icons_cursorline", "true");
+        assert_eq!(line(&f, 0), "1    fn a() {");
+        assert!(line(&f, 2).starts_with(&format!("3  {closed}  ")));
+        set_sel(&mut f, vec![Range::point(0, 1)], 0);
+        assert_eq!(line(&f, 0), format!("1  {open} fn a() {{"));
+        assert!(line(&f, 2).starts_with("3      "));
+
+        // `yes` adds the 2-cell sign column at the left; `no`
         // drops every sign column but keeps the numbers.
         set_opt(&mut f, "signcolumn", "yes");
-        let fr = frame(&f);
-        assert_eq!(row_of(&fr, 1).trim_end(), "   2 |│   x();");
-        set_opt(&mut f, "signcolumn", "no");
-        let fr = frame(&f);
-        assert_eq!(row_of(&fr, 1).trim_end(), "2 │   x();");
-
-        // `yes` reserves every column even with nothing to show.
-        f.s.buffer_mut(buf)
-            .unwrap()
-            .extmarks
-            .clear(1, 0..usize::MAX);
-        f.s.apply(f.w, Action::Fold(FoldOp::OpenAll)).unwrap();
-        set_opt(&mut f, "signcolumn", "yes");
-        set_opt(&mut f, "number", "false");
-        let focus = f.s.window(f.w).unwrap().focus;
+        assert_eq!(line(&f, 1), "  2 |      x();");
         let c = f.s.pane_chrome_of(f.w, focus).unwrap();
         assert_eq!(
-            (c.fold_width, c.sign_width, c.number_width, c.git_width),
-            (1, 2, 0, 1)
+            (c.sign_width, c.number_width, c.git_width, c.fold_width),
+            (2, 2, 1, 2)
         );
-        assert_eq!(c.text.x, 4);
-        set_opt(&mut f, "foldenable", "false");
-        let c = f.s.pane_chrome_of(f.w, focus).unwrap();
-        assert_eq!((c.fold_width, c.git_width), (0, 1));
+        set_opt(&mut f, "signcolumn", "no");
+        assert_eq!(line(&f, 1), "2     x();");
     }
 
     #[test]
@@ -5052,6 +5052,21 @@ mod tests {
         assert_eq!(row_of(&fr, 2).trim_end(), "    if y { ⋯ +2");
         assert_eq!(row_of(&fr, 3).trim_end(), "}");
         assert_eq!(row_of(&fr, 4).trim_end(), "let b = 1;");
+    }
+
+    #[test]
+    fn zm_and_zr_step_the_fold_level() {
+        use crate::core::action::FoldOp;
+        let mut f = fx(24, 8, FOLD_SRC);
+        set_sel(&mut f, vec![Range::point(0, 1)], 0);
+        f.s.apply(f.w, Action::Fold(FoldOp::More)).unwrap();
+        assert_eq!(row_of(&frame(&f), 2).trim_end(), "    if y { ⋯ +2");
+        f.s.apply(f.w, Action::Fold(FoldOp::More)).unwrap();
+        assert_eq!(row_of(&frame(&f), 0).trim_end(), "fn a() { ⋯ +5");
+        f.s.apply(f.w, Action::Fold(FoldOp::Less)).unwrap();
+        assert_eq!(row_of(&frame(&f), 2).trim_end(), "    if y { ⋯ +2");
+        f.s.apply(f.w, Action::Fold(FoldOp::Less)).unwrap();
+        assert_eq!(row_of(&frame(&f), 3).trim_end(), "    │   z();");
     }
 
     #[test]
@@ -5085,33 +5100,33 @@ mod tests {
         let fr = frame(&f);
         assert_eq!(row_of(&fr, 0).trim_end(), "fn a() {");
         assert_eq!(row_of(&fr, 1).trim_end(), "    if y {");
-        assert_eq!(row_of(&fr, 2).trim_end(), "│   │   z();");
+        assert_eq!(row_of(&fr, 2).trim_end(), "    │   z();");
     }
 
     #[test]
     fn indent_guides_paint_step_boundaries() {
         let mut f = fx(24, 8, FOLD_SRC);
         let fr = frame(&f);
-        assert_eq!(fr.grid.get(0, 1).symbol, "│");
-        assert_eq!(fr.grid.get(0, 1).style.fg, Color::Indexed(238));
+        // None in the first column.
+        assert_eq!(fr.grid.get(0, 1).symbol, " ");
+        assert_eq!(fr.grid.get(0, 3).symbol, " ");
         assert_eq!(fr.grid.get(4, 3).symbol, "│");
         assert_eq!(fr.grid.get(4, 3).style.fg, Color::Indexed(239));
         // Off entirely with the option.
         f.s.window_mut(f.w).unwrap().options.indent_guides = false;
         let fr = frame(&f);
-        assert_eq!(fr.grid.get(0, 1).symbol, " ");
+        assert_eq!(fr.grid.get(4, 3).symbol, " ");
     }
 
     #[test]
     fn indent_scope_guide_uses_scope_group_on_cursor_block() {
         let mut f = fx(24, 8, FOLD_SRC);
         // Cursor on line 3 (`        z();`, indent 8): its own indent
-        // boundary guide is the scope colour, line 1's is not.
+        // boundary guide is the scope colour.
         set_sel(&mut f, vec![Range::point(37, 38)], 0);
         let fr = frame(&f);
         assert_eq!(fr.grid.get(4, 3).symbol, "│");
         assert_eq!(fr.grid.get(4, 3).style.fg, Color::Indexed(245));
-        assert_eq!(fr.grid.get(0, 1).style.fg, Color::Indexed(238));
     }
 
     #[test]
@@ -5510,14 +5525,14 @@ mod tests {
         assert_eq!(f.s.pane_chrome(f.w, focus), (2, 0));
         assert_eq!(row_of(&frame(&f), 0).trim_end(), "1 aa");
 
-        // `yes` without numbers reserves 2 cells for signs, plus the fold
-        // column before them and the git column after.
+        // `yes` without numbers reserves 2 cells for signs, plus the git
+        // and fold columns.
         set_opt(&mut f, "number", "false");
         set_opt(&mut f, "relativenumber", "false");
         set_opt(&mut f, "signcolumn", "yes");
         assert_eq!(f.s.pane_sign_width(f.w, focus), 2);
-        assert_eq!(f.s.pane_chrome(f.w, focus), (4, 0));
-        assert_eq!(row_of(&frame(&f), 0).trim_end(), "    aa");
+        assert_eq!(f.s.pane_chrome(f.w, focus), (5, 0));
+        assert_eq!(row_of(&frame(&f), 0).trim_end(), "     aa");
 
         // `auto` opens on diagnostic, and higher-priority sign mark wins + number_hl paints line number.
         set_opt(&mut f, "number", "true");
@@ -6629,6 +6644,35 @@ mod tests {
             f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer,
             file
         );
+    }
+
+    #[test]
+    fn bufferline_dims_the_directory_of_shared_names() {
+        let mut f = fx(60, 4, "hi");
+        f.s.window_mut(f.w).unwrap().options.bufferline = true;
+        let dir = f._tmp.path().join("sub");
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a.rs", "sub/a.rs"] {
+            let path = f._tmp.path().join(n);
+            std::fs::write(&path, "x").unwrap();
+            f.s.apply(f.w, Action::OpenFile { path, force: false })
+                .unwrap();
+        }
+        let grid = frame(&f).grid;
+        let gray = f.s.highlights.ui("PickerDir").fg;
+        let tabs = f.s.bufferline(f.w);
+        let dimmed: Vec<_> = tabs.iter().filter(|t| t.dir.1 > 0).collect();
+        assert_eq!(dimmed.len(), 2, "{tabs:?}");
+        for t in dimmed {
+            // The text colour of a cell as the terminal shows it.
+            let color = |x| {
+                let s = grid.get(x, 0).style;
+                if s.reverse { s.bg } else { s.fg }
+            };
+            let (start, end) = (t.x + t.dir.0, t.x + t.dir.0 + t.dir.1);
+            assert!((start..end).all(|x| color(x) == gray), "{t:?}");
+            assert_ne!(color(end), gray, "the file name keeps its colour");
+        }
     }
 
     #[test]
