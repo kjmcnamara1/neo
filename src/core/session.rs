@@ -151,6 +151,9 @@ pub struct Window {
     pub scroll_sync: Vec<Vec<PaneId>>,
     /// The focused pane's `(buffer, row)` last reported by `CursorMoved`.
     pub cursor_seen: Option<(BufferId, usize)>,
+    /// The last left press as `(when, x, y, clicks)`, for double and
+    /// triple clicks.
+    pub last_click: Option<(std::time::Instant, u16, u16, u8)>,
     /// The explorer's preview of the file under its cursor.
     pub explorer_preview: Option<crate::core::explorer_buffers::ExplorerPreview>,
     /// The preview the cursor last asked for, and when it asked.
@@ -1034,6 +1037,7 @@ impl Session {
                 image_wanted: BTreeMap::new(),
                 scroll_sync: Vec::new(),
                 cursor_seen: None,
+                last_click: None,
                 peer_label: None,
                 peer_spaces: Vec::new(),
                 options: Options::default(),

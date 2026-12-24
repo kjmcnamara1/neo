@@ -208,6 +208,26 @@ fn first_message_is_full_clear_draw() {
 }
 
 #[test]
+fn set_mouse_toggles_capture_in_the_client() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock, _h) = start(tmp.path());
+    let cwd = proj(tmp.path(), "a");
+    let mut c = TestClient::connect(&sock, &cwd, SpaceRequest::Auto, &[]);
+    assert!(matches!(c.recv(), ServerMsg::Draw { clear: true, .. }));
+    let next_capture = |c: &mut TestClient| loop {
+        match c.recv() {
+            ServerMsg::MouseCapture(on) => return on,
+            ServerMsg::Draw { .. } => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    c.send_keys(":set mouse=off\r");
+    assert!(!next_capture(&mut c));
+    c.send_keys(":set mouse\r");
+    assert!(next_capture(&mut c));
+}
+
+#[test]
 fn kitty_graphics_uploads_once_and_places() {
     let tmp = tempfile::tempdir().unwrap();
     let (sock, _h) = start(tmp.path());

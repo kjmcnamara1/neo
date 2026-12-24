@@ -1,15 +1,20 @@
 //! Mouse input: a click on a bufferline tab shows that buffer, a click in a
-//! pane focuses it and puts the cursor there, a drag extends the selection
-//! and the wheel scrolls the pane under the pointer.
+//! pane focuses it and puts the cursor there (a double click selects the
+//! word, a triple click the line), a drag extends the selection, a middle
+//! click pastes the primary selection there and the wheel scrolls the pane
+//! under the pointer.
 
+use std::time::{Duration, Instant};
+
+use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
-use crate::core::action::Action;
+use crate::core::action::{Action, Ctx};
 use crate::core::ids::{PaneId, WindowId};
 use crate::core::mode::Mode;
-use crate::core::selection::Selection;
+use crate::core::selection::{Range, Selection};
 use crate::core::session::Session;
-use crate::core::text::crlf_safe;
+use crate::core::text::{CharClass, char_class, crlf_safe, line_start};
 use crate::core::viewport::{ScrollCursor, ScrollDelta, ViewIntent, WindowHit};
 use crate::term::keys::encode_mouse;
 
@@ -20,8 +25,10 @@ pub enum MouseKind {
     Drag,
     ScrollUp,
     ScrollDown,
-    /// A middle- or right-button press: closes a bufferline tab.
-    Close,
+    /// Middle and right presses both close a bufferline tab; in a pane
+    /// the middle one pastes the primary selection.
+    Middle,
+    Right,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,8 +41,16 @@ pub struct Mouse {
 /// Lines one wheel notch scrolls.
 const WHEEL_LINES: usize = 3;
 
+/// Presses on one cell this close together make a double or triple click.
+const MULTI_CLICK: Duration = Duration::from_millis(400);
+
 impl Session {
     pub fn handle_mouse(&mut self, w: WindowId, m: Mouse) {
+        self.handle_mouse_at(w, m, Instant::now());
+    }
+
+    /// [`Session::handle_mouse`] with the press time given, for tests.
+    pub(crate) fn handle_mouse_at(&mut self, w: WindowId, m: Mouse, now: Instant) {
         let Some(win) = self.window(w) else { return };
         // A prompt or confirmation owns the input until it ends.
         if win.prompt.is_some() || win.confirm.is_some() {
@@ -46,12 +61,9 @@ impl Session {
         if m.y == 0 && self.bufferline_shown(w) {
             match m.kind {
                 MouseKind::Down => self.click_tab(w, m.x),
-                MouseKind::Close => self.close_tab(w, m.x),
+                MouseKind::Middle | MouseKind::Right => self.close_tab(w, m.x),
                 _ => {}
             }
-            return;
-        }
-        if m.kind == MouseKind::Close {
             return;
         }
         let target = match m.kind {
@@ -69,7 +81,7 @@ impl Session {
         let (pane, rect) = match target {
             WindowHit::None => return,
             WindowHit::FloatChrome { focus_pane, .. } => {
-                if m.kind == MouseKind::Down
+                if matches!(m.kind, MouseKind::Down | MouseKind::Middle)
                     && let Some(p) = focus_pane
                 {
                     if insert && p != focus {
@@ -92,6 +104,9 @@ impl Session {
             self.term_send(buf, bytes);
             return;
         }
+        if m.kind == MouseKind::Right {
+            return;
+        }
         if let Some(win) = self.window_mut(w) {
             win.popup = None;
         }
@@ -110,7 +125,7 @@ impl Session {
                     self.pane_mut(pane).expect("pane exists").scroll = u.scroll;
                 }
             }
-            MouseKind::Down => {
+            MouseKind::Down | MouseKind::Middle => {
                 let term = self
                     .pane(focus)
                     .and_then(|p| self.buffer(p.buffer))
@@ -119,10 +134,27 @@ impl Session {
                     let _ = self.apply(w, Action::ExitInsert);
                 }
                 self.focus_pane(w, pane);
-                self.click_cursor(w, pane, Some(rect), m.x, m.y, false);
+                if !self.click_cursor(w, pane, Some(rect), m.x, m.y, false) {
+                    // Chrome: focused, cursor untouched.
+                } else if m.kind == MouseKind::Middle {
+                    // Helix's `middle_click_paste`: the primary selection
+                    // goes in before the clicked cell.
+                    let ctx = Ctx {
+                        count: 1,
+                        register: '*',
+                    };
+                    if let Err(e) = self.apply_with(w, Action::Paste { before: true }, ctx) {
+                        self.set_message(w, e.to_string(), true);
+                    }
+                } else {
+                    let clicks = self.click_count(w, m, now);
+                    self.select_clicked(pane, clicks);
+                }
             }
-            MouseKind::Drag => self.click_cursor(w, pane, None, m.x, m.y, true),
-            MouseKind::Close => {}
+            MouseKind::Drag => {
+                self.click_cursor(w, pane, None, m.x, m.y, true);
+            }
+            MouseKind::Right => unreachable!("returned above"),
         }
         self.clamp_explorer_cursors(w);
         self.ensure_cursor_visible(w);
@@ -155,15 +187,20 @@ impl Session {
         let (x, y) = (m.x - rect.x + 1, m.y - rect.y + 1);
         let sgr = term.screen.mouse_sgr();
         let bytes = match m.kind {
-            MouseKind::Down => {
-                let mut v = encode_mouse(sgr, 0, x, y, true);
-                v.extend(encode_mouse(sgr, 0, x, y, false));
+            MouseKind::Down | MouseKind::Middle | MouseKind::Right => {
+                let b = match m.kind {
+                    MouseKind::Middle => 1,
+                    MouseKind::Right => 2,
+                    _ => 0,
+                };
+                let mut v = encode_mouse(sgr, b, x, y, true);
+                v.extend(encode_mouse(sgr, b, x, y, false));
                 v
             }
             MouseKind::Drag if mode >= 1002 => encode_mouse(sgr, 32, x, y, true),
             MouseKind::ScrollUp => encode_mouse(sgr, 64, x, y, true),
             MouseKind::ScrollDown => encode_mouse(sgr, 65, x, y, true),
-            _ => return None,
+            MouseKind::Drag => return None,
         };
         Some((p.buffer, bytes))
     }
@@ -228,27 +265,82 @@ impl Session {
         x: u16,
         y: u16,
         extend: bool,
-    ) {
+    ) -> bool {
         let pos = {
             let vp = match rect {
                 Some(r) => self.viewport_in(w, pane, r),
                 None => self.viewport(w, pane),
             };
-            let Some(vp) = vp else { return };
+            let Some(vp) = vp else { return false };
             let Some(pos) = vp.hit(x, y, extend).cursor_pos() else {
-                return;
+                return false;
             };
             pos
         };
-        let Some(p) = self.pane(pane) else { return };
+        let Some(p) = self.pane(pane) else {
+            return false;
+        };
         let primary = p.selection.primary();
         let Some(text) = self.buffer(p.buffer).map(|b| &b.text) else {
-            return;
+            return false;
         };
         let range = primary.put_cursor(pos, text.len_chars(), extend);
         let sel = crlf_safe(text, Selection::single(range));
         self.pane_mut(pane).expect("pane exists").selection = sel;
+        true
     }
+
+    /// 1, 2 or 3 for a single, double or triple left press at `m`'s cell
+    /// (a fourth starts over).
+    fn click_count(&mut self, w: WindowId, m: Mouse, now: Instant) -> u8 {
+        let Some(win) = self.window_mut(w) else {
+            return 1;
+        };
+        let clicks = match win.last_click {
+            Some((t, x, y, n))
+                if (x, y) == (m.x, m.y) && now.saturating_duration_since(t) < MULTI_CLICK =>
+            {
+                n % 3 + 1
+            }
+            _ => 1,
+        };
+        win.last_click = Some((now, m.x, m.y, clicks));
+        clicks
+    }
+
+    /// Grows `pane`'s just-placed cursor to the word (2 clicks) or the
+    /// line (3 clicks) under it.
+    fn select_clicked(&mut self, pane: PaneId, clicks: u8) {
+        let Some(p) = self.pane(pane) else { return };
+        let Some(text) = self.buffer(p.buffer).map(|b| &b.text) else {
+            return;
+        };
+        let pos = p.selection.primary().cursor();
+        let range = match clicks {
+            2 => word_at(text, pos),
+            3 => {
+                let line = text.char_to_line(pos);
+                Range::new(line_start(text, line), line_start(text, line + 1))
+            }
+            _ => return,
+        };
+        let sel = crlf_safe(text, Selection::single(range));
+        self.pane_mut(pane).expect("pane exists").selection = sel;
+    }
+}
+
+/// `miw` at `pos`: the run of word, punctuation or whitespace chars around
+/// it. A line end or EOF stays a one-cell cursor.
+fn word_at(text: &Rope, pos: usize) -> Range {
+    let len = text.len_chars();
+    let class = (pos < len).then(|| char_class(text.char(pos)));
+    let Some(class) = class.filter(|&c| c != CharClass::Eol) else {
+        return Range::point(pos, len);
+    };
+    let same = |i: &usize| char_class(text.char(*i)) == class;
+    let start = (0..pos).rev().take_while(same).last().unwrap_or(pos);
+    let end = (pos + 1..len).take_while(same).last().unwrap_or(pos) + 1;
+    Range::new(start, end)
 }
 
 #[cfg(test)]
@@ -282,6 +374,54 @@ mod tests {
         assert_ne!(f.focus(), first);
         f.s.handle_mouse(f.w, click(MouseKind::Down, 0, 0));
         assert_eq!(f.focus(), first);
+    }
+
+    #[test]
+    fn double_click_selects_the_word_triple_click_the_line() {
+        let mut f = fx(40, 10);
+        f.open_text("foo bar.baz  x\nnext\n");
+        let o = &mut f.s.window_mut(f.w).unwrap().options;
+        (o.number, o.relativenumber) = (false, false);
+        let t0 = Instant::now();
+        let press = |f: &mut crate::core::action::tests::Fx, x, ms| {
+            let at = t0 + Duration::from_millis(ms);
+            f.s.handle_mouse_at(f.w, click(MouseKind::Down, x, 0), at);
+            f.sel().primary()
+        };
+        assert_eq!(press(&mut f, 5, 0), Range::new(5, 6));
+        assert_eq!(press(&mut f, 5, 100), Range::new(4, 7), "bar");
+        assert_eq!(press(&mut f, 5, 200), Range::new(0, 15), "line + break");
+        assert_eq!(press(&mut f, 5, 300), Range::new(5, 6), "a 4th starts over");
+        // Too slow, or another cell: no double click.
+        assert_eq!(press(&mut f, 9, 1000), Range::new(9, 10));
+        assert_eq!(press(&mut f, 9, 1500), Range::new(9, 10));
+        assert_eq!(press(&mut f, 9, 1600), Range::new(8, 11), "baz");
+        assert_eq!(press(&mut f, 10, 1700), Range::new(10, 11));
+        // Whitespace and punctuation runs, like `miw`; a line end stays put.
+        press(&mut f, 12, 3000);
+        assert_eq!(press(&mut f, 12, 3100), Range::new(11, 13));
+        press(&mut f, 7, 4000);
+        assert_eq!(press(&mut f, 7, 4100), Range::new(7, 8));
+        press(&mut f, 30, 5000);
+        assert_eq!(press(&mut f, 30, 5100), Range::new(14, 15));
+    }
+
+    #[test]
+    fn middle_click_pastes_the_primary_selection_right_click_does_nothing() {
+        let mut f = fx(40, 10);
+        f.open_text("one\ntwo\n");
+        let o = &mut f.s.window_mut(f.w).unwrap().options;
+        (o.number, o.relativenumber) = (false, false);
+        f.s.handle_mouse(f.w, click(MouseKind::Middle, 1, 1));
+        assert!(f.s.window(f.w).unwrap().message.is_some(), "empty `*`");
+        assert_eq!(f.text(), "one\ntwo\n");
+        f.s.registers.set('*', vec!["XY".into()]).unwrap();
+        f.s.handle_mouse(f.w, click(MouseKind::Middle, 1, 1));
+        assert_eq!(f.text(), "one\ntXYwo\n");
+        assert_eq!(f.sel().primary(), Range::new(5, 7));
+        f.s.handle_mouse(f.w, click(MouseKind::Right, 0, 0));
+        assert_eq!(f.text(), "one\ntXYwo\n");
+        assert_eq!(f.sel().primary(), Range::new(5, 7));
     }
 
     #[test]
@@ -334,6 +474,23 @@ mod tests {
             .unwrap();
         f.s.handle_mouse(f.w, click);
         assert_eq!(sent(&mut f), b"\x1b[<0;3;2M\x1b[<0;3;2m".to_vec());
+        // Middle and right buttons are 1 and 2; no paste into the app.
+        f.s.handle_mouse(
+            f.w,
+            Mouse {
+                kind: MouseKind::Middle,
+                ..click
+            },
+        );
+        assert_eq!(sent(&mut f), b"\x1b[<1;3;2M\x1b[<1;3;2m".to_vec());
+        f.s.handle_mouse(
+            f.w,
+            Mouse {
+                kind: MouseKind::Right,
+                ..click
+            },
+        );
+        assert_eq!(sent(&mut f), b"\x1b[<2;3;2M\x1b[<2;3;2m".to_vec());
         // A drag needs 1002; the wheel forwards as button 65.
         f.s.handle_mouse(
             f.w,

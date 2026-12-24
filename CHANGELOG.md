@@ -8,6 +8,13 @@ All notable changes to neo are documented here. The format is based on
 
 ### Added
 
+- Mouse: a double click selects the word under the pointer (`miw`-style), a
+  triple click its line, and a middle click pastes the primary selection (`*`)
+  where you click (Helix's `middle_click_paste`). Terminal apps with mouse
+  reporting get middle and right clicks too.
+- A `mouse` option (default on; `space u m` toggles it): `:set mouse=off`
+  releases the mouse to the terminal emulator so its own selection works
+  without shift-drag.
 - `[include] files` and `[include.optional] files` in `config.toml` split the
   config over several files (relative to the including file; `~`, `$VAR`
   expand, globs like `conf.d/*.toml` match in path order), merged in list

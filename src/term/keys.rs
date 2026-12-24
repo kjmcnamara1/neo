@@ -55,7 +55,7 @@ pub fn encode_mouse(sgr: bool, button: u32, x: u16, y: u16, press: bool) -> Vec<
     if sgr {
         return format!("\x1b[<{button};{x};{y}{}", if press { 'M' } else { 'm' }).into_bytes();
     }
-    let b = button + if press { 0 } else { 3 };
+    let b = if press { button } else { 3 };
     let enc = |v: u32| (32 + v).min(255) as u8;
     vec![
         0x1b,
@@ -155,6 +155,12 @@ mod tests {
             code,
             mods: Modifiers { ctrl, alt, shift },
         }
+    }
+
+    #[test]
+    fn legacy_mouse_release_is_button_3() {
+        assert_eq!(encode_mouse(false, 1, 1, 2, true), b"\x1b[M!!\"");
+        assert_eq!(encode_mouse(false, 1, 1, 2, false), b"\x1b[M#!\"");
     }
 
     #[test]
