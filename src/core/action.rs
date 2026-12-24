@@ -119,8 +119,9 @@ pub enum Action {
     RecordMacro,
     /// `q`: replay a macro (count times).
     ReplayMacro,
-    /// `.`: repeat the last insert session (count times).
-    RepeatInsert,
+    /// `.`: repeat the last change. A count replaces the change's own, or
+    /// repeats one that had none.
+    RepeatChange,
     /// Insert `ctrl-w`.
     DeleteWordBackward,
     /// Insert `ctrl-u`.
@@ -825,18 +826,32 @@ impl Session {
                 let keys = parse_keys(&text).map_err(|e| failed(format!("macro @{reg}: {e}")))?;
                 self.replay_keys(w, &keys, count);
             }
-            Action::RepeatInsert => {
-                if self.replaying > 0 {
-                    return Err(failed("a macro can't repeat an insert"));
+            Action::RepeatChange => {
+                if self.repeating {
+                    return Err(failed("`.` can't repeat itself"));
                 }
-                let keys = self
-                    .window(w)
-                    .map(|x| x.last_insert.clone())
-                    .unwrap_or_default();
-                if keys.is_empty() {
+                let win = self.window_mut(w).expect("window exists");
+                let Some(change) = win.last_change.as_mut() else {
                     return Err(failed("nothing to repeat"));
+                };
+                // `ctx` can't tell `1.` from `.`: a count of 1 keeps the change's.
+                let times = match change.count {
+                    Some(_) if count > 1 => {
+                        change.count = Some(count);
+                        1
+                    }
+                    Some(_) => 1,
+                    None => count,
+                };
+                let change = change.clone();
+                self.repeating = true;
+                for _ in 0..times.min(MAX_EDIT_REPEAT) {
+                    let Some(win) = self.window_mut(w) else { break };
+                    win.keys.count = change.count;
+                    win.keys.register = change.register;
+                    self.replay_keys(w, &change.keys, 1);
                 }
-                self.replay_keys(w, &keys, count);
+                self.repeating = false;
             }
             Action::DeleteWordBackward => {
                 let v = self.view(w);
@@ -1577,8 +1592,12 @@ impl Session {
     }
 
     /// Feeds `keys` to the window `count` times, as a macro does (not
-    /// recorded, and not able to replay more).
+    /// recorded, and not able to replay more). They start a new command for
+    /// `.`, and the key that replayed them is none.
     fn replay_keys(&mut self, w: WindowId, keys: &[crate::core::key::Key], count: usize) {
+        if let Some(win) = self.window_mut(w) {
+            win.change = None;
+        }
         self.replaying += 1;
         for _ in 0..count.min(MAX_EDIT_REPEAT) {
             for k in keys {
@@ -1589,6 +1608,12 @@ impl Session {
             }
         }
         self.replaying -= 1;
+        if let Some(win) = self.window_mut(w) {
+            win.change = Some(crate::core::session::ChangeRec {
+                skip: true,
+                ..Default::default()
+            });
+        }
     }
 
     /// Moves the focused pane through its jumplist.

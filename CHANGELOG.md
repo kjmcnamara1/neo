@@ -8,6 +8,14 @@ All notable changes to neo are documented here. The format is based on
 
 ### Added
 
+- `.` repeats the last change of any kind, not only the last insert: the
+  keys of the last command that edited text (`d`, `c` and its insert, `r`,
+  paste, indent, `J`, case changes, and Lua-bound edits such as surround,
+  comments and dial), replayed on the current selections. Selection moves
+  and `:` commands don't replace it; a count on `.` replaces the change's own
+  count (or repeats a count-less change), and `.` inside a macro repeats the
+  macro's own change. The action is now `repeat_last_change`
+  (`repeat_last_insert` still works).
 - `[include] files` and `[include.optional] files` in `config.toml` split the
   config over several files (relative to the including file; `~`, `$VAR`
   expand, globs like `conf.d/*.toml` match in path order), merged in list

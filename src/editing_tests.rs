@@ -162,3 +162,30 @@ fn dial_changes_the_thing_at_or_after_the_cursor() {
     keys(&mut f, "u");
     assert_eq!(f.text(), "1\n1\n1\n");
 }
+
+#[test]
+fn dot_repeats_lua_bound_changes() {
+    // Surround, with the key its `neo.getkey` read.
+    let mut f = bx("foo bar\n");
+    select(&mut f, &[[0, 0, 0, 3]]);
+    keys(&mut f, "m s (");
+    assert_eq!(f.text(), "( foo ) bar\n");
+    select(&mut f, &[[0, 8, 0, 11]]);
+    keys(&mut f, ".");
+    assert_eq!(f.text(), "( foo ) ( bar )\n");
+    keys(&mut f, "u");
+    assert_eq!(f.text(), "( foo ) bar\n");
+
+    // Dial, with its count.
+    let mut f = bx("x 5\n");
+    keys(&mut f, "3 ctrl-a");
+    assert_eq!(f.text(), "x 8\n");
+    keys(&mut f, ". 2 .");
+    assert_eq!(f.text(), "x 13\n");
+
+    // Comment toggle, on another line.
+    let mut f = bx("a\nb\n");
+    lua(&mut f, "neo.bo.commentstring = '# %s'");
+    keys(&mut f, "ctrl-c j .");
+    assert_eq!(f.text(), "# a\n# b\n");
+}

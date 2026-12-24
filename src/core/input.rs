@@ -30,9 +30,9 @@ impl Session {
     /// stopped the recording, or a macro is replaying).
     pub fn handle_key(&mut self, w: WindowId, key: Key) {
         let Some(win) = self.window(w) else { return };
-        // A password typed into a secret prompt never lands in a macro.
-        let recording = win.recording.is_some() && !win.prompt.as_ref().is_some_and(|p| p.secret);
-        let was_insert = win.mode == Mode::Insert;
+        // A password typed into a secret prompt never lands in a macro or `.`.
+        let secret = win.prompt.as_ref().is_some_and(|p| p.secret);
+        let recording = win.recording.is_some() && !secret;
         let sw = self.window_switches.len();
         let view = |s: &Self| {
             let p = s.pane(s.window(w)?.focus)?;
@@ -42,12 +42,22 @@ impl Session {
         if let Some(win) = self.window_mut(w) {
             win.last_key_at = Some(std::time::Instant::now());
         }
+        let tick = self.change_tick;
         self.handle_key_inner(w, key);
+        let edited = self.change_tick != tick;
         let active = self.window_after(w, sw);
         self.clamp_explorer_cursors(active);
         self.sync_scrolled_panes();
         self.fire_cursor_moved();
-        if active != w || self.replaying > 0 {
+        if active != w {
+            return;
+        }
+        // A macro's keys are commands too (`.` in it repeats its own change),
+        // a `.` replay's are not.
+        if !self.repeating {
+            self.record_change(w, (!secret).then_some(key), edited);
+        }
+        if self.replaying > 0 {
             return;
         }
         // A key that scrolled the focused pane (same buffer): `detail` is
@@ -64,22 +74,50 @@ impl Session {
         if recording && let Some((_, keys)) = win.recording.as_mut() {
             keys.push(key);
         }
-        // `.` repeats the last insert session: the key that entered Insert
-        // mode and everything up to leaving it.
-        match (was_insert, win.mode == Mode::Insert) {
-            (false, true) => win.insert_keys = Some(vec![key]),
-            (true, true) => {
-                if let Some(keys) = win.insert_keys.as_mut() {
-                    keys.push(key);
-                }
-            }
-            (true, false) => {
-                if let Some(mut keys) = win.insert_keys.take() {
-                    keys.push(key);
-                    win.last_insert = keys;
-                }
-            }
-            (false, false) => {}
+    }
+
+    /// Feeds `key` (`None`: a secret one) to the command being recorded for
+    /// `.`: from the first key typed in an idle window through the one that
+    /// leaves it idle again (an Insert session, a pending char or a Lua
+    /// prompt included). One that edited text becomes the last change; a
+    /// leading count and register are kept apart so a count on `.` can
+    /// replace them.
+    fn record_change(&mut self, w: WindowId, key: Option<Key>, edited: bool) {
+        let Some(win) = self.window_mut(w) else {
+            return;
+        };
+        let rec = win.change.get_or_insert_with(Default::default);
+        match key {
+            Some(key) => rec.change.keys.push(key),
+            None => rec.skip = true,
+        }
+        rec.edited |= edited;
+        if win
+            .prompt
+            .as_ref()
+            .is_some_and(|p| p.kind == PromptKind::Command)
+        {
+            rec.skip = true;
+        }
+        let k = &win.keys;
+        if win.mode == Mode::Insert
+            || win.prompt.is_some()
+            || !k.pending.is_empty()
+            || k.awaiting.is_some_and(|a| a != CharAction::SelectRegister)
+        {
+            return;
+        }
+        if k.count.is_some() || k.register.is_some() || k.awaiting.is_some() {
+            rec.change.keys.clear();
+            rec.change.count = k.count;
+            rec.change.register = k.register;
+            return;
+        }
+        if let Some(rec) = win.change.take()
+            && rec.edited
+            && !rec.skip
+        {
+            win.last_change = Some(rec.change);
         }
     }
 
@@ -1181,11 +1219,80 @@ mod tests {
         press(&mut f.s, f.w, KeyCode::Esc);
         k(&mut f.s, f.w, ".");
         assert_eq!(f.text(), "axxx\ny\ny\n");
-        // A macro with `.` inside is refused there.
         let mut g = with_text("");
         k(&mut g.s, g.w, ".");
         assert_eq!(g.message().unwrap().text, "nothing to repeat");
     }
+    #[test]
+    fn dot_repeats_the_last_change_on_the_current_selection() {
+        // `d`; motions and selections between don't replace it, nor does a
+        // `:` command that edits.
+        let mut f = with_text("abcdef\nxyz\n");
+        k(&mut f.s, f.w, "d");
+        assert_eq!(f.text(), "bcdef\nxyz\n");
+        k(&mut f.s, f.w, "l.");
+        assert_eq!(f.text(), "bdef\nxyz\n");
+        k(&mut f.s, f.w, ":s/b/B/");
+        press(&mut f.s, f.w, KeyCode::Enter);
+        assert_eq!(f.text(), "Bdef\nxyz\n");
+        k(&mut f.s, f.w, "jx.");
+        assert_eq!(f.text(), "Bdef\n");
+
+        // `r<char>`.
+        let mut f = with_text("abc\n");
+        k(&mut f.s, f.w, "rxl.");
+        assert_eq!(f.text(), "xxc\n");
+
+        // `>`, applied again.
+        let mut f = with_text("x\n");
+        k(&mut f.s, f.w, ">");
+        let indent = f.text().strip_suffix("x\n").unwrap().to_string();
+        assert!(!indent.is_empty());
+        k(&mut f.s, f.w, ".");
+        assert_eq!(f.text(), format!("{indent}{indent}x\n"));
+    }
+
+    #[test]
+    fn dot_repeats_a_change_with_its_insert_as_one_undo_step() {
+        let mut f = with_text("a\nb\n");
+        k(&mut f.s, f.w, "cfoo");
+        press(&mut f.s, f.w, KeyCode::Esc);
+        assert_eq!(f.text(), "foo\nb\n");
+        k(&mut f.s, f.w, "j.");
+        assert_eq!(f.text(), "foo\nfoo\n");
+        k(&mut f.s, f.w, "u");
+        assert_eq!(f.text(), "foo\nb\n");
+        k(&mut f.s, f.w, "u");
+        assert_eq!(f.text(), "a\nb\n");
+    }
+
+    #[test]
+    fn a_count_on_dot_replaces_the_changes_own() {
+        let mut f = with_text("a\n");
+        k(&mut f.s, f.w, "y2p");
+        assert_eq!(f.text(), "aaa\n");
+        k(&mut f.s, f.w, "3.");
+        assert_eq!(f.text(), "aaaaaa\n");
+        // Later repeats keep the new count.
+        k(&mut f.s, f.w, ".");
+        assert_eq!(f.text(), "aaaaaaaaa\n");
+    }
+
+    #[test]
+    fn dot_in_a_macro_repeats_the_macros_own_change() {
+        let mut f = with_text("abcdef\n");
+        k(&mut f.s, f.w, "Qd.Q");
+        assert_eq!(f.text(), "cdef\n");
+        k(&mut f.s, f.w, "rx");
+        assert_eq!(f.text(), "xdef\n");
+        // The macro's `d` is the change its `.` repeats, and the last one
+        // after it; replaying the macro is not itself a change.
+        k(&mut f.s, f.w, "q");
+        assert_eq!(f.text(), "ef\n");
+        k(&mut f.s, f.w, ".");
+        assert_eq!(f.text(), "f\n");
+    }
+
     #[test]
     fn repeat_find_previous_buffer_and_forward() {
         let mut f = with_text("a,b,c,d,e\n");
