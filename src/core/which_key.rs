@@ -246,6 +246,7 @@ impl Session {
                 'a'..='z' => "named register",
                 '0' => "last yank",
                 '1'..='9' => "recent delete (1 newest)",
+                '=' => "expression (Lua)",
                 _ => "register",
             }
         }
@@ -282,6 +283,9 @@ impl Session {
             .unwrap_or_default();
         rows.push(("%".into(), format!("current file: {here}")));
         rows.push(("_".into(), "black hole (discarded): (nothing)".into()));
+        if self.registers.get('=').is_none() {
+            rows.push(("=".into(), "expression (Lua): (prompt)".into()));
+        }
         rows.sort();
         rows
     }

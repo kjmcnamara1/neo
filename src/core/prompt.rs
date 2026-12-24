@@ -23,6 +23,8 @@ pub enum PromptKind {
     SaveAs,
     /// The sudo password for `Window.sudo` (secret, never kept).
     Sudo,
+    /// `"=`: a Lua expression whose value becomes register `=`.
+    Expression,
 }
 
 /// What a regex prompt does with the selections.
@@ -160,6 +162,7 @@ impl Prompt {
             PromptKind::Command => ':',
             PromptKind::Search { forward: true } => '/',
             PromptKind::Search { forward: false } => '?',
+            PromptKind::Expression => '=',
         }
     }
 

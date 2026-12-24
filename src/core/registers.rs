@@ -8,11 +8,12 @@ pub struct Registers {
 impl Registers {
     /// Valid names: `"`, `a`-`z`, `_` (black hole, discards), `%` (the
     /// current file's absolute path, computed on read; writes discard),
-    /// `/`, `@` (macros), `+`, `*`, `0` (last yank), `1`-`9` (last deletes).
+    /// `/`, `@` (macros), `+`, `*`, `0` (last yank), `1`-`9` (last deletes),
+    /// `=` (the last expression's value).
     pub fn set(&mut self, name: char, values: Vec<String>) -> Result<(), char> {
         match name {
             '_' | '%' => Ok(()),
-            '"' | '/' | '@' | '+' | '*' | 'a'..='z' | '0'..='9' => {
+            '"' | '/' | '@' | '+' | '*' | '=' | 'a'..='z' | '0'..='9' => {
                 self.map.insert(name, values);
                 Ok(())
             }
