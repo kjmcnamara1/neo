@@ -103,10 +103,10 @@ pub enum PaneKind<'a> {
         has_signs: bool,
         /// Some line has a `sign_pos = "right"` sign (the git column).
         has_right_signs: bool,
-        /// `foldenable` is on, and some fold is closed (the fold column's
+        /// `foldenable` is on, and the buffer has folds (the fold column's
         /// `signcolumn=auto` rule).
         foldenable: bool,
-        has_closed_folds: bool,
+        has_folds: bool,
         bigfile: bool,
     },
     Explorer {
@@ -151,12 +151,12 @@ pub struct Chrome {
     pub filter_box: Option<Rect>,
     /// Single-row input area inside `filter_box` for the Filter prompt cursor.
     pub filter_input: Option<Rect>,
-    /// The left gutter, left to right: fold markers (`fold_width`), signs,
-    /// line numbers (digits plus a space), the git column (`git_width`).
-    pub fold_width: u16,
+    /// The left gutter, left to right: signs, line numbers (digits plus a
+    /// space), git signs, fold markers.
     pub sign_width: u16,
     pub number_width: u16,
     pub git_width: u16,
+    pub fold_width: u16,
     pub gutter_width: u16,
     pub has_scrollbar: bool,
 }
@@ -199,15 +199,15 @@ impl Chrome {
             }
             _ => (None, None, 0),
         };
-        let (fold_width, sign_width, number_width, git_width) = match inputs.kind {
-            PaneKind::Explorer { .. } => (0, 0, EXPLORER_GUTTER.min(body.width), 0),
-            PaneKind::Multi { gutter } => (0, 0, gutter.min(body.width), 0),
+        let (sign_width, number_width, git_width, fold_width) = match inputs.kind {
+            PaneKind::Explorer { .. } => (0, EXPLORER_GUTTER.min(body.width), 0, 0),
+            PaneKind::Multi { gutter } => (0, gutter.min(body.width), 0, 0),
             PaneKind::Item | PaneKind::Terminal { .. } => (0, 0, 0, 0),
             PaneKind::Normal {
                 has_signs,
                 has_right_signs,
                 foldenable,
-                has_closed_folds,
+                has_folds,
                 ..
             } => {
                 let shown = |auto: bool| match inputs.signcolumn {
@@ -228,14 +228,20 @@ impl Chrome {
                     w
                 };
                 (
-                    take(u16::from(foldenable && shown(has_closed_folds))),
                     take(if shown(has_signs) { 2 } else { 0 }),
                     take(num),
                     take(u16::from(shown(has_right_signs))),
+                    // The icon and a space. Git signs bring it along: blank,
+                    // it keeps them off the text.
+                    take(if shown(has_right_signs || (foldenable && has_folds)) {
+                        2
+                    } else {
+                        0
+                    }),
                 )
             }
         };
-        let gutter_width = fold_width + sign_width + number_width + git_width;
+        let gutter_width = sign_width + number_width + git_width + fold_width;
         let text = Rect {
             x: body.x + gutter_width,
             y: body.y + top,
@@ -385,7 +391,7 @@ impl ViewportSpec<'static> {
                     has_signs: false,
                     has_right_signs: false,
                     foldenable: true,
-                    has_closed_folds: false,
+                    has_folds: false,
                     bigfile: false,
                 },
                 line_count: 1,
@@ -2011,19 +2017,15 @@ impl Session {
                 || buffer.extmarks.has_sign()
                 || !self.buffer_marks(buffer.id).is_empty();
             // Only `auto` asks, so `yes`/`no` never derive folds here.
-            let has_closed_folds = opts.foldenable
+            let has_folds = opts.foldenable
                 && opts.signcolumn == SignColumn::Auto
-                && if p.fold_init_for == Some(p.buffer) {
-                    !p.folded.is_empty()
-                } else {
-                    self.all_fold_ranges(buffer.id, opts).depth > opts.foldlevel
-                };
+                && !self.all_fold_ranges(buffer.id, opts).ranges.is_empty();
             let bigfile = buffer.text.len_bytes() > opts.bigfile_threshold;
             PaneKind::Normal {
                 has_signs,
                 has_right_signs: buffer.extmarks.has_right_sign(),
                 foldenable: opts.foldenable,
-                has_closed_folds,
+                has_folds,
                 bigfile,
             }
         };
@@ -2296,13 +2298,13 @@ mod tests {
         );
     }
 
-    /// `fold | signs | number | git` widths under `signcolumn`: `auto`
-    /// opens each column on its own content, `yes` reserves all three
-    /// (the fold column only with `foldenable`), `no` none; a narrow pane
-    /// gives out from the left.
+    /// `signs | number | git | fold` widths under `signcolumn`: `auto`
+    /// opens each column on its own content (the fold column with the git
+    /// one too), `yes` reserves all three, `no` none; a narrow pane gives
+    /// out from the left.
     #[test]
     fn chrome_gutter_columns_follow_signcolumn() {
-        let widths = |signcolumn, number, (signs, right, foldenable, closed), width| {
+        let widths = |signcolumn, number, (signs, right, foldenable, folds), width| {
             let c = Chrome::compute(
                 Rect {
                     x: 0,
@@ -2315,7 +2317,7 @@ mod tests {
                         has_signs: signs,
                         has_right_signs: right,
                         foldenable,
-                        has_closed_folds: closed,
+                        has_folds: folds,
                         bigfile: false,
                     },
                     line_count: 100,
@@ -2328,35 +2330,26 @@ mod tests {
                 },
             );
             assert_eq!(c.text.x, c.gutter_width);
-            (c.fold_width, c.sign_width, c.number_width, c.git_width)
+            (c.sign_width, c.number_width, c.git_width, c.fold_width)
         };
         use SignColumn::{Auto, No, Yes};
         let none = (false, false, true, false);
-        assert_eq!(widths(Auto, true, none, 40), (0, 0, 4, 0));
+        assert_eq!(widths(Auto, true, none, 40), (0, 4, 0, 0));
         assert_eq!(widths(Auto, false, none, 40), (0, 0, 0, 0));
-        assert_eq!(
-            widths(Auto, true, (false, true, true, false), 40),
-            (0, 0, 4, 1)
-        );
-        assert_eq!(
-            widths(Auto, true, (true, false, true, false), 40),
-            (0, 2, 4, 0)
-        );
-        assert_eq!(
-            widths(Auto, true, (false, false, true, true), 40),
-            (1, 0, 4, 0)
-        );
-        assert_eq!(
-            widths(Auto, true, (false, false, false, true), 40),
-            (0, 0, 4, 0)
-        );
-        assert_eq!(widths(Yes, true, none, 40), (1, 2, 4, 1));
-        assert_eq!(
-            widths(Yes, false, (false, false, false, false), 40),
-            (0, 2, 0, 1)
-        );
-        assert_eq!(widths(No, true, (true, true, true, true), 40), (0, 0, 4, 0));
-        assert_eq!(widths(Yes, true, none, 5), (1, 2, 2, 0));
+        // (signs, right signs, foldenable, has folds)
+        for (content, want) in [
+            ((false, true, true, false), (0, 4, 1, 2)),
+            ((false, true, false, false), (0, 4, 1, 2)),
+            ((true, false, true, false), (2, 4, 0, 0)),
+            ((false, false, true, true), (0, 4, 0, 2)),
+            ((false, false, false, true), (0, 4, 0, 0)),
+        ] {
+            assert_eq!(widths(Auto, true, content, 40), want, "{content:?}");
+        }
+        assert_eq!(widths(Yes, true, none, 40), (2, 4, 1, 2));
+        assert_eq!(widths(Yes, false, none, 40), (2, 0, 1, 2));
+        assert_eq!(widths(No, true, (true, true, true, true), 40), (0, 4, 0, 0));
+        assert_eq!(widths(Yes, true, none, 5), (2, 3, 0, 0));
     }
 
     #[test]
@@ -2374,7 +2367,7 @@ mod tests {
                     has_signs: true,
                     has_right_signs: false,
                     foldenable: true,
-                    has_closed_folds: false,
+                    has_folds: false,
                     bigfile: false,
                 },
                 line_count: 100,
@@ -2436,7 +2429,7 @@ mod tests {
                     has_signs: false,
                     has_right_signs: false,
                     foldenable: true,
-                    has_closed_folds: false,
+                    has_folds: false,
                     bigfile: false,
                 },
                 line_count: 1,
@@ -2475,7 +2468,7 @@ mod tests {
                             has_signs: false,
                             has_right_signs: false,
                             foldenable: true,
-                            has_closed_folds: false,
+                            has_folds: false,
                             bigfile: false,
                         },
                         line_count: text.len_lines(),
@@ -2571,7 +2564,7 @@ mod tests {
                         has_signs: false,
                         has_right_signs: false,
                         foldenable: true,
-                        has_closed_folds: false,
+                        has_folds: false,
                         bigfile: false,
                     },
                     line_count: text.len_lines(),

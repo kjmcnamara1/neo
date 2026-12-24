@@ -192,7 +192,7 @@ pub struct OptionInfo {
 }
 
 /// Every editor option in alphabetical order, as the single source of truth.
-pub const OPTION_INFOS: [OptionInfo; 52] = [
+pub const OPTION_INFOS: [OptionInfo; 53] = [
     OptionInfo {
         name: "auto_close_terminal",
         kind: OptionKind::Bool,
@@ -285,6 +285,11 @@ pub const OPTION_INFOS: [OptionInfo; 52] = [
         name: "expandtab",
         kind: OptionKind::Bool,
         description: "insert spaces for a tab",
+    },
+    OptionInfo {
+        name: "fold_icons_cursorline",
+        kind: OptionKind::Bool,
+        description: "show fold icons on the cursor line only",
     },
     OptionInfo {
         name: "foldenable",
@@ -462,8 +467,8 @@ pub const OPTION_INFOS: [OptionInfo; 52] = [
 ];
 
 /// Every option name, as accepted by `OptionsLayer::set`.
-pub const OPTION_NAMES: [&str; 52] = {
-    let mut out = [""; 52];
+pub const OPTION_NAMES: [&str; 53] = {
+    let mut out = [""; 53];
     let mut i = 0;
     while i < out.len() {
         out[i] = OPTION_INFOS[i].name;
@@ -536,6 +541,8 @@ pub struct Options {
     /// Paint continuations shifted by the line's indent.
     pub breakindent: bool,
     pub foldenable: bool,
+    /// Fold icons show on the cursor's line only, not on every fold.
+    pub fold_icons_cursorline: bool,
     pub foldmethod: FoldMethod,
     /// Folds deeper than this start closed (99: all open).
     pub foldlevel: usize,
@@ -604,6 +611,7 @@ impl Default for Options {
             linebreak: false,
             breakindent: false,
             foldenable: true,
+            fold_icons_cursorline: false,
             foldmethod: FoldMethod::Indent,
             foldlevel: 99,
             sticky_context: 0,
@@ -668,6 +676,7 @@ pub struct OptionsLayer {
     pub linebreak: Option<bool>,
     pub breakindent: Option<bool>,
     pub foldenable: Option<bool>,
+    pub fold_icons_cursorline: Option<bool>,
     pub dim_scope: Option<bool>,
     pub rainbow_delimiters: Option<bool>,
     pub scroll_ops: Option<bool>,
@@ -734,6 +743,7 @@ impl OptionsLayer {
             "linebreak" => Some(&mut self.linebreak),
             "breakindent" => Some(&mut self.breakindent),
             "foldenable" => Some(&mut self.foldenable),
+            "fold_icons_cursorline" => Some(&mut self.fold_icons_cursorline),
             "dim_scope" => Some(&mut self.dim_scope),
             "rainbow_delimiters" => Some(&mut self.rainbow_delimiters),
             "scroll_ops" => Some(&mut self.scroll_ops),
@@ -800,6 +810,7 @@ impl OptionsLayer {
         ov!(linebreak);
         ov!(breakindent);
         ov!(foldenable);
+        ov!(fold_icons_cursorline);
         ov!(bigfile_threshold);
         ov!(dim_scope);
         ov!(rainbow_delimiters);
@@ -958,6 +969,7 @@ impl Options {
             "linebreak" => Some(OptionValue::Bool(self.linebreak)),
             "breakindent" => Some(OptionValue::Bool(self.breakindent)),
             "foldenable" => Some(OptionValue::Bool(self.foldenable)),
+            "fold_icons_cursorline" => Some(OptionValue::Bool(self.fold_icons_cursorline)),
             "dim_scope" => Some(OptionValue::Bool(self.dim_scope)),
             "rainbow_delimiters" => Some(OptionValue::Bool(self.rainbow_delimiters)),
             "scroll_ops" => Some(OptionValue::Bool(self.scroll_ops)),
@@ -1063,6 +1075,9 @@ impl Options {
         self.linebreak = l.linebreak.unwrap_or(self.linebreak);
         self.breakindent = l.breakindent.unwrap_or(self.breakindent);
         self.foldenable = l.foldenable.unwrap_or(self.foldenable);
+        self.fold_icons_cursorline = l
+            .fold_icons_cursorline
+            .unwrap_or(self.fold_icons_cursorline);
         self.dim_scope = l.dim_scope.unwrap_or(self.dim_scope);
         self.rainbow_delimiters = l.rainbow_delimiters.unwrap_or(self.rainbow_delimiters);
         self.scroll_ops = l.scroll_ops.unwrap_or(self.scroll_ops);

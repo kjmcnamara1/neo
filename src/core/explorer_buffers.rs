@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::core::action::FoldOp;
 use crate::core::changeset::ChangeSet;
 use crate::core::explorer::{
     Explorer, ExplorerOpts, Node, diff, parse_line, root_label, visible_len,
@@ -31,6 +32,40 @@ fn row_of_id(text: &ropey::Rope, id: u64) -> Option<usize> {
 fn indent(line: &str) -> usize {
     line.len() - line.trim_start_matches(' ').len()
 }
+
+/// The directory row holding `row` (0, the root, for top-level entries).
+fn enclosing_row(text: &ropey::Rope, row: usize) -> usize {
+    let depth = indent(&line_without_eol(text, row));
+    (0..row)
+        .rev()
+        .find(|&r| indent(&line_without_eol(text, r)) < depth)
+        .unwrap_or(0)
+}
+
+/// Adds every directory under `dir` to `open`, listed as the explorer
+/// lists them.
+// shortcut: stops after MAX_OPEN_ALL directories so `zR` on a huge tree
+// can't stall the server; upgrade to an async walk if that bites.
+fn open_dirs_under(
+    opts: &ExplorerOpts,
+    dir: &Path,
+    open: &mut BTreeSet<PathBuf>,
+    budget: &mut usize,
+) {
+    let entries =
+        crate::finder::list_dir(dir, opts.hidden, opts.ignored, &opts.exclude).unwrap_or_default();
+    for l in entries.into_iter().filter(|l| l.dir && !l.link) {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        let path = dir.join(&l.name);
+        open_dirs_under(opts, &path, open, budget);
+        open.insert(path);
+    }
+}
+
+const MAX_OPEN_ALL: usize = 2000;
 
 impl Session {
     /// The shared explorer buffer rooted at `root`, made (and listed) if
@@ -241,7 +276,7 @@ impl Session {
         };
         let tree = self.explorer_tree(ex);
         let old = b.text.clone();
-        let marks: Vec<(PaneId, usize, Option<u64>)> = self
+        let marks: Vec<_> = self
             .panes_on(buf)
             .into_iter()
             .map(|p| {
@@ -252,7 +287,11 @@ impl Session {
                     .primary()
                     .cursor();
                 let row = old.char_to_line(cursor.min(old.len_chars()));
-                (p, row, parse_line(&line_without_eol(&old, row)).id)
+                let id = parse_line(&line_without_eol(&old, row)).id;
+                let path = id
+                    .and_then(|id| ex.entries.get(&id))
+                    .map(|e| e.path.clone());
+                (p, row, id, path)
             })
             .collect();
         let mut ex = self
@@ -265,10 +304,25 @@ impl Session {
         b.explorer = Some(ex);
         b.set_text_untracked(&text);
         let new = b.text.clone();
-        for (p, row, id) in marks {
-            let row = id
-                .and_then(|id| row_of_id(&new, id))
-                .unwrap_or(row.min(last_line(&new)));
+        let ex = b.explorer.as_ref().expect("explorer");
+        let marks: Vec<(PaneId, usize)> = marks
+            .into_iter()
+            .map(|(p, row, id, path)| {
+                // A line folded away leaves its cursor on the closed ancestor.
+                let ancestor = || {
+                    path.as_deref()?
+                        .ancestors()
+                        .skip(1)
+                        .find_map(|a| row_of_id(&new, *ex.by_path.get(a)?))
+                };
+                let row = id
+                    .and_then(|id| row_of_id(&new, id))
+                    .or_else(ancestor)
+                    .unwrap_or(row.min(last_line(&new)));
+                (p, row)
+            })
+            .collect();
+        for (p, row) in marks {
             self.explorer_place(p, row);
         }
     }
@@ -495,6 +549,114 @@ impl Session {
         let sel = self.pane(pane).expect("pane exists").selection.clone();
         let after = cs.map_selection(&sel);
         self.edit(w, cs, after, None);
+        Ok(())
+    }
+
+    /// `z*` folds in the focused explorer: directories are the folds.
+    /// `za`/`zc`/`zo` go through [`Self::explorer_toggle`] (so a dirty
+    /// buffer folds as an edit); the others re-list and need a clean one.
+    pub(crate) fn explorer_fold(&mut self, w: WindowId, op: FoldOp) -> Result<(), String> {
+        let Some(buf) = self.focused_explorer(w) else {
+            return Ok(());
+        };
+        let pane = self.focused_pane_id(w);
+        let b = self.buffer(buf).expect("explorer exists");
+        let text = b.text.clone();
+        let cursor = self
+            .pane(pane)
+            .expect("pane exists")
+            .selection
+            .primary()
+            .cursor();
+        let row = text.char_to_line(cursor.min(text.len_chars()));
+        let line = line_without_eol(&text, row);
+        let pl = parse_line(&line);
+        let (is_dir, is_open) = (row > 0 && pl.dir, pl.open);
+        // The fold the cursor is in: its own directory, else the enclosing one.
+        let here = if is_dir {
+            row
+        } else {
+            enclosing_row(&text, row)
+        };
+        let close_here = |s: &mut Session, r: usize| -> Result<(), String> {
+            if r == 0 {
+                return Ok(());
+            }
+            s.explorer_toggle(w, r)?;
+            s.explorer_place(pane, r);
+            Ok(())
+        };
+        match op {
+            FoldOp::Toggle if is_dir => return self.explorer_toggle(w, row),
+            FoldOp::Open if is_dir && !is_open => return self.explorer_toggle(w, row),
+            FoldOp::Toggle | FoldOp::Close if is_dir && is_open => {
+                return self.explorer_toggle(w, row);
+            }
+            FoldOp::Toggle | FoldOp::Close => return close_here(self, enclosing_row(&text, row)),
+            FoldOp::Open => return Ok(()),
+            _ => {}
+        }
+        if b.modified() {
+            return Err(DIRTY.into());
+        }
+        let ex = b.explorer.as_ref().expect("explorer");
+        let path_of = |r: usize| {
+            let id = parse_line(&line_without_eol(&text, r)).id?;
+            ex.entries.get(&id).map(|e| e.path.clone())
+        };
+        let subtree = (here > 0).then(|| path_of(here)).flatten();
+        // Directory lines with their depth, path and open state.
+        let dirs: Vec<(usize, PathBuf, bool)> = (1..text.len_lines())
+            .filter_map(|r| {
+                let line = line_without_eol(&text, r);
+                let pl = parse_line(&line);
+                let path = pl.dir.then(|| path_of(r)).flatten()?;
+                Some((indent(&line), path, pl.open))
+            })
+            .collect();
+        let (opts, root) = (ex.opts.clone(), ex.root.clone());
+        let mut open = ex.open.clone();
+        match op {
+            FoldOp::CloseSubtree => match &subtree {
+                Some(d) => open.retain(|p| !p.starts_with(d)),
+                None => return Ok(()),
+            },
+            FoldOp::OpenSubtree => match &subtree {
+                Some(d) => {
+                    open_dirs_under(&opts, d, &mut open, &mut MAX_OPEN_ALL.clone());
+                    open.insert(d.clone());
+                }
+                None => return Ok(()),
+            },
+            FoldOp::CloseAll => open.clear(),
+            FoldOp::OpenAll => open_dirs_under(&opts, &root, &mut open, &mut MAX_OPEN_ALL.clone()),
+            FoldOp::More => {
+                let deepest = dirs.iter().filter(|d| d.2).map(|d| d.0).max();
+                for (depth, path, _) in &dirs {
+                    if Some(*depth) == deepest {
+                        open.remove(path);
+                    }
+                }
+            }
+            FoldOp::Less => {
+                let shallowest = dirs.iter().filter(|d| !d.2).map(|d| d.0).min();
+                for (depth, path, _) in &dirs {
+                    if Some(*depth) == shallowest {
+                        open.insert(path.clone());
+                    }
+                }
+            }
+            FoldOp::Toggle | FoldOp::Close | FoldOp::Open => unreachable!("handled above"),
+        }
+        if ex.walk.as_ref().is_some_and(|l| !l.query().is_empty()) {
+            self.explorer_drop_walk(buf);
+        }
+        let ex = self
+            .buffer_mut(buf)
+            .and_then(|b| b.explorer.as_mut())
+            .expect("explorer");
+        ex.open = open;
+        self.explorer_render(buf);
         Ok(())
     }
 
@@ -1249,6 +1411,44 @@ mod tests {
         assert_eq!(cursor_col(&f).0, row_of(&f, b, "src"));
         keys(&mut f, "enter");
         assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
+    }
+
+    #[test]
+    fn z_keys_fold_directories() {
+        let (mut f, b) = setup();
+        std::fs::create_dir_all(root(&f).join("src/deep")).unwrap();
+        std::fs::write(root(&f).join("src/deep/x.rs"), "").unwrap();
+        goto(&mut f, b, "src");
+        keys(&mut f, "z O");
+        let all = "  docs/\n  src/\n    deep/\n      x.rs\n    lib.rs\n    main.rs\n  README.md";
+        assert_eq!(shown(&f, b), all);
+        goto(&mut f, b, "x.rs");
+        keys(&mut f, "z c");
+        assert_eq!(
+            shown(&f, b),
+            "  docs/\n  src/\n    deep/\n    lib.rs\n    main.rs\n  README.md"
+        );
+        assert_eq!(cursor_col(&f).0, row_of(&f, b, "deep"));
+        goto(&mut f, b, "lib.rs");
+        keys(&mut f, "z C");
+        assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
+        assert_eq!(cursor_col(&f).0, row_of(&f, b, "src"), "zC from inside src");
+        keys(&mut f, "z o");
+        assert_eq!(
+            shown(&f, b),
+            "  docs/\n  src/\n    deep/\n    lib.rs\n    main.rs\n  README.md"
+        );
+        keys(&mut f, "z R");
+        assert!(shown(&f, b).contains("    a.md") && shown(&f, b).contains("      x.rs"));
+        keys(&mut f, "z m");
+        assert!(shown(&f, b).contains("    a.md") && !shown(&f, b).contains("x.rs"));
+        keys(&mut f, "z m");
+        assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
+        keys(&mut f, "z r z r");
+        assert!(shown(&f, b).contains("      x.rs"));
+        keys(&mut f, "z M");
+        assert_eq!(shown(&f, b), "  docs/\n  src/\n  README.md");
+        assert!(!modified(&f, b));
     }
 
     #[test]

@@ -83,6 +83,7 @@ Any motion can take a count prefix, e.g. `3w`.
 | `za` / `zc` / `zo` | toggle / close / open the fold at the cursor |
 | `zC` / `zO` | close / open the fold at the cursor and everything inside it |
 | `zM` / `zR` | close all folds / open all folds |
+| `zm` / `zr` | close the deepest open fold level / open the shallowest closed one |
 | `gt` / `gc` / `gb` | go to the top / middle / bottom line of the view |
 | `` ` ` `` | save the position in the jumplist |
 | `` ` ``*x* | save the selections as mark *x* (also a jump; *x* shows in the sign column on the primary cursor's line). `a`–`z` are per file, other names global; marks are kept by path and survive server restarts |
@@ -298,7 +299,7 @@ After a prefix key such as `g` or `ctrl-w`, a which-key popup at the bottom righ
 
 ### UI and LSP extras
 
-- **Bufferline:** each tab is the file's path shortened fish-style (`s/c/session.rs`: relative to the space root, absolute with `~` outside it), a pin and `[+]` when modified. `alt-P` pins the buffer (pinned tabs come first), `ctrl-H` / `ctrl-L` move the tab, and a middle or right click closes it.
+- **Bufferline:** each tab is the file's name, a pin and `[+]` when modified. When several tabs share a name, each also shows its directory, dimmed and shortened fish-style (`s/c/mod.rs`: relative to the space root, absolute with `~` outside it), with more letters where one can't tell them apart (`s/ls/mod.rs`, `s/lu/mod.rs`). `alt-P` pins the buffer (pinned tabs come first), `ctrl-H` / `ctrl-L` move the tab, and a middle or right click closes it.
 - **Mouse:** a click focuses a pane and places the cursor, a double click selects the word under the pointer (like `miw`: a word, punctuation or whitespace run), a triple click its line, and a drag extends the selection; clicks on one cell within 400 ms count together. A middle click pastes the primary selection (`*`) before the clicked cell (Helix's `middle_click_paste`); a right click in a pane does nothing. The wheel scrolls the pane under the pointer. `:set mouse=off` (or `space u m`) releases the mouse to the terminal emulator, so its own selection works without shift-drag; `:set mouse` captures it again.
 - **Breadcrumbs:** `:set winbar` puts `path ❯ symbol ❯ symbol` atop each file pane (tree-sitter nodes with a `name` field); `space ;` picks one to jump to. Lua: `neo.breadcrumbs()`.
 - **Toasts:** `neo.toast(msg, { level, title, timeout })` shows a box top-right; LSP info/warning messages arrive as toasts and `$/progress` shows bottom-right. `space n` dismisses, `space N` lists the history. `dd(...)` toasts inspected values, `bt()` a traceback, `dc(...)` pastes them below the cursor line, `ds(...)` shows them in a float.
@@ -362,15 +363,16 @@ Paths are relative to the file that has the `include`; `~`, `$VAR` and `${VAR}` 
 | `cursorline` | on/off | off | highlight the cursor's line (`CursorLine`) in the focused pane outside Insert mode; explorer panes always do |
 | `list` | on/off | off | show invisible whitespace characters (`listchars`, `Whitespace` / `NonText`) |
 | `listchars` | string | `tab:> ,trail:-,nbsp:+` | markers for `list`: `tab` (2–3 chars), `trail`, `nbsp`, `extends`, `precedes` |
-| `signcolumn` | `auto`/`yes`/`no` | `auto` | the gutter reads `fold \| signs \| number \| git`: a 1-cell fold column (`›` closed fold, `⌄` the open fold starting on the cursor's line; needs `foldenable`), the 2-cell sign column (marks, diagnostics, extmark signs) and a 1-cell git column (`sign_pos = "right"` signs). `yes` reserves all three; `auto` shows each while it has content (closed folds, signs, right signs); `no` hides them |
+| `signcolumn` | `auto`/`yes`/`no` | `auto` | the gutter reads `signs \| number \| git \| fold`: the 2-cell sign column (diagnostics, marks, extmark signs), a 1-cell git column (`sign_pos = "right"` signs) and a 2-cell fold column (an icon, `›` closed or `⌄` open, on each fold's first line, and a space; icons need `foldenable`). `yes` reserves all three; `auto` shows each while it has content (signs, right signs, folds), the fold column with the git column too; `no` hides them |
 | `wrap` | on/off | off | soft-wrap long lines onto continuation rows instead of horizontal scrolling (`gj`/`gk` move by display row) |
 | `linebreak` | on/off | off | when wrapping, break at whitespace where it fits instead of mid-word |
 | `breakindent` | on/off | off | indent wrapped continuation lines to the line's indent |
 | `foldenable` | on/off | on | enable folding; closed folds hide their lines behind their first line |
+| `fold_icons_cursorline` | on/off | off | show fold icons on the cursor's line only |
 | `foldmethod` | `indent`/`syntax` | `indent` | fold ranges from indentation, or from `@fold` captures in `folds.scm` |
 | `foldlevel` | 0-99 | 99 | folds deeper than this start closed (99: all open; `zM` closes all, `zR` opens all) |
 | `sticky_context` | 0-20 | 0 | pinned fold-ancestor lines above the cursor view (0: off) |
-| `indent_guides` | on/off | on | vertical guides on indent steps (`SnacksIndent1`..`8`; the cursor block's guide is `SnacksIndentScope1`..`8`); also `[filetype.options.<lang>]` / `neo.bo` |
+| `indent_guides` | on/off | on | vertical guides on indent steps, except the first column (`SnacksIndent1`..`8`; the cursor block's guide is `SnacksIndentScope1`..`8`); also `[filetype.options.<lang>]` / `neo.bo` |
 | `rainbow_delimiters` | on/off | off | colour `@punctuation.bracket` spans by nesting depth (`RainbowDelimiterRed`/`Yellow`/`Blue`/`Orange`/`Green`/`Violet`/`Cyan`) |
 | `nerd_font` | on/off | off | draw [Nerd Font](https://www.nerdfonts.com) icons: devicons in the explorer and the `filename_first` files picker, folder, git status, branch, pin, lock and completion-kind icons, todo signs. Off, each has a plain stand-in (`▾`/`▸` folders, no file icon, git status letters `A`/`D`/`R`/`U`, `git:`, `^`, `[RO]`, `[sudo]`, kind names, `●`). There's no reliable way to ask a terminal which font it uses, so turn it on yourself: `nerd_font = true` under `[options]` in `config.toml`, or `neo.o.nerd_font = true` in `init.lua` |
 | `scrollbar` | on/off | on | a scrollbar on the pane's right edge showing the visible window (`ScrollbarThumb`), hidden while the buffer fits |
@@ -736,7 +738,7 @@ The functions underneath (like the plugin API, they need a window):
 |---|---|
 | `neo.buf.create{ name?, lines?, readonly?, keep? }` | a scratch buffer (never "modified"); returns its id. Without `keep` it goes when no pane shows it |
 | `neo.buf.set_lines(buf, lines)` / `neo.buf.lines(buf, first?, last?)` | replace a scratch buffer's lines / read any buffer's lines (`0` for focused; rows `[first, last)`, default all) |
-| `neo.buf.set_extmark(buf, ns, row, col, opts?)` | add or update an extmark (`0` for focused, returns its id). `opts`: `id`, `end_row`, `end_col`, `hl_group`, `priority` (default `4096`), `sign_text` (1–2 cells), `sign_hl_group`, `sign_pos` (`"left"` default: the sign column left of the numbers; `"right"`: the 1-cell git column right of them, `sign_text` must be 1 cell), `number_hl_group`, `line_hl_group`, `virt_text = { {text, hl?}, … }` (placed by `virt_text_pos`: `"eol"` default, `"inline"` at the mark pushing following text right, or `"overlay"` replacing the text there), `virt_lines = { { {text, hl?}, … }, … }` (extra rows below the mark's line) |
+| `neo.buf.set_extmark(buf, ns, row, col, opts?)` | add or update an extmark (`0` for focused, returns its id). `opts`: `id`, `end_row`, `end_col`, `hl_group`, `priority` (default `4096`), `sign_text` (1–2 cells), `sign_hl_group`, `sign_pos` (`"left"` default: the sign column left of the numbers; `"right"`: the git column right of them, `sign_text` must be 1 cell), `number_hl_group`, `line_hl_group`, `virt_text = { {text, hl?}, … }` (placed by `virt_text_pos`: `"eol"` default, `"inline"` at the mark pushing following text right, or `"overlay"` replacing the text there), `virt_lines = { { {text, hl?}, … }, … }` (extra rows below the mark's line) |
 | `neo.buf.del_extmark(buf, ns, id)` / `neo.buf.clear_namespace(buf, ns, first?, last?)` | remove one extmark / clear `ns` marks (or all namespaces for `0`) starting in rows `[first, last)` |
 | `neo.buf.get_extmarks(buf, ns, first?, last?)` | list marks (`{ id, ns, row, col, end_row, end_col }`) in `ns` (or all for `0`) starting in rows `[first, last)` |
 | `neo.buf.keys(buf, mode, keys, fn \| action \| false)` | bind keys in that buffer only (`"normal"`, `"insert"`, `"extend"`) |
@@ -797,6 +799,7 @@ Keys in the explorer, besides the usual ones:
 | `enter` | open the selected files (each selection's lines; the primary one is shown), else fold or unfold the selected directories |
 | `alt-enter` | open the selected files, whole, in a [multibuffer](#multibuffers) |
 | `F` | filter: type to show only matching files inside their directories, in a box at the top with the match count; matches are highlighted in the names. `enter` keeps the filter and acts on the cursor's line (on a directory it goes back to the tree with it unfolded); `esc` clears the filter |
+| `za` `zc` `zo` `zC` `zO` `zM` `zR` `zm` `zr` | fold directories like editor folds (from a file, `zc` closes its directory) |
 | `backspace` | move the root up a directory |
 | `alt-h` / `alt-i` / `alt-r` | show or hide dotfiles / gitignored entries; switch the filter between fuzzy and regex (also while typing the filter; the box title shows `h`, `i`, `r` when on) |
 | `alt-z` | put directories holding only a directory on one line, or not |

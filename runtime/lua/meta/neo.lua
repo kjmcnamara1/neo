@@ -28,6 +28,7 @@
 ---@field list boolean
 ---@field listchars string
 ---@field signcolumn "auto" | "yes" | "no"
+---@field fold_icons_cursorline boolean
 ---@field clipboard "none" | "unnamedplus" | "yank_only"
 ---@field commentstring string
 ---@field indent_guides boolean

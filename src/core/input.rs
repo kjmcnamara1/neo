@@ -1829,7 +1829,7 @@ mod tests {
             .completion
             .as_ref()
             .unwrap();
-        assert_eq!(c.items.len(), 2);
+        assert_eq!(c.items.len(), 3);
         assert_eq!(c.items[0].text, "cursorline");
         let second = c.items[1].text.clone();
         assert_eq!(second, "cursorblink");

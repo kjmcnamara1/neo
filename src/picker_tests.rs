@@ -292,7 +292,7 @@ fn options_picker_lists_toggles_edits_and_steps() {
         name: "cursorline".into(),
         value: "false".into(),
     });
-    typed(&mut f, "'cursorline");
+    typed(&mut f, "^cursorline");
     assert_eq!(f.text().lines().count(), 1);
     assert!(f.text().contains("false"));
     keys(&mut f, "enter");

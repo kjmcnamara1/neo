@@ -44,6 +44,13 @@ All notable changes to neo are documented here. The format is based on
 - A `mouse` option (default on; `space u m` toggles it): `:set mouse=off`
   releases the mouse to the terminal emulator so its own selection works
   without shift-drag.
+- `zm` / `zr` close the deepest open fold level / open the shallowest closed
+  one.
+- Explorer directories fold with the editor's fold keys: `za`/`zc`/`zo` on a
+  directory (or, from inside one, its enclosing directory), `zC`/`zO` its
+  whole subtree, `zM`/`zR` everything, `zm`/`zr` a level at a time. All but
+  `za`/`zc`/`zo` need a written explorer; `zO`/`zR` stop after 2000
+  directories.
 - `[include] files` and `[include.optional] files` in `config.toml` split the
   config over several files (relative to the including file; `~`, `$VAR`
   expand, globs like `conf.d/*.toml` match in path order), merged in list
@@ -80,12 +87,15 @@ All notable changes to neo are documented here. The format is based on
 
 - `pin_buffer` moved from `alt-p` to `alt-P`; `alt-p` is now
   `select_prev_sibling`.
-- The gutter reads `fold | signs | number | git`. A 1-cell fold column left
-  of the signs shows `›` on closed folds and `⌄` on an open fold starting on
-  the cursor's line. Extmark signs set with `sign_pos = "right"` go in a
-  1-cell git column right of the line numbers, and gitsigns uses it.
-  `signcolumn` governs all three columns (`auto` shows each one only while it
-  has content), and the `FoldColumn` group colours the markers.
+- The gutter reads `signs | number | git | fold`. Extmark signs set with
+  `sign_pos = "right"` go in a 1-cell git column right of the line numbers,
+  and gitsigns uses it. A 2-cell fold column after it shows `›` on closed
+  folds and `⌄` on open ones, or only the cursor line's with the new
+  `fold_icons_cursorline` option (default off). `signcolumn` governs all
+  three columns (`auto` shows each one only while it has content, and the
+  fold column whenever the git column shows), and the `FoldColumn` group
+  colours the icons.
+- Indent guides are no longer drawn in the first text column.
 
 - Nerd Font glyphs are opt-in: the new `nerd_font` option (default off)
   gates devicons, folder, git, branch, pin, lock and completion-kind icons
@@ -95,9 +105,11 @@ All notable changes to neo are documented here. The format is based on
   `scripts/nerd-glyphs.sh` lists every glyph left in the source.
 - `g n`/`g p` (`:bn`/`:bp`) cycle through buffers in the bufferline's tab
   order (pinned tabs first, then moved tabs), not the order they were opened.
-- The bufferline is plain: each tab is the file's path shortened fish-style
-  (`s/c/session.rs`, relative to the space root, absolute with `~` for home
-  outside it), without devicons or diagnostic counts.
+- The bufferline is plain: each tab is the file's name, without devicons or
+  diagnostic counts. Tabs that share a name also show their directory, dimmed
+  and shortened fish-style (`s/c/mod.rs`, relative to the space root, absolute
+  with `~` for home outside it), with more letters where one can't tell them
+  apart (`s/ls/mod.rs`, `s/lu/mod.rs`).
 - The statusline is the window's last row, and the message row is gone while
   there is nothing to show: the panes get that row back, and a message, the
   `:`/`/` prompt or a confirm draw over the panes' last row, right above the

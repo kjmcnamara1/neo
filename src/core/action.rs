@@ -402,6 +402,10 @@ pub enum FoldOp {
     OpenSubtree,
     CloseAll,
     OpenAll,
+    /// `zm`: close the deepest open level.
+    More,
+    /// `zr`: open the shallowest closed level.
+    Less,
 }
 
 /// A syntax-tree selection move (Helix's `expand_selection` …).
@@ -684,10 +688,8 @@ impl Session {
                 };
                 self.apply_view_update(w, focus, u);
             }
-            Action::Fold(op) => {
-                self.fold_op(w, op);
-            }
             Action::SelectNode(op) => self.select_node(w, op, count)?,
+            Action::Fold(op) => self.fold_op(w, op).map_err(failed)?,
             Action::GotoWindow(align) => {
                 let Some(u) = self
                     .focused_viewport(w)
@@ -2326,16 +2328,19 @@ impl Session {
     /// A `z*` fold operation on the focused pane. Materialises the
     /// pane's derived folds first; closing a fold the cursor sits
     /// inside moves the cursor to the fold's start line.
-    fn fold_op(&mut self, w: WindowId, op: FoldOp) {
+    fn fold_op(&mut self, w: WindowId, op: FoldOp) -> Result<(), String> {
         let focus = self.focused_pane_id(w);
         let Some(pane_buf) = self.pane(focus).map(|p| p.buffer) else {
-            return;
+            return Ok(());
         };
+        if self.buffer(pane_buf).is_some_and(|b| b.explorer.is_some()) {
+            return self.explorer_fold(w, op);
+        }
         let options = self.buffer_options(w, pane_buf);
         let folds = self.all_fold_ranges(pane_buf, &options);
         let ranges = &folds.ranges;
         if ranges.is_empty() {
-            return;
+            return Ok(());
         }
         self.materialize_folds(focus, &options);
         let v = self.view(w);
@@ -2353,6 +2358,23 @@ impl Session {
             match op {
                 FoldOp::CloseAll => pane.folded = ranges.to_vec(),
                 FoldOp::OpenAll => pane.folded.clear(),
+                FoldOp::More | FoldOp::Less => {
+                    // The level shown now: just above the shallowest closed fold.
+                    let level = folds
+                        .levels
+                        .iter()
+                        .zip(ranges)
+                        .filter(|(_, r)| pane.folded.contains(r))
+                        .map(|(l, _)| l - 1)
+                        .min()
+                        .unwrap_or(folds.depth);
+                    let level = if op == FoldOp::More {
+                        level.saturating_sub(1)
+                    } else {
+                        (level + 1).min(folds.depth)
+                    };
+                    pane.folded = folds.deeper_than(level);
+                }
                 FoldOp::Toggle | FoldOp::Close | FoldOp::Open => {
                     if let Some(target) = crate::core::fold::innermost_at(ranges, line) {
                         let closed = pane.folded.contains(&target);
@@ -2390,7 +2412,7 @@ impl Session {
         // Cursors a freshly closed fold hides move to its start line.
         let folded = self.effective_closed_folds(focus, &options);
         if folded.is_empty() {
-            return;
+            return Ok(());
         }
         let pane = self.pane_mut(focus).expect("focused pane exists");
         let sel = pane.selection.clone();
@@ -2419,6 +2441,7 @@ impl Session {
         if moved {
             pane.selection = Selection::new(ranges_out, primary_idx);
         }
+        Ok(())
     }
 
     /// `gj`/`gk` with wrap on: each range steps `count` Display Rows
