@@ -58,7 +58,6 @@ All notable changes to neo are documented here. The format is based on
   `cwd`), so formatters reading stdin find their config: `taplo` now respects
   a `.taplo.toml` next to or above the file.
 
-
 ## [0.3.0] - 2026-12-22
 
 ### Added
