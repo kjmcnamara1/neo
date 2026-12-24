@@ -4,7 +4,7 @@
 
 - [x] Plan 15: async Lua and a responsive server thread (`docs/superpowers/plans/2026-12-15-neo-plan-15-async-lua.md`).
 - [x] Plan 16: cheap scrolling, terminal scroll ops + incremental pane render (`docs/superpowers/plans/2026-12-15-neo-plan-16-scroll-redraw.md`).
-- [ ] Scrollable popups: the which-key box cuts off entries past the window height.
+- [x] Scrollable popups: the which-key box cuts off entries past the window height.
 - [x] Expand `~` in paths, for `:` path completion and the path commands (`:e`, `:w`, …).
 - [x] Completion for the `/` and `?` search prompts.
 - [x] Undercurl and underline colour (`sp`) in `Style`, so diagnostics can draw a coloured squiggle instead of a plain underline.
