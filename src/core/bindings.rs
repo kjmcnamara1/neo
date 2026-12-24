@@ -1,4 +1,4 @@
-use crate::core::action::{Action, Align, Case, FoldOp, InsertPos};
+use crate::core::action::{Action, Align, Case, FoldOp, InsertPos, NodeOp};
 use crate::core::diagnostic::DiagJump;
 use crate::core::key::{Key, KeyCode};
 use crate::core::keymap::{Binding, CharAction, Keymap};
@@ -245,6 +245,19 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ),
     ("fold_close_all", "Close every fold"),
     ("fold_open_all", "Open every fold"),
+    (
+        "expand_selection",
+        "Expand the selections to the enclosing syntax node",
+    ),
+    (
+        "shrink_selection",
+        "Shrink the selections back, or to the first child node",
+    ),
+    ("select_next_sibling", "Select the next sibling syntax node"),
+    (
+        "select_prev_sibling",
+        "Select the previous sibling syntax node",
+    ),
     ("goto_window_top", "Go to the view's top line"),
     ("goto_window_center", "Go to the view's middle line"),
     ("goto_window_bottom", "Go to the view's bottom line"),
@@ -510,6 +523,10 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "fold_open_subtree" => act(Action::Fold(FoldOp::OpenSubtree)),
         "fold_close_all" => act(Action::Fold(FoldOp::CloseAll)),
         "fold_open_all" => act(Action::Fold(FoldOp::OpenAll)),
+        "expand_selection" => act(Action::SelectNode(NodeOp::Expand)),
+        "shrink_selection" => act(Action::SelectNode(NodeOp::Shrink)),
+        "select_next_sibling" => act(Action::SelectNode(NodeOp::Next)),
+        "select_prev_sibling" => act(Action::SelectNode(NodeOp::Prev)),
         "goto_window_top" => act(Action::GotoWindow(Align::Top)),
         "goto_window_center" => act(Action::GotoWindow(Align::Center)),
         "goto_window_bottom" => act(Action::GotoWindow(Align::Bottom)),
@@ -712,6 +729,10 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Normal, "z O", "fold_open_subtree"),
     (Scope::Normal, "z M", "fold_close_all"),
     (Scope::Normal, "z R", "fold_open_all"),
+    (Scope::Normal, "alt-o", "expand_selection"),
+    (Scope::Normal, "alt-i", "shrink_selection"),
+    (Scope::Normal, "alt-n", "select_next_sibling"),
+    (Scope::Normal, "alt-p", "select_prev_sibling"),
     (Scope::Normal, "g t", "goto_window_top"),
     (Scope::Normal, "g c", "goto_window_center"),
     (Scope::Normal, "g b", "goto_window_bottom"),
@@ -752,7 +773,7 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Normal, "ctrl-w =", "equalize_panes"),
     (Scope::Normal, "ctrl-w z", "zoom_pane"),
     (Scope::Normal, "alt-m", "zoom_pane"),
-    (Scope::Normal, "alt-p", "pin_buffer"),
+    (Scope::Normal, "alt-P", "pin_buffer"),
     (Scope::Normal, "] ]", "goto_next_reference"),
     (Scope::Normal, "[ [", "goto_prev_reference"),
     (Scope::Normal, "ctrl-H", "move_tab_left"),

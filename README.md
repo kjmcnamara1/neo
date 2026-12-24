@@ -100,6 +100,8 @@ neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.ne
 | `v` | toggle Extend mode, where motions extend the selection (`Esc` leaves it) |
 | `x` | select the whole line, then grow by a line below (above for a backward selection; count: that many lines) |
 | `X` / `alt-x` | grow each selection over its lines in steps: from the first non-blank to the line end, from the line start, then with the line ending / shrink to the whole lines inside |
+| `alt-o` / `alt-i` | expand each selection to the enclosing syntax node / shrink it back (undoing `alt-o`), else to the node's first child |
+| `alt-n` / `alt-p` | select the next / previous sibling syntax node (the parent's when there is none) |
 | `%` | select the whole file (in a terminal with an active command line, the first `%` selects only the scrollback or the command line, and `%%` selects both) |
 | `;` | collapse the selection to the cursor |
 | `alt-;` | flip the selection's direction |
@@ -293,7 +295,7 @@ After a prefix key such as `g` or `ctrl-w`, a which-key popup at the bottom righ
 
 ### UI and LSP extras
 
-- **Bufferline:** each tab is the file's path shortened fish-style (`s/c/session.rs`: relative to the space root, absolute with `~` outside it), a pin and `[+]` when modified. `alt-p` pins the buffer (pinned tabs come first), `ctrl-H` / `ctrl-L` move the tab, and a middle or right click closes it.
+- **Bufferline:** each tab is the file's path shortened fish-style (`s/c/session.rs`: relative to the space root, absolute with `~` outside it), a pin and `[+]` when modified. `alt-P` pins the buffer (pinned tabs come first), `ctrl-H` / `ctrl-L` move the tab, and a middle or right click closes it.
 - **Breadcrumbs:** `:set winbar` puts `path ❯ symbol ❯ symbol` atop each file pane (tree-sitter nodes with a `name` field); `space ;` picks one to jump to. Lua: `neo.breadcrumbs()`.
 - **Toasts:** `neo.toast(msg, { level, title, timeout })` shows a box top-right; LSP info/warning messages arrive as toasts and `$/progress` shows bottom-right. `space n` dismisses, `space N` lists the history. `dd(...)` toasts inspected values, `bt()` a traceback, `dc(...)` pastes them below the cursor line, `ds(...)` shows them in a float.
 - **Which-key:** `f1` lists this context's keys, `shift-f1` every binding. Lua bindings take labels: `neo.keys.normal["space x"] = { group = "extras" }`, `neo.keys.normal["space x a"] = { fn, desc = "do it" }`.
