@@ -6,6 +6,8 @@ All notable changes to neo are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
 ### Added
 
 - Helix's shell commands: `|` pipes each selection through a shell command and
