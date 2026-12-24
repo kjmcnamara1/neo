@@ -72,7 +72,7 @@
 
 ## LSP
 
-- [ ] Formatting
+- [x] Formatting
   - toml files not autoformatting
   - .taplo.toml not being respected (e.g. mise dir)
 

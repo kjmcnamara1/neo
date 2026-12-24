@@ -1,6 +1,7 @@
 -- External formatters (conform.nvim style). Each filetype lists
 -- formatters; the first one that runs formats the buffer by piping its
--- text through the command (`$FILENAME` in args is the buffer's path).
+-- text through the command (`$FILENAME` in args is the buffer's path), in
+-- the file's directory unless the formatter sets `cwd`.
 -- Without a formatter for the filetype, `format()` falls back to LSP.
 --
 --   require("neo.format").setup {
@@ -144,7 +145,15 @@ local function format_coro(buf_id, path, opts)
         return path or ""
       end))
     end
-    local res = async.system(cmd, { stdin = text, cwd = spec.cwd, timeout_ms = opts.timeout_ms })
+    -- In the file's directory by default, where formatters look for their
+    -- config (`.taplo.toml`, `rustfmt.toml`, …) when reading stdin.
+    local dir = path and path:match("^(.*)/[^/]*$")
+    local cwd = spec.cwd or (dir == "" and "/" or dir)
+    local res = async.system(cmd, { stdin = text, cwd = cwd, timeout_ms = opts.timeout_ms })
+    if res.error and cwd and not spec.cwd then
+      -- The directory may not exist yet: run from the default one.
+      res = async.system(cmd, { stdin = text, timeout_ms = opts.timeout_ms })
+    end
     if res.error then
       -- Not installed: try the next one.
     elseif res.timed_out then

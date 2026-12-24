@@ -277,6 +277,31 @@ fn external_formatter_runs_on_save_and_space_f() {
 }
 
 #[test]
+fn external_formatter_runs_in_the_files_directory() {
+    let mut f = ux("");
+    let dir = f.root().join("sub");
+    std::fs::create_dir(&dir).unwrap();
+    // Like taplo finding `.taplo.toml`: the formatter reads config from its cwd.
+    std::fs::write(dir.join("marker"), "from-config\n").unwrap();
+    let p = dir.join("a.sh");
+    std::fs::write(&p, "x\n").unwrap();
+    f.do_(crate::core::action::Action::OpenFile {
+        path: p.clone(),
+        force: false,
+    });
+    lua(
+        &mut f,
+        r#"require("neo.format").setup {
+             formatters = { cfg = { cmd = { "cat", "marker" } } },
+             formatters_by_ft = { bash = { "cfg" } },
+           }"#,
+    );
+    f.do_(crate::core::action::Action::Write { path: None });
+    run_jobs(&mut f);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "from-config\n");
+}
+
+#[test]
 fn external_formatter_edge_cases_abort_no_format_second_write_and_wq() {
     let mut f = ux("");
     let p = f.root().join("b.sh");

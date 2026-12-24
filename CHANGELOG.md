@@ -40,6 +40,10 @@ All notable changes to neo are documented here. The format is based on
 
 - `o`/`O` open a line after the last / before the first line of each
   selection, not next to its cursor.
+- External formatters run in the file's directory (unless the formatter sets
+  `cwd`), so formatters reading stdin find their config: `taplo` now respects
+  a `.taplo.toml` next to or above the file.
+
 
 ## [0.3.0] - 2026-12-22
 
