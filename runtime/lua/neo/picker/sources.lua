@@ -469,9 +469,56 @@ M.options = {
   },
 }
 
+-- Every action: name, description, the `:` commands and keys that run it.
+-- Confirm runs it (an action that reads a typed key says so instead).
+M.actions = {
+  title = "Actions",
+  layout = { float = { width = 0.8, height = 0.7 }, "list" },
+  items = function()
+    local acts = neo.actions()
+    local name_w, cmd_w = 0, 0
+    local rows = {}
+    for _, a in ipairs(acts) do
+      local cmds = {}
+      for _, c in ipairs(a.commands) do
+        cmds[#cmds + 1] = ":" .. c
+      end
+      local keys = {}
+      for _, k in ipairs(a.keys) do
+        keys[#keys + 1] = k.mode == "normal" and k.keys or (k.mode .. ":" .. k.keys)
+      end
+      local row = { action = a, cmds = table.concat(cmds, " "), keys = table.concat(keys, "  ") }
+      name_w = math.max(name_w, #a.name)
+      cmd_w = math.max(cmd_w, #row.cmds)
+      rows[#rows + 1] = row
+    end
+    local out = {}
+    for _, r in ipairs(rows) do
+      local a = r.action
+      out[#out + 1] = {
+        segments = {
+          { a.name .. string.rep(" ", name_w - #a.name + 2), "PickerKind" },
+          { a.desc .. "  " },
+          { r.cmds .. (r.cmds ~= "" and "  " or ""), "PickerDir" },
+          { r.keys, "Special" },
+        },
+        name = a.name,
+      }
+    end
+    return out
+  end,
+  confirm = function(p, item)
+    p:close()
+    if item and item.name and not pcall(neo.action, item.name) then
+      neo.notify(item.name .. " needs a key")
+    end
+  end,
+}
+
 -- Every bound key sequence; confirm runs its action (or Lua function).
 M.keymaps = {
   title = "Keymaps",
+  layout = { float = { width = 0.8, height = 0.7 }, "list" },
   items = function()
     local maps = neo.keymaps()
     local key_w = 0

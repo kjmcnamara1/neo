@@ -1100,3 +1100,38 @@ fn scroll_down_emits_scroll_op_with_few_cells() {
     c.recv_until_exit().unwrap();
     h.join().unwrap().unwrap();
 }
+
+#[test]
+fn restart_tells_the_client_its_space_and_restores_unsaved_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("s.sock");
+    let state = tmp.path().join("t.json");
+    let mut server = Server::bind(&sock, "t").unwrap();
+    server.persist_to(state.clone());
+    let h = std::thread::spawn(move || server.run());
+    let a = proj(tmp.path(), "a");
+    let mut c = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
+    c.expect_draw();
+    c.send_keys("iunsaved");
+    c.send_key(esc());
+    c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("unsaved")));
+    c.send_keys(":restart\r");
+    let space = loop {
+        match read_msg::<ServerMsg>(&mut c.stream) {
+            Ok(Some(ServerMsg::Restart { space })) => break space,
+            Ok(Some(ServerMsg::Exit { .. })) | Ok(None) => panic!("exit before restart"),
+            Ok(Some(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+    };
+    assert!(c.recv_until_exit().is_ok());
+    h.join().unwrap().unwrap();
+    assert!(!sock.exists());
+
+    // The client re-runs `neo --space <space>` against a fresh server.
+    let mut server = Server::bind(&sock, "t").unwrap();
+    server.persist_to(state);
+    let _h = std::thread::spawn(move || server.run());
+    let mut c = TestClient::connect(&sock, &a, SpaceRequest::Named(space), &[]);
+    c.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("unsaved")));
+}

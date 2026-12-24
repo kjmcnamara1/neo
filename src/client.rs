@@ -227,7 +227,7 @@ pub fn connect_or_spawn(session: &str, socket: &Path) -> anyhow::Result<UnixStre
         .append(true)
         .open(&log)
         .with_context(|| format!("cannot open {}", log.display()))?;
-    let exe = std::env::current_exe().context("cannot locate neo executable")?;
+    let exe = current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.args(["--server", "--session", session])
         .stdin(Stdio::null())
@@ -961,7 +961,7 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
         multi_cursors,
     };
     write_msg(&mut writer, &hello)?;
-    run_loop(
+    let restart = run_loop(
         width,
         height,
         palette,
@@ -972,7 +972,46 @@ pub fn run(args: ClientArgs) -> anyhow::Result<()> {
         move || {
             let _ = shutdown_handle.shutdown(Shutdown::Both);
         },
-    )
+    )?;
+    match restart {
+        Some(space) => Err(reexec(&args.session, &space, &args.set)),
+        None => Ok(()),
+    }
+}
+
+/// Replaces this client with a fresh `neo --session S --space SPACE`, which
+/// spawns the new server (from the binary on disk now, so a rebuilt neo
+/// takes over) and reattaches to the space's restored window. Returns only
+/// on failure.
+fn reexec(session: &str, space: &str, set: &[String]) -> anyhow::Error {
+    use std::os::unix::process::CommandExt;
+    let exe = match current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return e,
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(["--session", session, "--space", space]);
+    for s in set {
+        cmd.args(["--set", s]);
+    }
+    anyhow::Error::new(cmd.exec()).context("cannot restart neo")
+}
+
+/// This executable's path. After a rebuild replaced the binary, Linux
+/// reports the old inode as `<path> (deleted)`: the new file at `<path>` is
+/// the one to run.
+fn current_exe() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe().context("cannot locate neo executable")?;
+    if !exe.exists()
+        && let Some(live) = exe
+            .to_str()
+            .and_then(|s| s.strip_suffix(" (deleted)"))
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+    {
+        return Ok(live);
+    }
+    Ok(exe)
 }
 
 /// Connects directly to a remote `neo` server over interactive SSH (`neo --remote`).
@@ -1046,7 +1085,8 @@ pub fn run_remote(args: RemoteClientArgs) -> anyhow::Result<()> {
     {
         let _ = c.wait();
     }
-    res
+    // A restarted remote server is not followed: run `neo --remote` again.
+    res.map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1059,7 +1099,7 @@ fn run_loop<R, W>(
     mut reader: R,
     mut writer: W,
     on_input_exit: impl FnOnce() + Send + 'static,
-) -> anyhow::Result<()>
+) -> anyhow::Result<Option<String>>
 where
     R: Read + Send + 'static,
     W: Write + Send + 'static,
@@ -1116,6 +1156,8 @@ where
     let mut grid_width = width;
     let mut shown_extra: Vec<(u16, u16)> = Vec::new();
     let mut shown_extra_colors = (Color::Reset, Color::Reset);
+    // Set by `ServerMsg::Restart`: the space to reattach to once the server is gone.
+    let mut restart: Option<String> = None;
     loop {
         match read_msg::<ServerMsg>(&mut reader) {
             Ok(Some(ServerMsg::Draw {
@@ -1182,14 +1224,19 @@ where
             Ok(Some(ServerMsg::Spaces { .. } | ServerMsg::SwitchPeer(_))) => {}
             Ok(Some(ServerMsg::DetachClient)) => {
                 restore_terminal();
-                return Ok(());
+                return Ok(None);
             }
+            Ok(Some(ServerMsg::Restart { space })) => restart = Some(space),
             Ok(Some(ServerMsg::Exit { error })) => {
                 restore_terminal();
                 return match error {
                     Some(e) => Err(anyhow!(e)),
-                    None => Ok(()),
+                    None => Ok(restart),
                 };
+            }
+            Ok(None) | Err(_) if restart.is_some() => {
+                restore_terminal();
+                return Ok(restart);
             }
             Ok(None) | Err(_) => {
                 restore_terminal();

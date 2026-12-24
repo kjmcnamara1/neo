@@ -1,8 +1,11 @@
 //! What survives a server restart (`kill-server`, a reboot): each space, its
 //! windows' tiled layouts, what every pane shows and where its cursor is,
 //! the text of unsaved buffers, and marks. Terminals restart their shell or
-//! command in their last directory. Panels, undo history, `:set` options
-//! and terminal scrollback are not kept.
+//! command in their last directory. Panels, `:set` options and terminal
+//! scrollback are not kept. Undo history is not in the snapshot: with
+//! `undofile` (default on) each file's history goes to its own undo file
+//! under `<state_dir>/undo/`, reloaded only while the file's text still
+//! matches the saved hash.
 
 use std::collections::HashMap;
 use std::io::Write;

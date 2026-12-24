@@ -450,6 +450,9 @@ pub struct Session {
     /// Languages, queries and the parser shared by every buffer's syntax.
     pub(crate) syntax: SyntaxLoader,
     config_dir: Option<PathBuf>,
+    /// The config files as they were at the last read (`config_stamp`): a
+    /// different stamp reloads the config (`check_config_changes`).
+    config_stamp: Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)>,
     site_dir: Option<PathBuf>,
     /// Where the plugin manager clones git plugins (`neo.plugins` root).
     plugins_dir: Option<PathBuf>,
@@ -548,6 +551,8 @@ pub struct Session {
     next_id: u64,
     detach_seq: u64,
     finished: bool,
+    /// Set by `:restart`: the server tells local clients to re-run `neo`.
+    restarting: bool,
 }
 
 impl Session {
@@ -571,6 +576,7 @@ impl Session {
             hl_namespaces: Vec::new(),
             syntax: SyntaxLoader::new(),
             config_dir: None,
+            config_stamp: Vec::new(),
             site_dir: None,
             plugins_dir: None,
             state_dir: None,
@@ -627,6 +633,7 @@ impl Session {
             next_id: 1,
             detach_seq: 0,
             finished: false,
+            restarting: false,
         }
     }
 
@@ -1620,6 +1627,40 @@ impl Session {
         self.update_syntax();
     }
 
+    /// Whether the server should poll the disk: file buffers to reload, or
+    /// a config directory to watch.
+    pub fn wants_disk_check(&self) -> bool {
+        self.config_dir.is_some() || self.has_file_buffers()
+    }
+
+    /// Reloads the config, as `:reload-config` does, when `config.toml`,
+    /// `init.lua` or a file under `lua/` or `themes/` changed (or appeared
+    /// or went away) since the last read. Every attached window gets the
+    /// outcome on its message line.
+    pub fn check_config_changes(&mut self) {
+        let Some(dir) = self.config_dir.as_deref() else {
+            return;
+        };
+        if self.in_lua || config_stamp(dir) == self.config_stamp {
+            return;
+        }
+        let errors = self.read_config(false);
+        let (text, error) = match errors.is_empty() {
+            true => ("config reloaded (changed on disk)".to_string(), false),
+            false => (errors.join("; "), true),
+        };
+        let windows: Vec<WindowId> = self
+            .windows
+            .values()
+            .filter(|w| w.detached_at.is_none())
+            .map(|w| w.id)
+            .collect();
+        for w in windows {
+            self.set_message(w, text.clone(), error);
+        }
+        self.update_syntax();
+    }
+
     pub(crate) fn reload_config(&mut self, w: WindowId) {
         let errors = self.read_config(false);
         if errors.is_empty() {
@@ -1644,6 +1685,8 @@ impl Session {
         let Some(dir) = self.config_dir.clone() else {
             return vec!["config: no config directory".to_string()];
         };
+        // Taken before reading, so a write during the read reloads again.
+        self.config_stamp = config_stamp(&dir);
         let mut errors = Vec::new();
         let mut remember =
             |slot: &mut Option<String>, label: &str, result: Result<(), String>| match result {
@@ -3740,6 +3783,17 @@ impl Session {
         Ok(())
     }
 
+    /// Stops the server for a restart: no unsaved-changes check, since the
+    /// snapshot keeps unsaved text, and clean buffers keep their undo files.
+    pub fn restart(&mut self) {
+        let _ = self.try_shutdown(true);
+        self.restarting = true;
+    }
+
+    pub fn is_restarting(&self) -> bool {
+        self.restarting
+    }
+
     pub fn quit(&mut self) {
         self.finished = true;
     }
@@ -4215,6 +4269,38 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
             (std::fs::canonicalize(a), std::fs::canonicalize(b)),
             (Ok(x), Ok(y)) if x == y
         )
+}
+
+/// What `check_config_changes` compares: each config file's mtime and size,
+/// `None` for a missing `config.toml`/`init.lua`. Files under `lua/` and
+/// `themes/` are listed in path order, so one added or removed changes it.
+fn config_stamp(dir: &Path) -> Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() && depth < 8 => walk(&p, out, depth + 1),
+                Ok(_) => out.push(p),
+                Err(_) => {}
+            }
+        }
+    }
+    let mut paths = vec![dir.join("config.toml"), dir.join("init.lua")];
+    let mut nested = Vec::new();
+    walk(&dir.join("lua"), &mut nested, 0);
+    walk(&dir.join("themes"), &mut nested, 0);
+    nested.sort();
+    paths.extend(nested);
+    paths
+        .into_iter()
+        .map(|p| {
+            let meta = crate::core::buffer::file_meta(&p);
+            (p, meta)
+        })
+        .collect()
 }
 
 #[cfg(test)]

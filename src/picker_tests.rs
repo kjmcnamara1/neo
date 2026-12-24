@@ -546,6 +546,35 @@ fn keymaps_picker_lists_and_runs_bindings() {
     assert!(f.win().layout.panels().is_empty());
 }
 
+#[test]
+fn actions_picker_lists_commands_and_keys() {
+    let mut f = px();
+    keys(&mut f, "space s a");
+    typed(&mut f, "write_all");
+    let text = f.text();
+    let row = text
+        .lines()
+        .find(|l| l.starts_with("write_all "))
+        .unwrap_or("");
+    assert!(
+        row.contains("Write every modified buffer")
+            && row.contains(":wa")
+            && row.contains(":write-all"),
+        "{text}"
+    );
+    close_picker(&mut f);
+    keys(&mut f, "space s a");
+    typed(&mut f, "move_file_end");
+    let text = f.text();
+    let row = text
+        .lines()
+        .find(|l| l.starts_with("move_file_end "))
+        .unwrap_or("");
+    assert!(row.contains("g e"), "{text}");
+    keys(&mut f, "enter");
+    assert!(f.win().layout.panels().is_empty());
+}
+
 fn close_picker(f: &mut Fx) {
     keys(f, "esc q");
     assert!(f.win().layout.panels().is_empty());

@@ -35,6 +35,7 @@ pub const COMMANDS: &[&str] = &[
     "inspect",
     "inspect-tree",
     "kill-server",
+    "restart",
     "later",
     "lsp-info",
     "lsp-restart",
@@ -190,6 +191,7 @@ pub fn parse(line: &str) -> Result<Vec<Action>, String> {
         "disconnect" => Ok(vec![Action::DisconnectRemote(args.to_string())]),
         "detach" => Ok(vec![Action::Detach]),
         "kill-server" => Ok(vec![Action::KillServer { force }]),
+        "restart" => Ok(vec![Action::RestartServer]),
         "set" => {
             let usage = || "usage: :set <option> <value>".to_string();
             let (n, v) = match raw_args.split_once('=') {
@@ -417,6 +419,7 @@ mod tests {
             parse("kill-server!").unwrap(),
             vec![KillServer { force: true }]
         );
+        assert_eq!(parse("restart").unwrap(), vec![RestartServer]);
         assert_eq!(parse("later").unwrap(), vec![Later(1)]);
         assert_eq!(
             parse("open x").unwrap(),

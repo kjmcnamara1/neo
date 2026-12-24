@@ -157,6 +157,10 @@ pub enum Action {
     KillServer {
         force: bool,
     },
+    /// `:restart`: stops the server after saving the session snapshot
+    /// (unsaved text included); each local client re-runs `neo`, which
+    /// starts a fresh server and reattaches to its space.
+    RestartServer,
     ReloadConfig,
     /// Calls the Lua function registered at this index, passing the count.
     CallLua(usize),
@@ -987,6 +991,7 @@ impl Session {
                 }
                 self.try_shutdown(true).map_err(failed)?;
             }
+            Action::RestartServer => self.restart(),
             Action::ReloadConfig => self.reload_config(w),
             Action::CallLua(f) => self.run_lua(w, LuaCall::Function(f, count))?,
             Action::EvalLua(code) => self.run_lua(w, LuaCall::Chunk(code))?,
@@ -4091,6 +4096,7 @@ pub(crate) mod tests {
         let dir = cfg_dir(f);
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, body).unwrap();
         p
     }
@@ -4123,6 +4129,28 @@ pub(crate) mod tests {
         f.s.handle_key(f.w, Key::ctrl('s'));
         let file = f._tmp.path().join("f.txt");
         assert_eq!(std::fs::read_to_string(file).unwrap(), "Xabc\n");
+    }
+
+    #[test]
+    fn config_reloads_when_its_files_change_on_disk() {
+        let mut f = fx(80, 24);
+        let p = cfg_file(&f, "config.toml", "[options]\ntab_width = 2\n");
+        f.s.load_config(cfg_dir(&f));
+        f.s.check_config_changes();
+        assert!(msg(&f).is_none(), "unchanged files don't reload");
+        // Sizes differ, so the stamp changes even within one mtime tick.
+        std::fs::write(&p, "[options]\ntab_width = 3 # x\n").unwrap();
+        f.s.check_config_changes();
+        assert_eq!(f.win().options.tab_width, 3);
+        assert_eq!(
+            msg(&f).unwrap(),
+            ("config reloaded (changed on disk)".into(), false)
+        );
+        // A new theme file counts too.
+        cfg_file(&f, "themes/x.toml", "");
+        f.s.set_message(f.w, "", false);
+        f.s.check_config_changes();
+        assert_eq!(msg(&f).unwrap().0, "config reloaded (changed on disk)");
     }
 
     #[test]

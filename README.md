@@ -188,6 +188,7 @@ Every match of the search pattern in view is highlighted (`Search`) while you ty
 | `space s r` | recent files (`space r` is rename, below) |
 | `space s j` / `space s u` | jumps / this buffer's undo history |
 | `space s k` / `space s o` / `space o` | keymaps / options |
+| `space s a` | actions: description, `:` commands and keys of each; Enter runs it |
 | `space s H` / `space s n` / `space s i` / `space s M` / `space s m` | highlights / notifications / icons / man pages / marks |
 | `space u C` | themes (applying one previews it live) |
 | `space :` | command history (confirm runs it) |
@@ -253,6 +254,7 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:disconnect <name>` | disconnect a remote server connection |
 | `:detach` | detach this terminal, keeping everything |
 | `:kill-server` | stop the session server (`:kill-server!` discards unsaved changes) |
+| `:restart` | restart the session server (picking up a rebuilt `neo`): the session, unsaved text included, is saved and restored, and each terminal reattaches to its space; remote clients are not followed |
 | `:earlier [n]` / `:later [n]` | step through history by time |
 | `:format` / `:fmt` | have the language server format the buffer |
 | `:rename <name>` | rename the symbol under the cursor everywhere |
@@ -300,7 +302,7 @@ After a prefix key such as `g` or `ctrl-w`, a which-key popup at the bottom righ
 
 ## Configuration
 
-neo's config directory is `$XDG_CONFIG_HOME/neo` (only if that path is absolute), else `$HOME/.config/neo`. It holds `config.toml`, `init.lua` (see [Lua](#lua-initlua)) and a `lua/` directory for your Lua modules. Missing files mean the defaults. The **server** reads both files once at startup. Edits take effect when you run `:reload-config` in any terminal, or when the server restarts (`neo --kill-server`). The config is per session: it applies to every terminal attached to that server.
+neo's config directory is `$XDG_CONFIG_HOME/neo` (only if that path is absolute), else `$HOME/.config/neo`. It holds `config.toml`, `init.lua` (see [Lua](#lua-initlua)) and a `lua/` directory for your Lua modules. Missing files mean the defaults. The **server** reads both files at startup and reloads them on its own when `config.toml`, `init.lua` or anything under `lua/` or `themes/` changes on disk (checked every half second; every attached terminal shows the outcome). `:reload-config` reloads by hand, which is still needed for other runtime directories (parsers, queries). The config is per session: it applies to every terminal attached to that server.
 
 If the file is broken (bad TOML, an unknown key or option, an unknown action name, an unparsable key string, an out-of-range value), the **whole file** is rejected. On reload the previous config stays active and the window shows `config: <error>`. At server start the defaults apply instead, and every window attaching shows `config: <error>` until a good reload.
 
@@ -416,6 +418,7 @@ neo.keys.normal["space t"] = function(count)
   neo.cmd("vsplit")                       -- run a : command line (the ':' is optional)
   neo.action("move_line_down")            -- run an action by name
   neo.keymaps()                           -- every binding: { mode, keys, desc, fn? }
+  neo.actions()                           -- every action: { name, desc, commands, keys = { { mode, keys } } }
   neo.notify(neo.mode() .. " " .. count)  -- message line; neo.notify(msg, true) shows an error
 end
 local m = require("mine")                 -- loads lua/mine.lua from the config directory
@@ -674,7 +677,7 @@ picker.pick { title = "Colours", items = { { text = "red" }, { text = "blue", he
 
 A layout is a `neo.win.open` spec (below) whose panes are the placeholders `"list"` and `"preview"` (each optionally `{ pane = "list", weight = n }` for its share of the box). Per-picker options include `layout`, `preview = "main"` (preview in the pane the picker opened from, restored on close; `picker:close()` puts its buffer, selections and scroll back), `auto_close = false` (a confirm opens the item in the origin pane and stays open), `focus = "list"` (open on the list, no filter prompt), and for `files` `filename_first = true` (each row is its devicon, name, then directory) and `exclude = { ... }` (globs the walk skips). `picker.resume()` (`space space`) reopens the last picker; the last picker opened is remembered per session.
 
-Items given in Lua take `text` or `segments = { { text, group }, ... }`, and optionally `file` (relative to the space root), `buf`, `pos = { row, col }` and `end_pos`; any other fields come back from `picker:current()`. Sources: `files`, `grep`, `buffers`, `recent`, `workspaces`/`projects`, `command_history`, `jumps`, `marks`, `undo`, `filetypes`, `diagnostics`, `diagnostics_workspace`, `lsp_references`, `lsp_symbols`, `lsp_workspace_symbols`, `lsp_incoming_calls`, `lsp_outgoing_calls`, `keymaps`, `options`, `highlights`, `themes`, `notifications`, `icons`, `man`, `breadcrumbs`, `pickers`.
+Items given in Lua take `text` or `segments = { { text, group }, ... }`, and optionally `file` (relative to the space root), `buf`, `pos = { row, col }` and `end_pos`; any other fields come back from `picker:current()`. Sources: `files`, `grep`, `buffers`, `recent`, `workspaces`/`projects`, `command_history`, `jumps`, `marks`, `undo`, `filetypes`, `diagnostics`, `diagnostics_workspace`, `lsp_references`, `lsp_symbols`, `lsp_workspace_symbols`, `lsp_incoming_calls`, `lsp_outgoing_calls`, `actions`, `keymaps`, `options`, `highlights`, `themes`, `notifications`, `icons`, `man`, `breadcrumbs`, `pickers`.
 
 Option toggles live under `space u` (`require("neo.toggles")`; neo has no `<localleader>`): `u w` wrap, `u n` number, `u r` relativenumber, `u b` bufferline, `u d` diagnostics, `u s` treesitter highlighting, `u I` indent guides, `u D` dim scope (`u h` inlay hints is `neo.visual`'s). The `diagnostics` option hides diagnostic underlines and signs; `treesitter = false` draws plain text. `require("neo.dashboard").open()` shows a scratch dashboard with the common keys and recent files (`enter` opens one); it has no default key.
 

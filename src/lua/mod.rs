@@ -453,6 +453,60 @@ fn with_host<R>(
             })?,
         )?;
         neo.set(
+            "actions",
+            scope.create_function(move |lua, ()| {
+                use crate::core::bindings::{ACTIONS, binding_label};
+                let mut h = borrow()?;
+                let (s, _w) = h.run()?;
+                let k = &s.keymaps;
+                let scopes = [
+                    ("normal", k.mode(Mode::Normal)),
+                    ("extend", k.mode(Mode::Extend)),
+                    ("insert", k.mode(Mode::Insert)),
+                    ("explorer", k.explorer()),
+                    ("terminal", k.terminal()),
+                ];
+                // Action name → its key sequences and `:` commands.
+                let mut keys: BTreeMap<String, Vec<(&str, String)>> = BTreeMap::new();
+                for (mode, map) in scopes {
+                    for (ks, b) in map.leaves() {
+                        let seq: Vec<String> =
+                            ks.iter().map(crate::core::keyparse::key_name).collect();
+                        keys.entry(binding_label(b))
+                            .or_default()
+                            .push((mode, seq.join(" ")));
+                    }
+                }
+                let mut cmds: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+                for c in typed::COMMANDS {
+                    if let Ok(mut v) = typed::parse(c)
+                        && v.len() == 1
+                    {
+                        let label = binding_label(&Binding::Action(v.remove(0)));
+                        cmds.entry(label).or_default().push(c);
+                    }
+                }
+                let out = lua.create_table()?;
+                for (name, desc) in ACTIONS {
+                    let e = lua.create_table()?;
+                    e.set("name", *name)?;
+                    e.set("desc", *desc)?;
+                    let ks = lua.create_table()?;
+                    for (mode, seq) in keys.get(*name).into_iter().flatten() {
+                        let t = lua.create_table()?;
+                        t.set("mode", *mode)?;
+                        t.set("keys", seq.as_str())?;
+                        ks.push(t)?;
+                    }
+                    e.set("keys", ks)?;
+                    let cs = cmds.get(*name).cloned().unwrap_or_default();
+                    e.set("commands", lua.create_sequence_from(cs)?)?;
+                    out.push(e)?;
+                }
+                Ok(out)
+            })?,
+        )?;
+        neo.set(
             "keymaps",
             scope.create_function(move |lua, ()| {
                 let mut h = borrow()?;

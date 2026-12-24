@@ -315,7 +315,7 @@ impl Server {
         let mut installs =
             InstallQueue::new(move |req: &InstallRequest| spawn_install(req, installs_tx.clone()));
         let mut disk_check_due = session
-            .has_file_buffers()
+            .wants_disk_check()
             .then(|| Instant::now() + DISK_CHECK_INTERVAL);
         loop {
             // A held-back preview or an ending yank highlight wakes the loop when it is due, with no
@@ -424,6 +424,7 @@ impl Server {
                 &mut pending_attaches,
             );
             if disk_check_due.is_some_and(|d| d <= Instant::now()) {
+                session.check_config_changes();
                 session.check_disk_changes();
                 disk_check_due = None;
             }
@@ -451,7 +452,7 @@ impl Server {
             if quit {
                 break;
             }
-            if session.has_file_buffers() {
+            if session.wants_disk_check() {
                 disk_check_due.get_or_insert_with(|| Instant::now() + DISK_CHECK_INTERVAL);
             } else {
                 disk_check_due = None;
@@ -529,6 +530,18 @@ impl Server {
         }
         if let Some(s) = &mut saver {
             s.save(&session);
+        }
+        if session.is_restarting() {
+            for c in clients.values() {
+                if let ClientTarget::Local(w) = c.target
+                    && let Some(win) = session.window(w)
+                    && let Some(space) = session.space(win.space)
+                {
+                    let _ = c.tx.try_send(ServerMsg::Restart {
+                        space: space.name.clone(),
+                    });
+                }
+            }
         }
         // Unlink first: a client told "done" must not find the dying server.
         let _ = std::fs::remove_file(&socket);
@@ -1505,6 +1518,7 @@ fn handle_event(
                             clients.remove(&cid);
                         }
                     }
+                    ServerMsg::Restart { .. } => {}
                     ServerMsg::Exit { error } => {
                         remotes.remove(conn);
                         if let Some(cid) = attached_cid {

@@ -6,6 +6,18 @@ All notable changes to neo are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- The config reloads by itself when `config.toml`, `init.lua` or a file under
+  the config directory's `lua/` or `themes/` changes on disk.
+- An `actions` picker (`space s a`) listing every action with its description,
+  the `:` commands that run it and the keys bound to it, backed by
+  `neo.actions()`.
+- `:restart` restarts the session server: it saves the session (unsaved text
+  included) and exits, and each local client re-runs `neo` (the binary on disk,
+  so a rebuild takes over), which starts a new server and reattaches to its
+  space.
+
 ### Fixed
 
 - `o`/`O` open a line after the last / before the first line of each
