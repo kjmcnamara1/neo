@@ -86,6 +86,27 @@ struct Raw {
     lsp: BTreeMap<String, ServerLayer>,
     #[serde(default)]
     remote: BTreeMap<String, RemoteSpec>,
+    /// Read by `Loader` before the files merge; here so its shape is
+    /// checked with the file's line and column.
+    #[serde(default, rename = "include")]
+    _include: RawInclude,
+}
+
+/// `[include] files = [...]` and `[include.optional] files = [...]`.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawInclude {
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    optional: RawOptional,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawOptional {
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -137,6 +158,10 @@ impl Config {
     /// `parse` with an explicit `~` expansion, so tests needn't touch `HOME`.
     pub(crate) fn parse_with_home(text: &str, home: Option<&Path>) -> Result<Config, String> {
         let raw: Raw = toml::from_str(text).map_err(|e| toml_error(text, &e))?;
+        Config::from_raw(raw, home)
+    }
+
+    fn from_raw(raw: Raw, home: Option<&Path>) -> Result<Config, String> {
         raw.options.validate()?;
         if let Some(bad) = raw
             .keys
@@ -219,12 +244,270 @@ impl Config {
 
     /// A missing file is the default config.
     pub fn load(path: &Path) -> Result<Config, String> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Config::parse(&text),
+        Config::load_tree(path).0
+    }
+
+    /// `load`, plus what `path` includes (directly or not), even when
+    /// loading fails, so a change to any of it can reload the config.
+    pub fn load_tree(path: &Path) -> (Result<Config, String>, Includes) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let env = |name: &str| std::env::var(name).ok();
+        Config::load_tree_with(path, home.as_deref(), &env)
+    }
+
+    pub(crate) fn load_tree_with(
+        path: &Path,
+        home: Option<&Path>,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> (Result<Config, String>, Includes) {
+        let mut l = Loader {
+            home,
+            env,
+            seen: Includes::default(),
+            stack: Vec::new(),
+        };
+        let res = match std::fs::read_to_string(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(format!("{}: {e}", path.display())),
+            // Without includes the text parses directly: every error keeps
+            // its line and column.
+            Ok(text) => match l.load(path, text.clone(), true) {
+                Ok(None) => Config::parse_with_home(&text, home),
+                Ok(Some(merged)) => Raw::deserialize(toml::Value::Table(merged))
+                    .map_err(|e| one_line(e.message()))
+                    .and_then(|raw| Config::from_raw(raw, home)),
+                Err(e) => Err(e),
+            },
+        };
+        (res, l.seen)
+    }
+}
+
+/// What a config's `include`s named when it was read: each file with its
+/// mtime and size (`None`: missing), and each glob with the files it matched.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Includes {
+    pub files: Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)>,
+    pub globs: Vec<(PathBuf, Vec<PathBuf>)>,
+}
+
+impl Includes {
+    /// Whether an included file changed, appeared or went away, or a glob
+    /// now matches other files.
+    pub fn changed(&self) -> bool {
+        self.files
+            .iter()
+            .any(|(p, meta)| crate::core::buffer::file_meta(p) != *meta)
+            || self
+                .globs
+                .iter()
+                .any(|(g, matched)| glob_files(g).ok().as_ref() != Some(matched))
+    }
+}
+
+fn is_glob(p: &str) -> bool {
+    p.contains(['*', '?', '[', '{'])
+}
+
+/// The files an absolute glob matches, in path order. `*`, `?` and `[...]`
+/// stay within one path component, `**` spans any number, `{a,b}` is either.
+fn glob_files(pattern: &Path) -> Result<Vec<PathBuf>, String> {
+    let text = pattern.to_str().ok_or("glob is not UTF-8")?;
+    let matcher = globset::GlobBuilder::new(text)
+        .literal_separator(true)
+        .build()
+        .map_err(|e| e.kind().to_string())?
+        .compile_matcher();
+    // Walk from the longest leading part without metacharacters.
+    let mut base = PathBuf::new();
+    for c in pattern.components() {
+        if is_glob(&c.as_os_str().to_string_lossy()) {
+            break;
+        }
+        base.push(c);
+    }
+    let depth = match text.contains("**") {
+        true => 16,
+        false => pattern.components().count() - base.components().count(),
+    };
+    fn walk(dir: &Path, depth: usize, m: &globset::GlobMatcher, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            match std::fs::metadata(&p) {
+                Ok(md) if md.is_dir() && depth > 1 => walk(&p, depth - 1, m, out),
+                Ok(md) if md.is_file() && m.is_match(&p) => out.push(p),
+                _ => {}
+            }
         }
     }
+    let mut out = Vec::new();
+    walk(&base, depth, &matcher, &mut out);
+    out.sort();
+    Ok(out)
+}
+
+/// Reads a config file and, depth first, the files it includes.
+struct Loader<'a> {
+    home: Option<&'a Path>,
+    env: &'a dyn Fn(&str) -> Option<String>,
+    seen: Includes,
+    /// The files being read, outermost first (canonical), to refuse cycles.
+    stack: Vec<PathBuf>,
+}
+
+impl Loader<'_> {
+    /// `text` (read from `path`) merged over its includes, in list order
+    /// (required, then optional), each over the ones before. `None` when
+    /// the root file includes nothing. Errors in an included file name it.
+    fn load(
+        &mut self,
+        path: &Path,
+        text: String,
+        root: bool,
+    ) -> Result<Option<toml::Table>, String> {
+        let name = |e: String| match root {
+            true => e,
+            false => format!("{}: {e}", path.display()),
+        };
+        // Each file must be a valid config on its own (types, unknown keys),
+        // so those errors point into the file that has them.
+        toml::from_str::<Raw>(&text).map_err(|e| name(toml_error(&text, &e)))?;
+        let mut table: toml::Table = text.parse().map_err(|e| name(toml_error(&text, &e)))?;
+        let include: RawInclude = match table.remove("include") {
+            Some(v) => v
+                .try_into()
+                .map_err(|e: toml::de::Error| name(one_line(e.message())))?,
+            None => RawInclude::default(),
+        };
+        let entries: Vec<(&String, bool)> = include
+            .files
+            .iter()
+            .map(|f| (f, false))
+            .chain(include.optional.files.iter().map(|f| (f, true)))
+            .collect();
+        if root && entries.is_empty() {
+            return Ok(None);
+        }
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.stack.push(canonical);
+        let base = path.parent().unwrap_or(Path::new("."));
+        let mut merged = toml::Table::new();
+        for (entry, optional) in entries {
+            let at = |e: String| name(format!("include \"{entry}\": {e}"));
+            let target = expand_include(entry, base, self.home, self.env).map_err(at)?;
+            if !is_glob(&target.to_string_lossy()) {
+                self.include(entry, target, optional, &mut merged)
+                    .map_err(name)?;
+                continue;
+            }
+            // A glob's matches apply in path order. One in `files` must
+            // match something.
+            let matched = glob_files(&target).map_err(at)?;
+            self.seen.globs.push((target, matched.clone()));
+            if matched.is_empty() && !optional {
+                return Err(at("matches no file".into()));
+            }
+            for file in matched {
+                self.include(entry, file, false, &mut merged)
+                    .map_err(name)?;
+            }
+        }
+        self.stack.pop();
+        merge(&mut merged, table);
+        Ok(Some(merged))
+    }
+
+    /// Reads one included file (`target`, from `entry`) and merges it, with
+    /// its own includes, into `merged`.
+    fn include(
+        &mut self,
+        entry: &str,
+        target: PathBuf,
+        optional: bool,
+        merged: &mut toml::Table,
+    ) -> Result<(), String> {
+        let meta = crate::core::buffer::file_meta(&target);
+        self.seen.files.push((target.clone(), meta));
+        let text = match std::fs::read_to_string(&target) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && optional => return Ok(()),
+            Err(e) => {
+                return Err(format!("include \"{entry}\": {}: {e}", target.display()));
+            }
+        };
+        let key = target.canonicalize().unwrap_or_else(|_| target.clone());
+        if self.stack.contains(&key) {
+            return Err(format!("include \"{entry}\": include cycle"));
+        }
+        if let Some(t) = self.load(&target, text, false)? {
+            merge(merged, t);
+        }
+        Ok(())
+    }
+}
+
+/// `over` onto `base`: tables merge by key, anything else replaces.
+fn merge(base: &mut toml::Table, over: toml::Table) {
+    for (k, v) in over {
+        match (base.get_mut(&k), v) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge(b, o),
+            (_, v) => {
+                base.insert(k, v);
+            }
+        }
+    }
+}
+
+/// An include path: `~`, `$VAR` and `${VAR}` expand, and a relative path is
+/// relative to the including file's directory.
+fn expand_include(
+    p: &str,
+    base: &Path,
+    home: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<PathBuf, String> {
+    let mut out = String::new();
+    let mut rest = p;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let (var, tail) = match after.strip_prefix('{') {
+            Some(b) => {
+                let end = b.find('}').ok_or("unclosed ${")?;
+                (&b[..end], &b[end + 1..])
+            }
+            None => {
+                let end = after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after.len());
+                (&after[..end], &after[end..])
+            }
+        };
+        if var.is_empty() {
+            return Err("empty variable name".into());
+        }
+        out.push_str(&env(var).ok_or_else(|| format!("${var} is not set"))?);
+        rest = tail;
+    }
+    out.push_str(rest);
+    let home_join = |tail: &str| {
+        home.map(|h| h.join(tail))
+            .ok_or_else(|| "~ needs HOME".to_string())
+    };
+    let path = if out == "~" {
+        home_join("")?
+    } else if let Some(tail) = out.strip_prefix("~/") {
+        home_join(tail)?
+    } else {
+        PathBuf::from(out)
+    };
+    Ok(match path.is_absolute() {
+        true => path,
+        false => base.join(path),
+    })
 }
 
 #[cfg(test)]
@@ -429,6 +712,164 @@ tab_width = 2
         assert_eq!(kdl.indent_guides, Some(false));
         assert!(err("[filetype.options.\"a/b\"]\ntab_width = 2").contains("invalid language"));
         assert!(err("[filetype.options.kdl]\ntab_width = 0").contains("tab_width must be 1-16"));
+    }
+
+    fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    fn load_in(dir: &Path) -> (Result<Config, String>, Includes) {
+        let env = |v: &str| (v == "PART").then(|| "keys".to_string());
+        Config::load_tree_with(&dir.join("config.toml"), Some(Path::new("/home/u")), &env)
+    }
+
+    #[test]
+    fn includes_merge_in_order_with_the_including_file_last() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        write(
+            d,
+            "config.toml",
+            "theme = \"main\"\n[include]\nfiles = [\"a.toml\", \"sub/${PART}.toml\"]\n[include.optional]\nfiles = [\"missing.toml\", \"$PART-local.toml\"]\n[options]\ntab_width = 4\n",
+        );
+        write(
+            d,
+            "a.toml",
+            "theme = \"a\"\nruntimepath = [\"/a\"]\n[options]\ntab_width = 2\nscrolloff = 3\n",
+        );
+        // Nested include, relative to the including file.
+        write(
+            d,
+            "sub/keys.toml",
+            "[include]\nfiles = [\"more.toml\"]\n[keys.normal]\n\"ctrl-s\" = \"write\"\n",
+        );
+        write(
+            d,
+            "sub/more.toml",
+            "[keys.normal]\n\"ctrl-q\" = \"write_all\"\n",
+        );
+        write(d, "keys-local.toml", "runtimepath = [\"/b\"]\n");
+        let (c, files) = load_in(d);
+        let c = c.unwrap();
+        assert_eq!(c.theme.as_deref(), Some("main"));
+        assert_eq!(c.options.tab_width, Some(4));
+        assert_eq!(c.options.scrolloff, Some(3));
+        assert_eq!(
+            c.runtimepath,
+            vec![PathBuf::from("/b")],
+            "arrays are replaced"
+        );
+        assert_eq!(c.keys.len(), 2);
+        let names: Vec<_> = files
+            .files
+            .iter()
+            .map(|(p, _)| p.strip_prefix(d).unwrap().to_path_buf())
+            .collect();
+        let expect = [
+            "a.toml",
+            "sub/keys.toml",
+            "sub/more.toml",
+            "missing.toml",
+            "keys-local.toml",
+        ];
+        assert_eq!(
+            names,
+            expect.map(PathBuf::from),
+            "missing optional files are watched too"
+        );
+        assert!(files.files[3].1.is_none());
+    }
+
+    #[test]
+    fn include_errors_name_the_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        write(d, "config.toml", "[include]\nfiles = [\"nope.toml\"]\n");
+        let e = load_in(d).0.unwrap_err();
+        assert!(
+            e.starts_with("include \"nope.toml\": ") && e.contains("nope.toml"),
+            "{e}"
+        );
+
+        write(d, "config.toml", "[include]\nfiles = [\"bad.toml\"]\n");
+        write(d, "bad.toml", "[options]\ntab_width = \"x\"\n");
+        let e = load_in(d).0.unwrap_err();
+        assert!(e.contains("bad.toml: line 2"), "{e}");
+
+        write(d, "config.toml", "[include]\nfiles = [\"loop.toml\"]\n");
+        write(d, "loop.toml", "[include]\nfiles = [\"config.toml\"]\n");
+        assert!(load_in(d).0.unwrap_err().contains("include cycle"));
+
+        write(d, "config.toml", "[include]\nfiles = [\"$UNSET.toml\"]\n");
+        assert!(load_in(d).0.unwrap_err().contains("$UNSET is not set"));
+
+        write(d, "config.toml", "[include]\nfile = [\"a.toml\"]\n");
+        assert!(load_in(d).0.unwrap_err().contains("line 2"));
+    }
+
+    #[test]
+    fn include_globs_apply_in_path_order_and_are_watched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        write(
+            d,
+            "config.toml",
+            "[include]\nfiles = [\"conf.d/*.toml\"]\n[include.optional]\nfiles = [\"extra/**/*.toml\", \"none/*.toml\"]\n",
+        );
+        write(
+            d,
+            "conf.d/10-a.toml",
+            "theme = \"a\"\n[options]\ntab_width = 2\n",
+        );
+        write(d, "conf.d/20-b.toml", "theme = \"b\"\n");
+        write(d, "conf.d/skip.txt", "not toml {");
+        write(
+            d,
+            "conf.d/sub/deep.toml",
+            "theme = \"not matched: * stays in one dir\"\n",
+        );
+        write(d, "extra/x/y/z.toml", "[options]\nscrolloff = 7\n");
+        let (c, inc) = load_in(d);
+        let c = c.unwrap();
+        assert_eq!(c.theme.as_deref(), Some("b"));
+        assert_eq!(
+            (c.options.tab_width, c.options.scrolloff),
+            (Some(2), Some(7))
+        );
+        assert_eq!(inc.globs.len(), 3);
+        assert_eq!(inc.globs[0].1.len(), 2);
+        assert!(
+            inc.globs[2].1.is_empty(),
+            "an optional glob may match nothing"
+        );
+        assert!(!inc.changed());
+        write(d, "conf.d/30-c.toml", "");
+        assert!(inc.changed(), "a new match reloads");
+
+        write(d, "config.toml", "[include]\nfiles = [\"none/*.toml\"]\n");
+        assert!(load_in(d).0.unwrap_err().contains("matches no file"));
+    }
+
+    #[test]
+    fn include_paths_expand_home() {
+        let env = |_: &str| None;
+        let home = Some(Path::new("/home/u"));
+        let base = Path::new("/cfg");
+        assert_eq!(
+            expand_include("~/x.toml", base, home, &env).unwrap(),
+            PathBuf::from("/home/u/x.toml")
+        );
+        assert_eq!(
+            expand_include("/abs.toml", base, home, &env).unwrap(),
+            PathBuf::from("/abs.toml")
+        );
+        assert_eq!(
+            expand_include("r.toml", base, home, &env).unwrap(),
+            PathBuf::from("/cfg/r.toml")
+        );
     }
 
     #[test]

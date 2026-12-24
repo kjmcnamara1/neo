@@ -8,6 +8,11 @@ All notable changes to neo are documented here. The format is based on
 
 ### Added
 
+- `[include] files` and `[include.optional] files` in `config.toml` split the
+  config over several files (relative to the including file; `~`, `$VAR`
+  expand, globs like `conf.d/*.toml` match in path order), merged in list
+  order under the including file; included files and glob matches are
+  watched for hot reload.
 - The config reloads by itself when `config.toml`, `init.lua` or a file under
   the config directory's `lua/` or `themes/` changes on disk.
 - An `actions` picker (`space s a`) listing every action with its description,

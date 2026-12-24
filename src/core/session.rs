@@ -453,6 +453,9 @@ pub struct Session {
     /// The config files as they were at the last read (`config_stamp`): a
     /// different stamp reloads the config (`check_config_changes`).
     config_stamp: Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)>,
+    /// The files `config.toml` included at the last read, as stamped then:
+    /// part of what `check_config_changes` compares.
+    config_includes: crate::config::Includes,
     site_dir: Option<PathBuf>,
     /// Where the plugin manager clones git plugins (`neo.plugins` root).
     plugins_dir: Option<PathBuf>,
@@ -577,6 +580,7 @@ impl Session {
             syntax: SyntaxLoader::new(),
             config_dir: None,
             config_stamp: Vec::new(),
+            config_includes: Default::default(),
             site_dir: None,
             plugins_dir: None,
             state_dir: None,
@@ -1641,7 +1645,9 @@ impl Session {
         let Some(dir) = self.config_dir.as_deref() else {
             return;
         };
-        if self.in_lua || config_stamp(dir) == self.config_stamp {
+        if self.in_lua
+            || (config_stamp(dir) == self.config_stamp && !self.config_includes.changed())
+        {
             return;
         }
         let errors = self.read_config(false);
@@ -1700,7 +1706,9 @@ impl Session {
             };
         // A bad theme or highlight rejects the whole file, judged without
         // the Lua layer.
-        let toml = Config::load(&dir.join("config.toml")).and_then(|c| {
+        let (loaded, includes) = Config::load_tree(&dir.join("config.toml"));
+        self.config_includes = includes;
+        let toml = loaded.and_then(|c| {
             self.build_highlights(&c, &LuaLayer::default())?;
             self.config = c;
             Ok(())

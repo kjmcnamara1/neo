@@ -4146,6 +4146,15 @@ pub(crate) mod tests {
             msg(&f).unwrap(),
             ("config reloaded (changed on disk)".into(), false)
         );
+        // So does a file `config.toml` includes, optional ones before they exist.
+        std::fs::write(&p, "[include.optional]\nfiles = [\"local.toml\"]\n").unwrap();
+        f.s.check_config_changes();
+        let local = cfg_file(&f, "local.toml", "[options]\ntab_width = 5\n");
+        f.s.check_config_changes();
+        assert_eq!(f.win().options.tab_width, 5);
+        std::fs::write(&local, "[options]\ntab_width = 6 # x\n").unwrap();
+        f.s.check_config_changes();
+        assert_eq!(f.win().options.tab_width, 6);
         // A new theme file counts too.
         cfg_file(&f, "themes/x.toml", "");
         f.s.set_message(f.w, "", false);

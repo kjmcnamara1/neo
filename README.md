@@ -323,6 +323,20 @@ Insert-mode bindings are single keys bound to plain actions.
 
 Besides `[options]`, `[keys.normal]`, `[keys.extend]` and `[keys.insert]`, the file takes `[keys.terminal]` (Normal/Extend keys in terminal buffers), `[keys.explorer]`, the top-level keys `theme`, `runtimepath` and `auto_install`, and the tables `[highlight.<group>]`, `[filetype.extension]`, `[filetype.filename]` and `[grammar.<lang>]` (see [Syntax highlighting and themes](#syntax-highlighting-and-themes)), `[lsp.<name>]` (see [Language servers](#language-servers)), and `[remote.<name>]` (SSH remotes with `host`, optional `session` defaulting to `"default"`, and optional remote `command` binary path). Key overrides are applied on top of the built-in keymap, so you only list what you change.
 
+### Include
+
+`config.toml` can be split into several files:
+
+```toml
+[include]
+files = ["keys.toml", "lsp/servers.toml", "conf.d/*.toml"]
+
+[include.optional]
+files = ["~/.config/neo/local.toml", "$HOSTNAME.toml"]
+```
+
+Paths are relative to the file that has the `include`; `~`, `$VAR` and `${VAR}` expand (an unset variable is an error). Included files are applied in list order (`files`, then `optional.files`), and the including file is applied last: tables merge by key, arrays and plain values are replaced by the last file that sets them. An entry may be a glob: `*`, `?` and `[...]` match within one path component, `**` any number of directories, `{a,b}` either; its matching files apply in path order (so `conf.d/10-*.toml` before `conf.d/20-*.toml`), and a glob in `files` must match at least one file. A file created or removed under a glob reloads the config. Included files may include others; a cycle is an error. A missing `files` entry is an error; a missing optional file is skipped but watched, so creating it later reloads the config, as does editing any included file. Every file must be a valid config on its own (keys and types are checked in each, with its name, line and column in the error); an error in any of them rejects the whole config, like a broken `config.toml`.
+
 ### Options
 
 | Option | Range | Default | Meaning |

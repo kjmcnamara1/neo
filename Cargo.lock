@@ -621,6 +621,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossterm",
+ "globset",
  "grep-matcher",
  "grep-regex",
  "grep-searcher",
