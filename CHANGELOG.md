@@ -8,6 +8,14 @@ All notable changes to neo are documented here. The format is based on
 
 ### Added
 
+- Helix's shell commands: `|` pipes each selection through a shell command and
+  replaces it with the output, `alt-|` pipes it to one and drops the output,
+  `!` / `alt-!` insert a command's output before / after each selection, all
+  one undo step; typed as `:pipe`, `:pipe-to`, `:insert-output` and
+  `:append-output`. `:sh` (`:run-shell-command`) shows a command's output in a
+  popup. Commands run with `sh -c` in the space root, are killed after 10s, and
+  a failure shows its stderr and changes nothing. The prompt keeps its own
+  history.
 - `[include] files` and `[include.optional] files` in `config.toml` split the
   config over several files (relative to the including file; `~`, `$VAR`
   expand, globs like `conf.d/*.toml` match in path order), merged in list

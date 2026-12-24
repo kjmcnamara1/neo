@@ -18,6 +18,7 @@ use crate::core::search::{find, matches_in};
 use crate::core::select;
 use crate::core::selection::{Range, Selection};
 use crate::core::session::{Closing, FLASH_LABELS, Flash, FlashMatch, Session, Window};
+use crate::core::shell::ShellOp;
 use crate::core::text::{crlf_safe, first_non_ws, line_end};
 use crate::lua::LuaCall;
 
@@ -293,6 +294,11 @@ pub enum Action {
     Hover,
     /// `:format`: a language server formats the buffer.
     Format,
+    /// `|`, `alt-|`, `!`, `alt-!` or `:sh` once the command is entered.
+    Shell {
+        op: ShellOp,
+        cmd: String,
+    },
     /// `s`/`S`/`K`/`alt-K` once the regex is entered (empty: the `/`
     /// register).
     SelectRegex {
@@ -448,11 +454,11 @@ impl Window {
     }
 }
 /// Snapshot of what editing actions read from the focused pane.
-struct View {
-    text: Rope,
-    sel: Selection,
-    mode: Mode,
-    le: LineEnding,
+pub(crate) struct View {
+    pub(crate) text: Rope,
+    pub(crate) sel: Selection,
+    pub(crate) mode: Mode,
+    pub(crate) le: LineEnding,
 }
 
 enum Hist {
@@ -1059,6 +1065,7 @@ impl Session {
                     self.edit(w, cs, after, None);
                 }
             }
+            Action::Shell { op, cmd } => self.shell(w, op, &cmd).map_err(failed)?,
             Action::ReplaceWithYanked => {
                 let values = match self.read_register(w, ctx.register) {
                     Some(v) if !v.is_empty() => v,
@@ -1931,7 +1938,7 @@ impl Session {
             .buffer
     }
 
-    fn view(&self, w: WindowId) -> View {
+    pub(crate) fn view(&self, w: WindowId) -> View {
         let win = self.window(w).expect("window exists");
         let pane = self.pane(win.focus).expect("focused pane exists");
         let buf = self.buffer(pane.buffer).expect("pane buffer exists");

@@ -130,6 +130,8 @@ neo asks the terminal for the [kitty keyboard protocol](https://sw.kovidgoyal.ne
 | `p` / `P` | paste after / before |
 | `r<c>` | replace every selected char with `<c>` |
 | `R` | replace the selections with the register's contents (one value per selection, the last one reused) |
+| `\|` / `alt-\|` | pipe each selection through a shell command and replace it with the output / pipe it to the command and drop the output |
+| `!` / `alt-!` | insert a shell command's output before / append it after each selection |
 | `J` | join the selected lines (at least the cursor's and the next) with single spaces |
 | `~` / `g u` / `g U` (`` alt-` ``) | switch case / lowercase / uppercase |
 | `ctrl-a` / `ctrl-x` | [dial](#editing-plugins): increment / decrement (count times) the number, date, word, … at or after the cursor |
@@ -276,6 +278,9 @@ With a language server, completions pop up as you type (see [Language servers](#
 | `:Pack` | the [plugin manager's](#plugins) status float (`q` closes, `r` refreshes) |
 | `:PackSync` / `:PackInstall [name]` / `:PackUpdate [name]` / `:PackClean` / `:PackRestore` | install+update+clean / install missing / update to the spec's ref / remove undeclared plugins / check out the lockfile's commits (see [Plugins](#plugins)) |
 | `:noh` / `:nohlsearch` | stop highlighting search matches |
+| `:pipe <cmd>` / `:pipe-to <cmd>` | `\|` / `alt-\|` with `<cmd>` |
+| `:insert-output <cmd>` / `:append-output <cmd>` | `!` / `alt-!` with `<cmd>` |
+| `:sh <cmd>` / `:run-shell-command <cmd>` | run `<cmd>` and show its output in a popup |
 | `:s/pat/repl/[flags]` | replace `pat` (a search regex; empty: the last search) with `repl` on the selections' lines; `:%s` on every line. Any non-alphanumeric delimiter. `repl`: `&` or `\0` the match, `\1`..`\9` groups, `\n` a line break, `\&`, `\\` and the escaped delimiter literal. Flags: `g` every match on a line (else the first), `i`/`I` ignore/match case (else `ignorecase`/`smartcase`). One undo step. While typing it, matches are highlighted and the changed lines are previewed in a box at the bottom (`Substitute`) |
 | `:term [cmd]` / `:terminal [cmd]` | open a [terminal buffer](#terminal-buffers) running `$SHELL` (or `cmd`) |
 | `:rename-terminal [name]` | name the focused terminal buffer; no name restores `<cwd>: <process>` |
@@ -399,7 +404,7 @@ Action names:
 
 **Find and replace (wait for one more key):** `find_to_forward` `find_till_forward` `find_to_backward` `find_till_backward` `replace_char` `select_register`
 
-**Insert and edit:** `insert_before` `insert_after` `insert_line_start` `insert_line_end` `open_line_below` `open_line_above` `exit_insert` `insert_newline` `insert_tab` `delete_backward` `delete_forward` `delete` `change` `yank` `delete_selection_noyank` `change_selection_noyank` `paste_after` `paste_before` `indent` `unindent` `replace_with_yanked` `join_selections` `switch_case` `switch_to_lowercase` `switch_to_uppercase` `increment` `decrement` `delete_word_backward` `delete_to_line_start` `delete_to_line_end`
+**Insert and edit:** `insert_before` `insert_after` `insert_line_start` `insert_line_end` `open_line_below` `open_line_above` `exit_insert` `insert_newline` `insert_tab` `delete_backward` `delete_forward` `delete` `change` `yank` `delete_selection_noyank` `change_selection_noyank` `paste_after` `paste_before` `indent` `unindent` `replace_with_yanked` `shell_pipe` `shell_pipe_to` `shell_insert_output` `shell_append_output` `join_selections` `switch_case` `switch_to_lowercase` `switch_to_uppercase` `increment` `decrement` `delete_word_backward` `delete_to_line_start` `delete_to_line_end`
 
 **Selection:** `toggle_extend` `select_line` `select_all` `collapse_selection` `flip_selection` `keep_primary` `remove_primary` `copy_selection_below` `rotate_selections_forward` `rotate_selections_backward` `ensure_selections_forward` `extend_to_line_bounds` `shrink_to_line_bounds` `select_regex` `split_selection` `keep_selections` `remove_selections` `split_selection_on_newline` `trim_selections` `align_selections`
 
