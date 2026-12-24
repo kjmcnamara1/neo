@@ -128,32 +128,88 @@ fn open_pty(cols: u16, rows: u16) -> io::Result<(File, File)> {
     Ok((File::from(master), File::from(slave)))
 }
 
-/// Reports the PTY's foreground process group leader's name and cwd from
-/// `/proc` whenever either changes, until `done`.
-/// shortcut: Linux `/proc` only, elsewhere the tab keeps the spawned program.
+/// Reports the PTY's foreground process group leader's name and cwd
+/// whenever either changes, until `done`.
 fn watch_foreground(id: BufferId, master: &File, done: &AtomicBool, post: &Post) {
-    let mut last = None;
+    let mut last: Option<(i32, String, Option<PathBuf>)> = None;
     while !done.load(Ordering::Relaxed) {
         if let Ok(pgrp) = rustix::termios::tcgetpgrp(master) {
-            let proc_dir = PathBuf::from(format!("/proc/{}", pgrp.as_raw_nonzero()));
-            let name = fs::read_to_string(proc_dir.join("comm"));
-            let cwd = fs::read_link(proc_dir.join("cwd"));
-            if let (Ok(name), Ok(cwd)) = (name, cwd) {
-                let now = (name.trim_end().to_string(), cwd);
-                if last.as_ref() != Some(&now) {
-                    last = Some(now.clone());
+            let pid = pgrp.as_raw_nonzero().get();
+            let prev_cwd = last.as_ref().filter(|l| l.0 == pid).map(|l| l.2.clone());
+            if let Some((name, cwd)) = foreground_info(pid, prev_cwd) {
+                let now = (pid, name, cwd);
+                if last
+                    .as_ref()
+                    .is_none_or(|l| (&l.1, &l.2) != (&now.1, &now.2))
+                {
                     post(
                         id,
                         TermIn::Process {
-                            name: now.0,
-                            cwd: now.1,
+                            name: now.1.clone(),
+                            cwd: now.2.clone(),
                         },
                     );
                 }
+                last = Some(now);
             }
         }
         thread::sleep(FOREGROUND_POLL);
     }
+}
+
+/// `pid`'s name and cwd: from `/proc` on Linux, else from `ps` and `lsof`
+/// (macOS, the BSDs). `known_cwd` is the cwd last seen for this same `pid`.
+/// shortcut: without `/proc`, `lsof` (slow) runs only when the foreground
+/// process changes, so a shell's `cd` shows through OSC 7 alone; poll it if
+/// that proves too coarse.
+fn foreground_info(
+    pid: i32,
+    known_cwd: Option<Option<PathBuf>>,
+) -> Option<(String, Option<PathBuf>)> {
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    if let (Ok(name), Ok(cwd)) = (
+        fs::read_to_string(proc_dir.join("comm")),
+        fs::read_link(proc_dir.join("cwd")),
+    ) {
+        return Some((name.trim_end().to_string(), Some(cwd)));
+    }
+    foreground_info_ps(pid, known_cwd)
+}
+
+fn foreground_info_ps(
+    pid: i32,
+    known_cwd: Option<Option<PathBuf>>,
+) -> Option<(String, Option<PathBuf>)> {
+    let name = command_stdout("ps", &["-o", "comm=", "-p", &pid.to_string()])?;
+    // macOS prints the executable's path; login shells start with `-`.
+    let name = name.trim();
+    let name = name
+        .rsplit('/')
+        .next()
+        .unwrap_or(name)
+        .trim_start_matches('-');
+    if name.is_empty() {
+        return None;
+    }
+    let cwd = known_cwd.unwrap_or_else(|| {
+        command_stdout("lsof", &["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])?
+            .lines()
+            .find_map(|l| l.strip_prefix('n'))
+            .map(PathBuf::from)
+    });
+    Some((name.to_string(), cwd))
+}
+
+fn command_stdout(cmd: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 impl TermProcs {
@@ -432,7 +488,7 @@ mod tests {
         let (name, cwd) = seen.expect("a Process report");
         // `sleep` itself, or the shell that runs it if polled first.
         assert!(!name.is_empty());
-        assert_eq!(cwd, fs::canonicalize("/tmp").unwrap());
+        assert_eq!(cwd, Some(fs::canonicalize("/tmp").unwrap()));
         p.stop(BufferId(3));
     }
 
@@ -705,5 +761,33 @@ mod tests {
         assert!(cmd_text.contains("bar"), "{cmd_text:?}");
         assert!(cmd_text.contains("baz\""), "{cmd_text:?}");
         p.stop(BufferId(7));
+    }
+
+    #[test]
+    fn foreground_info_without_proc_uses_ps_and_lsof() {
+        let mut child = Command::new("sleep")
+            .arg("5")
+            .current_dir("/tmp")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let (name, cwd) = super::foreground_info_ps(pid, None).expect("ps");
+        assert_eq!(name, "sleep");
+        if which("lsof") {
+            assert_eq!(cwd.as_deref(), Some(std::path::Path::new("/tmp")));
+        }
+        let known = Some(PathBuf::from("/known"));
+        let (_, cwd) = super::foreground_info_ps(pid, Some(known.clone())).unwrap();
+        assert_eq!(cwd, known, "the cwd seen for this pid is kept");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    fn which(cmd: &str) -> bool {
+        Command::new("sh")
+            .args(["-c", &format!("command -v {cmd}")])
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
     }
 }

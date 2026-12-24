@@ -6349,7 +6349,7 @@ mod tests {
             term,
             crate::term::TermIn::Process {
                 name: "htop".into(),
-                cwd: f._tmp.path().join("proj"),
+                cwd: Some(f._tmp.path().join("proj")),
             },
         );
         let lines = frame(&f).grid.lines();

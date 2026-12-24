@@ -189,10 +189,10 @@ pub enum TermOut {
 #[derive(Debug)]
 pub enum TermIn {
     Output(Vec<u8>),
-    /// The foreground process changed name or directory.
+    /// The foreground process changed name or directory (`None`: unknown).
     Process {
         name: String,
-        cwd: PathBuf,
+        cwd: Option<PathBuf>,
     },
     Exited(Option<i32>),
     SpawnFailed(String),

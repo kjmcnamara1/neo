@@ -27,6 +27,9 @@ All notable changes to neo are documented here. The format is based on
   gitsigns' and the statusline's diff counts link to them by default, so a
   theme sets them once.
 - `.desktop` files are detected as INI (freedesktop entries).
+- Terminal buffer names follow the foreground process outside Linux too
+  (macOS, the BSDs): without `/proc`, neo asks `ps` for its name and `lsof`
+  for its directory.
 
 ### Changed
 

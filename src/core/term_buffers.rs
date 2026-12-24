@@ -159,7 +159,9 @@ impl Session {
             TermIn::Process { name, cwd } => {
                 if let Some(term) = self.buffer_mut(buf).and_then(|b| b.term.as_mut()) {
                     term.process = Some(name);
-                    term.cwd = cwd;
+                    if let Some(cwd) = cwd {
+                        term.cwd = cwd;
+                    }
                 }
             }
             TermIn::Exited(code) => {
