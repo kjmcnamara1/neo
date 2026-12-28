@@ -6,6 +6,13 @@ All notable changes to neo are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- The horizontal mouse wheel (tilt or thumb wheel) and shift + wheel scroll
+  the pane under the pointer sideways (when `wrap` is off), pulling the cursor
+  along in the focused pane; terminal apps reporting the mouse get them as
+  buttons 66/67. Protocol version 22.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

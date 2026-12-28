@@ -2,7 +2,7 @@
 //! pane focuses it and puts the cursor there (a double click selects the
 //! word, a triple click the line), a drag extends the selection, a middle
 //! click pastes the primary selection there and the wheel scrolls the pane
-//! under the pointer.
+//! under the pointer (sideways for the horizontal wheel or shift + wheel).
 
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,9 @@ pub enum MouseKind {
     /// the middle one pastes the primary selection.
     Middle,
     Right,
+    /// The horizontal wheel (tilt or thumb wheel), or shift + the wheel.
+    ScrollLeft,
+    ScrollRight,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +43,9 @@ pub struct Mouse {
 
 /// Lines one wheel notch scrolls.
 const WHEEL_LINES: usize = 3;
+
+/// Columns one horizontal wheel notch scrolls.
+const WHEEL_COLS: isize = 6;
 
 /// Presses on one cell this close together make a double or triple click.
 const MULTI_CLICK: Duration = Duration::from_millis(400);
@@ -125,6 +131,28 @@ impl Session {
                     self.pane_mut(pane).expect("pane exists").scroll = u.scroll;
                 }
             }
+            MouseKind::ScrollLeft | MouseKind::ScrollRight => {
+                let delta = if m.kind == MouseKind::ScrollLeft {
+                    -WHEEL_COLS
+                } else {
+                    WHEEL_COLS
+                };
+                let cursor = if pane == focus {
+                    ScrollCursor::IntoBand
+                } else {
+                    ScrollCursor::Keep
+                };
+                if let Some(u) = self
+                    .viewport_in(w, pane, rect)
+                    .map(|vp| vp.drive(ViewIntent::ScrollCols { delta, cursor }))
+                {
+                    self.apply_view_update(w, pane, u);
+                }
+                // No ensure_cursor_visible: on a short line the cursor can't
+                // follow, and the view must not snap back to it.
+                self.clamp_explorer_cursors(w);
+                return;
+            }
             MouseKind::Down | MouseKind::Middle => {
                 let term = self
                     .pane(focus)
@@ -200,6 +228,8 @@ impl Session {
             MouseKind::Drag if mode >= 1002 => encode_mouse(sgr, 32, x, y, true),
             MouseKind::ScrollUp => encode_mouse(sgr, 64, x, y, true),
             MouseKind::ScrollDown => encode_mouse(sgr, 65, x, y, true),
+            MouseKind::ScrollLeft => encode_mouse(sgr, 66, x, y, true),
+            MouseKind::ScrollRight => encode_mouse(sgr, 67, x, y, true),
             MouseKind::Drag => return None,
         };
         Some((p.buffer, bytes))
@@ -458,6 +488,26 @@ mod tests {
         assert!(f.scroll() < bottom, "{} !< {bottom}", f.scroll());
         f.s.handle_mouse(f.w, click(MouseKind::ScrollUp, 2, 5));
         assert!(f.scroll() < bottom - WHEEL_LINES);
+    }
+
+    #[test]
+    fn horizontal_wheel_scrolls_sideways_and_pulls_the_cursor_along() {
+        let mut f = fx(20, 10);
+        f.open_text(&format!("{}\nshort\n", "a".repeat(100)));
+        let o = &mut f.s.window_mut(f.w).unwrap().options;
+        (o.number, o.relativenumber, o.wrap) = (false, false, false);
+        let hs = |f: &crate::core::action::tests::Fx| f.focused_pane().hscroll;
+        f.s.handle_mouse(f.w, click(MouseKind::ScrollRight, 2, 2));
+        assert_eq!(hs(&f), WHEEL_COLS as usize);
+        let head = f.sel().primary().head;
+        assert!(head >= WHEEL_COLS as usize, "cursor followed: {head}");
+        f.s.handle_mouse(f.w, click(MouseKind::ScrollLeft, 2, 2));
+        f.s.handle_mouse(f.w, click(MouseKind::ScrollLeft, 2, 2));
+        assert_eq!(hs(&f), 0, "clamped at the left edge");
+        for _ in 0..100 {
+            f.s.handle_mouse(f.w, click(MouseKind::ScrollRight, 2, 2));
+        }
+        assert!(hs(&f) <= 100, "bounded by the widest line: {}", hs(&f));
     }
 
     #[test]

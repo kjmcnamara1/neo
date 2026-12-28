@@ -513,6 +513,9 @@ pub enum ViewIntent {
         delta: ScrollDelta,
         cursor: ScrollCursor,
     },
+    /// Scroll horizontally by display columns (a no-op while wrapping);
+    /// `IntoBand` pulls the cursor into the sidescrolloff band when its line reaches it.
+    ScrollCols { delta: isize, cursor: ScrollCursor },
     /// Align cursor's Display Row to Top (+scrolloff), Center, or Bottom (-scrolloff).
     Align(Align),
     /// Jump cursor to first non-whitespace of the Top (+scrolloff), Center, or Bottom (-scrolloff) visible Display Row.
@@ -907,6 +910,7 @@ impl<'a> Viewport<'a> {
         match intent {
             ViewIntent::EnsureCursor => self.drive_ensure_cursor(),
             ViewIntent::Scroll { delta, cursor } => self.drive_scroll(delta, cursor),
+            ViewIntent::ScrollCols { delta, cursor } => self.drive_scroll_cols(delta, cursor),
             ViewIntent::Align(align) => ViewUpdate {
                 scroll: self.drive_align(align),
                 hscroll: self.hscroll(),
@@ -1038,6 +1042,55 @@ impl<'a> Viewport<'a> {
             hscroll,
             cursor: None,
             unfold_line,
+        }
+    }
+
+    fn drive_scroll_cols(&self, delta: isize, cursor_mode: ScrollCursor) -> ViewUpdate {
+        let width = self.chrome.text.width as usize;
+        let (live_or_alt, _, insert_mode) = self.term_flags();
+        let unchanged = ViewUpdate {
+            scroll: self.scroll,
+            hscroll: self.hscroll(),
+            cursor: None,
+            unfold_line: None,
+        };
+        if width == 0 || self.wrap_active || (live_or_alt && insert_mode) {
+            return unchanged;
+        }
+        let h = self.chrome.text.height as usize;
+        let last = last_line(self.text);
+        // shortcut: buffer lines scroll..scroll+h, not display rows (folds/virtual lines
+        // shift that a little); only bounds how far right the wheel goes.
+        let widest = (self.scroll.min(last)..=(self.scroll + h).min(last))
+            .map(|l| {
+                self.row_indent_for(l)
+                    + char_col(&self.line_text_owned(l), usize::MAX, self.options.tab_width)
+            })
+            .max()
+            .unwrap_or(0);
+        let max = widest.saturating_sub(width / 2).max(self.raw_hscroll);
+        let hscroll = self.raw_hscroll.saturating_add_signed(delta).min(max);
+        let cursor = (cursor_mode == ScrollCursor::IntoBand)
+            .then(|| {
+                let line = self
+                    .text
+                    .char_to_line(self.cursor.min(self.text.len_chars()));
+                let ls = line_start(self.text, line);
+                let col = self.row_indent_for(line)
+                    + char_col(
+                        &self.line_text_owned(line),
+                        self.cursor.saturating_sub(ls),
+                        self.options.tab_width,
+                    );
+                let sso = self.options.sidescrolloff.min((width - 1) / 2);
+                let target = col.clamp(hscroll + sso, hscroll + width - 1 - sso);
+                (target != col).then(|| self.col_to_char_in_line(line, target))
+            })
+            .flatten();
+        ViewUpdate {
+            hscroll,
+            cursor,
+            ..unchanged
         }
     }
 

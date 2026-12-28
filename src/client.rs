@@ -307,8 +307,17 @@ fn mouse_from_crossterm(ev: MouseEvent) -> Option<Mouse> {
     let kind = match ev.kind {
         MouseEventKind::Down(MouseButton::Left) => MouseKind::Down,
         MouseEventKind::Drag(MouseButton::Left) => MouseKind::Drag,
+        // Shift + wheel scrolls sideways, like most GUI editors.
+        MouseEventKind::ScrollUp if ev.modifiers.contains(KeyModifiers::SHIFT) => {
+            MouseKind::ScrollLeft
+        }
+        MouseEventKind::ScrollDown if ev.modifiers.contains(KeyModifiers::SHIFT) => {
+            MouseKind::ScrollRight
+        }
         MouseEventKind::ScrollUp => MouseKind::ScrollUp,
         MouseEventKind::ScrollDown => MouseKind::ScrollDown,
+        MouseEventKind::ScrollLeft => MouseKind::ScrollLeft,
+        MouseEventKind::ScrollRight => MouseKind::ScrollRight,
         MouseEventKind::Down(MouseButton::Middle) => MouseKind::Middle,
         MouseEventKind::Down(MouseButton::Right) => MouseKind::Right,
         _ => return None,

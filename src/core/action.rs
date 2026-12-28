@@ -2139,7 +2139,7 @@ impl Session {
         self.text_rect(w, focus).map_or(0, |r| r.height as usize)
     }
 
-    fn apply_view_update(
+    pub(crate) fn apply_view_update(
         &mut self,
         w: WindowId,
         pane_id: PaneId,
