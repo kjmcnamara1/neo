@@ -196,16 +196,16 @@ reverse = true
 bold = true
 
 [TabLine]
-fg = 244
-bg = 236
+fg = 246
+bg = 234
 
 [TabLineFill]
 fg = 244
 bg = 236
 
 [TabLineSel]
-fg = 252
-bg = 236
+fg = 255
+bg = 238
 bold = true
 
 [FloatBorder]

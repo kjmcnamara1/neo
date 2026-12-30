@@ -270,20 +270,27 @@ impl Session {
                 }
             })
             .collect();
+        let gap = usize::from(win.global_statusline());
         let (end, cur) = match tabs.iter().position(|t| t.current) {
-            Some(i) => (tabs[..=i].iter().map(|t| t.width as usize).sum(), i),
+            Some(i) => (
+                tabs[..=i].iter().map(|t| t.width as usize).sum::<usize>() + gap * i,
+                i,
+            ),
             None => (0, 0),
         };
         let mut skip = 0;
         let mut shown = end;
         while shown > room as usize && skip < cur {
-            shown -= tabs[skip].width as usize;
+            shown -= tabs[skip].width as usize + gap;
             skip += 1;
         }
         let mut x = x_start as usize;
         let limit = x_start as usize + room as usize;
         let mut out = Vec::new();
-        for mut t in tabs.into_iter().skip(skip) {
+        for (idx, mut t) in tabs.into_iter().skip(skip).enumerate() {
+            if idx > 0 {
+                x += gap;
+            }
             if x >= limit {
                 break;
             }

@@ -4283,7 +4283,7 @@ mod tests {
         assert_eq!(f.s.window_area(f.w).height, 4);
         assert_eq!(row_of(&fr, 4).trim_end(), "2 four");
         let bar = row_of(&fr, 0);
-        assert!(bar.starts_with(" NOR  t: proj  f.txt"), "{bar:?}");
+        assert!(bar.starts_with(" NOR  t: proj ▕ f.txt "), "{bar:?}");
         assert!(bar.trim_end().ends_with("text  1 sel  40%  2:1"), "{bar:?}");
         let ui = |g| f.s.highlights.ui(g);
         assert_eq!(
@@ -4302,8 +4302,17 @@ mod tests {
         assert_eq!(fr.grid.get(9, 0).style.fg, Color::Indexed(1), "red space");
         let tab_style = plain.overlaid(ui("TabLine"));
         let tab_sel_style = plain.overlaid(ui("TabLineSel"));
+        assert_ne!(tab_style.bg, plain.bg, "inactive tab contrasts with bar");
+        assert_ne!(tab_sel_style.bg, plain.bg, "active tab contrasts with bar");
+        assert_ne!(
+            tab_sel_style.bg, tab_style.bg,
+            "active and inactive tabs differ"
+        );
+        assert_eq!(fr.grid.get(14, 0).symbol, "▕");
+        assert_eq!(fr.grid.get(14, 0).style.fg, ui("ModeNormal").bg);
+        assert_eq!(fr.grid.get(14, 0).style.bg, plain.bg);
         assert_eq!(
-            fr.grid.get(15, 0).style,
+            fr.grid.get(16, 0).style,
             tab_sel_style,
             "active tab uses TabLineSel"
         );
@@ -4322,27 +4331,31 @@ mod tests {
         let file2 = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
         let fr = frame(&f);
         let bar = row_of(&fr, 0);
-        assert!(bar.starts_with(" NOR  t: proj  f.txt  g.rs"), "{bar:?}");
-        assert_eq!(fr.grid.get(15, 0).style, tab_style);
-        assert_eq!(fr.grid.get(22, 0).style, tab_sel_style);
-        // Clicking non-tab statusline chrome does nothing; clicking f.txt switches back.
+        assert!(bar.starts_with(" NOR  t: proj   f.txt ▕ g.rs "), "{bar:?}");
+        assert_eq!(fr.grid.get(16, 0).style, tab_style);
+        assert_eq!(fr.grid.get(22, 0).symbol, "▕");
+        assert_eq!(fr.grid.get(22, 0).style.bg, plain.bg);
+        assert_eq!(fr.grid.get(24, 0).style, tab_sel_style);
+        // Clicking non-tab statusline chrome or the gap does nothing; clicking f.txt switches back.
+        for x in [2, 22] {
+            f.s.handle_mouse(
+                f.w,
+                crate::core::mouse::Mouse {
+                    kind: crate::core::mouse::MouseKind::Down,
+                    x,
+                    y: 0,
+                },
+            );
+            assert_eq!(
+                f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer,
+                file2
+            );
+        }
         f.s.handle_mouse(
             f.w,
             crate::core::mouse::Mouse {
                 kind: crate::core::mouse::MouseKind::Down,
-                x: 2,
-                y: 0,
-            },
-        );
-        assert_eq!(
-            f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer,
-            file2
-        );
-        f.s.handle_mouse(
-            f.w,
-            crate::core::mouse::Mouse {
-                kind: crate::core::mouse::MouseKind::Down,
-                x: 16,
+                x: 17,
                 y: 0,
             },
         );
@@ -4354,7 +4367,7 @@ mod tests {
         f.s.spaces.values_mut().next().unwrap().name = "web".into();
         let bar = row_of(&frame(&f), 0);
         assert!(
-            bar.starts_with(" NOR  t: web (proj)  f.txt  g.rs"),
+            bar.starts_with(" NOR  t: web (proj) ▕ f.txt   g.rs "),
             "{bar:?}"
         );
         f.s.spaces.values_mut().next().unwrap().name = "proj".into();

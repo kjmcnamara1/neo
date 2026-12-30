@@ -217,7 +217,7 @@ impl StatusInfo<'_> {
         let left_w = segs_width(&bar.left);
         let right_w = segs_width(&bar.right);
         let diff_w = segs_width(&bar.diff);
-        let tabs_x = left_w.saturating_add(1);
+        let tabs_x = left_w.saturating_add(2);
         if tabs_x.saturating_add(right_w).saturating_add(1) > width {
             return (tabs_x, 0);
         }

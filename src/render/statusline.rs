@@ -74,9 +74,21 @@ pub fn draw(
         let diff = style_segs(bar.diff);
         let left_used = put(grid, x, y, width, &left);
         let right_w = put_right(grid, x, y, width, left_used, &right);
-        let mut tabs_end = left_used.saturating_add(1);
+        let mut tabs_end = left_used.saturating_add(2);
         for t in tabs {
             let style = group(if t.current { "TabLineSel" } else { "TabLine" });
+            if t.current && t.x > left_used {
+                let accent_fg = match hl.resolve(ns, "ModeNormal").bg {
+                    super::style::Color::Reset => style.fg,
+                    c => c,
+                };
+                let accent = Style {
+                    fg: accent_fg,
+                    bg: base.bg,
+                    ..Style::default()
+                };
+                grid.put_line(x + t.x - 1, y, 1, "▕", accent, 1);
+            }
             grid.put_line(x + t.x, y, t.width, &t.text, style, tab_width);
             let mut dim = style;
             // A reversed tab's text is drawn in its background colour.
