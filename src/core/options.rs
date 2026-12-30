@@ -229,12 +229,12 @@ pub const OPTION_INFOS: [OptionInfo; 53] = [
     OptionInfo {
         name: "bufferline",
         kind: OptionKind::Bool,
-        description: "show open buffers as tabs on the top row",
+        description: "show open buffers as tabs (inside the top statusline, or on row 0)",
     },
     OptionInfo {
         name: "bufferline_auto_hide",
         kind: OptionKind::Bool,
-        description: "hide the bufferline when there is one tab or none",
+        description: "hide the standalone bufferline when there is one tab or none",
     },
     OptionInfo {
         name: "clipboard",
@@ -506,12 +506,12 @@ pub struct Options {
     pub relativenumber: bool,
     /// Close terminal buffers/panes automatically when their process exits.
     pub auto_close_terminal: bool,
-    /// Show a tab per file buffer on the top row.
+    /// Show open buffers as tabs (inside the top statusline, or on row 0).
     pub bufferline: bool,
-    /// Hide the bufferline while it would hold one tab or none.
+    /// Hide the standalone bufferline while it would hold one tab or none.
     pub bufferline_auto_hide: bool,
-    /// Show a statusline: one on the window's last row, or one per tiled
-    /// pane with `pane_statusline`.
+    /// Show a statusline: one combined bar on the window's top row, or one per
+    /// tiled pane with `pane_statusline`.
     pub statusline: bool,
     pub pane_statusline: bool,
     pub cursorblink: bool,

@@ -1,40 +1,26 @@
-//! Draws a statusline row: the built-in one, or segments from the Lua
-//! function set with `neo.api.set_statusline`.
+//! Draws a statusline row: the built-in one (optionally with embedded
+//! bufferline tabs in the filename area), or segments from the Lua function
+//! set with `neo.api.set_statusline`.
 
 use mlua::{Lua, Value};
 
 use super::grid::Grid;
 use super::style::Style;
-use crate::core::icons;
-use crate::core::mode::Mode;
-use crate::core::statusline::StatusInfo;
+use crate::core::bufferline::Tab;
+pub use crate::core::statusline::{STATUSLINE, mode_name};
+use crate::core::statusline::{StatusInfo, segs_width};
 use crate::core::visual::layout_line;
 use crate::highlight::Highlights;
 
-/// The registry key of the Lua statusline function.
-pub const STATUSLINE: &str = "neo.statusline";
-
 type Segments = Vec<(String, Style)>;
 
-/// The mode's label and highlight group, shared by the mode indicator and
-/// the primary cursor (`Cursor<Mode>` links to `Mode<Mode>` by default).
-/// The label and group suffix (`Mode<suffix>`) of `mode`; Normal mode in
-/// a frozen pane is `FRZ`/`Freeze`.
-pub fn mode_name(mode: Mode, frozen: bool, term: bool) -> (&'static str, &'static str) {
-    match mode {
-        Mode::Normal if frozen => ("FRZ", "Freeze"),
-        Mode::Insert if term => ("TRM", "Terminal"),
-        Mode::Normal => ("NOR", "Normal"),
-        Mode::Insert => ("INS", "Insert"),
-        Mode::Extend => ("EXT", "Extend"),
-    }
-}
-
-/// Draws `info`'s statusline in `width` cells at (`x`, `y`).
+/// Draws `info`'s statusline in `width` cells at (`x`, `y`). When `tabs` is
+/// non-empty (and no Lua statusline is active), they fill the filename area.
 pub fn draw(
     grid: &mut Grid,
     (x, y, width): (u16, u16, u16),
     info: &StatusInfo,
+    (tabs, tab_width): (&[Tab], usize),
     ns: u32,
     hl: &Highlights,
     lua: Option<&Lua>,
@@ -71,10 +57,65 @@ pub fn draw(
             }),
         )
     });
-    let (left, right) = user.unwrap_or_else(|| builtin(info, &group));
     grid.put_line(x, y, width, "", base, 1);
+    if let Some((left, right)) = user {
+        let used = put(grid, x, y, width, &left);
+        put_right(grid, x, y, width, used, &right);
+        return;
+    }
+    let bar = info.builtin_bar();
+    let style_segs = |segs: Vec<(String, &'static str)>| -> Segments {
+        segs.into_iter().map(|(s, g)| (s, group(g))).collect()
+    };
+    if !tabs.is_empty() {
+        let left = style_segs(bar.left);
+        let right = style_segs(bar.right);
+        let diff_w = segs_width(&bar.diff);
+        let diff = style_segs(bar.diff);
+        let left_used = put(grid, x, y, width, &left);
+        let right_w = put_right(grid, x, y, width, left_used, &right);
+        let mut tabs_end = left_used.saturating_add(1);
+        for t in tabs {
+            let style = group(if t.current { "TabLineSel" } else { "TabLine" });
+            grid.put_line(x + t.x, y, t.width, &t.text, style, tab_width);
+            let mut dim = style;
+            // A reversed tab's text is drawn in its background colour.
+            let text_color = if dim.reverse {
+                &mut dim.bg
+            } else {
+                &mut dim.fg
+            };
+            *text_color = hl.resolve(ns, "PickerDir").fg;
+            let (dx, n) = t.dir;
+            for cx in t.x + dx..(t.x + dx + n).min(t.x + t.width) {
+                grid.set_style(x + cx, y, dim);
+            }
+            tabs_end = tabs_end.max(t.x + t.width);
+        }
+        let max_end = width.saturating_sub(right_w + 1);
+        if diff_w > 0 && tabs_end < max_end {
+            put(grid, x + tabs_end, y, max_end - tabs_end, &diff);
+        }
+        return;
+    }
+    let mut left = style_segs(bar.left);
+    left.extend(style_segs(bar.file));
+    left.extend(style_segs(bar.diff));
+    let right = style_segs(bar.right);
     let used = put(grid, x, y, width, &left);
-    // Right segments that don't fit after the left ones drop from the left.
+    put_right(grid, x, y, width, used, &right);
+}
+
+/// Draws right-aligned segments after `used` cells, dropping from the left if
+/// they don't fit; returns the width drawn.
+fn put_right(
+    grid: &mut Grid,
+    x: u16,
+    y: u16,
+    width: u16,
+    used: u16,
+    right: &[(String, Style)],
+) -> u16 {
     let room = width.saturating_sub(used + 1);
     let mut from = 0;
     while from < right.len() && text_width(&right[from..]) > room {
@@ -82,84 +123,7 @@ pub fn draw(
     }
     let w = text_width(&right[from..]);
     put(grid, x + width - w, y, w, &right[from..]);
-}
-
-/// The built-in segments: mode, session, space (cwd), branch, git status, file, diff |
-/// filetype, selections, progress, position.
-fn builtin(info: &StatusInfo, group: &dyn Fn(&str) -> Style) -> (Segments, Segments) {
-    let plain = group("StatusLine");
-    let mut left = Vec::new();
-    if info.focused {
-        let (label, mode) = mode_name(info.mode, info.frozen, info.term);
-        left.push((format!(" {label} "), group(&format!("Mode{mode}"))));
-    }
-    if let Some(r) = info.remote {
-        let label = if info.session != "default" {
-            format!(" {r}/{}:", info.session)
-        } else {
-            format!(" {r}:")
-        };
-        left.push((label, group("StatusLineSession")));
-    } else if info.session != "default" {
-        left.push((format!(" {}:", info.session), group("StatusLineSession")));
-    }
-    left.push((format!(" {}", info.space), group("StatusLineSpace")));
-    if info.cwd != info.space {
-        left.push((format!(" ({})", info.cwd), plain));
-    }
-    if let Some(g) = info.git {
-        let mut branch = format!(" {}{}", icons::BRANCH.get(info.nerd_font), g.branch);
-        if g.ahead > 0 {
-            branch.push_str(&format!(" ⇡{}", g.ahead));
-        }
-        if g.behind > 0 {
-            branch.push_str(&format!(" ⇣{}", g.behind));
-        }
-        left.push((branch, group("StatusLineBranch")));
-        let counts = [
-            (g.conflicts, '=', "StatusLineRemoved"),
-            (g.staged, '+', "StatusLineAdded"),
-            (g.modified, '!', "StatusLineChanged"),
-            (g.untracked, '?', "StatusLineChanged"),
-        ];
-        for (n, mark, grp) in counts.into_iter().filter(|(n, ..)| *n > 0) {
-            left.push((format!(" {mark}{n}"), group(grp)));
-        }
-    }
-    left.push((format!("  {}", info.name), plain));
-    if info.modified {
-        left.push((" [+]".into(), plain));
-    }
-    if info.readonly {
-        left.push((format!(" {}", icons::READONLY.get(info.nerd_font)), plain));
-    } else if info.sudo {
-        left.push((format!(" {}", icons::SUDO.get(info.nerd_font)), plain));
-    }
-    if let Some((added, removed)) = info.diff {
-        if added > 0 {
-            left.push((format!(" +{added}"), group("StatusLineAdded")));
-        }
-        if removed > 0 {
-            left.push((format!(" -{removed}"), group("StatusLineRemoved")));
-        }
-    }
-
-    let sels = if info.selections == 1 {
-        "1 sel".to_string()
-    } else {
-        format!("{}/{} sels", info.primary, info.selections)
-    };
-    let right = vec![(
-        format!(
-            " {}  {sels}  {}  {}:{} ",
-            info.filetype,
-            info.progress(),
-            info.line,
-            info.col
-        ),
-        plain,
-    )];
-    (left, right)
+    w
 }
 
 /// Calls the Lua statusline with `info`'s table; it returns the left and

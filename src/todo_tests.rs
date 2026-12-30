@@ -93,6 +93,14 @@ fn scans_all_kinds_and_renders_signs_and_highlights() {
     f.s.apply(
         f.w,
         Action::SetOption {
+            name: "statusline".into(),
+            value: "false".into(),
+        },
+    )
+    .unwrap();
+    f.s.apply(
+        f.w,
+        Action::SetOption {
             name: "cursorline".into(),
             value: "false".into(),
         },

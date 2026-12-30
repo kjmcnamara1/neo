@@ -13,6 +13,14 @@ All notable changes to neo are documented here. The format is based on
   along in the focused pane; terminal apps reporting the mouse get them as
   buttons 66/67. Protocol version 22.
 
+### Changed
+
+- The global statusline and bufferline are combined into one bar at the top
+  (row 0) by default, with buffer tabs in the filename area between the left
+  status info and the right status info; messages and prompts overlay the
+  bottom row without shifting layout. Standalone `bufferline` and per-pane
+  `pane_statusline` remain available.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

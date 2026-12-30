@@ -196,12 +196,16 @@ reverse = true
 bold = true
 
 [TabLine]
-link = "Pmenu"
+fg = 244
+bg = 236
 
 [TabLineFill]
-link = "Pmenu"
+fg = 244
+bg = 236
 
 [TabLineSel]
+fg = 252
+bg = 236
 bold = true
 
 [FloatBorder]

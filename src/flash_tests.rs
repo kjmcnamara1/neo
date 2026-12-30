@@ -63,32 +63,33 @@ fn f_highlights_live_as_you_type_and_the_label_key_jumps() {
             .collect::<Vec<_>>(),
         [(0, None), (5, Some('a')), (8, Some('s'))]
     );
-    // (A 2-cell number gutter shifts the text right by 2.)
+    // (A 2-cell number gutter shifts the text right by 2; the top bar shifts down by `top`.)
+    let top = f.s.window_area(f.w).y;
     let frame = crate::render::render_window(&f.s, f.w);
     let label_style = f.s.highlights.ui("FlashLabel");
     // Labels sit over the char after the match.
-    assert_eq!(frame.grid.get(8, 0).symbol, "a");
-    assert_eq!(frame.grid.get(8, 0).style.fg, label_style.fg);
-    assert_eq!(frame.grid.get(3, 1).symbol, "s");
+    assert_eq!(frame.grid.get(8, top).symbol, "a");
+    assert_eq!(frame.grid.get(8, top).style.fg, label_style.fg);
+    assert_eq!(frame.grid.get(3, top + 1).symbol, "s");
     // The current match keeps its char under the cursor.
-    assert_eq!(frame.grid.get(2, 0).symbol, "a");
-    assert_eq!(frame.cursor, Some((2, 0)));
+    assert_eq!(frame.grid.get(2, top).symbol, "a");
+    assert_eq!(frame.cursor, Some((2, top)));
     // The backdrop dims non-matches.
     let backdrop = f.s.highlights.ui("FlashBackdrop");
-    assert_eq!(frame.grid.get(4, 0).style.fg, backdrop.fg);
+    assert_eq!(frame.grid.get(4, top).style.fg, backdrop.fg);
     // Typing narrows the matches live; no autojump on a single match.
     typed(&mut f, "b");
     assert_eq!(flash(&f).len(), 3);
     // A match ending the line gets its label in the cell just past it.
     let frame = crate::render::render_window(&f.s, f.w);
-    assert_eq!(frame.grid.get(9, 0).symbol, "a");
-    assert_eq!(frame.grid.get(9, 0).style.fg, label_style.fg);
-    assert_eq!(frame.grid.get(8, 0).symbol, "b");
+    assert_eq!(frame.grid.get(9, top).symbol, "a");
+    assert_eq!(frame.grid.get(9, top).style.fg, label_style.fg);
+    assert_eq!(frame.grid.get(8, top).symbol, "b");
     assert_eq!(
-        frame.grid.get(8, 0).style.fg,
+        frame.grid.get(8, top).style.fg,
         f.s.highlights.ui("FlashMatch").fg
     );
-    assert_eq!(frame.grid.get(4, 1).symbol, "s");
+    assert_eq!(frame.grid.get(4, top + 1).symbol, "s");
     assert_eq!(prim(&f), Range::new(0, 1));
     keys(&mut f, "s");
     assert!(f.win().flash.is_none());

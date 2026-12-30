@@ -327,12 +327,13 @@ fn rename_prompts_and_edits_every_file() {
     typed(&mut l, "x");
     // Live preview: the new name inline before the struck-out old one.
     l.tick();
+    let top = l.f.s.window_area(l.f.w).y as usize;
     let lines = crate::render::render_window(&l.f.s, l.f.w).grid.lines();
-    assert!(lines[0].contains("foxfoo bar"), "{lines:?}");
+    assert!(lines[top].contains("foxfoo bar"), "{lines:?}");
     key(&mut l, code(KeyCode::Enter));
     let o = l.tick();
     let lines = crate::render::render_window(&l.f.s, l.f.w).grid.lines();
-    assert!(lines[0].contains(" foo bar"), "{lines:?}");
+    assert!(lines[top].contains(" foo bar"), "{lines:?}");
     assert_eq!(params(&o, "textDocument/rename")["newName"], "fox");
     let (ua, ub) = (uri_of(&l, "a.fk"), uri_of(&l, "b.fk"));
     reply(

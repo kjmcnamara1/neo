@@ -460,24 +460,24 @@ impl Default for Ctx {
 }
 
 impl Window {
-    /// The panes' area: the whole window but the global statusline's row.
+    /// The panes' area: the whole window but the global statusline's row (row 0).
     pub fn area(&self) -> Rect {
+        let top = u16::from(self.global_statusline() && self.height > 0);
         Rect {
             x: 0,
-            y: 0,
+            y: top,
             width: self.width,
-            height: self.height - u16::from(self.global_statusline() && self.height > 0),
+            height: self.height - top,
         }
     }
 
     /// The row the prompt and messages draw on while there is one: the
-    /// panes' last row (right above the global statusline), drawn over
-    /// them so the layout never moves.
+    /// window's bottom row, drawn over the panes so the layout never moves.
     pub fn message_row(&self) -> u16 {
-        self.area().height.saturating_sub(1)
+        self.height.saturating_sub(1)
     }
 
-    /// Whether one statusline spans the bottom row.
+    /// Whether one statusline spans the top row.
     pub fn global_statusline(&self) -> bool {
         self.options.statusline && !self.options.pane_statusline
     }

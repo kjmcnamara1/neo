@@ -148,19 +148,23 @@ impl Session {
         self.tab_order = tabs;
     }
 
-    /// Whether window `w` draws its bufferline (on row 0).
+    /// Whether window `w` draws its bufferline (inside the top statusline when
+    /// `global_statusline()` is on, else on its own row 0).
     pub fn bufferline_shown(&self, w: WindowId) -> bool {
         let Some(win) = self.window(w) else {
             return false;
         };
         let o = &win.options;
+        if win.global_statusline() {
+            return o.bufferline && win.height > 0 && !self.tab_buffers(w).is_empty();
+        }
         o.bufferline
             && win.area().height > 1
             && (!o.bufferline_auto_hide || self.tab_buffers(w).len() > 1)
     }
 
-    /// The panes' area of window `w`: between the bufferline (if shown) and
-    /// the global statusline (the message row draws over its last row).
+    /// The panes' area of window `w`: below the top bar (the global statusline,
+    /// which embeds the bufferline, or a standalone bufferline).
     pub fn window_area(&self, w: WindowId) -> Rect {
         let Some(win) = self.window(w) else {
             return Rect {
@@ -171,6 +175,9 @@ impl Session {
             };
         };
         let area = win.area();
+        if win.global_statusline() {
+            return area;
+        }
         let top = u16::from(self.bufferline_shown(w)).min(area.height);
         Rect {
             x: area.x,
@@ -181,11 +188,26 @@ impl Session {
     }
 
     /// The tabs window `w` shows, dropped from the left until the focused
-    /// buffer's tab ends on screen. Empty when the bufferline is hidden.
+    /// buffer's tab ends inside its slot. Empty when the bufferline is hidden
+    /// (or replaced by a Lua statusline in the combined top bar).
     pub fn bufferline(&self, w: WindowId) -> Vec<Tab> {
         let Some(win) = self.window(w).filter(|_| self.bufferline_shown(w)) else {
             return Vec::new();
         };
+        let (x_start, room) = if win.global_statusline() {
+            if self.has_lua_statusline() {
+                return Vec::new();
+            }
+            let Some(info) = self.status_info(w, win.focus) else {
+                return Vec::new();
+            };
+            info.tabs_slot(win.width)
+        } else {
+            (0, win.width)
+        };
+        if room == 0 {
+            return Vec::new();
+        }
         let focused = self.pane(win.focus).map(|p| p.buffer);
         let tw = win.options.tab_width;
         let root = self
@@ -230,6 +252,13 @@ impl Session {
                 if b.modified() {
                     text.push_str("[+] ");
                 }
+                if crate::core::statusline::buffer_readonly(b) {
+                    text.push_str(crate::core::icons::READONLY.get(win.options.nerd_font));
+                    text.push(' ');
+                } else if b.sudo {
+                    text.push_str(crate::core::icons::SUDO.get(win.options.nerd_font));
+                    text.push(' ');
+                }
                 let width = col(&text);
                 Tab {
                     buf: b.id,
@@ -241,24 +270,25 @@ impl Session {
                 }
             })
             .collect();
-        let end: usize = match tabs.iter().position(|t| t.current) {
-            Some(i) => tabs[..=i].iter().map(|t| t.width as usize).sum(),
-            None => 0,
+        let (end, cur) = match tabs.iter().position(|t| t.current) {
+            Some(i) => (tabs[..=i].iter().map(|t| t.width as usize).sum(), i),
+            None => (0, 0),
         };
         let mut skip = 0;
         let mut shown = end;
-        while shown > win.width as usize && skip < tabs.len() {
+        while shown > room as usize && skip < cur {
             shown -= tabs[skip].width as usize;
             skip += 1;
         }
-        let mut x = 0usize;
+        let mut x = x_start as usize;
+        let limit = x_start as usize + room as usize;
         let mut out = Vec::new();
         for mut t in tabs.into_iter().skip(skip) {
-            if x >= win.width as usize {
+            if x >= limit {
                 break;
             }
             t.x = x as u16;
-            t.width = t.width.min(win.width - t.x);
+            t.width = t.width.min((limit - x) as u16);
             x += t.width as usize;
             out.push(t);
         }

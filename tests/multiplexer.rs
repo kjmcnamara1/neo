@@ -371,7 +371,7 @@ fn disconnect_detaches_and_reattach_restores_layout() {
     }
     let mut c2 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
     let g = c2.expect_draw();
-    assert!(g.lines()[0].contains('│'));
+    assert!(g.lines()[1].contains('│'));
 }
 
 #[test]
@@ -381,7 +381,7 @@ fn open_file_from_hello() {
     let a = proj(tmp.path(), "a");
     std::fs::write(a.join("f.txt"), "hello\nworld\n").unwrap();
     let mut c = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["f.txt"]);
-    assert!(c.expect_draw().lines()[0].starts_with("1 hello"));
+    assert!(c.expect_draw().lines()[1].starts_with("1 hello"));
 }
 
 #[test]
@@ -479,11 +479,11 @@ fn two_windows_edit_same_buffer() {
     c1.expect_draw();
     c2.expect_draw();
     c2.send_keys(":e f.txt\r");
-    c2.expect_draw_until(|g| g.lines()[0].starts_with("1 abc"));
+    c2.expect_draw_until(|g| g.lines()[1].starts_with("1 abc"));
     c1.send_keys("iX");
     c1.send_key(esc());
-    let g = c2.expect_draw_until(|g| g.lines()[0].starts_with("1 Xabc"));
-    assert!(g.lines()[0].starts_with("1 Xabc"));
+    let g = c2.expect_draw_until(|g| g.lines()[1].starts_with("1 Xabc"));
+    assert!(g.lines()[1].starts_with("1 Xabc"));
 }
 
 #[test]
@@ -494,11 +494,11 @@ fn detach_command_exits_client_keeps_window() {
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
     c1.expect_draw();
     c1.send_keys(":vs\r");
-    c1.expect_draw_until(|g| g.lines()[0].contains('│'));
+    c1.expect_draw_until(|g| g.lines()[1].contains('│'));
     c1.send_keys(":detach\r");
     assert!(c1.recv_until_exit().is_ok());
     let mut c2 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &[]);
-    assert!(c2.expect_draw().lines()[0].contains('│'));
+    assert!(c2.expect_draw().lines()[1].contains('│'));
 }
 
 #[test]
@@ -524,7 +524,7 @@ fn hello_open_error_shown_as_message() {
     // A file that isn't UTF-8 cannot be opened as a buffer.
     std::fs::write(a.join("d"), b"\xff\xfe").unwrap();
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["d"]);
-    c1.expect_draw_until(|g| g.lines()[22].starts_with("open d:"));
+    c1.expect_draw_until(|g| g.lines()[23].starts_with("open d:"));
 }
 
 #[test]
@@ -543,7 +543,7 @@ fn hello_open_error_keeps_config_error() {
     std::fs::write(a.join("d"), b"\xff\xfe").unwrap();
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["d"]);
     c1.expect_draw_until(|g| {
-        let l = &g.lines()[22];
+        let l = &g.lines()[23];
         l.starts_with("config:") && l.contains("open d:")
     });
 }
@@ -570,8 +570,8 @@ fn hello_cli_option_sets_tab_width() {
             cli,
             false,
         );
-        let g = c.expect_draw_until(|g| g.lines()[0].contains('x'));
-        g.lines()[0].chars().position(|ch| ch == 'x').unwrap()
+        let g = c.expect_draw_until(|g| g.lines()[1].contains('x'));
+        g.lines()[1].chars().position(|ch| ch == 'x').unwrap()
     };
     let default = x_col("a", vec![]);
     let two = x_col("b", kv("tab_width", "2"));
@@ -595,9 +595,9 @@ fn hello_invalid_env_shows_error_in_draw() {
         false,
     );
     let g = c.expect_draw_until(|g| {
-        g.lines()[22].contains("NEO_TAB_WIDTH: invalid value for tab_width: abc")
+        g.lines()[23].contains("NEO_TAB_WIDTH: invalid value for tab_width: abc")
     });
-    assert!(g.lines()[22].contains("NEO_TAB_WIDTH"));
+    assert!(g.lines()[23].contains("NEO_TAB_WIDTH"));
 }
 
 fn send_shutdown(sock: &Path, force: bool) -> ServerMsg {
@@ -629,7 +629,7 @@ fn shutdown_refused_with_unsaved_edit_keeps_serving() {
     c1.expect_draw();
     c1.send_keys("iZ");
     c1.send_key(esc());
-    c1.expect_draw_until(|g| g.lines()[0].contains("Zabc"));
+    c1.expect_draw_until(|g| g.lines()[1].contains("Zabc"));
     match send_shutdown(&sock, false) {
         ServerMsg::Exit { error: Some(e) } => {
             assert!(
@@ -667,7 +667,7 @@ fn language_server_traffic_flows_through_the_server() {
     let a = proj(tmp.path(), "a");
     std::fs::write(a.join("x.fk"), "hi\n").unwrap();
     let mut c1 = TestClient::connect(&sock, &a, SpaceRequest::Auto, &["x.fk"]);
-    c1.expect_draw_until(|g| g.lines()[22].starts_with("lsp: echo: initialize:"));
+    c1.expect_draw_until(|g| g.lines()[23].starts_with("lsp: echo: initialize:"));
 }
 
 /// A client that never reads (a suspended terminal) is neither cut off
@@ -745,7 +745,7 @@ fn explorer_renames_a_file_through_the_server() {
             .any(|l| l.contains("MOVE    README.md → README.mdx"))
     });
     c.send_keys("y");
-    c.expect_draw_until(|g| g.lines()[22].contains("applied 1 change"));
+    c.expect_draw_until(|g| g.lines()[23].contains("applied 1 change"));
     assert!(a.join("README.mdx").exists() && !a.join("README.md").exists());
 }
 
@@ -838,7 +838,7 @@ fn workspace_picker_switches_client_between_spaces() {
     c1.expect_draw_until(|g| g.lines().iter().any(|l| l.contains("Workspaces")));
     c1.send_key(esc());
     c1.send_keys("a");
-    c1.expect_draw_until(|g| g.lines()[22].contains("Workspace path:"));
+    c1.expect_draw_until(|g| g.lines()[23].contains("Workspace path:"));
     c1.send_keys(&format!("{}\r", c_dir.display()));
     c1.expect_draw_until(|g| {
         g.lines().iter().any(|l| l.contains("proj_c"))
@@ -1095,9 +1095,9 @@ fn scroll_down_emits_scroll_op_with_few_cells() {
                 );
                 let g = c.apply_draw(msg);
                 assert!(
-                    g.lines()[0].contains("line_02_abcdefghij"),
+                    g.lines()[1].contains("line_02_abcdefghij"),
                     "{}",
-                    g.lines()[0]
+                    g.lines()[1]
                 );
                 assert!(
                     !g.lines().iter().any(|l| l.contains("line_01_abcdefghij")),

@@ -178,6 +178,7 @@ fn render_window_inner(
                 grid,
                 (bar.x, bar.y, bar.width),
                 &info,
+                (&[], tab_width),
                 pane.hl_ns,
                 &session.highlights,
                 session.lua.as_ref(),
@@ -345,11 +346,12 @@ fn render_window_inner(
         && let Some(info) = session.status_info(w, win.focus)
     {
         let ns = session.pane(win.focus).map_or(0, |p| p.hl_ns);
-        let row = (0, win.height - 1, win.width);
+        let tabs = session.bufferline(w);
         statusline::draw(
             &mut grid,
-            row,
+            (0, 0, win.width),
             &info,
+            (&tabs, tab_width),
             ns,
             &session.highlights,
             session.lua.as_ref(),
@@ -453,7 +455,7 @@ fn render_window_inner(
                 && y > 0
             {
                 let start_col = char_col(&text, prefix.chars().count() + c.start, tab_width);
-                let min_top = u16::from(session.bufferline_shown(w));
+                let min_top = session.window_area(w).y;
                 render_completion(
                     &mut grid,
                     (win.width, y, min_top),
@@ -472,7 +474,7 @@ fn render_window_inner(
         }
     }
 
-    if session.bufferline_shown(w) {
+    if !win.global_statusline() && session.bufferline_shown(w) {
         render_bufferline(&mut grid, session, w, tab_width);
     }
 
@@ -4269,68 +4271,123 @@ mod tests {
     }
 
     #[test]
-    fn global_statusline_is_the_last_row() {
+    fn global_statusline_is_the_top_row_with_tabs() {
         let mut f = fx(60, 5, "one\ntwo\nthree\nfour\n");
         set_opt(&mut f, "statusline", "true");
+        set_opt(&mut f, "bufferline", "true");
         f.s.apply(f.w, Action::Move(crate::core::motion::Motion::LineDown))
             .unwrap();
         let fr = frame(&f);
-        // Rows 0-3 are text, 4 the statusline: no message, no message row.
+        // Row 0 is the combined bar, rows 1-4 are text: no message, no message row.
+        assert_eq!(f.s.window_area(f.w).y, 1);
         assert_eq!(f.s.window_area(f.w).height, 4);
-        assert_eq!(row_of(&fr, 3).trim_end(), "2 four");
-        let bar = row_of(&fr, 4);
+        assert_eq!(row_of(&fr, 4).trim_end(), "2 four");
+        let bar = row_of(&fr, 0);
         assert!(bar.starts_with(" NOR  t: proj  f.txt"), "{bar:?}");
         assert!(bar.trim_end().ends_with("text  1 sel  40%  2:1"), "{bar:?}");
         let ui = |g| f.s.highlights.ui(g);
         assert_eq!(
-            fr.grid.get(1, 4).style,
+            fr.grid.get(1, 0).style,
             ui("StatusLine").overlaid(ui("ModeNormal"))
         );
         let plain = ui("StatusLine");
         assert_eq!(
-            fr.grid.get(6, 4).style,
+            fr.grid.get(6, 0).style,
             plain.overlaid(ui("StatusLineSession"))
         );
         assert_eq!(
-            fr.grid.get(9, 4).style,
+            fr.grid.get(9, 0).style,
             plain.overlaid(ui("StatusLineSpace"))
         );
-        assert_eq!(fr.grid.get(9, 4).style.fg, Color::Indexed(1), "red space");
+        assert_eq!(fr.grid.get(9, 0).style.fg, Color::Indexed(1), "red space");
+        let tab_style = plain.overlaid(ui("TabLine"));
+        let tab_sel_style = plain.overlaid(ui("TabLineSel"));
+        assert_eq!(
+            fr.grid.get(15, 0).style,
+            tab_sel_style,
+            "active tab uses TabLineSel"
+        );
+        // A second file appears as a tab right in the filename area, clickable on row 0.
+        let file1 = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        let path2 = f._tmp.path().join("g.rs");
+        std::fs::write(&path2, "fn main() {}\n").unwrap();
+        f.s.apply(
+            f.w,
+            Action::OpenFile {
+                path: path2,
+                force: false,
+            },
+        )
+        .unwrap();
+        let file2 = f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer;
+        let fr = frame(&f);
+        let bar = row_of(&fr, 0);
+        assert!(bar.starts_with(" NOR  t: proj  f.txt  g.rs"), "{bar:?}");
+        assert_eq!(fr.grid.get(15, 0).style, tab_style);
+        assert_eq!(fr.grid.get(22, 0).style, tab_sel_style);
+        // Clicking non-tab statusline chrome does nothing; clicking f.txt switches back.
+        f.s.handle_mouse(
+            f.w,
+            crate::core::mouse::Mouse {
+                kind: crate::core::mouse::MouseKind::Down,
+                x: 2,
+                y: 0,
+            },
+        );
+        assert_eq!(
+            f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer,
+            file2
+        );
+        f.s.handle_mouse(
+            f.w,
+            crate::core::mouse::Mouse {
+                kind: crate::core::mouse::MouseKind::Down,
+                x: 16,
+                y: 0,
+            },
+        );
+        assert_eq!(
+            f.s.pane(f.s.window(f.w).unwrap().focus).unwrap().buffer,
+            file1
+        );
         // A space named apart from its folder shows the folder too.
         f.s.spaces.values_mut().next().unwrap().name = "web".into();
-        let bar = row_of(&frame(&f), 4);
-        assert!(bar.starts_with(" NOR  t: web (proj)  f.txt"), "{bar:?}");
+        let bar = row_of(&frame(&f), 0);
+        assert!(
+            bar.starts_with(" NOR  t: web (proj)  f.txt  g.rs"),
+            "{bar:?}"
+        );
         f.s.spaces.values_mut().next().unwrap().name = "proj".into();
         f.s.apply(f.w, Action::EnterInsert(InsertPos::Before))
             .unwrap();
-        assert!(row_of(&frame(&f), 4).starts_with(" INS "));
-        // A message shows right above the bar, over the panes' last row,
-        // which comes back once it is gone.
+        assert!(row_of(&frame(&f), 0).starts_with(" INS "));
+        // A message shows over the panes' last row, which comes back once it is gone.
         f.s.push_error(f.w, "boom");
         let fr = frame(&f);
-        assert_eq!(row_of(&fr, 3).trim_end(), "boom");
-        assert!(row_of(&fr, 4).starts_with(" INS "));
+        assert_eq!(row_of(&fr, 4).trim_end(), "boom");
+        assert!(row_of(&fr, 0).starts_with(" INS "));
         assert_eq!(f.s.window_area(f.w).height, 4, "the layout stays put");
         let bottoms = |fr: &Frame| -> Vec<u16> {
             let r = fr.scroll_regions.iter();
             r.flat_map(|r| [r.rect.y + r.rect.height, r.text_rect.y + r.text_rect.height])
                 .collect()
         };
-        assert_eq!(bottoms(&fr), [3, 3], "scroll ops stay off the message");
+        assert_eq!(bottoms(&fr), [4, 4], "scroll ops stay off the message");
         f.s.window_mut(f.w).unwrap().message = None;
-        assert_eq!(bottoms(&frame(&f)), [4, 4]);
-        assert_eq!(row_of(&frame(&f), 3).trim_end(), "2 four");
+        assert_eq!(bottoms(&frame(&f)), [5, 5]);
+        assert_eq!(row_of(&frame(&f), 4).trim_end(), "2 four");
         // So does the prompt, with the cursor in it.
         f.s.apply(f.w, Action::ExitInsert).unwrap();
         f.s.apply(f.w, Action::OpenPrompt(PromptKind::Command))
             .unwrap();
         let fr = frame(&f);
-        assert_eq!(row_of(&fr, 3).trim_end(), ":");
-        assert_eq!(fr.cursor, Some((1, 3)));
-        assert!(row_of(&fr, 4).starts_with(" NOR "));
+        assert_eq!(row_of(&fr, 4).trim_end(), ":");
+        assert_eq!(fr.cursor, Some((1, 4)));
+        assert!(row_of(&fr, 0).starts_with(" NOR "));
         f.s.window_mut(f.w).unwrap().prompt = None;
-        // Without a statusline the message takes the last row.
+        // Without a statusline or bufferline, text starts on row 0 and message takes row 4.
         set_opt(&mut f, "statusline", "false");
+        set_opt(&mut f, "bufferline", "false");
         assert_eq!(row_of(&frame(&f), 3).trim_end(), "2 four");
         f.s.push_error(f.w, "boom");
         assert_eq!(row_of(&frame(&f), 4).trim_end(), "boom");
@@ -4384,10 +4441,10 @@ mod tests {
         )
         .unwrap();
         let fr = frame(&f);
-        assert_eq!(row_of(&fr, 2).trim_end(), "NOR f.txt                  1:1");
+        assert_eq!(row_of(&fr, 0).trim_end(), "NOR f.txt                  1:1");
         let ui = |g| f.s.highlights.ui(g);
         assert_eq!(
-            fr.grid.get(0, 2).style,
+            fr.grid.get(0, 0).style,
             ui("StatusLine").overlaid(ui("ModeInsert"))
         );
         // An error shows in the bar; nil restores the default.
@@ -4396,10 +4453,10 @@ mod tests {
             Action::EvalLua("neo.api.set_statusline(function() error('x') end)".into()),
         )
         .unwrap();
-        assert!(row_of(&frame(&f), 2).starts_with(" statusline:"));
+        assert!(row_of(&frame(&f), 0).starts_with(" statusline:"));
         f.s.apply(f.w, Action::EvalLua("neo.api.set_statusline(nil)".into()))
             .unwrap();
-        assert!(row_of(&frame(&f), 2).starts_with(" NOR "));
+        assert!(row_of(&frame(&f), 0).starts_with(" NOR "));
     }
 
     #[test]
@@ -5187,6 +5244,7 @@ mod tests {
         win.options.number = false;
         win.options.relativenumber = false;
         win.options.bufferline = false;
+        win.options.statusline = false;
         win.options.signcolumn = crate::core::options::SignColumn::No;
         let p = f._tmp.path().join("f.nt");
         std::fs::write(&p, "((a) b)\n").unwrap();
@@ -6413,6 +6471,8 @@ mod tests {
         let win = s.window_mut(w).unwrap();
         win.options.number = false;
         win.options.relativenumber = false;
+        win.options.statusline = false;
+        win.options.bufferline = false;
         let msg = s.window(w).unwrap().message.as_ref();
         assert!(!msg.is_some_and(|m| m.error), "{msg:?}");
         let p = root.join("f.nt");
@@ -6561,7 +6621,7 @@ mod tests {
             };
             // Text column 1: text column 0 of the focused pane holds
             // its cursor, and the number gutter takes 2 cells.
-            assert_eq!(fr.grid.get(rect.x + 3, 0).style.fg, want);
+            assert_eq!(fr.grid.get(rect.x + 3, rect.y).style.fg, want);
         }
     }
 

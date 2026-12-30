@@ -85,13 +85,14 @@ fn swatch_extmark_renders_tinted() {
          assert(marks[1].row == 0 and marks[1].col == 4)",
     );
     let fr = render_window(&f.s, f.w);
+    let y = f.s.window_area(f.w).y;
     let at = (0..fr.grid.width)
-        .find(|&x| fr.grid.get(x, 0).symbol == "■")
+        .find(|&x| fr.grid.get(x, y).symbol == "■")
         .expect("a swatch cell");
-    assert_eq!(fr.grid.get(at, 0).style.fg, Color::Rgb(0xff, 0, 0));
+    assert_eq!(fr.grid.get(at, y).style.fg, Color::Rgb(0xff, 0, 0));
     // One padding cell between the swatch and the matched text.
-    assert_eq!(fr.grid.get(at + 1, 0).symbol, " ");
-    assert_eq!(fr.grid.get(at + 2, 0).symbol, "#");
+    assert_eq!(fr.grid.get(at + 1, y).symbol, " ");
+    assert_eq!(fr.grid.get(at + 2, y).symbol, "#");
 }
 
 #[test]
