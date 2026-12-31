@@ -12,6 +12,8 @@ All notable changes to neo are documented here. The format is based on
   the pane under the pointer sideways (when `wrap` is off), pulling the cursor
   along in the focused pane; terminal apps reporting the mouse get them as
   buttons 66/67. Protocol version 22.
+- `G` goes to the absolute line number given by a count (`10G`, `34G`, …) or
+  to the end of the file without one, extending in Extend mode.
 
 ### Changed
 
@@ -20,6 +22,15 @@ All notable changes to neo are documented here. The format is based on
   status info and the right status info; messages and prompts overlay the
   bottom row without shifting layout. Standalone `bufferline` and per-pane
   `pane_statusline` remain available.
+
+### Fixed
+
+- Gitsigns now refreshes the sign column (and space/explorer git status) when
+  `.git` state changes outside neo via a new `GitChanged` autocmd, and no
+  longer shows a phantom added sign on clean newline-terminated files.
+- In Extend mode, `] <id>` / `[ <id>` textobject motions (such as `]p`/`[p`),
+  `]d`/`[d`/`]D`/`[D` diagnostic jumps, and `]]`/`[[` reference jumps now
+  extend the selection instead of replacing it.
 
 ## [0.4.0] - 2026-12-24
 
