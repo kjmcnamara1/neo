@@ -123,7 +123,10 @@ impl Session {
         w: WindowId,
         jump: DiagJump,
     ) -> Result<(), ActionError> {
-        let focus = self.window(w).ok_or(ActionError::NoSuchWindow)?.focus;
+        let (focus, extend) = {
+            let win = self.window(w).ok_or(ActionError::NoSuchWindow)?;
+            (win.focus, win.mode == crate::core::mode::Mode::Extend)
+        };
         let buf = self.focused_buffer(w);
         let pane = self.pane(focus).expect("focused pane exists");
         let b = self.buffer(buf).expect("pane buffer exists");
@@ -133,13 +136,24 @@ impl Session {
         };
         let len = b.text.len_chars();
         let (start, end) = (d.range.start.min(len), d.range.end.min(len));
-        let r = if end > start {
+        let r = if extend {
+            let at = match jump {
+                DiagJump::Next | DiagJump::Last => end.saturating_sub(1).max(start),
+                DiagJump::Prev | DiagJump::First => start,
+            };
+            pane.selection.primary().put_cursor(at, len, true)
+        } else if end > start {
             Range::new(start, end)
         } else {
             Range::point(start, len)
         };
         let summary = d.summary();
-        let sel = crlf_safe(&b.text, Selection::single(r));
+        let sel = if extend {
+            pane.selection.clone().replace_primary(r)
+        } else {
+            Selection::single(r)
+        };
+        let sel = crlf_safe(&b.text, sel);
         self.pane_mut(focus).expect("focused pane exists").selection = sel;
         self.set_message(w, summary, false);
         Ok(())
@@ -188,5 +202,24 @@ mod tests {
         x.message = "unused\n  variable".into();
         x.source = Some("rustc".into());
         assert_eq!(x.summary(), "warn: unused variable (rustc)");
+    }
+
+    #[test]
+    fn goto_diagnostic_extends_in_extend_mode() {
+        let mut f = crate::core::action::tests::fx(80, 24);
+        f.open_text("0123456789abcdef");
+        let buf = f.buffer_of(f.focus());
+        *f.s.buffer_mut(buf).unwrap().diagnostics_mut() =
+            vec![d(2, 5, Severity::Error), d(10, 13, Severity::Warn)];
+        f.set_sel(Range::new(0, 1));
+        f.do_(crate::core::action::Action::ToggleExtend);
+        f.s.goto_diagnostic(f.w, DiagJump::Next).unwrap();
+        assert_eq!(f.sel().primary(), Range::new(0, 5));
+        f.s.goto_diagnostic(f.w, DiagJump::Next).unwrap();
+        assert_eq!(f.sel().primary(), Range::new(0, 13));
+        f.s.goto_diagnostic(f.w, DiagJump::Prev).unwrap();
+        assert_eq!(f.sel().primary(), Range::new(0, 11));
+        f.s.goto_diagnostic(f.w, DiagJump::Prev).unwrap();
+        assert_eq!(f.sel().primary(), Range::new(0, 3));
     }
 }

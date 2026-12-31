@@ -748,6 +748,33 @@ fn brackets_select_next_and_previous() {
 }
 
 #[test]
+fn brackets_extend_in_extend_mode() {
+    let mut f = bx("a\n\nb\n\nc\n\nd");
+    cursor(&mut f, 0);
+    f.do_(ToggleExtend);
+    keys(&mut f, "] p");
+    assert_eq!(prim(&f), Range::new(0, 6));
+    keys(&mut f, "] p");
+    assert_eq!(prim(&f), Range::new(0, 9));
+    // Backward from a cursor keeps the starting char selected.
+    let mut f = bx("a\n\nb\n\nc\n\nd");
+    cursor(&mut f, 6);
+    f.do_(ToggleExtend);
+    keys(&mut f, "[ p");
+    assert_eq!(prim(&f), Range::new(7, 3));
+    keys(&mut f, "[ p");
+    assert_eq!(prim(&f), Range::new(7, 0));
+    // Other bracket textobjects extend too.
+    let mut f = bx("f(a) g(b) h(c)");
+    cursor(&mut f, 0);
+    f.do_(ToggleExtend);
+    keys(&mut f, "] b");
+    assert_eq!(prim(&f), Range::new(0, 4));
+    keys(&mut f, "] b");
+    assert_eq!(prim(&f), Range::new(0, 9));
+}
+
+#[test]
 fn prompt_object() {
     let mut f = bx("x <y> z");
     cursor(&mut f, 3);

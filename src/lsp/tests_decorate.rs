@@ -107,6 +107,16 @@ fn references_follow_the_cursor_and_jump() {
     assert_eq!(l.f.sel().primary().cursor(), 0);
     l.f.do_(Action::GotoReference(false));
     assert_eq!(l.f.sel().primary().cursor(), 8);
+    // In Extend mode, jumping between references extends the selection.
+    l.f.set_sel(Range::point(0, 11));
+    l.f.do_(Action::ToggleExtend);
+    l.f.do_(Action::GotoReference(true));
+    assert_eq!(l.f.sel().primary(), Range::new(0, 6));
+    l.f.do_(Action::GotoReference(true));
+    assert_eq!(l.f.sel().primary(), Range::new(0, 9));
+    l.f.do_(Action::GotoReference(false));
+    assert_eq!(l.f.sel().primary(), Range::new(0, 6));
+    l.f.do_(Action::ToggleExtend);
     // Leaving them clears them and asks again.
     l.f.set_sel(Range::point(3, 11));
     assert!(methods(&l.tick()).contains(&"textDocument/documentHighlight".to_string()));

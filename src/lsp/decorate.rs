@@ -661,12 +661,17 @@ impl Session {
             return Err("no references highlighted".to_string());
         };
         self.push_jump(w);
+        let extend = self
+            .window(w)
+            .is_some_and(|win| win.mode == crate::core::mode::Mode::Extend);
         let len = self.buffer(buf).expect("focused").text.len_chars();
         let p = self.pane_mut(pane).expect("focused");
-        p.selection = crate::core::selection::Selection::new(
-            vec![crate::core::selection::Range::point(to, len)],
-            0,
-        );
+        p.selection = if extend {
+            let r = p.selection.primary().put_cursor(to, len, true);
+            p.selection.clone().replace_primary(r)
+        } else {
+            crate::core::selection::Selection::single(crate::core::selection::Range::point(to, len))
+        };
         self.ensure_cursor_visible(w);
         Ok(())
     }

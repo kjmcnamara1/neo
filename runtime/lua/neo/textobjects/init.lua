@@ -69,10 +69,10 @@ local function bind_brackets(id)
     return
   end
   neo.keys.normal["] " .. id] = function(count)
-    M.select("a", id, { count = count, search = "next" })
+    M.select("a", id, { count = count, search = "next", extend = neo.mode() == "extend" })
   end
   neo.keys.normal["[ " .. id] = function(count)
-    M.select("a", id, { count = count, search = "prev", backward = true })
+    M.select("a", id, { count = count, search = "prev", backward = true, extend = neo.mode() == "extend" })
   end
 end
 
@@ -289,6 +289,10 @@ local function run(ai, id, def, opts, side)
           empty = true
           local p = from_virt(win:pos(found[1]))
           hits[k] = { anchor = p, head = p }
+        elseif found and opts.extend then
+          local at = opts.backward and found[1] or win:prev_char(found[2])
+          out[k] = { cursor = from_virt(win:pos(at)) }
+          matched = true
         elseif found then
           local range = win:range(found)
           local a = from_virt({ range[1], range[2] })
