@@ -170,6 +170,7 @@ impl Session {
                     let ctx = Ctx {
                         count: 1,
                         register: '*',
+                        has_count: false,
                     };
                     if let Err(e) = self.apply_with(w, Action::Paste { before: true }, ctx) {
                         self.set_message(w, e.to_string(), true);

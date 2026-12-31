@@ -85,6 +85,8 @@ pub enum Action {
     SelectNode(NodeOp),
     /// `gt`/`gc`/`gb`: the cursor to the top, middle or bottom visible line.
     GotoWindow(Align),
+    /// `G`: go to absolute line `count`, or the last line without a count.
+    GotoLine,
     /// `X`: selections grown to whole lines.
     ExtendToLineBounds,
     /// `alt-x`: selections shrunk to the whole lines inside them.
@@ -448,6 +450,7 @@ fn failed(msg: impl Into<String>) -> ActionError {
 pub struct Ctx {
     pub count: usize,
     pub register: char,
+    pub has_count: bool,
 }
 
 impl Default for Ctx {
@@ -455,6 +458,7 @@ impl Default for Ctx {
         Ctx {
             count: 1,
             register: '"',
+            has_count: false,
         }
     }
 }
@@ -1196,6 +1200,14 @@ impl Session {
             Action::WriteAll => self.write_modified(w, |_| true)?,
 
             Action::Move(m) => self.do_move(w, m, count),
+            Action::GotoLine => {
+                let m = if ctx.has_count {
+                    Motion::FileStart
+                } else {
+                    Motion::FileEnd
+                };
+                self.do_move(w, m, count);
+            }
             Action::EnterInsert(pos) => {
                 let buf = self.focused_buffer(w);
                 if self.buffer(buf).is_some_and(|b| b.term.is_some()) {
@@ -3084,7 +3096,15 @@ pub(crate) mod tests {
             count: usize,
             register: char,
         ) -> Result<(), ActionError> {
-            self.s.apply_with(self.w, a, Ctx { count, register })
+            self.s.apply_with(
+                self.w,
+                a,
+                Ctx {
+                    count,
+                    register,
+                    has_count: true,
+                },
+            )
         }
         pub(crate) fn text(&self) -> String {
             let b = self.buffer_of(self.focus());

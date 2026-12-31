@@ -788,6 +788,7 @@ fn ctx(count: Option<usize>, register: Option<char>) -> Ctx {
     Ctx {
         count: count.unwrap_or(1),
         register: register.unwrap_or('"'),
+        has_count: count.is_some(),
     }
 }
 
@@ -1968,5 +1969,29 @@ mod tests {
         assert_eq!(f.sel(), frozen);
         assert!(f.focused_pane().frozen().is_none());
         assert!(!f.s.status_info(f.w, focus).unwrap().frozen);
+    }
+
+    #[test]
+    fn goto_line_with_g() {
+        let text: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+        let mut f = with_text(&text);
+        k(&mut f.s, f.w, "10G");
+        assert_eq!(cursor_line(&f), 9);
+        k(&mut f.s, f.w, "34G");
+        assert_eq!(cursor_line(&f), 33);
+        k(&mut f.s, f.w, "1G");
+        assert_eq!(cursor_line(&f), 0);
+        k(&mut f.s, f.w, "999G");
+        assert_eq!(cursor_line(&f), 39);
+        k(&mut f.s, f.w, "1G");
+        assert_eq!(cursor_line(&f), 0);
+        // Bare G goes to the end of the file.
+        k(&mut f.s, f.w, "G");
+        assert_eq!(f.sel().primary().cursor(), text.len() - 1);
+        // Extend mode extends to the target line.
+        k(&mut f.s, f.w, "1G");
+        k(&mut f.s, f.w, "v10G");
+        assert_eq!(f.sel().primary().anchor, 0);
+        assert_eq!(cursor_line(&f), 9);
     }
 }

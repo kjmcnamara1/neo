@@ -106,6 +106,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("move_line_end", "Move to the line end"),
     ("move_file_start", "Go to the first line"),
     ("move_file_end", "Go to the last line"),
+    ("goto_line", "Go to line count, or the last line"),
     (
         "move_first_non_whitespace",
         "Move to the first non-blank character",
@@ -446,6 +447,7 @@ pub fn binding_by_name(name: &str) -> Result<Binding, String> {
         "move_line_end" => mv(Motion::LineEnd),
         "move_file_start" => mv(Motion::FileStart),
         "move_file_end" => mv(Motion::FileEnd),
+        "goto_line" => act(Action::GotoLine),
         "move_first_non_whitespace" => mv(Motion::FirstNonWhitespace),
         "find_to_forward" => find(FindKind::To, true),
         "find_till_forward" => find(FindKind::Till, true),
@@ -674,6 +676,7 @@ pub const DEFAULT_KEYS: &[(Scope, &str, &str)] = &[
     (Scope::Normal, "end", "move_line_end"),
     (Scope::Normal, "g g", "move_file_start"),
     (Scope::Normal, "g e", "move_file_end"),
+    (Scope::Normal, "G", "goto_line"),
     (Scope::Normal, "g h", "move_line_start"),
     (Scope::Normal, "g l", "move_line_end"),
     (Scope::Normal, "g s", "move_first_non_whitespace"),
