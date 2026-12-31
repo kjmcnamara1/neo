@@ -9,8 +9,9 @@
 --
 -- The index (and HEAD) text of a file is fetched once (`git show`) and
 -- cached per buffer; hunks are recomputed from them on every change with
--- `neo.diff_hunks`. Stage/unstage refresh the index cache; an index
--- changed outside neo is picked up on the next `refresh()` or reopen.
+-- `neo.diff_hunks`. Stage/unstage refresh the index cache; external git
+-- changes fire `GitChanged` to invalidate the cache and re-scan visible
+-- buffers (hidden ones refresh when shown).
 
 local textutil = require("neo.text")
 
@@ -63,12 +64,10 @@ local function rel_of(path)
 end
 
 local function split_lines(out)
+  -- Match ropey's `neo.buf.lines` (a trailing newline ends with an empty line).
   local lines = {}
   for line in (out .. "\n"):gmatch("(.-)\n") do
     lines[#lines + 1] = line
-  end
-  if out:sub(-1) == "\n" then
-    lines[#lines] = nil
   end
   return lines
 end
@@ -549,7 +548,30 @@ function M.setup_plugin()
   end)
   neo.on("CursorMoved", function(ev)
     if ev.buf then
+      local e = cache[ev.buf]
+      if e and (e.index == nil or e.head == nil) then
+        M.scan(ev.buf)
+      end
       schedule_blame(ev.buf)
+    end
+  end)
+  neo.on("GitChanged", function()
+    local shown = {}
+    for _, pane in ipairs(neo.win.list()) do
+      local b = neo.win.buf(pane)
+      if b then
+        shown[b] = true
+      end
+    end
+    for _, b in ipairs(neo.buffers()) do
+      local e = cache[b.id]
+      if e then
+        e.index = nil
+        e.head = nil
+      end
+      if shown[b.id] then
+        M.scan(b.id)
+      end
     end
   end)
 end

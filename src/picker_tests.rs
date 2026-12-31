@@ -990,6 +990,149 @@ fn gitsigns_signs_stage_and_reset_hunks() {
     assert_eq!(f.text(), "alpha\ngamma\n");
 }
 
+#[test]
+fn gitsigns_updates_on_external_changes() {
+    use std::process::Command;
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let mut f = px();
+    let root = f._tmp.path().join("proj");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let sign_hls = |f: &mut Fx, path: &std::path::Path| -> Vec<String> {
+        let buf = f.s.buffer_for_file(path).unwrap();
+        let ns = f.s.namespace_id("gitsigns");
+        f.s.buffer(buf)
+            .unwrap()
+            .extmarks
+            .all()
+            .iter()
+            .filter(|m| m.ns == ns && m.sign_right)
+            .filter_map(|m| m.sign_hl.clone())
+            .collect()
+    };
+
+    let a = root.join("a.txt");
+    let b = root.join("src/b.rs");
+    let orig_b = std::fs::read_to_string(&b).unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "a.txt", "src/b.rs"]);
+    git(&["commit", "-qm", "init"]);
+    // Open `src/b.rs` so it is cached, then switch back to `a.txt` (hiding `b`).
+    f.do_(crate::core::action::Action::OpenFile {
+        path: b.clone(),
+        force: false,
+    });
+    f.do_(crate::core::action::Action::OpenFile {
+        path: a.clone(),
+        force: false,
+    });
+    f.s.check_git_changes();
+    assert!(
+        sign_hls(&mut f, &a).is_empty(),
+        "clean after initial commit: {:?}",
+        sign_hls(&mut f, &a)
+    );
+
+    // 1. External edit on disk updates unstaged sign via autoreload + TextChanged.
+    std::fs::write(&a, "alpha\nbeta\n").unwrap();
+    f.s.check_disk_changes();
+    f.s.fire_text_changed();
+    assert_eq!(sign_hls(&mut f, &a), vec!["GitSignsAdd"]);
+
+    // 2. External `git add` flips the sign to staged without touching the buffer.
+    git(&["add", "a.txt"]);
+    f.s.check_git_changes();
+    assert_eq!(sign_hls(&mut f, &a), vec!["GitSignsStagedAdd"]);
+
+    // 3. External `git commit` clears the sign.
+    git(&["commit", "-qm", "add beta"]);
+    f.s.check_git_changes();
+    assert!(
+        sign_hls(&mut f, &a).is_empty(),
+        "clean after external commit"
+    );
+
+    // 4. External `git reset --soft HEAD~1` brings back the staged sign.
+    git(&["reset", "--soft", "HEAD~1"]);
+    f.s.check_git_changes();
+    assert_eq!(sign_hls(&mut f, &a), vec!["GitSignsStagedAdd"]);
+
+    // 5. External `git reset` moves it back to unstaged.
+    git(&["reset", "-q"]);
+    f.s.check_git_changes();
+    assert_eq!(sign_hls(&mut f, &a), vec!["GitSignsAdd"]);
+
+    // 6. Hidden buffer modified + staged externally refreshes when shown.
+    std::fs::write(&b, format!("{orig_b}// ext\n")).unwrap();
+    git(&["add", "src/b.rs"]);
+    f.s.check_git_changes();
+    f.do_(crate::core::action::Action::OpenFile {
+        path: b.clone(),
+        force: false,
+    });
+    f.s.check_disk_changes();
+    f.s.fire_text_changed();
+    f.s.fire_cursor_moved();
+    assert_eq!(sign_hls(&mut f, &b), vec!["GitSignsStagedAdd"]);
+
+    // 7. Linked worktree (`gitdir:` + `commondir`) stamps resolve HEAD and ref.
+    let wt = f._tmp.path().join("wt");
+    git(&["worktree", "add", "-q", "-b", "other", wt.to_str().unwrap()]);
+    let space = f.s.create_space(None, wt.clone());
+    let w = f.s.windows_iter().next().unwrap().id;
+    let prev_space = f.s.window(w).unwrap().space;
+    f.s.window_mut(w).unwrap().space = space;
+    lua(
+        &mut f,
+        "WT_GIT = 0; neo.on('GitChanged', function() WT_GIT = WT_GIT + 1 end)",
+    )
+    .unwrap();
+    let wt_out = Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "wt commit",
+        ])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(wt_out.status.success());
+    f.s.check_git_changes();
+    lua(&mut f, "assert(WT_GIT == 1, 'got ' .. WT_GIT)").unwrap();
+    f.s.window_mut(w).unwrap().space = prev_space;
+}
+
 /// Every rendered line of `f`'s window.
 fn screen(f: &Fx) -> String {
     crate::render::render_window(&f.s, f.w)

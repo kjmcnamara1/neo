@@ -80,6 +80,9 @@ pub struct Space {
     /// The root's work tree, for the statusline; `None` outside one or
     /// until the first query ends.
     pub git: Option<crate::git::RepoInfo>,
+    /// Last seen `.git` metadata (`index`, `HEAD`, active ref, `packed-refs`)
+    /// so external git changes refresh status and gitsigns.
+    git_stamp: GitStamp,
 }
 
 /// Per-window option layers above the session-wide `config.toml` layer.
@@ -407,6 +410,7 @@ pub const AUTOCMD_EVENTS: &[&str] = &[
     "TextChanged",
     "WinScrolled",
     "CursorMoved",
+    "GitChanged",
 ];
 
 #[derive(Clone, Debug)]
@@ -877,6 +881,7 @@ impl Session {
         };
         let name = self.unique_space_name(&base, None);
         let id = SpaceId(self.alloc());
+        let git_stamp = git_stamp(&root);
         self.spaces.insert(
             id,
             Space {
@@ -886,6 +891,7 @@ impl Session {
                 windows: Vec::new(),
                 buffers: Vec::new(),
                 git: None,
+                git_stamp,
             },
         );
         self.space_refresh_git(id);
@@ -1686,10 +1692,12 @@ impl Session {
         self.update_syntax();
     }
 
-    /// Whether the server should poll the disk: file buffers to reload, or
-    /// a config directory to watch.
+    /// Whether the server should poll the disk: file buffers to reload, a
+    /// config directory to watch, or spaces with git repos to monitor.
     pub fn wants_disk_check(&self) -> bool {
-        self.config_dir.is_some() || self.has_file_buffers()
+        self.config_dir.is_some()
+            || self.has_file_buffers()
+            || self.spaces.values().any(|s| !s.git_stamp.is_empty())
     }
 
     /// Reloads the config, as `:reload-config` does, when `config.toml`,
@@ -3647,6 +3655,47 @@ impl Session {
         }
     }
 
+    /// Checks each space's `.git` state (`index`, `HEAD`, active ref,
+    /// `packed-refs`) against the last seen stamp; when it changes outside
+    /// neo, refreshes the space's and its explorers' git status and emits
+    /// `GitChanged`.
+    pub fn check_git_changes(&mut self) {
+        let mut changed = Vec::new();
+        for sp in self.spaces.values_mut() {
+            let cur = git_stamp(&sp.root);
+            if cur != sp.git_stamp {
+                sp.git_stamp = cur;
+                changed.push(sp.id);
+            }
+        }
+        for sp_id in changed {
+            self.space_refresh_git(sp_id);
+            let ex_bufs: Vec<BufferId> = self
+                .spaces
+                .get(&sp_id)
+                .map(|sp| {
+                    sp.buffers
+                        .iter()
+                        .copied()
+                        .filter(|b| self.buffer(*b).is_some_and(|b| b.explorer.is_some()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for b in ex_bufs {
+                self.explorer_refresh_git(b);
+            }
+            let win = self
+                .windows
+                .values()
+                .find(|w| w.space == sp_id && w.is_attached())
+                .or_else(|| self.windows.values().find(|w| w.space == sp_id))
+                .map(|w| w.id);
+            if let Some(w) = win {
+                self.emit_event("GitChanged", Some(w), None, None);
+            }
+        }
+    }
+
     fn notify_buffer_windows(&mut self, buf: BufferId, text: String, error: bool) {
         let mut wins: Vec<WindowId> = self
             .windows
@@ -4375,6 +4424,98 @@ fn config_stamp(dir: &Path) -> Vec<(PathBuf, Option<(std::time::SystemTime, u64)
             (p, meta)
         })
         .collect()
+}
+
+type FileStamp = (std::time::SystemTime, u64, u64);
+
+/// What `check_git_changes` compares for one space: `(mtime, size, ino)` for
+/// `index` and `packed-refs`, plus the tiny contents of `HEAD` and the branch
+/// ref it points to (so even same-tick commits or branch switches are caught).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct GitStamp {
+    meta: Vec<(PathBuf, Option<FileStamp>)>,
+    head: Option<Vec<u8>>,
+    head_ref: Option<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl GitStamp {
+    fn is_empty(&self) -> bool {
+        self.meta.is_empty() && self.head.is_none() && self.head_ref.is_none()
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+}
+
+fn read_small(path: &Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+fn git_dirs(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let top = root.ancestors().find(|d| d.join(".git").exists())?;
+    let dot_git = top.join(".git");
+    let git_dir = if dot_git.is_file() {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let rest = text.trim().strip_prefix("gitdir:")?.trim();
+        let p = Path::new(rest);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            top.join(p)
+        }
+    } else {
+        dot_git
+    };
+    let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .map(|s| {
+            let p = Path::new(s.trim());
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                git_dir.join(p)
+            }
+        })
+        .unwrap_or_else(|| git_dir.clone());
+    Some((git_dir, common_dir))
+}
+
+fn git_stamp(root: &Path) -> GitStamp {
+    let Some((git_dir, common_dir)) = git_dirs(root) else {
+        return GitStamp::default();
+    };
+    let index = git_dir.join("index");
+    let packed = common_dir.join("packed-refs");
+    let head = read_small(&git_dir.join("HEAD"));
+    let head_ref = head.as_deref().and_then(|bytes| {
+        let s = std::str::from_utf8(bytes).ok()?.trim();
+        let r = s.strip_prefix("ref:")?.trim();
+        if !r.starts_with("refs/")
+            || Path::new(r)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        let p = common_dir.join(r);
+        let content = read_small(&p);
+        Some((p, content))
+    });
+    GitStamp {
+        meta: vec![
+            (index.clone(), file_stamp(&index)),
+            (packed.clone(), file_stamp(&packed)),
+        ],
+        head,
+        head_ref,
+    }
 }
 
 #[cfg(test)]

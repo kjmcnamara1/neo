@@ -430,6 +430,7 @@ impl Server {
             if disk_check_due.is_some_and(|d| d <= Instant::now()) {
                 session.check_config_changes();
                 session.check_disk_changes();
+                session.check_git_changes();
                 disk_check_due = None;
             }
             drain_remote_outbox(

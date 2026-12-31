@@ -90,7 +90,7 @@
 ---@field text string
 
 ---@class NeoAutocmdEvent
----@field event "BufOpen"|"BufWritePre"|"BufWritePost"|"FileType"|"ModeChanged"|"PaneEnter"|"LspAttach"|"TermExit"|"TextChanged"
+---@field event "BufOpen"|"BufWritePre"|"BufWritePost"|"FileType"|"ModeChanged"|"PaneEnter"|"LspAttach"|"TermExit"|"TextChanged"|"GitChanged"
 ---@field buf? integer
 ---@field path? string
 ---@field filetype? string
@@ -610,7 +610,7 @@ function neo_plugins.register_command(name, fn) end
 ---@field icons NeoIconsApi
 neo = {}
 
----@param event "BufOpen"|"BufWritePre"|"BufWritePost"|"FileType"|"ModeChanged"|"PaneEnter"|"LspAttach"|"TermExit"|"TextChanged"
+---@param event "BufOpen"|"BufWritePre"|"BufWritePost"|"FileType"|"ModeChanged"|"PaneEnter"|"LspAttach"|"TermExit"|"TextChanged"|"GitChanged"
 ---@param fn_or_opts (fun(ev: NeoAutocmdEvent)) | NeoAutocmdOpts
 ---@return integer autocmd_id
 function neo.on(event, fn_or_opts) end
